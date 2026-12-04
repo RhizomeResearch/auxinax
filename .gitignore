@@ -268,3 +268,6 @@ devenv.local.nix
 /.claude/workflows
 !/.claude/workflows/
 
+# EGM scratch and raw team intake (see AGENTS.md)
+/tmp/egm/
+/tmp/intake/
