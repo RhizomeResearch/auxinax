@@ -4,27 +4,27 @@
 
 Source root (`src/`) for the `rollfast` Python library of experimental JAX/Optax gradient transformations, learning-rate
 schedules, Schedule-Free wrappers, plan-driven fine-tuning pipelines, and optional third-party plan integrations. All
-functional code resides under the [`rollfast`](./rollfast/README.md) package hierarchy and operates functionally over
-JAX PyTrees under `jax.jit`, mixed precision, and multi-device SPMD sharding.
+functional code resides under the [`rollfast`](./rollfast/EGM.md) package hierarchy and operates functionally over JAX
+PyTrees under `jax.jit`, mixed precision, and multi-device SPMD sharding.
 
 ## Subdirectories & System Boundaries
 
-- `rollfast`: [`./rollfast/README.md`](./rollfast/README.md) - Top-level package re-exporting public optimizers,
-  schedules, `apply_updates` / `apply_updates_prefix`, and shared PyTree, sharding, collective, and stochastic-rounding
-  utilities (`utils.py`).
-  - `rollfast/optim`: [`./rollfast/optim/README.md`](./rollfast/optim/README.md) - First-order (`adam`, `adam8`),
+- `rollfast`: [`./rollfast/EGM.md`](./rollfast/EGM.md) - Top-level package re-exporting public optimizers, schedules,
+  `apply_updates` / `apply_updates_prefix`, and shared PyTree, sharding, collective, and stochastic-rounding utilities
+  (`utils.py`).
+  - `rollfast/optim`: [`./rollfast/optim/EGM.md`](./rollfast/optim/EGM.md) - First-order (`adam`, `adam8`),
     subspace-projected (`galore`, `apollo`), spectral/orthogonalized matrix (`muon`, `normuon`, `trasmuon`, `pion`,
     `prism`, `aurora`, `rmnp`, `orthogonalization`), Kronecker-preconditioned (`psgd`), norm-projected (`hyperball`),
     initialization-anchored (`soda`), sharpness-aware (`sam`), and momentum-masked (`magma`) Optax transformations.
-  - `rollfast/schedules`: [`./rollfast/schedules/README.md`](./rollfast/schedules/README.md) - Learning-rate schedules
+  - `rollfast/schedules`: [`./rollfast/schedules/EGM.md`](./rollfast/schedules/EGM.md) - Learning-rate schedules
     (`wsd_schedule`, `power_decay_schedule`, `cosine_annealing_schedule`, `interval_schedule`) and Schedule-Free /
     Schedule-Free+ iterate-averaging wrappers (`schedulefree.py`).
-  - `rollfast/finetune`: [`./rollfast/finetune/README.md`](./rollfast/finetune/README.md) - Plan validation,
-    parameter-group rules, recipes, optimizer/step compilation, AdaLoRA controllers, EMA/SWA/Schedule-Free evaluation
-    views, memory/precision diagnostics, host offload, state migration, and single-file pickle or multi-host NPY array
+  - `rollfast/finetune`: [`./rollfast/finetune/EGM.md`](./rollfast/finetune/EGM.md) - Plan validation, parameter-group
+    rules, recipes, optimizer/step compilation, AdaLoRA controllers, EMA/SWA/Schedule-Free evaluation views,
+    memory/precision diagnostics, host offload, state migration, and single-file pickle or multi-host NPY array
     checkpoints.
-  - `rollfast/integrations`: [`./rollfast/integrations/README.md`](./rollfast/integrations/README.md) - Optional
-    duck-typed third-party plan adapters (`equimo.py`) isolated from core imports.
+  - `rollfast/integrations`: [`./rollfast/integrations/EGM.md`](./rollfast/integrations/EGM.md) - Optional duck-typed
+    third-party plan adapters (`equimo.py`) isolated from core imports.
 
 ## Global Invariants
 

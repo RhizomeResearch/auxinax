@@ -46,6 +46,10 @@ Issues = "https://gitlab.com/rhizome-labs/public/rollfast/-/issues"
 requires = ["uv_build>=0.9.7,<0.12.0"]
 build-backend = "uv_build"
 
+[tool.uv.build-backend]
+# Per-directory EGM.md contracts document the source tree for contributors; they are not package data.
+wheel-exclude = ["EGM.md"]
+
 [dependency-groups]
 dev = [
     "equimo>=2.4.0,<3.0.0",

@@ -36,13 +36,13 @@ while organizing plan-based fine-tuning and third-party adapters into dedicated 
     `[utils.py:astype_preserving_sharding]`, `[utils.py:zeros_like_preserving_sharding]`, `[utils.py:dist_reduce]`,
     `[utils.py:resolve_partition_norm_axis_name]`).
 - Subpackages:
-  - [`finetune`](./finetune/README.md): Plan validation, parameter-group rules, recipes, optimizer/step compilation,
+  - [`finetune`](./finetune/EGM.md): Plan validation, parameter-group rules, recipes, optimizer/step compilation,
     AdaLoRA, evaluation views, diagnostics, host offload, state migration, and checkpoints.
-  - [`integrations`](./integrations/README.md): Structural duck-typed adapters for optional third-party fine-tuning
-    plans (`equimo`).
-  - [`optim`](./optim/README.md): First-order, 8-bit quantized, subspace-projected, spectral/orthogonalized matrix,
+  - [`integrations`](./integrations/EGM.md): Structural duck-typed adapters for optional third-party fine-tuning plans
+    (`equimo`).
+  - [`optim`](./optim/EGM.md): First-order, 8-bit quantized, subspace-projected, spectral/orthogonalized matrix,
     Kronecker-preconditioned, norm-projected, initialization-anchored, and SAM optimizers.
-  - [`schedules`](./schedules/README.md): Learning-rate schedules (`wsd`, `cosine_annealing`, `power_decay`, `interval`)
+  - [`schedules`](./schedules/EGM.md): Learning-rate schedules (`wsd`, `cosine_annealing`, `power_decay`, `interval`)
     and Schedule-Free iterate-averaging wrappers.
 
 ## Invariants
