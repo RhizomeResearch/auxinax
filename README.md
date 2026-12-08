@@ -1,5 +1,8 @@
 # rollfast: Advanced Optimization Primitives in JAX
 
+> **`rollfast` has been renamed to [`auxinax`](https://github.com/RhizomeResearch/auxinax).** Rollfast 1.7.1 is the last
+> release and prints a `FutureWarning` on import. Install `auxinax` and replace `import rollfast` with `import auxinax`.
+
 `rollfast` is an optimization library for JAX, designed to implement cutting-edge optimizers that go beyond standard
 Euclidean gradient descent. It provides experimental algorithm implementations such as **Muon** (orthogonalized
 momentum), **PSGD** (Preconditioned Stochastic Gradient Descent), **PRISM** (Anisotropic Spectral Shaping), **Aurora**

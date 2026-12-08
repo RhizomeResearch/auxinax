@@ -1,3 +1,4 @@
+import importlib
 import json
 from pathlib import Path
 from typing import Literal, get_args, get_origin
@@ -31,3 +32,8 @@ def test_v1_public_api(module):
     )
     for name in expected:
         assert hasattr(module, name), f"{module.__name__}.{name}"
+
+
+def test_import_announces_rename_to_auxinax():
+    with pytest.warns(FutureWarning, match="renamed to auxinax"):
+        importlib.reload(rollfast)

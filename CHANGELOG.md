@@ -5,6 +5,16 @@ supported public API defined in [`docs/stability.md`](./docs/stability.md).
 
 ## Unreleased
 
+## [1.7.1] - 2026-12-08
+
+Rollfast has been renamed to Auxinax. This is the last Rollfast release. Detailed release notes are available in
+[`docs/releases/1.7.1.md`](./docs/releases/1.7.1.md).
+
+### Changed
+
+- `import rollfast` emits a `FutureWarning` announcing the rename to `auxinax`. The code is otherwise identical to
+  1.7.0.
+
 ## [1.7.0] - 2026-11-18
 
 `ScheduleConfig` can hold any schedule for a fixed number of updates, such as once per epoch, and adds PyTorch's
@@ -284,3 +294,4 @@ The first stable API release. Detailed release notes are available in
 [1.5.0]: https://gitlab.com/rhizome-labs/public/rollfast/-/tags/v1.5.0
 [1.6.0]: https://gitlab.com/rhizome-labs/public/rollfast/-/tags/v1.6.0
 [1.7.0]: https://gitlab.com/rhizome-labs/public/rollfast/-/tags/v1.7.0
+[1.7.1]: https://github.com/RhizomeResearch/auxinax/tree/v1.7.1

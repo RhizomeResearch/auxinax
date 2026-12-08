@@ -1,7 +1,7 @@
 [project]
 name = "rollfast"
-version = "1.7.0"
-description = "JAX optimization primitives for experimental optimizers and schedulers."
+version = "1.7.1"
+description = "Renamed to auxinax. JAX optimization primitives for experimental optimizers and schedulers."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
@@ -19,7 +19,7 @@ keywords = [
     "preconditioning"
 ]
 classifiers = [
-    "Development Status :: 5 - Production/Stable",
+    "Development Status :: 7 - Inactive",
     "Intended Audience :: Science/Research",
     "Intended Audience :: Developers",
     "Programming Language :: Python :: 3",

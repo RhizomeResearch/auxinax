@@ -1,3 +1,5 @@
+import warnings
+
 from .optim.adam import adamw as adamw
 from .optim.adam import scale_by_adam as scale_by_adam
 from .optim.adam8 import adamw8 as adamw8
@@ -227,4 +229,12 @@ __all__ = [
     "wsd_schedule",
 ]
 
-__version__ = "1.7.0"
+__version__ = "1.7.1"
+
+warnings.warn(
+    "rollfast has been renamed to auxinax and will receive no further releases. "
+    "Install `auxinax` and replace `import rollfast` with `import auxinax`. "
+    "See https://github.com/RhizomeResearch/auxinax",
+    FutureWarning,
+    stacklevel=2,
+)
