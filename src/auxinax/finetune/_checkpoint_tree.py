@@ -26,12 +26,18 @@ OPTIONAL_COMPONENTS = (
     "loss_scale",
     "rng",
     "counters",
+    "adalora_state",
 )
 
 
 def checkpoint_parts(checkpoint: Any) -> dict[str, Any]:
     """Return the mutable components stored by an optimizer checkpoint."""
-    return {name: getattr(checkpoint, name) for name in ("state", *OPTIONAL_COMPONENTS)}
+    # Keep the schema of checkpoints without a rank controller compatible with 2.x.
+    return {
+        name: getattr(checkpoint, name)
+        for name in ("state", *OPTIONAL_COMPONENTS)
+        if name != "adalora_state" or checkpoint.adalora_state is not None
+    }
 
 
 def describe_tree(value: Any) -> tuple[dict[str, Any], list[Any]]:

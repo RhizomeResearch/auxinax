@@ -19,6 +19,7 @@ from auxinax.utils import (
     _apply_weight_decay_tree,
     _fresh_prng_key,
     _has_nonzero_or_scheduled,
+    _init_magma_state,
     _is_aux_leaf,
     _resolve_mask,
     _resolve_scalar,
@@ -921,8 +922,7 @@ def scale_by_kron(
         magma_p: Survival probability for the block-wise Bernoulli masking.
             Dictates the likelihood (0.0 <= p <= 1.0) that a parameter block's update
             survives at a given step. A value of 1.0 effectively bypasses stochastic
-            dropping (though Magma EMA damping still applies). The default of 0.5 was
-            empirically validated as optimal for transformer pre-training.
+            dropping (though Magma EMA damping still applies). The paper uses 0.5.
         magma_tau: Temperature parameter for the alignment sigmoid. Default is 2.0.
         weight_decay: Weight decay to apply.
         weight_decay_mask: Optional mask for weight decay.
@@ -1111,22 +1111,7 @@ def scale_by_kron(
                     f"PSGD Momentum size: {mu_n_elements} elements, {mu_size_MB:.2f} MB"
                 )
 
-        if use_magma:
-
-            def _init_s(x):
-                if x is None:
-                    return None
-                if isinstance(x, optax.MaskedNode):
-                    return optax.MaskedNode()
-                return jnp.array(0.5, dtype=jnp.float32)
-
-            magma_s = jax.tree.map(
-                _init_s,
-                params,
-                is_leaf=lambda x: isinstance(x, optax.MaskedNode) or x is None,
-            )
-        else:
-            magma_s = ()
+        magma_s = _init_magma_state(params) if use_magma else ()
 
         return KronState(
             count=jnp.zeros([], jnp.int32),

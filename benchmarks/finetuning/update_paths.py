@@ -25,17 +25,20 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
-from _common import axft, matrix_plan, metadata
+from _common import axft, compiled_memory_bytes, matrix_plan, metadata
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
 import auxinax
 from auxinax import apply_updates
+from auxinax.finetune.diagnostics import _bytes_by_addressable_device
+from auxinax.optim.adam8 import tree_state_nbytes
 
 SIZES = {"tiny": (2, 64), "small": (8, 2048), "large": (12, 4096)}
 BATCH = 256
 LR = 1e-3
 TOTAL_STEPS = 10_000
+REFRESH_FREQUENCY = 10
 
 
 def _mlp_loss(params: Any, batch: dict[str, jax.Array]) -> jax.Array:
@@ -60,6 +63,8 @@ def _optimizers() -> dict[str, Callable[[], Any]]:
     sf = {"learning_rate": LR, "total_steps": TOTAL_STEPS}
     return {
         "adamw": lambda: r.adamw(LR),
+        "soap": lambda: r.soap(LR, precondition_frequency=REFRESH_FREQUENCY),
+        "shampoo": lambda: r.shampoo(LR, precondition_frequency=REFRESH_FREQUENCY),
         "adamw8": lambda: r.adamw8(LR),
         "adamw_hyperball": lambda: r.adamw_hyperball(LR),
         "aurora": lambda: r.aurora(LR),
@@ -84,7 +89,7 @@ def _optimizers() -> dict[str, Callable[[], Any]]:
         "muon_hyperball": lambda: r.muon_hyperball(LR),
         "normuon": lambda: r.normuon(LR),
         "pion": lambda: r.pion(LR),
-        "pion_bilateral": lambda: r.pion(LR, alternating=False),
+        "pion_alternating": lambda: r.pion(LR, alternating=True),
         "prism": lambda: r.prism(LR),
         "prism_hyperball": lambda: r.prism_hyperball(LR),
         "rmnp": lambda: r.rmnp(LR),
@@ -158,12 +163,14 @@ def _bundles(plan: Any) -> dict[str, Callable[[], Any]]:
         ),
         "apollo_adamw": lambda: axft.apollo_adamw_from_plan(
             plan,
-            apollo=axft.APOLLOConfig(rank=64, projection_refresh_interval=10),
+            apollo=axft.APOLLOConfig(
+                rank=64, projection_refresh_interval=REFRESH_FREQUENCY
+            ),
             **common,
         ),
         "galore_adamw": lambda: axft.galore_adamw_from_plan(
             plan,
-            galore=axft.GaLoreConfig(rank=64, update_interval=10),
+            galore=axft.GaLoreConfig(rank=64, update_interval=REFRESH_FREQUENCY),
             **common,
         ),
         "schedule_free_adam": lambda: axft.schedule_free_adam_from_plan(plan, **common),
@@ -259,7 +266,15 @@ def _cases(suite: str) -> list[tuple[str, Callable[..., Any]]]:
             ("adalora_controller", _adalora_case),
         ]
     if suite == "multi":
-        multi_optim = ("adamw", "muon", "kron_p1", "aurora", "schedule_free_adam")
+        multi_optim = (
+            "adamw",
+            "soap",
+            "shampoo",
+            "muon",
+            "kron_p1",
+            "aurora",
+            "schedule_free_adam",
+        )
         multi_finetune = ("adamw", "adamw_accum4", "muon_adam", "kron_adam")
         return [
             *((name, _optim_case) for name in multi_optim),
@@ -284,7 +299,9 @@ def _shardings(plan: Any) -> dict[str, Any]:
     }
 
 
-def _time_case(step, carry, batch, steps_per_update: int) -> dict[str, Any]:
+def _time_case(
+    step, carry, batch, steps_per_update: int, *, refresh_frequency: int | None = None
+) -> dict[str, Any]:
     # Donation consumes the carry; copy it so cases never share buffers.
     carry = jax.tree.map(jnp.copy, carry)
     batch_sharding = jax.tree.leaves(batch)[0].sharding
@@ -311,15 +328,17 @@ def _time_case(step, carry, batch, steps_per_update: int) -> dict[str, Any]:
     started = time.perf_counter()
     compiled = jitted.lower(carry, batch).compile()
     compile_seconds = time.perf_counter() - started
-    memory = compiled.memory_analysis()
+    memory = compiled_memory_bytes(compiled)
 
-    for _ in range(3 * steps_per_update):
+    warmup_calls = 3 * steps_per_update
+    for _ in range(warmup_calls):
         carry = compiled(carry, batch)
     jax.block_until_ready(carry)
 
     synced = []
     budget_end = time.perf_counter() + 1.0
-    while len(synced) < 4 * steps_per_update or (
+    minimum_calls = max(4 * steps_per_update, 3 * (refresh_frequency or 1))
+    while len(synced) < minimum_calls or (
         time.perf_counter() < budget_end and len(synced) < 100
     ):
         tick = time.perf_counter()
@@ -341,13 +360,46 @@ def _time_case(step, carry, batch, steps_per_update: int) -> dict[str, Any]:
         for leaf in leaves
         if jnp.issubdtype(leaf.dtype, jnp.inexact)
     )
+    cadence = {}
+    if refresh_frequency:
+        for refresh, label in ((True, "refresh"), (False, "steady")):
+            samples = [
+                v
+                for i, v in enumerate(synced, warmup_calls)
+                if (i % refresh_frequency == 0) == refresh
+            ]
+            cadence[f"{label}_ms_median"] = round(statistics.median(samples), 3)
+            cadence[f"{label}_samples"] = len(samples)
+    # Training steps carry (params, state, ...). The standalone controller carries its state directly.
+    if type(carry) is tuple:
+        training_state = carry[1:]
+        state = carry[1]
+        optimizer_state = (
+            state.optimizer_state
+            if isinstance(state, axft.FineTuneStepState)
+            else state
+        )
+    else:
+        training_state = optimizer_state = carry
     return {
+        **cadence,
+        "optimizer_state_bytes": tree_state_nbytes(optimizer_state),
+        "training_state_bytes": tree_state_nbytes(training_state),
+        "state_bytes_by_addressable_device": _bytes_by_addressable_device(
+            training_state
+        ),
+        "compiled_step_bytes": memory,
+        "allocator_stats_after_case": {
+            str(device): device.memory_stats() for device in jax.local_devices()
+        },
         "compile_s": round(compile_seconds, 2),
-        "temp_mib": round(memory.temp_size_in_bytes / 2**20, 1) if memory else None,
+        "temp_mib": round(memory["temporary"] / 2**20, 1) if memory else None,
         "ms_per_call": round(pipelined, 3),
         "ms_per_call_synced_median": round(statistics.median(synced), 3),
         "ms_per_call_synced_max": round(max(synced), 3),
         "calls_per_update": steps_per_update,
+        "warmup_calls": warmup_calls,
+        "synchronized_calls": len(synced),
         "finite": finite,
     }
 
@@ -386,7 +438,18 @@ def main() -> None:
                 record: dict[str, Any] = {"suite": suite, "case": name}
                 try:
                     step, carry, steps_per_update = build(name, plan, sharding)
-                    record.update(_time_case(step, carry, batch, steps_per_update))
+                    record.update(
+                        _time_case(
+                            step,
+                            carry,
+                            batch,
+                            steps_per_update,
+                            refresh_frequency=REFRESH_FREQUENCY
+                            if name
+                            in {"soap", "shampoo", "apollo_adamw", "galore_adamw"}
+                            else None,
+                        )
+                    )
                 except Exception as error:  # noqa: BLE001 - a failing case must not end the sweep
                     record["error"] = "".join(
                         traceback.format_exception_only(error)

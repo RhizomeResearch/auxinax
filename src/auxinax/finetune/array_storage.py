@@ -37,6 +37,7 @@ from .serialization import (
     _is_legacy_name,
     _sync_directory,
     _validate_checkpoint_schema,
+    _validate_update_equations,
     restore_state_checkpoint,
 )
 
@@ -112,14 +113,18 @@ def save_array_state_checkpoint(
         shard_count = 0
         for index, array in enumerate(arrays):
             chunks = []
-            shards = (
-                # Replicas hold identical data; readers share the primary copy.
-                [shard for shard in array.addressable_shards if shard.replica_id == 0]
-                if _is_global_array(array, array_nodes[index])
-                else (None,)
-            )
-            for number, shard in enumerate(shards):
-                item = array if shard is None else shard.data
+            if _is_global_array(array, array_nodes[index]):
+                # Typed-key Shard.index includes the hidden key-word dimension.
+                # Ask the logical sharding for indices, as on the restore path.
+                indices = array.sharding.addressable_devices_indices_map(array.shape)
+                pieces = [
+                    (shard.data, indices[shard.device])
+                    for shard in array.addressable_shards
+                    if shard.replica_id == 0
+                ]
+            else:
+                pieces = [(array, None)]
+            for number, (item, logical_index) in enumerate(pieces):
                 logical_shape = list(item.shape)
                 raw = _storage_bytes(item)
                 size = int(raw.nbytes)
@@ -134,8 +139,8 @@ def save_array_state_checkpoint(
                 if total_bytes > limits.max_total_bytes:
                     raise ValueError("checkpoint shard allocation exceeds limit.")
                 shard_index = (
-                    _encode_index(shard.index, array.shape)
-                    if shard is not None
+                    _encode_index(logical_index, array.shape)
+                    if logical_index is not None
                     else None
                 )
                 if shard_count == 1:
@@ -325,6 +330,7 @@ def _prepare_array_load(
     if not isinstance(records, list) or len(records) != jax.process_count():
         raise OptimizerStateRestoreError("checkpoint process records are incomplete.")
     try:
+        _validate_update_equations(index["manifest"])
         _validate_records(records, expected_schema, limits)
         if records[0]["manifest_sha256"] != _manifest_hash(index["manifest"], limits):
             raise ValueError("checkpoint manifest differs from process records.")
@@ -563,6 +569,15 @@ def _assemble_array(
     sharding = getattr(target, "sharding", None)
     if sharding is None:
         return _place_piece(pieces[0], target, None)
+    if (
+        isinstance(target, jax.Array)
+        and not target.committed
+        and isinstance(sharding, jax.sharding.SingleDeviceSharding)
+    ):
+        # Eager init leaves counters and keys movable. Committing them to the
+        # default device would prevent JIT from using them with sharded weights.
+        with jax.default_device(placement[0][0]):
+            return _place_piece(pieces[0], target, None)
     arrays = [
         _place_piece(piece, target, device)
         for (device, _), piece in zip(placement, pieces, strict=True)

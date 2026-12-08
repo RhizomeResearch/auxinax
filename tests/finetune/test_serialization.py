@@ -874,3 +874,93 @@ def test_restore_accepts_manifests_written_before_newer_schedule_fields(added, c
         axft.restore_state_checkpoint(
             different, older, model_checkpoint_id="model-step-1"
         )
+
+
+def test_rank_controller_arrays_survive_a_step_checkpoint(tmp_path):
+    plan = tiny_plan()
+    bundle = axft.adamw_from_plan(plan, total_steps=6)
+    ctl = axft.make_adalora_controller(
+        {"layer": 2},
+        total_steps=6,
+        config=axft.AdaLoRAControllerConfig(target_budget=1),
+    )
+    factors = {
+        "layer": axft.AdaLoRATriplet(jnp.eye(2), jnp.array([0.5, 1.0]), jnp.eye(2))
+    }
+    initial = axft.init_finetune_step_state(
+        bundle, plan.trainable, adalora_state=ctl.init(factors)
+    )
+    state = replace(
+        initial, adalora_state=ctl.update(initial.adalora_state, factors, factors)
+    )
+
+    def checkpoint(s):
+        return axft.make_step_state_checkpoint(bundle, s, model_checkpoint_id="rank")
+
+    path = tmp_path / "ranks"
+    axft.save_array_state_checkpoint(path, checkpoint(state), limits=ARRAY_LIMITS)
+    restored = axft.load_array_state_checkpoint(
+        path,
+        bundle,
+        template=checkpoint(initial),
+        model_checkpoint_id="rank",
+        limits=ARRAY_LIMITS,
+    )
+    next_rank = ctl.update(
+        axft.step_state_from_checkpoint(restored).adalora_state, factors, factors
+    )
+    _assert_tree_allclose(next_rank, ctl.update(state.adalora_state, factors, factors))
+
+
+@pytest.mark.parametrize(
+    "method, missing",
+    [
+        (axft.GaLoreConfig(rank=1), "update_equation_version"),
+        (axft.APOLLOConfig(rank=1), "update_equation_version"),
+        (axft.MuonConfig(), "adam_b1"),
+        (axft.AuroraConfig(), "adam_b1"),
+        (axft.PrismConfig(), "adam_b1"),
+        (axft.ScheduleFreeConfig(), "sf_b1"),
+    ],
+)
+@pytest.mark.parametrize("strict", [True, False])
+def test_incompatible_legacy_methods_require_a_weights_only_warm_start(
+    method, missing, strict
+):
+    plan = tiny_plan()
+    bundle = axft.compile_optimizer(plan, method=method)
+    checkpoint = axft.make_state_checkpoint(
+        bundle, bundle.init(plan.trainable), model_checkpoint_id="projection"
+    )
+    legacy = dict(checkpoint.manifest["method_config"])
+    if missing == "sf_b1":
+        legacy["config"] = dict(legacy["config"])
+        del legacy["config"][missing]
+    else:
+        del legacy[missing]
+    old = replace(checkpoint, manifest={**checkpoint.manifest, "method_config": legacy})
+    with pytest.raises(axft.OptimizerStateRestoreError, match="weights-only"):
+        axft.restore_state_checkpoint(
+            bundle, old, model_checkpoint_id="projection", strict=strict
+        )
+
+
+def test_restore_maps_legacy_kron_beta_and_preconditioner_dtype():
+    plan = tiny_plan()
+    bundle = axft.compile_optimizer(plan, method=axft.KronConfig(beta=0.8))
+    checkpoint = axft.make_state_checkpoint(
+        bundle, bundle.init(plan.trainable), model_checkpoint_id="kron"
+    )
+    manifest = dict(checkpoint.manifest)
+    method = dict(manifest["method_config"])
+    beta = method.pop("beta")
+    manifest["optimizer_config"] = {**manifest["optimizer_config"], "b1": beta}
+    manifest["method_config"] = {**method, "precond_dtype": None}
+    legacy = replace(checkpoint, manifest=manifest)
+    assert (
+        axft.restore_state_checkpoint(bundle, legacy, model_checkpoint_id="kron")
+        is checkpoint.state
+    )
+    other = axft.compile_optimizer(plan, method=axft.KronConfig(beta=0.9))
+    with pytest.raises(axft.OptimizerStateRestoreError, match="compatibility mismatch"):
+        axft.restore_state_checkpoint(other, legacy, model_checkpoint_id="kron")

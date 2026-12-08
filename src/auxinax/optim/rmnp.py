@@ -34,7 +34,7 @@ from auxinax.optim.dimension_numbers import (
     _resolve_update_dimension_numbers,
     _validate_matrix_operand,
 )
-from auxinax.optim.muon import scale_by_muon_shape
+from auxinax.optim.muon import _scale_by_shape
 from auxinax.utils import (
     MomentumAccumulator,
     _fresh_prng_key,
@@ -85,12 +85,12 @@ def _rmnp_leaf_update(
 
 def scale_by_rmnp(
     beta: jax.typing.ArrayLike = 0.95,
-    eps: jax.typing.ArrayLike = 1e-8,
+    eps: jax.typing.ArrayLike = 1e-12,
     mu_dtype: jax.typing.DTypeLike | None = None,
     *,
     nesterov: bool = True,
     adaptive: bool = False,
-    momentum_accumulator: MomentumAccumulator = "ema",
+    momentum_accumulator: MomentumAccumulator = "heavy_ball",
     weight_dimension_numbers: WeightDimNumOrFn | None = None,
     key: jax.Array | None = None,
 ) -> optax.GradientTransformation:
@@ -177,10 +177,9 @@ def scale_by_rmnp_shape(
     weight_dimension_numbers: WeightDimNumOrFn | None = None,
     consistent_rms: jax.typing.ArrayLike | None = None,
 ) -> optax.GradientTransformation:
-    """Scale RMNP matrix directions using Muon-style shape factors."""
-    return scale_by_muon_shape(
-        weight_dimension_numbers=weight_dimension_numbers,
-        consistent_rms=consistent_rms,
+    """Scale normalized rows by sqrt(max(1, rows / columns)) in the chosen layout."""
+    return _scale_by_shape(
+        weight_dimension_numbers, consistent_rms, rows_over_columns=True
     )
 
 
@@ -218,16 +217,17 @@ def _build_unscaled_rmnp_branch(
 def rmnp(
     learning_rate: optax.ScalarOrSchedule,
     beta: jax.typing.ArrayLike = 0.95,
-    eps: jax.typing.ArrayLike = 1e-8,
+    eps: jax.typing.ArrayLike = 1e-12,
     weight_decay: optax.ScalarOrSchedule = 0.0,
     weight_decay_mask: Any | Callable[[optax.Params], Any] | None = None,
     mu_dtype: jax.typing.DTypeLike | None = None,
     *,
     nesterov: bool = True,
     adaptive: bool = False,
-    momentum_accumulator: MomentumAccumulator = "ema",
+    momentum_accumulator: MomentumAccumulator = "heavy_ball",
     adam_b1: jax.typing.ArrayLike = 0.9,
     adam_b2: jax.typing.ArrayLike = 0.999,
+    adam_eps: jax.typing.ArrayLike = 1e-8,
     adam_eps_root: jax.typing.ArrayLike = 0.0,
     adam_weight_decay: optax.ScalarOrSchedule | None = None,
     adam_learning_rate: optax.ScalarOrSchedule | None = None,
@@ -271,7 +271,7 @@ def rmnp(
                 learning_rate=adam_learning_rate,
                 b1=adam_b1,
                 b2=adam_b2,
-                eps=eps,
+                eps=adam_eps,
                 eps_root=adam_eps_root,
                 weight_decay=effective_adam_weight_decay,
                 weight_decay_mask=weight_decay_mask,

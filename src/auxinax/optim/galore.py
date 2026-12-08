@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Any, Literal, NamedTuple, cast
@@ -12,18 +13,23 @@ import optax
 from optax._src import utils
 
 from auxinax.utils import (
+    _is_aux_leaf,
     _reject_complex_tree,
     _resolve_mask,
+    _resolve_scalar,
     _run_if,
-    _safe_bias_correction,
     _safe_increment,
 )
 
-Projection = Literal["auto", "left", "right", "two_sided"]
+from ._projected_adam import corrected_step_size, decay_after_step
+from ._projected_adam import moments as adam_moments
+from ._tensor_factors import factor_sharding
+
+Projection = Literal["std", "auto", "left", "right", "two_sided"]
 StateOnRefresh = Literal["reuse_coordinates", "reset", "transport"]
 
 
-@jax.tree_util.register_pytree_node_class
+@jax.tree_util.register_pytree_with_keys_class
 @dataclass(frozen=True)
 class GaLoreLeafState:
     """Per-leaf projected or fallback Adam state."""
@@ -42,6 +48,11 @@ class GaLoreLeafState:
             self.projected,
             self.shape,
         )
+
+    def tree_flatten_with_keys(self):
+        children, metadata = self.tree_flatten()
+        keys = map(jax.tree_util.GetAttrKey, ("basis_left", "basis_right", "mu", "nu"))
+        return tuple(zip(keys, children, strict=True)), metadata
 
     @classmethod
     def tree_unflatten(cls, aux_data, children):
@@ -77,14 +88,15 @@ def galore_adamw(
     rank: int,
     update_interval: int = 200,
     scale: float = 1.0,
-    projection: Projection = "auto",
+    projection: Projection = "std",
     basis_method: Literal["svd", "randomized_svd"] = "svd",
+    canonicalize_basis: bool = False,
     basis_dtype: jax.typing.DTypeLike = jnp.float32,
     state_on_basis_refresh: StateOnRefresh = "reuse_coordinates",
     min_matrix_size: int = 4096,
     b1: jax.typing.ArrayLike = 0.9,
     b2: jax.typing.ArrayLike = 0.999,
-    eps: jax.typing.ArrayLike = 1e-8,
+    eps: jax.typing.ArrayLike = 1e-6,
     eps_root: jax.typing.ArrayLike = 0.0,
     mu_dtype: jax.typing.DTypeLike = jnp.float32,
     weight_decay: optax.ScalarOrSchedule = 0.0,
@@ -105,9 +117,9 @@ def galore_adamw(
         raise ValueError("GaLore scale must be positive.")
     if min_matrix_size < 0:
         raise ValueError("GaLore min_matrix_size must be non-negative.")
-    if projection not in {"auto", "left", "right", "two_sided"}:
+    if projection not in {"std", "auto", "left", "right", "two_sided"}:
         raise ValueError(
-            "GaLore projection must be 'auto', 'left', 'right', or 'two_sided'."
+            "GaLore projection must be 'std', 'auto', 'left', 'right', or 'two_sided'."
         )
     if basis_method != "svd":
         raise NotImplementedError("GaLore currently supports basis_method='svd'.")
@@ -133,10 +145,11 @@ def galore_adamw(
                 min_matrix_size=min_matrix_size,
             ),
             params,
-            is_leaf=_is_passthrough,
+            is_leaf=_is_aux_leaf,
         )
         return ScaleByGaLoreState(count=jnp.zeros([], jnp.int32), leaves=leaves)
 
+    @jax.default_matmul_precision("highest")
     def update_fn(updates, state, params=None):
         _reject_complex_tree(updates, "GaLore")
         if params is not None:
@@ -154,25 +167,18 @@ def galore_adamw(
                 lambda param, decays: param if decays else None,
                 params,
                 _resolve_mask(weight_decay_mask, params),
-                is_leaf=_is_passthrough,
+                is_leaf=_is_aux_leaf,
             )
         count_inc = _safe_increment(state.count)
         should_refresh = (state.count % update_interval) == 0
-        wd_step = (
-            cast(Callable[[jax.Array], Any], weight_decay)(state.count)
-            if callable(weight_decay)
-            else weight_decay
-        )
-        lr = (
-            cast(Callable[[jax.Array], Any], learning_rate)(state.count)
-            if callable(learning_rate)
-            else learning_rate
-        )
+        wd_step = _resolve_scalar(weight_decay, state.count)
+        lr = _resolve_scalar(learning_rate, state.count)
 
         leaves = _refresh_projected_leaves(
             updates,
             state.leaves,
             should_refresh=should_refresh,
+            canonicalize_basis=canonicalize_basis,
             transport=state_on_basis_refresh == "transport",
             basis_dtype=basis_dtype,
         )
@@ -217,15 +223,15 @@ def projected_state_nbytes(
     shape: tuple[int, ...],
     *,
     rank: int,
-    projection: Projection = "auto",
+    projection: Projection = "std",
     basis_dtype: jax.typing.DTypeLike = jnp.float32,
     moment_dtype: jax.typing.DTypeLike = jnp.float32,
     min_matrix_size: int = 4096,
 ) -> int:
     """Estimate GaLore basis plus two projected moment buffers for one leaf."""
 
-    if len(shape) != 2 or _numel(shape) < min_matrix_size:
-        return int(_numel(shape) * jnp.dtype(moment_dtype).itemsize * 2)
+    if len(shape) != 2 or math.prod(shape) < min_matrix_size:
+        return int(math.prod(shape) * jnp.dtype(moment_dtype).itemsize * 2)
     rows, cols = shape
     rank = min(rank, rows, cols)
     orientation = _resolve_orientation(rows, cols, projection)
@@ -253,35 +259,50 @@ def _init_leaf_state(
     mu_dtype,
     min_matrix_size: int,
 ) -> Any:
-    if _is_passthrough(param):
+    if _is_aux_leaf(param):
         return param
     if not _eligible(param, min_matrix_size=min_matrix_size):
         zeros = jnp.zeros_like(param, dtype=mu_dtype)
         empty = jnp.zeros((0,), dtype=basis_dtype)
         return GaLoreLeafState(
-            empty, empty, zeros, zeros, "full", False, tuple(param.shape)
+            empty,
+            jnp.zeros_like(empty),
+            zeros,
+            jnp.zeros_like(zeros),
+            "full",
+            False,
+            tuple(param.shape),
         )
     rows, cols = param.shape
     rank = min(rank, rows, cols)
     orientation = _resolve_orientation(rows, cols, projection)
+    empty = jnp.zeros((0,), dtype=basis_dtype, device=factor_sharding(param))
+    basis_left = (
+        empty
+        if orientation == "right"
+        else jnp.zeros(
+            (rows, rank), dtype=basis_dtype, device=factor_sharding(param, 0, None)
+        )
+    )
+    basis_right = (
+        empty
+        if orientation == "left"
+        else jnp.zeros(
+            (cols, rank), dtype=basis_dtype, device=factor_sharding(param, 1, None)
+        )
+    )
     if orientation == "left":
-        basis_left = jnp.zeros((rows, rank), dtype=basis_dtype)
-        basis_right = jnp.zeros((0,), dtype=basis_dtype)
-        coord_shape = (rank, cols)
+        coord_shape, axes = (rank, cols), (None, 1)
     elif orientation == "right":
-        basis_left = jnp.zeros((0,), dtype=basis_dtype)
-        basis_right = jnp.zeros((cols, rank), dtype=basis_dtype)
-        coord_shape = (rows, rank)
+        coord_shape, axes = (rows, rank), (0, None)
     else:
-        basis_left = jnp.zeros((rows, rank), dtype=basis_dtype)
-        basis_right = jnp.zeros((cols, rank), dtype=basis_dtype)
-        coord_shape = (rank, rank)
-    zeros = jnp.zeros(coord_shape, dtype=mu_dtype)
+        coord_shape, axes = (rank, rank), (None, None)
+    zeros = jnp.zeros(coord_shape, dtype=mu_dtype, device=factor_sharding(param, *axes))
     return GaLoreLeafState(
         basis_left,
         basis_right,
         zeros,
-        zeros,
+        jnp.zeros_like(zeros),
         orientation,
         True,
         tuple(param.shape),
@@ -306,7 +327,7 @@ def _update_leaf(
     mu_dtype,
 ) -> _LeafUpdateResult:
     """Update one leaf whose basis and moments ``_refresh_projected_leaves`` refreshed."""
-    if _is_passthrough(grad) or _is_passthrough(state):
+    if _is_aux_leaf(grad) or _is_aux_leaf(state):
         return _LeafUpdateResult(grad, state)
     projected = isinstance(state, GaLoreLeafState) and state.projected
     basis_left, basis_right = state.basis_left, state.basis_right
@@ -319,25 +340,21 @@ def _update_leaf(
         if state_on_basis_refresh == "reset":
             mu_prev = jnp.where(should_refresh, jnp.zeros_like(state.mu), state.mu)
             nu_prev = jnp.where(should_refresh, jnp.zeros_like(state.nu), state.nu)
-    mu = (b1 * mu_prev + (1.0 - b1) * moment_grad).astype(mu_dtype)
-    nu = (b2 * nu_prev + (1.0 - b2) * jnp.square(moment_grad)).astype(mu_dtype)
-    mu_hat = _safe_bias_correction(mu.astype(jnp.float32), 1.0 - b1**count_inc)
-    nu_hat = _safe_bias_correction(nu.astype(jnp.float32), 1.0 - b2**count_inc)
-    update = mu_hat / (jnp.sqrt(nu_hat + eps_root) + eps)
+    mu, nu = adam_moments(moment_grad, mu_prev, nu_prev, b1, b2)
+    update = mu / (jnp.sqrt(nu + eps_root) + eps)
     if projected:
         update = _reconstruct(update, basis_left, basis_right, state.orientation)
         update = update * scale
-    if param is not None:
-        decay = jnp.asarray(weight_decay, dtype=jnp.float32)
-        update = update + decay * param.astype(jnp.float32)
-    update = (-learning_rate * update).astype(grad.dtype)
+    step_size = corrected_step_size(learning_rate, count_inc, b1, b2)
+    update = decay_after_step(-step_size * update, param, learning_rate, weight_decay)
+    update = update.astype(grad.dtype)
     return _LeafUpdateResult(
         update,
         GaLoreLeafState(
             basis_left,
             basis_right,
-            mu,
-            nu,
+            mu.astype(mu_dtype),
+            nu.astype(mu_dtype),
             state.orientation,
             state.projected,
             state.shape,
@@ -351,6 +368,7 @@ def _refresh_projected_leaves(
     *,
     should_refresh,
     transport: bool,
+    canonicalize_basis: bool = False,
     basis_dtype,
 ) -> Any:
     """Refresh every projected basis on refresh steps, transporting moments."""
@@ -373,7 +391,9 @@ def _refresh_projected_leaves(
         refreshed = []
         for index in projected:
             state = flat[index]
-            bases = _fresh_basis(flat_grads[index], state, basis_dtype)
+            bases = _fresh_basis(
+                flat_grads[index], state, basis_dtype, canonicalize_basis
+            )
             moments = _transported_moments(state, *bases) if transport else ()
             refreshed.append((*bases, *moments))
         return refreshed
@@ -396,9 +416,14 @@ def _refresh_projected_leaves(
 
 
 def _fresh_basis(
-    grad: jax.Array, state: GaLoreLeafState, basis_dtype
+    grad: jax.Array, state: GaLoreLeafState, basis_dtype, canonicalize_basis
 ) -> tuple[jax.Array, jax.Array]:
     basis_left, basis_right = _basis_from_grad(grad, state.orientation, state.mu.shape)
+    if canonicalize_basis:
+        if state.orientation != "right":
+            basis_left = _canonicalize_basis(basis_left)
+        if state.orientation != "left":
+            basis_right = _canonicalize_basis(basis_right)
     return (
         state.basis_left
         if state.orientation == "right"
@@ -453,12 +478,12 @@ def _basis_from_grad(
     u, _, vh = jnp.linalg.svd(grad32, full_matrices=False)
     if orientation == "left":
         rank = coord_shape[0]
-        return _canonicalize_basis(u[:, :rank]), jnp.zeros((0,), dtype=grad32.dtype)
+        return u[:, :rank], jnp.zeros((0,), dtype=grad32.dtype)
     if orientation == "right":
         rank = coord_shape[1]
-        return jnp.zeros((0,), dtype=grad32.dtype), _canonicalize_basis(vh[:rank].T)
+        return jnp.zeros((0,), dtype=grad32.dtype), vh[:rank].T
     rank = coord_shape[0]
-    return _canonicalize_basis(u[:, :rank]), _canonicalize_basis(vh[:rank].T)
+    return u[:, :rank], vh[:rank].T
 
 
 def _canonicalize_basis(basis: jax.Array) -> jax.Array:
@@ -499,7 +524,7 @@ def _eligible(param: Any, *, min_matrix_size: int) -> bool:
     return (
         hasattr(param, "shape")
         and len(param.shape) == 2
-        and _numel(param.shape) >= min_matrix_size
+        and math.prod(param.shape) >= min_matrix_size
     )
 
 
@@ -508,6 +533,8 @@ def _resolve_orientation(
     cols: int,
     projection: Projection,
 ) -> Literal["left", "right", "full"]:
+    if projection == "std":
+        return "right" if rows >= cols else "left"
     if projection == "auto":
         return "right" if rows <= cols else "left"
     if projection == "two_sided":
@@ -515,19 +542,8 @@ def _resolve_orientation(
     return projection
 
 
-def _numel(shape: tuple[int, ...]) -> int:
-    total = 1
-    for dim in shape:
-        total *= int(dim)
-    return total
-
-
-def _is_passthrough(value: Any) -> bool:
-    return value is None or isinstance(value, optax.MaskedNode)
-
-
 def _is_state_or_passthrough(value: Any) -> bool:
-    return isinstance(value, GaLoreLeafState) or _is_passthrough(value)
+    return isinstance(value, GaLoreLeafState) or _is_aux_leaf(value)
 
 
 __all__ = (

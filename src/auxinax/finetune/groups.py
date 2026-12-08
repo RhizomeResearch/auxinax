@@ -4,7 +4,14 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
-from .config import CompiledGroup, GroupRule, OptimizerConfig, OptimizerName, PlanGroup
+from .config import (
+    CompiledGroup,
+    GroupRule,
+    LoRAPlusConfig,
+    OptimizerConfig,
+    OptimizerName,
+    PlanGroup,
+)
 
 
 def compile_groups(
@@ -56,6 +63,28 @@ def compile_groups(
             )
         )
     return tuple(compiled)
+
+
+def lora_plus_rules(groups: dict[str, PlanGroup], policy: LoRAPlusConfig):
+    ratio = policy.ratio_B_over_A
+    a = {"A": 1.0, "B": 1.0 / ratio, "geometric_mean": ratio**-0.5}[policy.anchor]
+    for group in groups.values():
+        if _is_lora_b_group(group):
+            multiplier, decay = a * ratio, policy.weight_decay_B
+        elif group.label.startswith("lora_A") or {
+            "lora.factor_A",
+            "lora_a",
+        }.intersection(group.tags):
+            multiplier, decay = a, policy.weight_decay_A
+        else:
+            continue
+        yield GroupRule(
+            label=group.label,
+            lr_multiplier=multiplier,
+            weight_decay_value=decay,
+            priority=-1,
+            name="lora_plus",
+        )
 
 
 def matches_rule(group: PlanGroup, rule: GroupRule) -> bool:

@@ -9,10 +9,13 @@ optimizer state migration, diagnostics, host offloading, and single-file or mult
 ## Interface
 
 - Protocols & Plan Validation (`[_protocols.py]`, `[validation.py]`, `[groups.py]`):
+
   - `PyTree`, `GroupSpecProtocol`, `FineTunePlanProtocol`, `CombinableFineTunePlanProtocol` (`[_protocols.py:__all__]`).
   - `NormalizedPlan`, `validate_plan`, `plan_fingerprint` (`[validation.py:__all__]`).
   - `compile_groups`, `matches_rule`, `preview_groups`, `unmatched_rule_warnings` (`[groups.py:__all__]`).
+
 - Configuration, Recipes & Schedules (`[config.py]`, `[recipes.py]`, `[schedules.py]`):
+
   - `SCHEMA_VERSION`, `OptimizerConfig`, `OptimizerProfile`, `ScheduleConfig`, `SchedulePoint`, `GradientPolicy`,
     `AccumulationConfig`, `PrecisionConfig`, `PrecisionReport`, `StateQuantizationConfig`, `GroupRule`, `PlanGroup`,
     `CompiledGroup`, `EMAConfig`, `SWAConfig`, `SAMConfig`, `ASAMConfig`, `AdaLoRAControllerConfig`, `GaLoreConfig`,
@@ -27,8 +30,10 @@ optimizer state migration, diagnostics, host offloading, and single-file or mult
     `prompts_adamw`, `bitfit_adamw`, `bf16_mixed_precision`, `bf16_master_free_precision`, `fp16_mixed_precision`
     (`[recipes.py:__all__]`).
   - `build_schedule`, `preview_schedule` (`[schedules.py:__all__]`).
+
 - Optimizer Compilation, Transforms & Step Builders (`[builders.py]`, `[transforms.py]`, `[step.py]`,
   `[update_status.py]`):
+
   - `compile_optimizer`, `optimizer_from_plan`, `adamw_from_plan`, `adamw8_from_plan`, `galore_adamw_from_plan`,
     `apollo_adamw_from_plan`, `schedule_free_adam_from_plan`, `hybrid_aurora_adam_from_plan`,
     `hybrid_prism_adam_from_plan`, `hybrid_kron_adam_from_plan`, `muon_adam_from_plan`, `estimate_optimizer_state`
@@ -43,9 +48,11 @@ optimizer state migration, diagnostics, host offloading, and single-file or mult
     `make_sam_step`, `make_stateful_sam_step`, `make_finetune_sam_step`, `sam_cost_report`, `ModelStateAggregator`,
     `SAMStepInfo`, `StatefulStepInfo`, `StatefulSAMStepInfo`, `AccumulatingLossBundleInfo` (`[step.py:__all__]`).
   - `UpdateStatus`, `validate_accumulation_complete` (`[update_status.py:__all__]`).
+
 - Controllers, Evaluation, Diagnostics, Offload & Checkpoints (`[adalora.py]`, `[averaging.py]`, `[evaluation.py]`,
   `[diagnostics.py]`, `[offload.py]`, `[serialization.py]`, `[array_storage.py]`, `[state_migration.py]`,
   `[reconfigure.py]`):
+
   - `AdaLoRAController`, `AdaLoRAState`, `make_adalora_controller`, `adalora_triplet_importance`, `allocate_rank_mask`
     (`[adalora.py:__all__]`).
   - `AveragingState` (`[__init__.py:__all__]`), plus submodule exports `averaging_enabled`, `default_eval_view`,
@@ -62,6 +69,21 @@ optimizer state migration, diagnostics, host offloading, and single-file or mult
     (`[array_storage.py:__all__]`).
   - `StatePolicy`, `CounterPolicy`, `OptimizerMigrationReport`, `StateTransferReport`, `reconfigure_optimizer`,
     `transfer_optimizer_state` (`[state_migration.py:__all__]`, re-exported by `[reconfigure.py:__all__]`).
+
+- `compile_optimizer(method=...)` and `FineTuneOptimizerRecipe.method` accept typed projected, tensor, hybrid,
+  Schedule-Free and paired adapter methods. `LoRAPlusConfig` controls the A/B ratio and anchor. Grouped AdamW derives
+  per-group Magma keys from the compiler key. Projected plans enable Magma only on explicit AdamW groups. The compiler
+  rejects Magma when the chosen plan has no implementation for it.
+
+- `adapter_optim.py` binds `AdapterPair` logical IDs with their forward scale. LoRA-FA caches the frozen A correction
+  for raw gradients. LoRA-Pro holds FP32 dense-equivalent Adam moments for each pair. The zero-B shortcut depends on the
+  current factors, including when a fresh optimizer is initialized from trained adapters.
+
+- `AdaLoRATriplet` and `AdaLoRAFactorState` support per-weight importance and cadence on applied updates.
+  `adalora_orthogonality_loss` computes the mean Frobenius penalty. Composite checkpoints include optional rank state.
+
+- Tensor, projected and paired-adapter memory estimates use abstract initialization. Measured memory reports count real
+  shard shapes on each addressable device, including replicas.
 
 ## Invariants
 
@@ -103,12 +125,14 @@ optimizer state migration, diagnostics, host offloading, and single-file or mult
   `[_checkpoint_tree.py:_FIELD_SCHEMA_DATACLASSES]`, `[array_storage.py:_prepare_array_load]`,
   `[array_storage.py:_reject_symlinked_parents]`, `[array_storage.py:_open_checkpoint_file]`): `load_state_checkpoint`
   refuses to unpickle unless `trusted=True` (`OptimizerStateRestoreError`); `make_step_state_checkpoint` rejects
-  non-`None` `ema_state`, `swa_state`, `adalora_state`, `projection_state`, or `schedule_free_state` (`ValueError`);
-  `RNGStreams` and `StepCounters` retain `"dataclass"` schema kind in `_FIELD_SCHEMA_DATACLASSES`; strict manifest
-  restore backfills `_PRECISION_FIELDS_ADDED_IN_1_3` and `_SCHEDULE_FIELDS_ADDED_AFTER_1_4`; array checkpoint I/O
-  rejects symlinked parent directories (`_reject_symlinked_parents`) and opens checkpoint files with `O_NOFOLLOW` +
-  `S_ISREG`, enforces `ArrayCheckpointLimits` and SHA-256 checksums before NPY header parsing, requires gapless shard
-  grids, and enforces cross-process generation agreement.
+  non-`None` `ema_state`, `swa_state`, `projection_state`, or `schedule_free_state` (`ValueError`) and stores optional
+  `adalora_state`; `RNGStreams` and `StepCounters` retain `"dataclass"` schema kind in `_FIELD_SCHEMA_DATACLASSES`;
+  strict manifest restore backfills `_PRECISION_FIELDS_ADDED_IN_1_3` and `_SCHEDULE_FIELDS_ADDED_AFTER_1_4`; array
+  checkpoint I/O rejects symlinked parent directories (`_reject_symlinked_parents`) and opens checkpoint files with
+  `O_NOFOLLOW` + `S_ISREG`, enforces `ArrayCheckpointLimits` and SHA-256 checksums before NPY header parsing, requires
+  gapless shard grids, and enforces cross-process generation agreement. Restoring to a concrete uncommitted
+  single-device template keeps the leaf movable for the next sharded JIT call. Array checkpoints index typed PRNG keys
+  by logical key coordinates. The trailing key-word dimension belongs to each shard's payload.
 - Pre-2.0 checkpoint rejection (`[serialization.py:_is_legacy_name]`, `[serialization.py:load_state_checkpoint]`,
   `[serialization.py:_validate_checkpoint_schema]`, `[array_storage.py:_prepare_array_load]`): Format tags and recorded
   module paths name `auxinax`; `rollfast.*` names from the package's pre-2.0 releases are recognized only to raise

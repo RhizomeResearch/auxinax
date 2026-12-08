@@ -197,3 +197,36 @@ def test_meristax_fingerprints_survive_restart(tmp_path):
     second = fingerprint_process("meristax", 42, other_directory)
     assert set(first) == {"pooled", "pointwise", "eomt", "pmt"}
     assert first == second
+
+
+@pytest.mark.parametrize("kind", ["lora_pro", "lora_fa"])
+def test_adapter_method_binds_real_factors_and_gradient_ownership(kind):
+    import equinox as eqx
+
+    model = eqx.nn.MLP(4, 2, 4, 0, key=jax.random.key(42))
+    target = mxft.TargetSpec(predicate=mxft.is_linear)
+    if kind == "lora_fa":
+        model = mxft.apply_lora_fa(
+            model, mxft.LoRAFAConfig(target=target, rank=2), key=jax.random.key(0)
+        )
+    else:
+        model = mxft.apply_lora(
+            model, mxft.LoRAConfig(target=target, rank=2), key=jax.random.key(0)
+        )
+    plan = mxft.prepare_finetune(
+        model,
+        trainable=mxft.TrainableSpec(
+            mode="peft", method_name="lora_fa" if kind == "lora_fa" else "lora"
+        ),
+    )
+    method = meristax.adapter_method_from_plan(plan, kind)
+    if kind == "lora_fa":
+        assert method.gradient_input == "corrected"
+    bundle = meristax.from_meristax_plan(plan, method=method)
+    grad = eqx.filter_grad(lambda p: jnp.sum(plan.combine(p)(jnp.arange(4.0))))(
+        plan.trainable
+    )
+    updates, _ = jax.jit(bundle.update)(
+        grad, bundle.init(plan.trainable), plan.trainable
+    )
+    assert any(jnp.any(u != 0) for u in jax.tree.leaves(updates))

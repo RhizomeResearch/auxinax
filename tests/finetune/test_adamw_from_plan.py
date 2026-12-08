@@ -13,6 +13,7 @@ from auxinax.finetune.transforms import (
     AlwaysSkipNonFiniteState,
     always_skip_nonfinite,
 )
+from auxinax.optim.adam import ScaleByAdamState
 
 from .helpers import TinyGroup, TinyPlan, tiny_lora_plan, tiny_plan
 
@@ -22,6 +23,91 @@ class CallableTree(eqx.Module):
 
     def __call__(self, x):
         return x
+
+
+def test_grouped_magma_respects_the_seed_and_keeps_moments_when_all_blocks_drop():
+    plan = tiny_plan()
+
+    def initialize(seed):
+        tx = axft.compile_optimizer(
+            plan,
+            optimizer=axft.OptimizerConfig(use_magma=True, magma_p=0.0),
+            schedule=axft.ScheduleConfig(kind="constant"),
+            key=jax.random.key(seed),
+        )
+        return tx, tx.init(plan.trainable)
+
+    def adam_groups(state):
+        is_adam = lambda v: isinstance(v, ScaleByAdamState)
+        return [v for v in jax.tree.leaves(state, is_leaf=is_adam) if is_adam(v)]
+
+    def streams(state):
+        return [tuple(jax.random.key_data(v.key).tolist()) for v in adam_groups(state)]
+
+    bundle, state = initialize(123)
+    keys = streams(state)
+    assert len(set(keys)) == len(plan.group_specs)
+    assert keys == streams(initialize(123)[1])
+    assert keys != streams(initialize(124)[1])
+    delta, next_state = jax.jit(bundle.update)(plan.trainable, state, plan.trainable)
+    assert all(jnp.all(v == 0) for v in jax.tree.leaves(delta))
+    assert all(
+        any(jnp.any(v != 0) for v in jax.tree.leaves(group.mu))
+        for group in adam_groups(next_state)
+    )
+    assert streams(next_state) != keys
+
+
+@pytest.mark.parametrize(
+    "method",
+    [
+        axft.ScheduleFreeConfig(),
+        axft.MuonConfig(),
+        axft.PrismConfig(),
+        axft.AuroraConfig(),
+        axft.KronConfig(),
+        axft.GaLoreConfig(rank=1),
+        axft.APOLLOConfig(rank=1),
+    ],
+)
+def test_compiler_rejects_magma_when_no_group_applies_it(method):
+    with pytest.raises(ValueError, match="Magma"):
+        axft.compile_optimizer(
+            tiny_plan(), method=method, optimizer=axft.OptimizerConfig(use_magma=True)
+        )
+
+
+@pytest.mark.parametrize(
+    "method", [axft.GaLoreConfig(rank=1), axft.APOLLOConfig(rank=1)]
+)
+def test_projected_plan_uses_magma_only_for_the_explicit_adamw_group(method):
+    plan = tiny_plan()
+
+    def build(seed):
+        return axft.compile_optimizer(
+            plan,
+            method=method,
+            optimizer=axft.OptimizerConfig(use_magma=True, magma_p=0.0),
+            schedule=axft.ScheduleConfig(kind="constant"),
+            group_rules=(axft.GroupRule(label="head_decay", optimizer="adamw"),),
+            key=jax.random.key(seed),
+        )
+
+    def stream(bundle):
+        state = bundle.init(plan.trainable)
+        leaves = jax.tree.leaves(
+            state, is_leaf=lambda x: isinstance(x, ScaleByAdamState)
+        )
+        (adam_state,) = (v for v in leaves if isinstance(v, ScaleByAdamState))
+        return jax.random.key_data(adam_state.key)
+
+    bundle = build(7)
+    assert not jnp.array_equal(stream(bundle), stream(build(8)))
+    delta, _ = bundle.update(
+        plan.trainable, bundle.init(plan.trainable), plan.trainable
+    )
+    assert jnp.all(delta["head"]["w"] == 0)
+    assert jnp.any(delta["blocks"][0]["b"] != 0)
 
 
 def _one_leaf_plan():

@@ -19,6 +19,7 @@ from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
 import auxinax.finetune as axft
+from auxinax import apply_updates
 from auxinax.finetune import array_storage
 from auxinax.finetune._checkpoint_tree import checkpoint_parts, describe_tree
 from auxinax.utils import zeros_like_preserving_sharding
@@ -204,6 +205,74 @@ def test_safe_adamw_round_trip_preserves_next_update(tmp_path, averaging, dtype)
         )
 
 
+@pytest.mark.parametrize(
+    "method",
+    [
+        None,
+        axft.SOAPConfig(precondition_frequency=2),
+        axft.ShampooConfig(block_size=2, precondition_frequency=2, merge_dims=False),
+        axft.GaLoreConfig(rank=2, min_matrix_size=1, update_interval=2),
+        axft.APOLLOConfig(rank=2, projection_refresh_interval=2),
+    ],
+    ids=("magma", "soap", "shampoo", "galore", "apollo"),
+)
+def test_rejected_step_and_checkpoint_preserve_the_next_optimizer_updates(
+    tmp_path, method
+):
+    mesh = Mesh(np.array(jax.local_devices()[:4]), ("model",))
+    placement = NamedSharding(mesh, P("model", None))
+    weight = np.arange(12 * mesh.size, dtype=np.float32).reshape(-1, 6)
+    weight = jax.device_put(weight / weight.size, placement)
+    plan = TinyPlan(
+        {"w": weight},
+        {"w": "matrix"},
+        {"matrix": TinyGroup("matrix", "backbone", None, 1.0, False)},
+    )
+    bundle = axft.compile_optimizer(
+        plan,
+        method=method,
+        schedule=axft.ScheduleConfig(kind="constant"),
+        optimizer=axft.OptimizerConfig(use_magma=True) if method is None else None,
+        key=jax.random.key(42),
+    )
+    step = jax.jit(bundle.update)
+    p = plan.trainable
+    initial = bundle.init(p)
+    state = initial
+    grads = [
+        {"w": jax.device_put(g.astype(np.float32), placement)}
+        for g in np.random.default_rng(42).normal(size=(3, *weight.shape))
+    ]
+    for grad in grads[:2]:
+        delta, state = step(grad, state, p)
+        p = apply_updates(p, delta, stochastic=False)
+    expected, expected_state = step(grads[2], state, p)
+    rejected, skipped = step({"w": grads[2]["w"].at[0, 0].set(jnp.inf)}, state, p)
+    np.testing.assert_array_equal(rejected["w"], jnp.zeros_like(weight))
+
+    def checkpoint(s):
+        return axft.make_state_checkpoint(
+            bundle, s, model_checkpoint_id="before-refresh"
+        )
+
+    path = tmp_path / "before-refresh.axarr"
+    axft.save_array_state_checkpoint(path, checkpoint(skipped), limits=ARRAY_LIMITS)
+    loaded = axft.load_array_state_checkpoint(
+        path,
+        bundle,
+        template=checkpoint(initial),
+        model_checkpoint_id="before-refresh",
+        limits=ARRAY_LIMITS,
+    )
+    actual, restored = step(grads[2], loaded.state, p)
+    np.testing.assert_array_equal(actual["w"], expected["w"])
+    # The rejection changes monitoring counters. Future optimizer deltas must still match.
+    next_p = apply_updates(p, expected, stochastic=False)
+    actual, _ = step(grads[0], restored, next_p)
+    expected, _ = step(grads[0], expected_state, next_p)
+    np.testing.assert_array_equal(actual["w"], expected["w"])
+
+
 def test_strict_restore_rejects_changed_group_and_state_shape():
     plan, bundle = _bundle()
     checkpoint, template = _checkpoints(plan, bundle)
@@ -337,8 +406,13 @@ def test_reader_enforces_each_limit(tmp_path, field, value, cause):
 
 def test_step_state_array_checkpoint_resumes_the_next_step_exactly(tmp_path):
     plan = tiny_plan()
+    mesh = Mesh(np.array(jax.local_devices()[:2]), ("data",))
+    placement = NamedSharding(mesh, P("data"))
     plan = replace(
-        plan, trainable=jax.tree.map(lambda x: x.astype(jnp.bfloat16), plan.trainable)
+        plan,
+        trainable=jax.tree.map(
+            lambda x: jax.device_put(x.astype(jnp.bfloat16), placement), plan.trainable
+        ),
     )
     bundle = axft.compile_optimizer(
         plan,
@@ -595,6 +669,37 @@ def test_shape_only_templates_restore_without_template_arrays(tmp_path):
         axft.save_array_state_checkpoint(
             tmp_path / "abstract.axarr", abstract, limits=ARRAY_LIMITS
         )
+
+
+@requires_four_devices
+def test_sharded_typed_key_batches_restore_with_their_logical_shape(tmp_path):
+    plan, bundle = _bundle()
+    state = bundle.init(plan.trainable)
+    keys = jax.random.split(jax.random.key(17, impl="rbg"), 8)
+    mesh = Mesh(np.array(jax.local_devices()[:4]), ("model",))
+
+    def checkpoint(spec):
+        return axft.make_state_checkpoint(
+            bundle,
+            state,
+            model_checkpoint_id="rng",
+            rng=jax.device_put(keys, NamedSharding(mesh, spec)),
+        )
+
+    path = tmp_path / "keys.axarr"
+    axft.save_array_state_checkpoint(path, checkpoint(P("model")), limits=ARRAY_LIMITS)
+    restored = axft.load_array_state_checkpoint(
+        path,
+        bundle,
+        template=checkpoint(P()),
+        model_checkpoint_id="rng",
+        limits=ARRAY_LIMITS,
+    ).rng
+    assert restored.dtype == keys.dtype
+    assert restored.sharding.is_equivalent_to(NamedSharding(mesh, P()), 1)
+    np.testing.assert_array_equal(
+        jax.random.key_data(restored), jax.random.key_data(keys)
+    )
 
 
 @requires_four_devices

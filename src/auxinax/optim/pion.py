@@ -1,6 +1,6 @@
 """Pion usage notes.
 
-Pion preserves each optimized matrix's singular values by construction. Treat the
+Pion preserves each optimized matrix's singular values up to truncation error. Treat the
 initial spectrum as part of the model design: avoid zero, rank-deficient, badly
 conditioned, or intentionally under-scaled initialization for matrices routed to
 Pion, because the optimizer will not repair those properties later.
@@ -30,6 +30,7 @@ import jax.numpy as jnp
 import optax
 from optax._src import utils
 
+from auxinax.optim._tensor_factors import factor_sharding
 from auxinax.optim.adam import adamw
 from auxinax.optim.dimension_numbers import (
     MatrixDimensionNumbers,
@@ -69,6 +70,7 @@ def _zeros_for_pion(
     param: Any,
     dim_nums: MatrixDimensionNumbers | None,
     dtype: jax.typing.DTypeLike,
+    second_moment: bool,
 ) -> tuple[Any, Any, Any, Any]:
     if isinstance(param, optax.MaskedNode):
         node = optax.MaskedNode()
@@ -83,10 +85,14 @@ def _zeros_for_pion(
     reshape_fn, _ = _compute_matrix_reshape(param, dim_nums)
     matrix = reshape_fn(param)
     batch, rows, cols = matrix.shape
-    m_in = jnp.zeros((batch, cols, cols), dtype=dtype)
-    v_in = jnp.zeros((batch, cols, cols), dtype=dtype)
-    m_out = jnp.zeros((batch, rows, rows), dtype=dtype)
-    v_out = jnp.zeros((batch, rows, rows), dtype=dtype)
+    m_in = jnp.zeros(
+        (batch, cols, cols), dtype=dtype, device=factor_sharding(matrix, 0, 2, None)
+    )
+    v_in = jnp.zeros_like(m_in) if second_moment else None
+    m_out = jnp.zeros(
+        (batch, rows, rows), dtype=dtype, device=factor_sharding(matrix, 0, 1, None)
+    )
+    v_out = jnp.zeros_like(m_out) if second_moment else None
     return m_in, v_in, m_out, v_out
 
 
@@ -149,7 +155,7 @@ def _pion_matrix_update(
     dim_nums: MatrixDimensionNumbers | None,
     learning_rate: optax.ScalarOrSchedule,
     b1: float,
-    b2: float,
+    b2: float | None,
     rms_constant: float,
     eps: float,
     alternating: bool,
@@ -174,12 +180,14 @@ def _pion_matrix_update(
 
     grad_scale = _momentum_grad_scale(b1, momentum_accumulator)
     m_in = b1 * m_in_prev.astype(jnp.float32) + grad_scale * G_in
-    v_in = b2 * v_in_prev.astype(jnp.float32) + (1.0 - b2) * jnp.square(G_in)
     m_out = b1 * m_out_prev.astype(jnp.float32) + grad_scale * G_out
-    v_out = b2 * v_out_prev.astype(jnp.float32) + (1.0 - b2) * jnp.square(G_out)
-
-    A_in = -m_in / (jnp.sqrt(v_in) + eps)
-    A_out = -m_out / (jnp.sqrt(v_out) + eps)
+    v_in = v_out = None
+    A_in, A_out = -m_in, -m_out
+    if b2 is not None:
+        v_in = b2 * v_in_prev.astype(jnp.float32) + (1.0 - b2) * jnp.square(G_in)
+        v_out = b2 * v_out_prev.astype(jnp.float32) + (1.0 - b2) * jnp.square(G_out)
+        A_in /= jnp.sqrt(v_in) + eps
+        A_out /= jnp.sqrt(v_out) + eps
 
     rows, cols = W.shape[-2], W.shape[-1]
     target_rms = rms_constant * math.sqrt(rows * cols)
@@ -188,20 +196,20 @@ def _pion_matrix_update(
 
     def out_step():
         direction = jnp.matmul(A_out, W, precision=precision)
-        alpha = target_rms / (jnp.linalg.norm(direction, axis=(-2, -1)) + eps)
+        alpha = target_rms / (jnp.linalg.norm(direction, axis=(-2, -1)) + 1e-12)
         E_out = _e2(A_out, lr * alpha, precision)
         return jnp.matmul(E_out, W, precision=precision)
 
     def in_step():
         direction = jnp.matmul(W, A_in, precision=precision)
-        alpha = target_rms / (jnp.linalg.norm(direction, axis=(-2, -1)) + eps)
+        alpha = target_rms / (jnp.linalg.norm(direction, axis=(-2, -1)) + 1e-12)
         E_in = _e2(A_in, lr * alpha, precision)
         return jnp.matmul(W, E_in, precision=precision)
 
     def bilateral_step():
         left = jnp.matmul(A_out, W, precision=precision)
         right = jnp.matmul(W, A_in, precision=precision)
-        alpha = target_rms / (jnp.linalg.norm(left + right, axis=(-2, -1)) + eps)
+        alpha = target_rms / (jnp.linalg.norm(left + right, axis=(-2, -1)) + 1e-12)
         E_out = _e2(A_out, lr * alpha, precision)
         E_in = _e2(A_in, lr * alpha, precision)
         return jnp.matmul(
@@ -221,10 +229,10 @@ def _pion_matrix_update(
 def scale_by_pion(
     learning_rate: optax.ScalarOrSchedule,
     b1: float = 0.9,
-    b2: float = 0.999,
-    rms_constant: float = 1.0,
+    b2: float | None = None,
+    rms_constant: float = 0.2,
     eps: float = 1e-8,
-    alternating: bool = True,
+    alternating: bool = False,
     mu_dtype: jax.typing.DTypeLike | None = None,
     momentum_accumulator: MomentumAccumulator = "ema",
     weight_dimension_numbers: WeightDimNumOrFn | None = None,
@@ -234,13 +242,14 @@ def scale_by_pion(
     r"""Pion's spectrum-preserving matrix update as an Optax transform.
 
     For a matrix parameter ``W`` and gradient ``G``, Pion forms skew-symmetric
-    in/out Lie-algebra gradients, tracks Adam-style first and second moments in
-    those tangent spaces, and applies the paper's second-order exponential
-    approximation. The returned Optax update is ``W_next - W`` because Optax
+    in/out Lie-algebra gradients and their first moments. Both sides use a
+    second-order exponential update with target RMS 0.2. Set ``b2`` to
+    normalize by second moments, or ``alternating=True`` to start with the in side. The returned Optax update is ``W_next - W`` because Optax
     applies updates by addition.
     """
     _validate_beta_static_scalar("b1", b1)
-    _validate_beta_static_scalar("b2", b2)
+    if b2 is not None:
+        _validate_beta_static_scalar("b2", b2)
     _validate_positive_static_scalar("rms_constant", rms_constant)
     _validate_positive_static_scalar("eps", eps)
     canonical_mu_dtype = cast(
@@ -252,7 +261,7 @@ def scale_by_pion(
         state_key = _fresh_prng_key(key)
         dim_nums = _get_dimension_numbers(weight_dimension_numbers, params)
         states = jax.tree.map(
-            lambda p, d: _zeros_for_pion(p, d, canonical_mu_dtype),
+            lambda p, d: _zeros_for_pion(p, d, canonical_mu_dtype, b2 is not None),
             params,
             dim_nums,
             is_leaf=_is_dimension_numbers_leaf,
@@ -322,7 +331,7 @@ def scale_by_pion(
 
         new_updates, m_in, v_in, m_out, v_out = _unzip_leaf_tuple_tree(out, 5)
         if alternating:
-            new_updates = _alternate_sides(new_updates, state.count)
+            new_updates = _alternate_sides(new_updates, count_inc)
 
         if canonical_mu_dtype == jnp.bfloat16:
             key, sr_in, sr_vin, sr_out, sr_vout = jax.random.split(
@@ -354,10 +363,10 @@ def scale_by_pion(
 def pion(
     learning_rate: optax.ScalarOrSchedule,
     b1: float = 0.9,
-    b2: float = 0.999,
-    rms_constant: float = 1.0,
+    b2: float | None = None,
+    rms_constant: float = 0.2,
     eps: float = 1e-8,
-    alternating: bool = True,
+    alternating: bool = False,
     mu_dtype: jax.typing.DTypeLike | None = None,
     momentum_accumulator: MomentumAccumulator = "ema",
     weight_decay: optax.ScalarOrSchedule = 0.0,

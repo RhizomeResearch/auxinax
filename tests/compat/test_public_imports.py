@@ -8,7 +8,7 @@ import auxinax
 import auxinax.finetune as axft
 from auxinax import integrations, optim, schedules
 
-V2_PUBLIC_API = json.loads(Path(__file__).with_name("public_api_v2.json").read_text())
+V3_PUBLIC_API = json.loads(Path(__file__).with_name("public_api_v3.json").read_text())
 
 
 def test_public_typing_aliases_preserve_runtime_introspection():
@@ -23,11 +23,11 @@ def test_public_typing_aliases_preserve_runtime_introspection():
     (auxinax, optim, schedules, axft, integrations),
     ids=lambda module: module.__name__,
 )
-def test_v2_public_api(module):
-    expected = V2_PUBLIC_API[module.__name__]
+def test_v3_public_api(module):
+    expected = V3_PUBLIC_API[module.__name__]
     assert sorted(module.__all__) == expected, (
         f"{module.__name__} public API changed; review compatibility and update "
-        "the v2 baseline only for an intentional release change"
+        "the v3 baseline only for an intentional release change"
     )
     for name in expected:
         assert hasattr(module, name), f"{module.__name__}.{name}"

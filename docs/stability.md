@@ -1,8 +1,8 @@
 # Stability and Support Policy
 
-Auxinax 2.x provides a stable software contract for a library of experimental optimization algorithms. “Stable” refers
-to API and compatibility guarantees; it does not claim that every research optimizer has equivalent convergence,
-throughput, or reference-profile fidelity on every workload.
+Auxinax 3.x defines a software contract for a library of experimental optimization algorithms. Numerical parity,
+convergence and throughput have distinct qualification requirements.
+[Research profile evidence](finetuning/research_profiles.md).
 
 ## Stable Public Surface
 
@@ -17,7 +17,7 @@ The following are public API when exported through the package's `__all__`:
 Modules and names beginning with `_` are private. Direct imports from other implementation modules are not covered
 unless the same object is also exported through one of the public surfaces above.
 
-Within a 2.x release, Auxinax preserves:
+Within the 3.x release series, Auxinax preserves:
 
 - public import paths, call signatures, and documented defaults;
 - the Optax `init` and `update` contract;
@@ -37,7 +37,7 @@ which removal may occur. Private implementation details may change without depre
 
 Some optimizer reports expose `profile_fidelity="experimental"`, `reference_validated=False`, known deviations, or
 benchmark warnings. These fields describe scientific/reference maturity, not API stability. Their constructors, report
-fields, Optax behavior, and serialized schema remain covered by the 2.x contract, while task quality and paper parity
+fields, Optax behavior, and serialized schema remain covered by the 3.x contract, while task quality and paper parity
 require workload-specific validation.
 
 ## Supported Runtime
@@ -54,6 +54,9 @@ sharding must be validated on the target accelerator; they are not implied by a 
 `auxinax.finetune.SCHEMA_VERSION` identifies the manifest/checkpoint schema. Compatible restores validate the schema,
 plan fingerprint, method metadata, state structure, and sharding policy. Raw Optax state created by a different Auxinax
 major version is not automatically portable.
+
+The 2.x compatibility rules distinguish exact continuation from a weights-only warm start.
+[Resuming a 2.x run](finetuning/compatibility.md#resuming-a-2x-run).
 
 Auxinax was published as Rollfast until 1.7.1, the last Rollfast release. Auxinax rejects checkpoints written by
 Rollfast 1.x with an error that names the rename; restore them with Rollfast 1.x.

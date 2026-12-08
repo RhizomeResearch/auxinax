@@ -1,0 +1,95 @@
+"""Axis-wise linear algebra for tensor preconditioners."""
+
+from numbers import Integral
+
+import jax
+import jax.numpy as jnp
+from jax.sharding import NamedSharding, PartitionSpec, SingleDeviceSharding
+
+from auxinax.utils import _is_aux_leaf
+
+
+def validate_dimension(name, value, minimum=1):
+    if isinstance(value, bool) or not isinstance(value, Integral) or value < minimum:
+        raise ValueError(f"{name} must be an integer >= {minimum}.")
+
+
+def merged_shape(shape, limit):
+    dims = []
+    size = 1
+    for dim in shape:
+        if size > 1 and size * dim > limit:
+            dims.append(size)
+            size = 1
+        size *= dim
+    if size != 1 or not dims:
+        dims.append(size)
+    return tuple(dims)
+
+
+def axis_product(tensor, matrix, axis):
+    """Multiply a tensor unfolding on its left and restore its axes."""
+    result = jnp.tensordot(matrix, tensor, axes=((1,), (axis,)), precision="highest")
+    return jnp.moveaxis(result, 0, axis)
+
+
+def axis_gram(tensor, axis):
+    rows = jnp.moveaxis(tensor, axis, 0).reshape((tensor.shape[axis], -1))
+    return jnp.matmul(rows, rows.T, precision="highest")
+
+
+def flatten_parameters(tree):
+    return jax.tree.flatten(tree, is_leaf=_is_aux_leaf)
+
+
+def factor_sharding(param, *source_axes):
+    """Keep the parameter axes a factor indexes, replicating rank and contracted axes."""
+    sharding = getattr(param, "sharding", None)
+    if isinstance(sharding, NamedSharding):
+        spec = tuple(
+            sharding.spec[i] if i is not None and i < len(sharding.spec) else None
+            for i in source_axes
+        )
+        return NamedSharding(sharding.mesh, PartitionSpec(*spec))
+    return sharding if isinstance(sharding, SingleDeviceSharding) else None
+
+
+def outer_sharding(left, left_axis, right, right_axis):
+    """Place a matrix on its row and column source axes without using a mesh axis twice."""
+    rows = getattr(left, "sharding", None)
+    if not isinstance(rows, NamedSharding):
+        return (
+            factor_sharding(right, None, right_axis)
+            if isinstance(getattr(right, "sharding", None), NamedSharding)
+            else factor_sharding(left, left_axis, None)
+        )
+    row = rows.spec[left_axis] if left_axis < len(rows.spec) else None
+    cols = getattr(right, "sharding", None)
+    column = None
+    if isinstance(cols, NamedSharding):
+        if cols.mesh != rows.mesh:
+            raise ValueError("Adapter factors must share a device mesh.")
+        column = cols.spec[right_axis] if right_axis < len(cols.spec) else None
+        if row is not None and column is not None:
+            row_axes = row if isinstance(row, tuple) else (row,)
+            col_axes = column if isinstance(column, tuple) else (column,)
+            column = tuple(a for a in col_axes if a not in row_axes) or None
+    return NamedSharding(rows.mesh, PartitionSpec(row, column))
+
+
+def block_sharding(param, block_count):
+    """Partition independent blocks across the parameter mesh when the batch divides it."""
+    sharding = getattr(param, "sharding", None)
+    if not isinstance(sharding, NamedSharding):
+        return factor_sharding(param)
+    axes = tuple(
+        axis
+        for part in sharding.spec
+        if part is not None
+        for axis in (part if isinstance(part, tuple) else (part,))
+    )
+    size = 1
+    for axis in axes:
+        size *= sharding.mesh.shape[axis]
+    batch = axes if axes and block_count % size == 0 else None
+    return NamedSharding(sharding.mesh, PartitionSpec(batch, None, None))

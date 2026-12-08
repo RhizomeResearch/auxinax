@@ -115,6 +115,8 @@ def _preserved_state_leaf(old, new):
 
     if not hasattr(old, "dtype") or not hasattr(new, "dtype"):
         return old
+    if old.dtype == new.dtype:
+        return old
     if jnp.issubdtype(old.dtype, jnp.complexfloating) and not jnp.issubdtype(
         new.dtype, jnp.complexfloating
     ):

@@ -133,3 +133,32 @@ def test_precision_presets_name_supported_low_precision_policies():
     assert fp16.growth_interval == 10
     with pytest.raises(ValueError, match="static_loss_scale"):
         axft.fp16_mixed_precision(static_loss_scale=0.0)
+
+
+@pytest.mark.parametrize(
+    "anchor,a,b", [("A", 1, 16), ("B", 1 / 16, 1), ("geometric_mean", 0.25, 4)]
+)
+def test_lora_plus_anchors_and_explicit_recipe_override(anchor, a, b):
+    labels = {"a": "lora_A", "b": "lora_B"}
+    plan = TinyPlan(
+        {"a": jnp.ones((2, 4)), "b": jnp.ones((4, 2))},
+        labels,
+        {label: TinyGroup(label, "peft", None, 1.0, True) for label in labels.values()},
+    )
+    recipe = axft.FineTuneOptimizerRecipe(
+        optimizer=axft.OptimizerConfig(base_lr=0.01),
+        schedule=axft.ScheduleConfig(kind="constant"),
+        lora_plus=axft.LoRAPlusConfig(),
+        group_rules=(axft.GroupRule(label="lora_B", lr_multiplier=3.0),),
+    )
+    bundle = axft.compile_optimizer(
+        plan,
+        recipe=recipe,
+        group_rules=(),
+        lora_plus=axft.LoRAPlusConfig(anchor=anchor, weight_decay_B=0.02),
+    )
+    groups = {g.source_label: g for g in bundle.report.groups}
+    assert groups["lora_A"].effective_lr == pytest.approx(0.01 * a)
+    assert groups["lora_B"].effective_lr == pytest.approx(0.01 * b)
+    assert groups["lora_A"].weight_decay_value == 0.0
+    assert groups["lora_B"].weight_decay_value == 0.02

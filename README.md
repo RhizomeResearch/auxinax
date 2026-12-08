@@ -18,6 +18,14 @@ workload-dependent and should be verified on the target hardware.
 The name comes from auxin, the plant hormone that sets up concentration gradients across tissues and so decides where,
 and in which direction, a plant grows. Likewise, `auxinax` shapes gradients to decide how parameters move.
 
+## Research optimizers and fine-tuning
+
+Auxinax 3.0 adds SOAP, scalable and original Shampoo, paired LoRA-FA and LoRA-Pro optimizers, and per-weight AdaLoRA
+rank allocation. Use typed method configurations to select a profile and inspect the compiled parameter groups before
+training. The research guide lists the tested equations, pinned upstream code, precision and memory costs, and where the
+implementations differ. [Choosing a research optimizer](./docs/finetuning/research_profiles.md). Existing runs have a
+separate [2.x checkpoint migration guide](./docs/finetuning/compatibility.md#resuming-a-2x-run).
+
 ## Algorithms
 
 ### 1. Muon
@@ -94,8 +102,9 @@ Pion updates matrix parameters by multiplying the current weight by left and rig
 than adding an ambient-space update. This keeps each optimized matrix on its iso-spectral manifold, preserving its
 singular values up to the numerical error of the second-order exponential approximation.
 
-- **Mechanism**: Builds in-side and out-side skew-symmetric Lie-algebra gradients, tracks Adam-style moments in those
-  tangent spaces, and applies RMS-normalized second-order exponential updates.
+- **Mechanism**: Builds in-side and out-side skew-symmetric Lie-algebra gradients, tracks first moments in those tangent
+  spaces, and applies bilateral second-order exponential updates at target RMS 0.2. A numeric `b2` enables second
+  moments.
 - **Partitioning**: Automatically routes 2D matrices to Pion and routes vectors, scalars, and unspecified tensors to
   AdamW.
 - **Weight decay**: `pion(..., weight_decay=...)` applies decay only on the AdamW fallback leaves. Pion-managed matrices
@@ -108,8 +117,8 @@ RMNP is a Muon-style matrix optimizer that replaces Newton-Schulz orthogonalizat
 the momentum matrix. This keeps the matrix branch linear in the number of parameters while preserving the
 matrix/fallback partitioning pattern used by Muon-like optimizers.
 
-- **Mechanism**: Tracks first momentum, normalizes rows in the configured matrix layout, and applies Muon-style shape
-  scaling.
+- **Mechanism**: Accumulates heavy-ball momentum, normalizes rows in the configured matrix layout, and scales by
+  `sqrt(max(1, rows / columns))`.
 - **Partitioning**: Automatically routes 2D matrices to RMNP and routes vectors, scalars, and unspecified tensors to
   AdamW.
 - **Wrappers**: `soda_rmnp` and `rmnp_hyperball` are provided.
@@ -167,14 +176,10 @@ PRISM, Aurora, PSGD Kron, and Adam.
 
 ### 12. Magma (Momentum-Aligned Gradient Masking)
 
-While training large language models (LLMs) typically relies almost exclusively on dense adaptive optimizers, `auxinax`
-implements a stochastic masking intervention that proves randomly masking parameter updates can be highly effective.
-
-- **Mechanism**: Random masking induces a curvature-dependent geometric regularization that smooths the optimization
-  trajectory.
-- **Alignment**: Momentum-aligned gradient masking (Magma) modulates the masked updates using momentum-gradient
-  alignment.
-- **Integration**: It acts as an intervention layer for compatible adaptive optimizers.
+Magma draws one Bernoulli mask per parameter tensor. On a retained tensor it scales the complete optimizer update by a
+smoothed measure of gradient–momentum alignment. Moments and alignment scores advance even when the update is dropped.
+Auxinax defaults to the paper's retention probability of 0.5 and temperature of 2.0.
+[Algorithm 1 and ablations](https://arxiv.org/html/2602.15322v1).
 
 ______________________________________________________________________
 
@@ -571,9 +576,9 @@ from auxinax import pion
 optimizer = pion(
     learning_rate=1e-3,
     b1=0.9,
-    b2=0.999,
-    rms_constant=1.0,
-    alternating=True,
+    b2=None,
+    rms_constant=0.2,
+    alternating=False,
     momentum_accumulator="ema",
 )
 ```
@@ -586,7 +591,7 @@ from auxinax import rmnp
 optimizer = rmnp(
     learning_rate=1e-3,
     beta=0.95,
-    momentum_accumulator="ema",
+    momentum_accumulator="heavy_ball",
     consistent_rms=None,
 )
 ```
@@ -951,26 +956,22 @@ The geometry of the preconditioner update $dQ$ is controlled via `preconditioner
 
 ### Magma Specifics
 
-Magma acts as an intervention layer for optimizer updates that expose `use_magma=True`: AdamW, Muon, PRISM, Aurora,
-PSGD/Kron, and wrappers that explicitly forward those arguments. Composition wrappers can intentionally keep Magma out
-of their public API or apply it only to their base optimizer branch; check the wrapper signature rather than assuming
-every wrapper exposes Magma.
+AdamW, Muon, PRISM, Aurora and PSGD/Kron expose `use_magma=True` directly. They apply the mask after including weight
+decay. Hyperball performs its terminal projection separately, and SODA applies its initialization anchor separately. In
+the fine-tuning compiler, grouped AdamW supports Magma. A GaLore or APOLLO plan can apply it to groups explicitly
+assigned to AdamW. The projected groups keep their own update rules.
+[Research profiles](docs/finetuning/research_profiles.md#magma).
 
-When Magma is enabled on AdamW, Muon, PRISM, Aurora, or PSGD/Kron with weight decay, the decay contribution is part of
-the base update passed through Magma. Hyperball and SODA wrappers are different compositions: Hyperball replaces
-ordinary decoupled decay with a terminal projection, while SODA disables base weight decay in its convenience wrappers
-and adds its initialization anchor separately.
+| Parameter   | Default | Description                                                                                                                                           |
+| ----------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `use_magma` | `False` | Enable one mask and one FP32 alignment score per active parameter tensor. Scores start at 0.5.                                                        |
+| `magma_p`   | `0.5`   | Probability of keeping a tensor's update. At zero its weights stay fixed while its moments advance. At one every update receives the alignment score. |
+| `magma_tau` | `2.0`   | Positive, finite temperature for the alignment sigmoid.                                                                                               |
+| `key`       | Seed 42 | Seed for reproducible mask draws. The fine-tuning compiler derives a distinct stream for each AdamW group.                                            |
 
-**Architectural Warning:** Magma introduces intentional update bias (damping) that scales down the expected update
-magnitude. At equilibrium, you may need to scale your global learning rate by ~4x to maintain the undamped update volume
-and prevent vanishing progress.
-
-| Parameter   | Default                  | Description                                                                                                                                                                                                                                      |
-| :---------- | :----------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `use_magma` | `False`                  | Enables Momentum-aligned gradient masking. Operates at the PyTree leaf level to ensure strict cryptographic PRNG independence and JAX topological isomorphism.                                                                                   |
-| `magma_p`   | `0.5`                    | Bernoulli masking probability in `[0, 1]`. A value of `1.0` keeps every leaf active while still applying the alignment score; `0.0` suppresses Magma-managed leaves.                                                                             |
-| `magma_tau` | `2.0`                    | Positive temperature parameter for the alignment sigmoid $\sigma(\text{cossim} / \tau)$. At default `2.0`, non-masked steps scale updates by ~0.5, which combined with 50% Bernoulli masking yields an expected magnitude attenuation of ~0.25x. |
-| `key`       | `jax.random.PRNGKey(42)` | PRNG key used to initialize Magma's stateful Bernoulli sampling stream. Pass an explicit JAX key when composing multiple Magma-enabled branches and split keys per branch when deterministic independence matters.                               |
+For a given gradient and optimizer state, the expected update is the proposed update multiplied by `magma_p * score`.
+Select the learning rate using the target workload.
+[Learning-rate ablation](https://arxiv.org/html/2602.15322v1#A3.SS5).
 
 ______________________________________________________________________
 

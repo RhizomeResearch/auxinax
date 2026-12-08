@@ -31,14 +31,15 @@ def test_scale_by_rmnp_row_normalizes_matrix_momentum():
     assert jnp.allclose(jnp.linalg.norm(updates["w"], axis=1), jnp.ones((2,)))
 
 
-def test_scale_by_rmnp_shape_matches_muon_width_scaling():
-    updates = {"w": jnp.ones((2, 8), dtype=jnp.float32)}
+@pytest.mark.parametrize("shape, factor", [((2, 8), 1.0), ((8, 2), 2.0)])
+def test_scale_by_rmnp_shape_uses_normalized_rows_over_columns(shape, factor):
+    updates = {"w": jnp.ones(shape, dtype=jnp.float32)}
     tx = scale_by_rmnp_shape()
     state = tx.init(updates)
     scaled, state = tx.update(updates, state)
     scaled = cast(dict[str, jax.Array], scaled)
 
-    assert jnp.allclose(scaled["w"], jnp.ones((2, 8)) * 2.0)
+    assert jnp.allclose(scaled["w"], jnp.ones(shape) * factor)
 
 
 def test_scale_by_rmnp_rejects_direct_fallback_leaves():

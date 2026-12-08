@@ -79,8 +79,7 @@ def scale_by_adam(
         magma_p: Survival probability for the block-wise Bernoulli masking.
             Dictates the likelihood (0.0 <= p <= 1.0) that a parameter block's update
             survives at a given step. A value of 1.0 effectively bypasses stochastic
-            dropping (though Magma EMA damping still applies). The default of 0.5 was
-            empirically validated as optimal for transformer pre-training.
+            dropping (though Magma EMA damping still applies). The paper uses 0.5.
         magma_tau: Temperature parameter for the alignment sigmoid. Default is 2.0.
         axis_name: Axis name for distributed (SPMD) global norm reduction.
         key: Initial PRNG seed for Magma's Bernoulli sampling.
@@ -326,16 +325,12 @@ def adamw(
             nesterov=True is equivalent to the :func:`optax.nadamw` optimizer. This
             modification is described in [Dozat 2016].
         use_magma: If True, applies Momentum-aligned gradient masking (Magma).
-            WARNING: Magma introduces intentional update bias (damping). At an
-            equilibrium tau=2.0, non-masked steps scale updates by ~0.5, and
-            50% of steps are masked. This yields an expected magnitude attenuation
-            of ~0.25x. You may need to scale the global learning rate by ~4x to
-            maintain the undamped update volume.
+            The conditional expected multiplier on the proposed update is magma_p
+            times the current alignment score.
         magma_p: Survival probability for the block-wise Bernoulli masking.
             Dictates the likelihood (0.0 <= p <= 1.0) that a parameter block's update
             survives at a given step. A value of 1.0 effectively bypasses stochastic
-            dropping (though Magma EMA damping still applies). The default of 0.5 was
-            empirically validated as optimal for transformer pre-training.
+            dropping (though Magma EMA damping still applies). The paper uses 0.5.
         magma_tau: Temperature parameter for the alignment sigmoid. Default is 2.0.
         axis_name: Axis name for distributed (SPMD) global norm reduction.
         key: Initial PRNG seed for Magma's Bernoulli sampling.

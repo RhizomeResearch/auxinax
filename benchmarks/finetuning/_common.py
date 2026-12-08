@@ -257,9 +257,31 @@ def emit(payload: dict[str, Any]) -> None:
     print(json.dumps(payload, indent=2, sort_keys=True))
 
 
+def compiled_memory_bytes(executable) -> dict[str, int] | None:
+    """Report the XLA buffer accounting for one executable on its backend."""
+    memory = executable.memory_analysis()
+    if memory is None:
+        return None
+    arguments = memory.argument_size_in_bytes
+    outputs = memory.output_size_in_bytes
+    temporary = memory.temp_size_in_bytes
+    aliased = memory.alias_size_in_bytes
+    return {
+        "arguments": arguments,
+        "outputs": outputs,
+        "temporary": temporary,
+        "aliased": aliased,
+        "arguments_outputs_temporary_minus_aliases": arguments
+        + outputs
+        + temporary
+        - aliased,
+    }
+
+
 __all__ = (
     "axft",
     "benchmark_step",
+    "compiled_memory_bytes",
     "emit",
     "large_plan",
     "matrix_plan",

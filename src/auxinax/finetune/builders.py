@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Hashable, Iterable, Mapping
-from dataclasses import replace
+from dataclasses import asdict, replace
 from typing import Any, NamedTuple, cast
 
 import jax
@@ -18,6 +18,8 @@ from auxinax.optim.galore import galore_adamw, projected_state_nbytes
 from auxinax.optim.muon import muon as auxinax_muon
 from auxinax.optim.prism import prism
 from auxinax.optim.psgd import kron
+from auxinax.optim.shampoo import shampoo
+from auxinax.optim.soap import soap
 from auxinax.schedules.schedulefree import (
     WeightingMode,
     schedule_free,
@@ -27,29 +29,38 @@ from auxinax.utils import _fresh_prng_key
 
 from ._precision import precision_report, validate_precision
 from ._protocols import FineTunePlanProtocol
+from .adapter_optim import LoRAFAConfig, LoRAProConfig, adapter_transform
 from .averaging import _build_averaging
 from .config import (
     AccumulationConfig,
     APOLLOConfig,
+    AuroraConfig,
     AveragingSourceView,
     CompiledGroup,
     EMAConfig,
     GaLoreConfig,
     GradientPolicy,
     GroupRule,
+    KronConfig,
+    LoRAPlusConfig,
     MuonConfig,
     OptimizerBundle,
     OptimizerConfig,
     OptimizerName,
     OptimizerReport,
     PrecisionConfig,
+    PrismConfig,
     ScheduleConfig,
+    ScheduleFreeConfig,
     ScheduleKind,
+    ShampooConfig,
     ShardingPolicy,
+    SOAPConfig,
     StateQuantizationConfig,
     SWAConfig,
 )
-from .groups import compile_groups, unmatched_rule_warnings
+from .groups import compile_groups, lora_plus_rules, unmatched_rule_warnings
+from .recipes import FineTuneMethod, FineTuneOptimizerRecipe
 from .schedules import build_schedule, preview_schedule
 from .state_estimation import estimate_adamw8_moment_leaves, quantize_group_state
 from .transforms import (
@@ -194,14 +205,79 @@ def _validate_builder_precision(
     ):
         raise ValueError(
             "PrecisionConfig.preconditioner_dtype applies to kron_adam only; "
-            f"{family} keeps no preconditioner state."
+            f"{family} requires the default FP32 preconditioner policy."
         )
+
+
+_METHOD_FAMILIES: dict[type, OptimizerName] = {
+    SOAPConfig: "soap",
+    ShampooConfig: "shampoo",
+    LoRAFAConfig: "lora_fa",
+    LoRAProConfig: "lora_pro",
+    GaLoreConfig: "galore_adamw",
+    APOLLOConfig: "apollo_adamw",
+    MuonConfig: "muon_adam",
+    AuroraConfig: "aurora_adam",
+    PrismConfig: "prism_adam",
+    KronConfig: "kron_adam",
+    ScheduleFreeConfig: "schedule_free_adam",
+}
+
+
+def _resolve_method(method: FineTuneMethod | None, optimizer: OptimizerConfig | None):
+    if method is None and optimizer is not None:
+        if optimizer.name in ("lora_fa", "lora_pro", "galore_adamw"):
+            raise ValueError(f"{optimizer.name} requires an explicit method config.")
+        cls = next(
+            (cls for cls, name in _METHOD_FAMILIES.items() if name == optimizer.name),
+            None,
+        )
+        method = None if cls is None else cls()
+    if method is None:
+        return None, optimizer
+    family = _METHOD_FAMILIES.get(type(method))
+    if family is None:
+        raise ValueError(f"Unsupported fine-tuning method {type(method).__name__}.")
+    if optimizer is not None:
+        if optimizer.name not in ("adamw", family):
+            raise ValueError(
+                f"{type(method).__name__} cannot configure {optimizer.name}."
+            )
+        return method, replace(optimizer, name=family)
+    if isinstance(method, SOAPConfig):
+        optimizer = OptimizerConfig(
+            name=family, base_lr=0.003, b1=0.95, b2=0.95, eps=1e-8, weight_decay=0.01
+        )
+    elif isinstance(method, APOLLOConfig):
+        optimizer = OptimizerConfig(
+            name=family, base_lr=0.001, eps=method.eps, weight_decay=method.weight_decay
+        )
+    elif isinstance(method, ScheduleFreeConfig):
+        optimizer = OptimizerConfig(
+            name=family,
+            base_lr=0.0025,
+            b1=0.9 if method.schedule_free_plus else 0.0,
+            b2=0.95 if method.schedule_free_plus else 0.999,
+            eps=1e-8,
+            weight_decay=0.0,
+        )
+    else:
+        optimizer = OptimizerConfig(
+            name=family,
+            base_lr=0.001 if isinstance(method, (GaLoreConfig, LoRAFAConfig)) else 5e-4,
+            eps=1e-6 if isinstance(method, (GaLoreConfig, LoRAFAConfig)) else 1e-8,
+            weight_decay=0.0,
+        )
+    return method, optimizer
 
 
 def compile_optimizer(
     plan: FineTunePlanProtocol,
     *,
-    recipe: Any | None = None,
+    recipe: FineTuneOptimizerRecipe | None = None,
+    method: FineTuneMethod | None = None,
+    lora_plus: LoRAPlusConfig | None = None,
+    key: jax.Array | None = None,
     optimizer: OptimizerConfig | None = None,
     schedule: ScheduleConfig | None = None,
     gradient_policy: GradientPolicy | None = None,
@@ -211,14 +287,17 @@ def compile_optimizer(
     sharding: ShardingPolicy | None = None,
     ema: EMAConfig | None = None,
     swa: SWAConfig | None = None,
-    group_rules: Iterable[GroupRule] = (),
+    group_rules: Iterable[GroupRule] | None = None,
     total_steps: int | None = None,
     allow_empty_groups: bool = False,
 ) -> OptimizerBundle:
     """Compile a structural fine-tuning plan into an Optax transformation."""
 
-    group_rules = tuple(group_rules)
     if recipe is not None:
+        method = method if method is not None else getattr(recipe, "method", None)
+        lora_plus = (
+            lora_plus if lora_plus is not None else getattr(recipe, "lora_plus", None)
+        )
         optimizer = recipe.optimizer if optimizer is None else optimizer
         schedule = recipe.schedule if schedule is None else schedule
         gradient_policy = (
@@ -226,12 +305,22 @@ def compile_optimizer(
         )
         accumulation = recipe.accumulation if accumulation is None else accumulation
         precision = recipe.precision if precision is None else precision
-        sharding = getattr(recipe, "sharding", sharding)
-        ema = getattr(recipe, "ema", ema)
-        swa = getattr(recipe, "swa", swa)
-        if not group_rules:
+        if sharding is None:
+            sharding = getattr(recipe, "sharding", None)
+        if ema is None:
+            ema = getattr(recipe, "ema", None)
+        if swa is None:
+            swa = getattr(recipe, "swa", None)
+        if group_rules is None:
             group_rules = recipe.group_rules
 
+    group_rules = tuple(group_rules or ())
+    method, optimizer = _resolve_method(method, optimizer)
+    if method is not None:
+        if schedule is None:
+            schedule = ScheduleConfig(kind="constant")
+        if gradient_policy is None:
+            gradient_policy = GradientPolicy(clip_global_norm=None)
     optimizer = OptimizerConfig() if optimizer is None else optimizer
     schedule = ScheduleConfig() if schedule is None else schedule
     gradient_policy = GradientPolicy() if gradient_policy is None else gradient_policy
@@ -244,7 +333,9 @@ def compile_optimizer(
     ema, swa = _resolve_averaging_sources(
         ema,
         swa,
-        default_source_view="optimizer",
+        default_source_view="schedule_free_eval"
+        if isinstance(method, ScheduleFreeConfig)
+        else "optimizer",
     )
     state_quantization = (
         StateQuantizationConfig() if state_quantization is None else state_quantization
@@ -257,9 +348,17 @@ def compile_optimizer(
         optimizer = replace(optimizer, name="adamw8")
 
     normalized = validate_plan(plan, allow_empty_groups=allow_empty_groups)
-    _validate_complex_plan_compatibility(normalized.trainable, family=optimizer.name)
+    _validate_complex_plan_compatibility(
+        normalized.trainable,
+        family="adamw"
+        if isinstance(method, (MuonConfig, AuroraConfig, PrismConfig, KronConfig))
+        else optimizer.name,
+    )
     _validate_builder_precision(
-        normalized.trainable, precision, accumulation, family=optimizer.name
+        normalized.trainable,
+        precision,
+        accumulation,
+        family="kron" if isinstance(method, KronConfig) else optimizer.name,
     )
     if state_quantization.enabled and jnp.dtype(precision.moment_dtype) != jnp.dtype(
         state_quantization.fallback_dtype
@@ -270,20 +369,195 @@ def compile_optimizer(
             "to the same dtype."
         )
     schedule = schedule.resolved(total_steps)
+    if lora_plus is not None:
+        if optimizer.lora_b_lr_ratio is not None:
+            raise ValueError("Specify a single LoRA+ ratio policy.")
+        group_rules = (*lora_plus_rules(normalized.groups, lora_plus), *group_rules)
     compiled_groups = compile_groups(normalized.groups, optimizer, group_rules)
     rule_warnings = unmatched_rule_warnings(normalized.groups, group_rules)
-    tx = _build_grouped_transform(
-        labels=normalized.labels,
-        groups=compiled_groups,
-        optimizer=optimizer,
-        schedule=schedule,
-        gradient_policy=gradient_policy,
-        accumulation=accumulation,
-        precision=precision,
-        state_quantization=state_quantization,
-    )
+    method_config = {}
+    state_estimate = None
+    warnings = []
+    state_policies = None
+    common: dict[str, Any] = {
+        "labels": normalized.labels,
+        "groups": compiled_groups,
+        "optimizer": optimizer,
+        "schedule": schedule,
+        "gradient_policy": gradient_policy,
+        "accumulation": accumulation,
+        "precision": precision,
+    }
+    if optimizer.use_magma:
+        if isinstance(
+            method,
+            (ScheduleFreeConfig, MuonConfig, AuroraConfig, PrismConfig, KronConfig),
+        ):
+            raise ValueError(f"The {optimizer.name} plan builder does not apply Magma.")
+        if isinstance(method, (GaLoreConfig, APOLLOConfig)) and not any(
+            group.optimizer == "adamw" for group in compiled_groups
+        ):
+            raise ValueError(
+                "Magma requires an explicit AdamW group in a projected optimizer plan."
+            )
+    if isinstance(method, ScheduleFreeConfig):
+        tx = _build_grouped_schedule_free_transform(**common, **asdict(method), key=key)
+        method_config = _schedule_free_method_config(
+            schedule,
+            weighting_mode=method.weighting_mode,
+            schedule_free_plus=method.schedule_free_plus,
+        )
+        method_config["config"].update(asdict(method))
+    elif isinstance(method, (MuonConfig, AuroraConfig, PrismConfig, KronConfig)):
+        family_name = optimizer.name.removesuffix("_adam")
+        family_kwargs = asdict(method)
+        family_kwargs.pop("beta")
+        if isinstance(method, MuonConfig):
+            family_kwargs.pop("fallback_optimizer")
+        if isinstance(method, KronConfig):
+            family_kwargs["precond_dtype"] = precision.preconditioner_dtype
+        common["optimizer"] = replace(optimizer, b1=method.beta)
+        tx = _build_grouped_hybrid_transform(
+            **common,
+            family=family_name,
+            adam_b1=optimizer.b1,
+            adam_b2=optimizer.b2,
+            adam_eps=optimizer.eps,
+            key=key,
+            family_kwargs=family_kwargs,
+        )
+        method_config = _hybrid_method_config(
+            family_name,
+            method.to_dict() if isinstance(method, MuonConfig) else family_kwargs,
+        )
+        if isinstance(method, KronConfig):
+            method_config["precond_dtype"] = jnp.dtype(
+                precision.preconditioner_dtype
+            ).name
+        method_config.update(asdict(method))
+        if not isinstance(method, KronConfig):
+            method_config["adam_b1"] = optimizer.b1
+        warnings = list(_hybrid_profile_warnings(family_name))
+    elif isinstance(method, GaLoreConfig):
+        projected_labels = {
+            g.source_label for g in compiled_groups if g.optimizer == "galore_adamw"
+        }
+        communication = _estimate_galore_refresh_communication_bytes(
+            normalized.trainable, normalized.labels, method, projected_labels, sharding
+        )
+        if communication and not method.allow_gathered_svd:
+            raise ValueError(
+                "GaLore basis refresh may require a device all-gather. "
+                "Enable GaLoreConfig.allow_gathered_svd or exclude partitioned matrices."
+            )
+        method_config = _galore_method_config(
+            method, sharding, refresh_communication_bytes=communication
+        )
+        tx = _build_grouped_galore_transform(**common, galore=method, key=key)
+        warnings = [
+            *_galore_profile_warnings(method),
+            *_galore_sharding_warnings(refresh_communication_bytes=communication),
+        ]
+        state_estimate = _estimate_galore_state_bytes(
+            normalized.trainable, normalized.labels, method, precision, projected_labels
+        )
+        state_policies = {
+            g.source_label: (
+                "galore_projected_moments"
+                if g.source_label in projected_labels
+                else g.optimizer
+            )
+            for g in compiled_groups
+        }
+    elif isinstance(method, APOLLOConfig):
+        method_config = _apollo_method_config(method)
+        tx = _build_grouped_apollo_transform(**common, apollo=method, key=key)
+        warnings = list(_apollo_profile_warnings())
+        state_estimate = _estimate_apollo_state_bytes(
+            normalized.trainable,
+            normalized.labels,
+            method,
+            precision,
+            {g.source_label for g in compiled_groups if g.optimizer == "apollo_adamw"},
+        )
+        policy = (
+            "apollo_mini_tensor_scaling"
+            if method.mini
+            else f"apollo_{method.scaling}_scaling"
+        )
+        state_policies = {
+            g.source_label: policy if g.optimizer == "apollo_adamw" else g.optimizer
+            for g in compiled_groups
+        }
+    elif isinstance(method, (SOAPConfig, ShampooConfig, LoRAProConfig, LoRAFAConfig)):
+        _require_optimizer_schedule_clock(schedule, optimizer.name)
+        if jnp.dtype(precision.moment_dtype) != jnp.float32:
+            raise ValueError(f"{optimizer.name} requires FP32 moment storage.")
+        if optimizer.use_magma or optimizer.nesterov or optimizer.eps_root:
+            raise ValueError(
+                f"{optimizer.name} does not accept generic Magma, Nesterov or eps_root overrides."
+            )
+        if any(g.optimizer != optimizer.name for g in compiled_groups):
+            raise ValueError(f"{optimizer.name} requires consistent optimizer groups.")
+        if isinstance(method, (LoRAFAConfig, LoRAProConfig)):
+            base_tx = adapter_transform(
+                normalized,
+                method,
+                optimizer,
+                compiled_groups,
+                build_schedule(schedule, peak_lr=1.0),
+            )
+        else:
+            transforms = {}
+            for group in compiled_groups:
+                lr = build_schedule(schedule, peak_lr=group.effective_lr)
+                if isinstance(method, SOAPConfig):
+                    tx_group = soap(
+                        lr,
+                        b1=optimizer.b1,
+                        b2=optimizer.b2,
+                        eps=optimizer.eps,
+                        weight_decay=group.weight_decay_value,
+                        **asdict(method),
+                    )
+                else:
+                    tx_group = shampoo(
+                        lr, weight_decay=group.weight_decay_value, **asdict(method)
+                    )
+                transforms[group.source_label] = tx_group
+            base_tx = _multi_transform(transforms, normalized.labels)
+        method_config = {
+            "method": optimizer.name,
+            **asdict(method),
+            "profile_fidelity": "experimental",
+            "reference_validated": False,
+        }
+        state_estimate = sum(
+            x.size * x.dtype.itemsize
+            for x in jax.tree.leaves(jax.eval_shape(base_tx.init, normalized.trainable))
+        )
+        state_policies = {g.source_label: optimizer.name for g in compiled_groups}
+        tx = _with_guard_and_accumulation(
+            _chain_with_clipping(base_tx, gradient_policy),
+            gradient_policy,
+            accumulation,
+            schedule,
+        )
+    else:
+        tx = _build_grouped_transform(
+            **common, state_quantization=state_quantization, key=key
+        )
     tx, eval_fn, views, default_view = _build_averaging(
         tx,
+        inner_eval_fn=_schedule_free_eval_params
+        if isinstance(method, ScheduleFreeConfig)
+        else None,
+        inner_views=("optimizer", "schedule_free")
+        if isinstance(method, ScheduleFreeConfig)
+        else ("optimizer",),
+        inner_default="schedule_free"
+        if isinstance(method, ScheduleFreeConfig)
+        else "optimizer",
         ema=ema,
         swa=swa,
         total_steps=schedule.total_updates,
@@ -304,10 +578,19 @@ def compile_optimizer(
         warnings=(
             *_report_warnings(normalized.warnings, normalized.trainable, precision),
             *rule_warnings,
+            *warnings,
         ),
+        stochastic_bf16_moments=not isinstance(method, (GaLoreConfig, APOLLOConfig)),
     )
+    if state_estimate is not None:
+        report = replace(
+            report, estimated_state_bytes=state_estimate, state_policies=state_policies
+        )
+    if lora_plus is not None:
+        method_config["lora_plus"] = asdict(lora_plus)
     return OptimizerBundle(
         tx=tx,
+        method_config=method_config,
         report=report,
         optimizer_config=optimizer,
         schedule_config=schedule,
@@ -319,7 +602,15 @@ def compile_optimizer(
         ema_config=ema,
         swa_config=swa,
         eval_fn=eval_fn,
-        eval_params_kind="averaging" if eval_fn is not None else "identity",
+        eval_params_kind=(
+            (
+                "averaging_schedule_free"
+                if ema.enabled or swa.enabled
+                else "schedule_free"
+            )
+            if isinstance(method, ScheduleFreeConfig)
+            else ("averaging" if eval_fn is not None else "identity")
+        ),
         eval_views=views,
         default_eval_view=default_view,
     )
@@ -338,7 +629,7 @@ def _with_sharding_norm_axes(
     gradient_policy: GradientPolicy,
     sharding: ShardingPolicy,
 ) -> GradientPolicy:
-    if not sharding.mesh_axes:
+    if not sharding.mesh_axes or gradient_policy.axis_name is None:
         return gradient_policy
     if (
         gradient_policy.partition_axis_names is not None
@@ -544,120 +835,29 @@ def galore_adamw_from_plan(
     with round-to-nearest.
     """
 
-    group_rules = tuple(group_rules)
-    optimizer = OptimizerConfig(
-        name="galore_adamw",
-        base_lr=base_lr,
-        weight_decay=weight_decay,
-        b1=b1,
-        b2=b2,
-        eps=eps,
-        **kwargs,
-    )
-    schedule_config = _schedule_config(schedule, total_steps)
-    gradient_policy = _resolve_builder_gradient_policy(
-        gradient_policy, clip_global_norm=clip_global_norm, axis_name=axis_name
-    )
-    accumulation = AccumulationConfig(steps=accumulation_steps)
-    precision = _resolve_builder_precision(precision, moment_dtype=moment_dtype)
-    sharding = ShardingPolicy() if sharding is None else sharding
-    gradient_policy = _with_sharding_norm_axes(gradient_policy, sharding)
-    ema = EMAConfig() if ema is None else ema
-    swa = SWAConfig() if swa is None else swa
-    ema, swa = _resolve_averaging_sources(
-        ema,
-        swa,
-        default_source_view="optimizer",
-    )
-
-    normalized = validate_plan(plan)
-    _validate_complex_plan_compatibility(normalized.trainable, family="galore_adamw")
-    _validate_builder_precision(
-        normalized.trainable, precision, accumulation, family="galore_adamw"
-    )
-    compiled_groups = compile_groups(normalized.groups, optimizer, group_rules)
-    rule_warnings = unmatched_rule_warnings(normalized.groups, group_rules)
-    refresh_communication_bytes = _estimate_galore_refresh_communication_bytes(
-        normalized.trainable,
-        normalized.labels,
-        galore,
-    )
-    _check_galore_sharding_policy(
-        sharding,
-        refresh_communication_bytes=refresh_communication_bytes,
-    )
-    tx = _build_grouped_galore_transform(
-        labels=normalized.labels,
-        groups=compiled_groups,
-        optimizer=optimizer,
-        schedule=schedule_config,
-        gradient_policy=gradient_policy,
-        accumulation=accumulation,
-        precision=precision,
-        galore=galore,
-    )
-    tx, eval_fn, views, default_view = _build_averaging(
-        tx,
+    return compile_optimizer(
+        plan,
+        method=galore,
+        optimizer=OptimizerConfig(
+            name="galore_adamw",
+            base_lr=base_lr,
+            weight_decay=weight_decay,
+            b1=b1,
+            b2=b2,
+            eps=eps,
+            **kwargs,
+        ),
+        schedule=_schedule_config(schedule, total_steps),
+        gradient_policy=_resolve_builder_gradient_policy(
+            gradient_policy, clip_global_norm=clip_global_norm, axis_name=axis_name
+        ),
+        accumulation=AccumulationConfig(steps=accumulation_steps),
+        precision=_resolve_builder_precision(precision, moment_dtype=moment_dtype),
+        sharding=sharding,
         ema=ema,
         swa=swa,
-        total_steps=schedule_config.total_updates,
-        labels=normalized.labels,
-        groups=compiled_groups,
-    )
-    report = _make_report(
-        normalized.fingerprint,
-        normalized.logical_id_table_hash,
-        normalized.model_state_structure_hash,
-        compiled_groups,
-        schedule_config,
-        accumulation,
-        precision,
-        normalized.trainable,
-        normalized.labels,
-        warnings=(
-            *_report_warnings(normalized.warnings, normalized.trainable, precision),
-            *rule_warnings,
-            *_galore_profile_warnings(galore),
-            *_galore_sharding_warnings(
-                sharding,
-                refresh_communication_bytes=refresh_communication_bytes,
-            ),
-        ),
-        stochastic_bf16_moments=False,
-    )
-    report = replace(
-        report,
-        estimated_state_bytes=_estimate_galore_state_bytes(
-            normalized.trainable,
-            normalized.labels,
-            galore,
-            precision,
-        ),
-        state_policies={
-            group.source_label: "galore_projected_moments" for group in compiled_groups
-        },
-    )
-    return OptimizerBundle(
-        tx=tx,
-        report=report,
-        optimizer_config=optimizer,
-        schedule_config=schedule_config,
-        gradient_policy=gradient_policy,
-        accumulation_config=accumulation,
-        precision_config=precision,
-        quantization_config=StateQuantizationConfig(),
-        sharding_policy=sharding,
-        ema_config=ema,
-        swa_config=swa,
-        method_config=_galore_method_config(
-            galore,
-            sharding,
-            refresh_communication_bytes=refresh_communication_bytes,
-        ),
-        eval_fn=eval_fn,
-        eval_params_kind="averaging" if eval_fn is not None else "identity",
-        eval_views=views,
-        default_eval_view=default_view,
+        group_rules=group_rules,
+        total_steps=total_steps,
     )
 
 
@@ -687,107 +887,29 @@ def apollo_adamw_from_plan(
     ``adamw_from_plan``. Moments narrower than float32 are stored with round-to-nearest.
     """
 
-    group_rules = tuple(group_rules)
-    apollo = APOLLOConfig() if apollo is None else apollo
-    resolved_weight_decay = (
-        apollo.weight_decay if weight_decay is None else weight_decay
-    )
-    optimizer = OptimizerConfig(
-        name="apollo_adamw",
-        base_lr=base_lr,
-        weight_decay=resolved_weight_decay,
-        eps=apollo.eps,
-        **kwargs,
-    )
-    schedule_config = _schedule_config(schedule, total_steps)
-    gradient_policy = _resolve_builder_gradient_policy(
-        gradient_policy, clip_global_norm=clip_global_norm, axis_name=axis_name
-    )
-    accumulation = AccumulationConfig(steps=accumulation_steps)
-    precision = _resolve_builder_precision(precision, moment_dtype=moment_dtype)
-    sharding = ShardingPolicy() if sharding is None else sharding
-    gradient_policy = _with_sharding_norm_axes(gradient_policy, sharding)
-    ema = EMAConfig() if ema is None else ema
-    swa = SWAConfig() if swa is None else swa
-    ema, swa = _resolve_averaging_sources(
-        ema,
-        swa,
-        default_source_view="optimizer",
-    )
-
-    normalized = validate_plan(plan)
-    _validate_complex_plan_compatibility(normalized.trainable, family="apollo_adamw")
-    _validate_builder_precision(
-        normalized.trainable, precision, accumulation, family="apollo_adamw"
-    )
-    compiled_groups = compile_groups(normalized.groups, optimizer, group_rules)
-    rule_warnings = unmatched_rule_warnings(normalized.groups, group_rules)
-    tx = _build_grouped_apollo_transform(
-        labels=normalized.labels,
-        groups=compiled_groups,
-        optimizer=optimizer,
-        schedule=schedule_config,
-        gradient_policy=gradient_policy,
-        accumulation=accumulation,
-        precision=precision,
-        apollo=apollo,
-    )
-    tx, eval_fn, views, default_view = _build_averaging(
-        tx,
+    apollo = apollo or APOLLOConfig()
+    weight_decay = apollo.weight_decay if weight_decay is None else weight_decay
+    return compile_optimizer(
+        plan,
+        method=apollo,
+        optimizer=OptimizerConfig(
+            name="apollo_adamw",
+            base_lr=base_lr,
+            weight_decay=weight_decay,
+            eps=apollo.eps,
+            **kwargs,
+        ),
+        schedule=_schedule_config(schedule, total_steps),
+        gradient_policy=_resolve_builder_gradient_policy(
+            gradient_policy, clip_global_norm=clip_global_norm, axis_name=axis_name
+        ),
+        accumulation=AccumulationConfig(steps=accumulation_steps),
+        precision=_resolve_builder_precision(precision, moment_dtype=moment_dtype),
+        sharding=sharding,
         ema=ema,
         swa=swa,
-        total_steps=schedule_config.total_updates,
-        labels=normalized.labels,
-        groups=compiled_groups,
-    )
-    report = _make_report(
-        normalized.fingerprint,
-        normalized.logical_id_table_hash,
-        normalized.model_state_structure_hash,
-        compiled_groups,
-        schedule_config,
-        accumulation,
-        precision,
-        normalized.trainable,
-        normalized.labels,
-        warnings=(
-            *_report_warnings(normalized.warnings, normalized.trainable, precision),
-            *rule_warnings,
-            *_apollo_profile_warnings(),
-        ),
-        stochastic_bf16_moments=False,
-    )
-    policy = (
-        "apollo_mini_tensor_scaling"
-        if apollo.mini
-        else f"apollo_{apollo.scaling}_scaling"
-    )
-    report = replace(
-        report,
-        estimated_state_bytes=_estimate_apollo_state_bytes(
-            normalized.trainable,
-            apollo,
-            precision,
-        ),
-        state_policies={group.source_label: policy for group in compiled_groups},
-    )
-    return OptimizerBundle(
-        tx=tx,
-        report=report,
-        optimizer_config=optimizer,
-        schedule_config=schedule_config,
-        gradient_policy=gradient_policy,
-        accumulation_config=accumulation,
-        precision_config=precision,
-        quantization_config=StateQuantizationConfig(),
-        sharding_policy=sharding,
-        ema_config=ema,
-        swa_config=swa,
-        method_config=_apollo_method_config(apollo),
-        eval_fn=eval_fn,
-        eval_params_kind="averaging" if eval_fn is not None else "identity",
-        eval_views=views,
-        default_eval_view=default_view,
+        group_rules=group_rules,
+        total_steps=total_steps,
     )
 
 
@@ -835,14 +957,6 @@ def schedule_free_adam_from_plan(
     ``adamw_from_plan``; ``state_dtype`` separately sets the Schedule-Free averaging state.
     """
 
-    group_rules = tuple(group_rules)
-    ema = EMAConfig() if ema is None else ema
-    swa = SWAConfig() if swa is None else swa
-    ema, swa = _resolve_averaging_sources(
-        ema,
-        swa,
-        default_source_view="schedule_free_eval",
-    )
     optimizer = OptimizerConfig(
         name="schedule_free_adam",
         base_lr=base_lr,
@@ -853,35 +967,10 @@ def schedule_free_adam_from_plan(
         eps_root=eps_root,
         lora_b_lr_ratio=lora_b_lr_ratio,
     )
-    schedule_config = _schedule_config(schedule, total_steps)
-
-    gradient_policy = _resolve_builder_gradient_policy(
-        gradient_policy, clip_global_norm=clip_global_norm, axis_name=axis_name
-    )
-    accumulation = AccumulationConfig(steps=accumulation_steps)
-    precision = _resolve_builder_precision(precision, moment_dtype=moment_dtype)
-
-    normalized = validate_plan(plan)
-    _validate_complex_plan_compatibility(
-        normalized.trainable, family="schedule_free_adam"
-    )
-    _validate_builder_precision(
-        normalized.trainable, precision, accumulation, family="schedule_free_adam"
-    )
-    compiled_groups = compile_groups(normalized.groups, optimizer, group_rules)
-    rule_warnings = unmatched_rule_warnings(normalized.groups, group_rules)
-    tx = _build_grouped_schedule_free_transform(
-        labels=normalized.labels,
-        groups=compiled_groups,
-        optimizer=optimizer,
-        schedule=schedule_config,
-        gradient_policy=gradient_policy,
-        accumulation=accumulation,
-        precision=precision,
+    method = ScheduleFreeConfig(
         weighting_mode=weighting_mode,
         sf_b1=sf_b1,
-        state_dtype=state_dtype,
-        key=key,
+        state_dtype=None if state_dtype is None else jnp.dtype(state_dtype).name,
         schedule_free_plus=schedule_free_plus,
         sf_r=sf_r,
         sf_c_warmup=sf_c_warmup,
@@ -895,54 +984,21 @@ def schedule_free_adam_from_plan(
         polyak_f_star=polyak_f_star,
         polyak_axis_name=polyak_axis_name,
     )
-    tx, eval_fn, views, default_view = _build_averaging(
-        tx,
+    return compile_optimizer(
+        plan,
+        method=method,
+        optimizer=optimizer,
+        key=key,
+        schedule=_schedule_config(schedule, total_steps),
+        gradient_policy=_resolve_builder_gradient_policy(
+            gradient_policy, clip_global_norm=clip_global_norm, axis_name=axis_name
+        ),
+        accumulation=AccumulationConfig(steps=accumulation_steps),
+        precision=_resolve_builder_precision(precision, moment_dtype=moment_dtype),
+        group_rules=group_rules,
         ema=ema,
         swa=swa,
-        total_steps=schedule_config.total_updates,
-        labels=normalized.labels,
-        groups=compiled_groups,
-        inner_eval_fn=_schedule_free_eval_params,
-        inner_views=("optimizer", "schedule_free"),
-        inner_default="schedule_free",
-    )
-    report = _make_report(
-        normalized.fingerprint,
-        normalized.logical_id_table_hash,
-        normalized.model_state_structure_hash,
-        compiled_groups,
-        schedule_config,
-        accumulation,
-        precision,
-        normalized.trainable,
-        normalized.labels,
-        warnings=(
-            *_report_warnings(normalized.warnings, normalized.trainable, precision),
-            *rule_warnings,
-        ),
-    )
-    return OptimizerBundle(
-        tx=tx,
-        report=report,
-        optimizer_config=optimizer,
-        schedule_config=schedule_config,
-        gradient_policy=gradient_policy,
-        accumulation_config=accumulation,
-        precision_config=precision,
-        quantization_config=StateQuantizationConfig(),
-        ema_config=ema,
-        swa_config=swa,
-        method_config=_schedule_free_method_config(
-            schedule_config,
-            weighting_mode=weighting_mode,
-            schedule_free_plus=schedule_free_plus,
-        ),
-        eval_fn=eval_fn,
-        eval_params_kind="averaging_schedule_free"
-        if ema.enabled or swa.enabled
-        else "schedule_free",
-        eval_views=views,
-        default_eval_view=default_view,
+        total_steps=total_steps,
     )
 
 
@@ -1041,7 +1097,7 @@ def hybrid_aurora_adam_from_plan(
     return _hybrid_optimizer_from_plan(
         plan,
         optimizer_name="aurora_adam",
-        family="aurora",
+        method=AuroraConfig(beta=b1, polar_ns_iters=polar_ns_iters),
         total_steps=total_steps,
         base_lr=base_lr,
         schedule=schedule,
@@ -1055,12 +1111,10 @@ def hybrid_aurora_adam_from_plan(
         group_rules=group_rules,
         ema=ema,
         swa=swa,
-        b1=b1,
         adam_b1=adam_b1,
         adam_b2=adam_b2,
         adam_eps=adam_eps,
         key=key,
-        family_kwargs={"polar_ns_iters": polar_ns_iters},
     )
 
 
@@ -1092,7 +1146,7 @@ def hybrid_prism_adam_from_plan(
     return _hybrid_optimizer_from_plan(
         plan,
         optimizer_name="prism_adam",
-        family="prism",
+        method=PrismConfig(beta=b1, ns_iters=ns_iters),
         total_steps=total_steps,
         base_lr=base_lr,
         schedule=schedule,
@@ -1106,12 +1160,10 @@ def hybrid_prism_adam_from_plan(
         group_rules=group_rules,
         ema=ema,
         swa=swa,
-        b1=b1,
         adam_b1=adam_b1,
         adam_b2=adam_b2,
         adam_eps=adam_eps,
         key=key,
-        family_kwargs={"ns_iters": ns_iters},
     )
 
 
@@ -1139,8 +1191,7 @@ def hybrid_kron_adam_from_plan(
     """Build grouped PSGD/Kron from a fine-tuning plan.
 
     ``preconditioner_dtype`` is shorthand for ``precision.preconditioner_dtype``.
-    With neither set, Kron keeps its default: float32 non-scalar factors and
-    parameter-dtype scalar factors.
+    Kron stores preconditioner factors in float32 by default.
     """
 
     resolved = _resolve_builder_precision(precision, moment_dtype=moment_dtype)
@@ -1158,7 +1209,9 @@ def hybrid_kron_adam_from_plan(
     return _hybrid_optimizer_from_plan(
         plan,
         optimizer_name="kron_adam",
-        family="kron",
+        method=KronConfig(
+            beta=b1, preconditioner_update_probability=preconditioner_update_probability
+        ),
         total_steps=total_steps,
         base_lr=base_lr,
         schedule=schedule,
@@ -1172,15 +1225,10 @@ def hybrid_kron_adam_from_plan(
         group_rules=group_rules,
         ema=ema,
         swa=swa,
-        b1=b1,
         adam_b1=0.9,
         adam_b2=0.999,
         adam_eps=1e-8,
         key=key,
-        family_kwargs={
-            "preconditioner_update_probability": preconditioner_update_probability,
-            "precond_dtype": preconditioner_dtype,
-        },
     )
 
 
@@ -1212,7 +1260,7 @@ def muon_adam_from_plan(
     return _hybrid_optimizer_from_plan(
         plan,
         optimizer_name="muon_adam",
-        family="muon",
+        method=muon,
         total_steps=total_steps,
         base_lr=base_lr,
         schedule=schedule,
@@ -1226,20 +1274,10 @@ def muon_adam_from_plan(
         group_rules=group_rules,
         ema=ema,
         swa=swa,
-        b1=muon.beta,
         adam_b1=adam_b1,
         adam_b2=adam_b2,
         adam_eps=adam_eps,
         key=key,
-        family_kwargs={
-            "config": muon.to_dict(),
-            "ns_steps": muon.ns_steps,
-            "eps": muon.eps,
-            "preconditioning": muon.preconditioning,
-            "nesterov": muon.nesterov,
-            "adaptive": muon.adaptive,
-            "consistent_rms": muon.consistent_rms,
-        },
     )
 
 
@@ -1247,7 +1285,7 @@ def _hybrid_optimizer_from_plan(
     plan: FineTunePlanProtocol,
     *,
     optimizer_name: OptimizerName,
-    family: str,
+    method: AuroraConfig | PrismConfig | KronConfig | MuonConfig,
     total_steps: int | None,
     base_lr: float,
     schedule: ScheduleKind | ScheduleConfig,
@@ -1261,96 +1299,33 @@ def _hybrid_optimizer_from_plan(
     group_rules: Iterable[GroupRule],
     ema: EMAConfig | None,
     swa: SWAConfig | None,
-    b1: float,
     adam_b1: float,
     adam_b2: float,
     adam_eps: float,
     key: jax.Array | None,
-    family_kwargs: dict[str, Any],
 ) -> OptimizerBundle:
-    group_rules = tuple(group_rules)
-    ema = EMAConfig() if ema is None else ema
-    swa = SWAConfig() if swa is None else swa
-    ema, swa = _resolve_averaging_sources(
-        ema,
-        swa,
-        default_source_view="optimizer",
-    )
-    optimizer = OptimizerConfig(
-        name=optimizer_name,
-        base_lr=base_lr,
-        weight_decay=weight_decay,
-        b1=b1,
-        b2=adam_b2,
-        eps=adam_eps,
-    )
-    schedule_config = _schedule_config(schedule, total_steps)
-    gradient_policy = _resolve_builder_gradient_policy(
-        gradient_policy, clip_global_norm=clip_global_norm, axis_name=axis_name
-    )
-    accumulation = AccumulationConfig(steps=accumulation_steps)
-    precision = _resolve_builder_precision(precision, moment_dtype=moment_dtype)
-    normalized = validate_plan(plan)
-    _validate_builder_precision(
-        normalized.trainable, precision, accumulation, family=family
-    )
-    compiled_groups = compile_groups(normalized.groups, optimizer, group_rules)
-    rule_warnings = unmatched_rule_warnings(normalized.groups, group_rules)
-    tx = _build_grouped_hybrid_transform(
-        labels=normalized.labels,
-        groups=compiled_groups,
-        optimizer=optimizer,
-        schedule=schedule_config,
-        gradient_policy=gradient_policy,
-        accumulation=accumulation,
-        precision=precision,
-        family=family,
-        adam_b1=adam_b1,
-        adam_b2=adam_b2,
-        adam_eps=adam_eps,
+    return compile_optimizer(
+        plan,
+        method=method,
         key=key,
-        family_kwargs=family_kwargs,
-    )
-    tx, eval_fn, views, default_view = _build_averaging(
-        tx,
+        optimizer=OptimizerConfig(
+            name=optimizer_name,
+            base_lr=base_lr,
+            weight_decay=weight_decay,
+            b1=adam_b1,
+            b2=adam_b2,
+            eps=adam_eps,
+        ),
+        schedule=_schedule_config(schedule, total_steps),
+        gradient_policy=_resolve_builder_gradient_policy(
+            gradient_policy, clip_global_norm=clip_global_norm, axis_name=axis_name
+        ),
+        accumulation=AccumulationConfig(steps=accumulation_steps),
+        precision=_resolve_builder_precision(precision, moment_dtype=moment_dtype),
+        group_rules=group_rules,
         ema=ema,
         swa=swa,
-        total_steps=schedule_config.total_updates,
-        labels=normalized.labels,
-        groups=compiled_groups,
-    )
-    report = _make_report(
-        normalized.fingerprint,
-        normalized.logical_id_table_hash,
-        normalized.model_state_structure_hash,
-        compiled_groups,
-        schedule_config,
-        accumulation,
-        precision,
-        normalized.trainable,
-        normalized.labels,
-        warnings=(
-            *_report_warnings(normalized.warnings, normalized.trainable, precision),
-            *rule_warnings,
-            *_hybrid_profile_warnings(family),
-        ),
-    )
-    return OptimizerBundle(
-        tx=tx,
-        report=report,
-        optimizer_config=optimizer,
-        schedule_config=schedule_config,
-        gradient_policy=gradient_policy,
-        accumulation_config=accumulation,
-        precision_config=precision,
-        quantization_config=StateQuantizationConfig(),
-        ema_config=ema,
-        swa_config=swa,
-        method_config=_hybrid_method_config(family, family_kwargs),
-        eval_fn=eval_fn,
-        eval_params_kind="averaging" if eval_fn is not None else "identity",
-        eval_views=views,
-        default_eval_view=default_view,
+        total_steps=total_steps,
     )
 
 
@@ -1445,71 +1420,25 @@ def _hybrid_group_transform(
     adam_b2: float,
     adam_eps: float,
     moment_dtype: Any,
-    axis_name: str | tuple[str, ...] | None,
+    axis_name: str | None,
     key: jax.Array,
     family_kwargs: dict[str, Any],
 ) -> optax.GradientTransformation:
-    clean_kwargs = {
-        key_: value for key_, value in family_kwargs.items() if value is not None
+    shared: dict[str, Any] = {
+        "learning_rate": learning_rate,
+        "weight_decay": weight_decay,
+        "mu_dtype": moment_dtype,
+        "key": key,
+        **family_kwargs,
     }
-    if family == "aurora":
-        return aurora(
-            learning_rate=learning_rate,
-            b1=b1,
-            weight_decay=weight_decay,
-            mu_dtype=moment_dtype,
-            axis_name=_optimizer_axis_name(axis_name),
-            adam_b1=adam_b1,
-            adam_b2=adam_b2,
-            adam_eps=adam_eps,
-            key=key,
-            **clean_kwargs,
-        )
-    if family == "prism":
-        return prism(
-            learning_rate=learning_rate,
-            b1=b1,
-            weight_decay=weight_decay,
-            mu_dtype=moment_dtype,
-            axis_name=_optimizer_axis_name(axis_name),
-            adam_b1=adam_b1,
-            adam_b2=adam_b2,
-            adam_eps=adam_eps,
-            key=key,
-            **clean_kwargs,
-        )
     if family == "kron":
-        return kron(
-            learning_rate=learning_rate,
-            b1=b1,
-            weight_decay=weight_decay,
-            mu_dtype=moment_dtype,
-            axis_name=_optimizer_axis_name(axis_name),
-            key=key,
-            **clean_kwargs,
-        )
+        return kron(b1=b1, axis_name=axis_name, **shared)
+    shared.update(adam_b1=adam_b1, adam_b2=adam_b2, adam_eps=adam_eps)
     if family == "muon":
-        config = clean_kwargs.pop("config", {})
-        del config
-        return auxinax_muon(
-            learning_rate=learning_rate,
-            ns_steps=clean_kwargs.pop("ns_steps", 5),
-            beta=b1,
-            eps=clean_kwargs.pop("eps", adam_eps),
-            weight_decay=weight_decay,
-            mu_dtype=moment_dtype,
-            nesterov=clean_kwargs.pop("nesterov", True),
-            adaptive=clean_kwargs.pop("adaptive", False),
-            preconditioning=clean_kwargs.pop("preconditioning", "frobenius"),
-            adam_b1=adam_b1,
-            adam_b2=adam_b2,
-            adam_eps=adam_eps,
-            adam_eps_root=0.0,
-            adam_weight_decay=weight_decay,
-            adam_learning_rate=learning_rate,
-            consistent_rms=clean_kwargs.pop("consistent_rms", None),
-            key=key,
-        )
+        return auxinax_muon(beta=b1, **shared)
+    if family in ("aurora", "prism"):
+        factory = aurora if family == "aurora" else prism
+        return factory(b1=b1, axis_name=axis_name, **shared)
     raise ValueError(f"unknown hybrid optimizer family: {family!r}.")
 
 
@@ -1612,6 +1541,31 @@ def _build_grouped_schedule_free_transform(
     return _with_guard_and_accumulation(tx, gradient_policy, accumulation, schedule)
 
 
+def _adamw_for_group(
+    group: CompiledGroup,
+    lr_schedule: optax.Schedule,
+    optimizer: OptimizerConfig,
+    precision: PrecisionConfig,
+    gradient_policy: GradientPolicy,
+    key: jax.Array,
+) -> optax.GradientTransformation:
+    return adamw(
+        learning_rate=lr_schedule,
+        b1=optimizer.b1,
+        b2=optimizer.b2,
+        eps=optimizer.eps,
+        eps_root=optimizer.eps_root,
+        mu_dtype=precision.moment_dtype,
+        weight_decay=group.weight_decay_value,
+        nesterov=optimizer.nesterov,
+        use_magma=optimizer.use_magma,
+        magma_p=optimizer.magma_p,
+        magma_tau=optimizer.magma_tau,
+        key=key,
+        axis_name=_optimizer_axis_name(gradient_policy.axis_name),
+    )
+
+
 def _build_grouped_galore_transform(
     *,
     labels: Any,
@@ -1622,10 +1576,12 @@ def _build_grouped_galore_transform(
     accumulation: AccumulationConfig,
     precision: PrecisionConfig,
     galore: GaLoreConfig,
+    key: jax.Array | None,
 ) -> optax.GradientTransformation:
     _require_optimizer_schedule_clock(schedule, "galore_adamw")
     transforms = {}
-    for group in groups:
+    root_key = _fresh_prng_key(key)
+    for index, group in enumerate(groups):
         lr_schedule = build_schedule(
             schedule,
             peak_lr=group.effective_lr,
@@ -1639,6 +1595,7 @@ def _build_grouped_galore_transform(
                 scale=galore.scale,
                 projection=galore.projection,
                 basis_method=galore.basis_method,
+                canonicalize_basis=galore.canonicalize_basis,
                 basis_dtype=galore.basis_dtype,
                 state_on_basis_refresh=galore.state_on_basis_refresh,
                 min_matrix_size=galore.min_matrix_size,
@@ -1650,19 +1607,13 @@ def _build_grouped_galore_transform(
                 weight_decay=group.weight_decay_value,
             )
         elif group.optimizer == galore.fallback_optimizer == "adamw":
-            transforms[group.source_label] = adamw(
-                learning_rate=lr_schedule,
-                b1=optimizer.b1,
-                b2=optimizer.b2,
-                eps=optimizer.eps,
-                eps_root=optimizer.eps_root,
-                mu_dtype=precision.moment_dtype,
-                weight_decay=group.weight_decay_value,
-                nesterov=optimizer.nesterov,
-                use_magma=optimizer.use_magma,
-                magma_p=optimizer.magma_p,
-                magma_tau=optimizer.magma_tau,
-                axis_name=_optimizer_axis_name(gradient_policy.axis_name),
+            transforms[group.source_label] = _adamw_for_group(
+                group,
+                lr_schedule,
+                optimizer,
+                precision,
+                gradient_policy,
+                jax.random.fold_in(root_key, index),
             )
         else:
             raise NotImplementedError(
@@ -1682,6 +1633,7 @@ def _build_factorized_adamw_transform(
     gradient_policy: GradientPolicy,
     accumulation: AccumulationConfig,
     precision: PrecisionConfig,
+    key: jax.Array | None,
 ) -> optax.GradientTransformation:
     lr_schedules = {
         group.source_label: build_schedule(
@@ -1701,6 +1653,7 @@ def _build_factorized_adamw_transform(
         weight_decay=0.0,
         nesterov=optimizer.nesterov,
         use_magma=False,
+        key=key,
         axis_name=_optimizer_axis_name(gradient_policy.axis_name),
     )
 
@@ -1772,6 +1725,7 @@ def _build_grouped_transform(
     accumulation: AccumulationConfig,
     precision: PrecisionConfig,
     state_quantization: StateQuantizationConfig,
+    key: jax.Array | None,
 ) -> optax.GradientTransformation:
     if _can_use_factorized_adamw(groups, optimizer, state_quantization):
         return _build_factorized_adamw_transform(
@@ -1782,10 +1736,11 @@ def _build_grouped_transform(
             gradient_policy=gradient_policy,
             accumulation=accumulation,
             precision=precision,
+            key=key,
         )
 
     transforms = {}
-    root_key = _fresh_prng_key(None)
+    root_key = _fresh_prng_key(key)
     for index, group in enumerate(groups):
         if group.optimizer not in ("adamw", "adamw8"):
             raise NotImplementedError(f"Unsupported optimizer: {group.optimizer!r}.")
@@ -1818,19 +1773,13 @@ def _build_grouped_transform(
                 key=jax.random.fold_in(root_key, index),
             )
         else:
-            transforms[group.source_label] = adamw(
-                learning_rate=lr_schedule,
-                b1=optimizer.b1,
-                b2=optimizer.b2,
-                eps=optimizer.eps,
-                eps_root=optimizer.eps_root,
-                mu_dtype=precision.moment_dtype,
-                weight_decay=group.weight_decay_value,
-                nesterov=optimizer.nesterov,
-                use_magma=optimizer.use_magma,
-                magma_p=optimizer.magma_p,
-                magma_tau=optimizer.magma_tau,
-                axis_name=_optimizer_axis_name(gradient_policy.axis_name),
+            transforms[group.source_label] = _adamw_for_group(
+                group,
+                lr_schedule,
+                optimizer,
+                precision,
+                gradient_policy,
+                jax.random.fold_in(root_key, index),
             )
 
     tx = _chain_with_clipping(_multi_transform(transforms, labels), gradient_policy)
@@ -1847,10 +1796,12 @@ def _build_grouped_apollo_transform(
     accumulation: AccumulationConfig,
     precision: PrecisionConfig,
     apollo: APOLLOConfig,
+    key: jax.Array | None,
 ) -> optax.GradientTransformation:
     _require_optimizer_schedule_clock(schedule, "apollo_adamw")
     transforms = {}
-    for group in groups:
+    root_key = _fresh_prng_key(key)
+    for index, group in enumerate(groups):
         lr_schedule = build_schedule(
             schedule,
             peak_lr=group.effective_lr,
@@ -1870,25 +1821,19 @@ def _build_grouped_apollo_transform(
                 norm_growth_limiter=apollo.norm_growth_limiter,
                 b1=optimizer.b1,
                 b2=optimizer.b2,
-                eps=apollo.eps,
+                eps=optimizer.eps,
                 eps_root=optimizer.eps_root,
                 mu_dtype=precision.moment_dtype,
                 weight_decay=group.weight_decay_value,
             )
         elif group.optimizer == apollo.fallback_optimizer == "adamw":
-            transforms[group.source_label] = adamw(
-                learning_rate=lr_schedule,
-                b1=optimizer.b1,
-                b2=optimizer.b2,
-                eps=optimizer.eps,
-                eps_root=optimizer.eps_root,
-                mu_dtype=precision.moment_dtype,
-                weight_decay=group.weight_decay_value,
-                nesterov=optimizer.nesterov,
-                use_magma=optimizer.use_magma,
-                magma_p=optimizer.magma_p,
-                magma_tau=optimizer.magma_tau,
-                axis_name=_optimizer_axis_name(gradient_policy.axis_name),
+            transforms[group.source_label] = _adamw_for_group(
+                group,
+                lr_schedule,
+                optimizer,
+                precision,
+                gradient_policy,
+                jax.random.fold_in(root_key, index),
             )
         else:
             raise NotImplementedError(
@@ -2098,11 +2043,10 @@ def _hybrid_profile_warnings(family: str) -> tuple[str, ...]:
 def _hybrid_method_config(
     family: str, family_kwargs: Mapping[str, Any]
 ) -> dict[str, Any]:
-    config = dict(family_kwargs.get("config", {}))
     if family == "muon":
         return {
             "method": "muon",
-            **config,
+            **family_kwargs,
             "implemented_profile": "auxinax_muon",
             "reference_algorithm": "muon_newton_schulz_matrix_momentum",
             "matrix_optimizer": "auxinax.optim.muon",
@@ -2267,6 +2211,7 @@ def _estimate_galore_state_bytes(
     labels: Any,
     galore: GaLoreConfig,
     precision: PrecisionConfig,
+    projected_labels: set[str],
 ) -> int:
     total = 0
     for leaf, label in zip(
@@ -2275,6 +2220,9 @@ def _estimate_galore_state_bytes(
         strict=True,
     ):
         if leaf is None or label is None:
+            continue
+        if label not in projected_labels:
+            total += int(2 * leaf.size * jnp.dtype(precision.moment_dtype).itemsize)
             continue
         total += projected_state_nbytes(
             tuple(leaf.shape),
@@ -2291,6 +2239,8 @@ def _estimate_galore_refresh_communication_bytes(
     trainable: Any,
     labels: Any,
     galore: GaLoreConfig,
+    projected_labels: set[str],
+    sharding: ShardingPolicy,
 ) -> int:
     total = 0
     for leaf, label in zip(
@@ -2298,38 +2248,26 @@ def _estimate_galore_refresh_communication_bytes(
         jax.tree.leaves(labels, is_leaf=lambda x: x is None),
         strict=True,
     ):
-        if leaf is None or label is None:
+        if leaf is None or label not in projected_labels:
             continue
-        _galore_rank_for_group(galore, str(label))
-        if len(leaf.shape) == 2 and int(leaf.size) >= galore.min_matrix_size:
-            total += int(leaf.size * leaf.dtype.itemsize)
+        placed = getattr(leaf, "sharding", None)
+        partitioned = bool(sharding.parameter_axes) or (
+            placed is not None and not placed.is_fully_replicated
+        )
+        if (
+            partitioned
+            and len(leaf.shape) == 2
+            and int(leaf.size) >= galore.min_matrix_size
+        ):
+            total += int(leaf.size * jnp.dtype(jnp.float32).itemsize)
     return total
 
 
-def _check_galore_sharding_policy(
-    sharding: ShardingPolicy,
-    *,
-    refresh_communication_bytes: int,
-) -> None:
-    if not sharding.mesh_axes or refresh_communication_bytes == 0:
-        return
-    if sharding.allow_host_materialization:
-        return
-    raise ValueError(
-        "GaLore basis refresh under mesh sharding may require a hidden "
-        "host/device all-gather. Set ShardingPolicy.allow_host_materialization=True "
-        "to opt in after reviewing the reported communication estimate."
-    )
-
-
 def _galore_sharding_warnings(
-    sharding: ShardingPolicy,
     *,
     refresh_communication_bytes: int,
 ) -> tuple[str, ...]:
-    if not sharding.mesh_axes or refresh_communication_bytes == 0:
-        return ()
-    if not sharding.allow_host_materialization:
+    if refresh_communication_bytes == 0:
         return ()
     return (
         (
@@ -2364,13 +2302,17 @@ def _galore_method_config(
     known_deviations = _galore_known_deviations(galore)
     return {
         "method": "galore",
+        "update_equation_version": 2,
         "rank": rank,
         "update_interval": galore.update_interval,
         "scale": galore.scale,
         "projection": galore.projection,
         "projection_profile": _galore_projection_profile(galore.projection),
         "reference_projection": "galore_std",
+        "adam_update_profile": "hf_post_update_decay",
         "basis_method": galore.basis_method,
+        "canonicalize_basis": galore.canonicalize_basis,
+        "allow_gathered_svd": galore.allow_gathered_svd,
         "basis_dtype": jnp.dtype(galore.basis_dtype).name,
         "state_on_basis_refresh": galore.state_on_basis_refresh,
         "state_transport_profile": (
@@ -2379,22 +2321,20 @@ def _galore_method_config(
             else galore.state_on_basis_refresh
         ),
         "known_deviations": known_deviations,
-        "profile_fidelity": "safe_default"
-        if known_deviations
-        else "reference_implementation",
-        "reference_validated": not known_deviations,
+        "profile_fidelity": "safe_default" if known_deviations else "experimental",
+        "reference_validated": False,
         "min_matrix_size": galore.min_matrix_size,
         "basis_refresh_communication_bytes": refresh_communication_bytes,
         "basis_refresh_collective": (
-            "host_or_device_all_gather"
-            if sharding.mesh_axes and refresh_communication_bytes > 0
-            else "local"
+            "possible_device_all_gather" if refresh_communication_bytes > 0 else "local"
         ),
         "allow_host_materialization": sharding.allow_host_materialization,
     }
 
 
 def _galore_projection_profile(projection: str) -> str:
+    if projection == "std":
+        return "galore_std"
     if projection == "auto":
         return "auxinax_memory_min_auto"
     if projection == "two_sided":
@@ -2413,12 +2353,17 @@ def _galore_known_deviations(galore: GaLoreConfig) -> tuple[str, ...]:
 
 def _estimate_apollo_state_bytes(
     trainable: Any,
+    labels: Any,
     apollo: APOLLOConfig,
     precision: PrecisionConfig,
+    projected_labels: set[str],
 ) -> int:
     total = 0
-    for leaf in jax.tree.leaves(trainable, is_leaf=lambda x: x is None):
-        if leaf is None:
+    for leaf, label in zip(
+        jax.tree.leaves(trainable), jax.tree.leaves(labels), strict=True
+    ):
+        if label not in projected_labels:
+            total += int(2 * leaf.size * jnp.dtype(precision.moment_dtype).itemsize)
             continue
         total += apollo_state_nbytes(
             tuple(leaf.shape),
@@ -2443,11 +2388,13 @@ def _apollo_method_config(apollo: APOLLOConfig) -> dict[str, Any]:
     )
     return {
         "method": "apollo_mini" if apollo.mini else "apollo",
+        "update_equation_version": 2,
         **apollo.to_dict(),
         "effective_rank": 1 if apollo.mini else apollo.rank,
         "effective_scaling": "tensor" if apollo.mini else apollo.scaling,
         "effective_scale": _apollo_effective_scale(apollo),
         "projection_type": "std",
+        "weight_decay_order": "after_parameter_update",
         "projection_orientation": "std_right_when_rows_gte_cols",
         "projection_matrix_variance": "normal/sqrt(rank)",
         "adam_update_profile": "author_step_size_uncorrected_second_moment",
@@ -2456,15 +2403,15 @@ def _apollo_method_config(apollo: APOLLOConfig) -> dict[str, Any]:
         "projection_refresh_policy": refresh_policy,
         "profile_fidelity": "experimental",
         "reference_validated": False,
-        "reference_validation": "not_validated_against_reference",
+        "reference_validation": "cpu_fp32_shared_projection_trace",
     }
 
 
 def _apollo_profile_warnings() -> tuple[str, ...]:
     return (
         (
-            "APOLLO/APOLLO-Mini implementation is experimental until validated "
-            "against the authors' reference implementation."
+            "APOLLO uses JAX random projections. CPU traces cover channel and Mini tensor "
+            "scaling with shared projection matrices."
         ),
     )
 

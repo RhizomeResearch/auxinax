@@ -6,6 +6,25 @@ All notable changes to Auxinax, published as Rollfast until 1.7.1, are documente
 
 ## Unreleased
 
+### 3.0.0
+
+- Add SOAP, original and scalable Shampoo, LoRA-FA and LoRA-Pro. Expose method configurations through the plan compiler.
+  Cautious masking is available for SOAP and as a composable Optax preconditioner wrapper.
+- Align GaLore projection, APOLLO scaling and refresh, RMNP row scaling and Pion defaults with their upstream
+  implementations. Preserve explicit matrix-axis layouts for two-dimensional weights.
+- Add per-weight AdaLoRA scoring, rank allocation from live gradients, the orthogonality loss and resumable controller
+  state. Support explicit LoRA+ learning-rate anchors and adapter binding from Meristax plans.
+- Add upstream CPU update fixtures, mixed-precision sharding checks, and benchmark reporting of steady and refresh
+  timings, persistent state per device and compiler temporary buffers.
+  [Research profiles](docs/finetuning/research_profiles.md).
+- Record the effective momentum and averaging settings in new checkpoints. 2.x continuation depends on the method.
+  [2.x migration](docs/finetuning/compatibility.md#resuming-a-2x-run).
+- Stabilize Shampoo inverse roots for rank-deficient gradients, apply LoRA-Pro's coupled update when starting from
+  trained adapters, and preserve movable JAX counters when restoring a checkpoint to a device mesh.
+- Preserve Magma's gradient alignment across extreme scales, synchronize whole mask keys across shards and honor
+  group-specific seeds in the fine-tuning compiler. Save sharded typed PRNG keys using their logical indices. Add a
+  ten-step PyTorch replay for weights, scores and Adam moments.
+
 ## [2.0.0] - 2026-12-08
 
 Rollfast is now Auxinax: the PyPI distribution is `auxinax` and the import package is `auxinax`. The algorithms,

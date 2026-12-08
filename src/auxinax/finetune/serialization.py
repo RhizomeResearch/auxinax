@@ -85,6 +85,7 @@ class OptimizerStateCheckpoint:
     metadata: Mapping[str, Any] = field(default_factory=dict)
     format: str = _CHECKPOINT_FORMAT
     schema_version: int = SCHEMA_VERSION
+    adalora_state: Any | None = None
 
 
 class OptimizerStateRestoreError(ValueError):
@@ -114,6 +115,7 @@ def make_state_checkpoint(
     loss_scale: Any | None = None,
     rng: Any | None = None,
     counters: Any | None = None,
+    adalora_state: Any | None = None,
     base_model_value_hash: str | None = None,
     metadata: Mapping[str, Any] | None = None,
 ) -> OptimizerStateCheckpoint:
@@ -161,6 +163,7 @@ def make_state_checkpoint(
                 "loss_scale": loss_scale is not None,
                 "rng": rng is not None,
                 "counters": counters is not None,
+                "adalora_state": adalora_state is not None,
                 "schedule_free": _contains_state_type(state, "ScheduleFreeState"),
             },
         },
@@ -171,6 +174,7 @@ def make_state_checkpoint(
         loss_scale=loss_scale,
         rng=rng,
         counters=counters,
+        adalora_state=adalora_state,
         metadata={} if metadata is None else dict(metadata),
     )
     try:
@@ -189,7 +193,6 @@ def make_state_checkpoint(
 _UNSTORED_STEP_STATE_FIELDS = (
     "ema_state",
     "swa_state",
-    "adalora_state",
     "projection_state",
     "schedule_free_state",
 )
@@ -231,6 +234,7 @@ def make_step_state_checkpoint(
         loss_scale=step_state.loss_scale,
         rng=step_state.rng,
         counters=step_state.counters,
+        adalora_state=step_state.adalora_state,
         base_model_value_hash=base_model_value_hash,
         metadata=metadata,
     )
@@ -260,7 +264,7 @@ def step_state_from_checkpoint(
         loss_scale=checkpoint.loss_scale,
         ema_state=None,
         swa_state=None,
-        adalora_state=None,
+        adalora_state=checkpoint.adalora_state,
         projection_state=None,
         schedule_free_state=None,
         counters=checkpoint.counters,
@@ -285,6 +289,7 @@ def restore_state_checkpoint(
             "model_checkpoint_id is required for optimizer checkpoint restore."
         )
     _validate_checkpoint_schema(checkpoint)
+    _validate_update_equations(checkpoint.manifest)
     if strict:
         version = checkpoint.manifest.get("plan_fingerprint_version")
         if type(version) is not int or version != FINGERPRINT_VERSION:
@@ -383,6 +388,7 @@ def save_state_checkpoint(
     loss_scale: Any | None = None,
     rng: Any | None = None,
     counters: Any | None = None,
+    adalora_state: Any | None = None,
     base_model_value_hash: str | None = None,
     metadata: Mapping[str, Any] | None = None,
 ) -> OptimizerStateCheckpoint:
@@ -398,6 +404,7 @@ def save_state_checkpoint(
         loss_scale=loss_scale,
         rng=rng,
         counters=counters,
+        adalora_state=adalora_state,
         base_model_value_hash=base_model_value_hash,
         metadata=metadata,
     )
@@ -447,6 +454,28 @@ def load_state_checkpoint(
         model_checkpoint_id=model_checkpoint_id,
         strict=strict,
     )
+
+
+def _validate_update_equations(manifest: Mapping[str, Any]) -> None:
+    method = manifest.get("method_config", {})
+    if not isinstance(method, Mapping):
+        raise OptimizerStateRestoreError("checkpoint method_config must be a mapping.")
+    name = method.get("method")
+    if (name in ("muon", "aurora", "prism") and "adam_b1" not in method) or (
+        name == "schedule_free_adam" and "sf_b1" not in method.get("config", {})
+    ):
+        raise OptimizerStateRestoreError(
+            f"The older {name} checkpoint did not record all momentum or averaging settings. "
+            "Resume with its original environment or initialize a weights-only warm start."
+        )
+    if (
+        name in ("apollo", "apollo_mini", "galore")
+        and method.get("update_equation_version") != 2
+    ):
+        raise OptimizerStateRestoreError(
+            "Projected Adam update equations changed in 3.0. Load the model weights "
+            "and initialize a fresh optimizer for a weights-only warm start."
+        )
 
 
 def _validate_checkpoint_schema(checkpoint: OptimizerStateCheckpoint) -> None:
@@ -550,6 +579,15 @@ def _compatibility_view(manifest: Mapping[str, Any]) -> dict[str, Any]:
         **_SCHEDULE_FIELDS_ADDED_AFTER_1_4,
         **view["schedule_config"],
     }
+    method = view["method_config"]
+    if method.get("method") == "kron":
+        # Kron has no Adam fallback. 2.x stored beta in the generic b1 field.
+        method = dict(method)
+        method.setdefault("beta", view["optimizer_config"]["b1"])
+        if method.get("precond_dtype") is None:
+            method["precond_dtype"] = view["precision_config"]["preconditioner_dtype"]
+        view["method_config"] = method
+        view["optimizer_config"] = {**view["optimizer_config"], "b1": method["beta"]}
     return view
 
 

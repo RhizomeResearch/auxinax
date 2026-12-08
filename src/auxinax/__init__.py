@@ -19,6 +19,7 @@ from .optim.aurora import (
 from .optim.aurora import (
     scale_by_riemannian_aurora as scale_by_riemannian_aurora,
 )
+from .optim.cautious import cautious_preconditioner as cautious_preconditioner
 from .optim.dimension_numbers import MatrixDimensionNumbers as MatrixDimensionNumbers
 from .optim.dimension_numbers import WeightDimNumOrFn as WeightDimNumOrFn
 from .optim.hyperball import (
@@ -94,6 +95,8 @@ from .optim.rmnp import scale_by_rmnp as scale_by_rmnp
 from .optim.rmnp import scale_by_rmnp_shape as scale_by_rmnp_shape
 from .optim.sam import global_l2_norm as global_l2_norm
 from .optim.sam import sam_perturbation as sam_perturbation
+from .optim.shampoo import shampoo
+from .optim.soap import soap
 from .optim.soda import (
     soda as soda,
 )
@@ -171,6 +174,7 @@ __all__ = [
     "apply_updates_prefix",
     "aurora",
     "aurora_hyperball",
+    "cautious_preconditioner",
     "contramuon",
     "contranormuon",
     "cosine_annealing_schedule",
@@ -217,6 +221,8 @@ __all__ = [
     "schedule_free_eval_params",
     "schedule_free_kron",
     "schedule_free_prism",
+    "shampoo",
+    "soap",
     "soda",
     "soda_adam",
     "soda_kron",
@@ -227,4 +233,4 @@ __all__ = [
     "wsd_schedule",
 ]
 
-__version__ = "2.0.0"
+__version__ = "3.0.0"

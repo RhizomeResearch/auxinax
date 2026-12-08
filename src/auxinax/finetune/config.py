@@ -18,6 +18,7 @@ from auxinax.optim.adam8 import (
 from auxinax.optim.adam8 import (
     DYNAMIC_UNSIGNED_CODEBOOK_ID as ADAM8_SECOND_MOMENT_CODEBOOK_ID,
 )
+from auxinax.optim.magma import validate_magma_args
 from auxinax.schedules.cosine_annealing import AfterEnd
 from auxinax.schedules.wsd import ScheduleShape, _validate_shape
 from auxinax.utils import AxisName, resolve_partition_norm_axis_name
@@ -52,6 +53,10 @@ OptimizerName = Literal[
     "adamw8",
     "apollo_adamw",
     "galore_adamw",
+    "soap",
+    "shampoo",
+    "lora_fa",
+    "lora_pro",
     "schedule_free_adam",
     "aurora_adam",
     "prism_adam",
@@ -305,10 +310,7 @@ class OptimizerConfig:
             raise ValueError("eps must be non-negative.")
         if self.eps_root < 0.0:
             raise ValueError("eps_root must be non-negative.")
-        if not 0.0 < self.magma_p <= 1.0:
-            raise ValueError("magma_p must satisfy 0 < magma_p <= 1.")
-        if self.magma_tau <= 0.0:
-            raise ValueError("magma_tau must be positive.")
+        validate_magma_args(self.magma_p, self.magma_tau)
         if self.lora_b_lr_ratio is not None and self.lora_b_lr_ratio <= 0.0:
             raise ValueError("lora_b_lr_ratio must be positive when provided.")
 
@@ -988,12 +990,12 @@ class ASAMConfig:
 class AdaLoRAControllerConfig:
     """Configuration for fixed-shape AdaLoRA rank-budget scheduling."""
 
-    initial_budget: int = 12
+    initial_budget: int | None = None
     target_budget: int = 8
     t_init: int = 0
     t_final: int = 0
     allocation_interval: int = 1
-    min_rank: int = 1
+    min_rank: int = 0
     beta_sensitivity: float = 0.85
     beta_uncertainty: float = 0.85
     orthogonal_reg_weight: float = 0.5
@@ -1002,7 +1004,7 @@ class AdaLoRAControllerConfig:
     tie_break: Literal["logical_id"] = "logical_id"
 
     def __post_init__(self) -> None:
-        if self.initial_budget < 1:
+        if self.initial_budget is not None and self.initial_budget < 1:
             raise ValueError("AdaLoRA initial_budget must be positive.")
         if self.target_budget < 1:
             raise ValueError("AdaLoRA target_budget must be positive.")
@@ -1045,12 +1047,12 @@ class AdaLoRAControllerConfig:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> AdaLoRAControllerConfig:
         return cls(
-            initial_budget=data.get("initial_budget", 12),
+            initial_budget=data.get("initial_budget"),
             target_budget=data.get("target_budget", 8),
             t_init=data.get("t_init", 0),
             t_final=data.get("t_final", 0),
             allocation_interval=data.get("allocation_interval", 1),
-            min_rank=data.get("min_rank", 1),
+            min_rank=data.get("min_rank", 0),
             beta_sensitivity=data.get("beta_sensitivity", 0.85),
             beta_uncertainty=data.get("beta_uncertainty", 0.85),
             orthogonal_reg_weight=data.get("orthogonal_reg_weight", 0.5),
@@ -1130,10 +1132,22 @@ class LoRAPlusConfig:
     """LoRA+ learning-rate ratio policy."""
 
     ratio_B_over_A: float = 16.0
-    anchor: Literal["A", "B", "geometric_mean"] = "B"
-    apply_same_schedule_shape: bool = True
+    anchor: Literal["A", "B", "geometric_mean"] = "A"
     weight_decay_A: float = 0.0
     weight_decay_B: float = 0.0
+
+    def __post_init__(self):
+        if (
+            not math.isfinite(self.ratio_B_over_A)
+            or self.ratio_B_over_A <= 0
+            or self.anchor not in ("A", "B", "geometric_mean")
+        ):
+            raise ValueError("Invalid LoRA+ ratio or anchor.")
+        if not all(
+            math.isfinite(x) and x >= 0
+            for x in (self.weight_decay_A, self.weight_decay_B)
+        ):
+            raise ValueError("LoRA+ weight decay must be finite and nonnegative.")
 
 
 @dataclass(frozen=True)
@@ -1288,14 +1302,82 @@ class FineTuneStepState:
 
 
 @dataclass(frozen=True)
+class AuroraConfig:
+    beta: float = 0.95
+    polar_ns_iters: int = 12
+
+
+@dataclass(frozen=True)
+class PrismConfig:
+    beta: float = 0.95
+    ns_iters: int = 5
+
+
+@dataclass(frozen=True)
+class KronConfig:
+    beta: float = 0.9
+    preconditioner_update_probability: float = 1.0
+
+
+@dataclass(frozen=True)
+class ScheduleFreeConfig:
+    sf_b1: float = 0.9
+    state_dtype: str | None = None
+    weighting_mode: str = "power"
+    sf_use_lr_max: bool | None = True
+    sf_weight_lr_power: float = 2.0
+    sf_r: float = 0.0
+    sf_c_warmup: int = 0
+    schedule_free_plus: bool = False
+    sf_b1_anneal_steps: int = 0
+    sf_b1_max: float | None = 0.965
+    polyak: bool | None = None
+    use_adamc: bool | None = None
+    polyak_beta: float = 0.0
+    polyak_f_star: float = 0.0
+    polyak_axis_name: str | tuple[str, ...] | None = None
+
+
+@dataclass(frozen=True)
+class SOAPConfig:
+    precondition_frequency: int = 10
+    max_precond_dim: int = 10000
+    merge_dims: bool = False
+    precondition_1d: bool = False
+    shampoo_beta: float | None = None
+    normalize_grads: bool = False
+    correct_bias: bool = True
+    caution: bool = False
+
+
+@dataclass(frozen=True)
+class ShampooConfig:
+    profile: Literal["scalable", "paper"] = "scalable"
+    block_size: int | None = None
+    matrix_epsilon: float = 1e-6
+    precondition_frequency: int = 1
+    start_preconditioning_step: int | None = None
+    momentum: float | None = None
+    beta2: float | None = None
+    grafting: Literal["sgd", "adagrad", "none"] | None = None
+    nesterov: bool | None = None
+    merge_dims: bool | None = None
+    merge_max_dim: int = 4096
+    max_precond_dim: int | None = None
+    min_precond_ndim: int | None = None
+
+
+@dataclass(frozen=True)
 class GaLoreConfig:
     """GaLore optimizer projection configuration."""
 
     rank: int | Mapping[str, int]
     update_interval: int = 200
     scale: float = 1.0
-    projection: Literal["auto", "left", "right", "two_sided"] = "auto"
+    projection: Literal["std", "auto", "left", "right", "two_sided"] = "std"
     basis_method: Literal["svd", "randomized_svd"] = "svd"
+    canonicalize_basis: bool = False
+    allow_gathered_svd: bool = True
     basis_dtype: Any = jnp.float32
     state_on_basis_refresh: Literal["reuse_coordinates", "reset", "transport"] = (
         "reuse_coordinates"
@@ -1330,7 +1412,7 @@ class APOLLOConfig:
 
     rank: int = 256
     projection_seed: int = 0
-    projection_refresh_interval: int | None = None
+    projection_refresh_interval: int | None = 200
     scaling: Literal["channel", "tensor"] = "channel"
     mini: bool = False
     scale: float | None = None
@@ -1388,7 +1470,7 @@ class APOLLOConfig:
         return cls(
             rank=data.get("rank", 256),
             projection_seed=data.get("projection_seed", 0),
-            projection_refresh_interval=data.get("projection_refresh_interval"),
+            projection_refresh_interval=data.get("projection_refresh_interval", 200),
             scaling=data.get("scaling", "channel"),
             mini=data.get("mini", False),
             scale=data.get("scale"),

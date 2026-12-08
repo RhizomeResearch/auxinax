@@ -8,15 +8,41 @@ from typing import Any
 
 import jax.numpy as jnp
 
+from .adapter_optim import LoRAFAConfig, LoRAProConfig
 from .config import (
     AccumulationConfig,
+    APOLLOConfig,
+    AuroraConfig,
     EMAConfig,
+    GaLoreConfig,
     GradientPolicy,
     GroupRule,
+    KronConfig,
+    LoRAPlusConfig,
+    MuonConfig,
     OptimizerConfig,
     PrecisionConfig,
+    PrismConfig,
     ScheduleConfig,
+    ScheduleFreeConfig,
+    ShampooConfig,
+    ShardingPolicy,
+    SOAPConfig,
     SWAConfig,
+)
+
+FineTuneMethod = (
+    GaLoreConfig
+    | APOLLOConfig
+    | SOAPConfig
+    | ShampooConfig
+    | LoRAFAConfig
+    | LoRAProConfig
+    | AuroraConfig
+    | PrismConfig
+    | KronConfig
+    | ScheduleFreeConfig
+    | MuonConfig
 )
 
 
@@ -32,6 +58,9 @@ class FineTuneOptimizerRecipe:
     ema: EMAConfig = field(default_factory=EMAConfig)
     swa: SWAConfig = field(default_factory=SWAConfig)
     group_rules: tuple[GroupRule, ...] = ()
+    method: FineTuneMethod | None = None
+    lora_plus: LoRAPlusConfig | None = None
+    sharding: ShardingPolicy | None = None
 
 
 # Mirrors meristax.core.parameters.DEFAULT_NO_DECAY_TAGS, which Meristax plans

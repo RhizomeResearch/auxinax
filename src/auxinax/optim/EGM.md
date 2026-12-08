@@ -4,21 +4,27 @@
 
 Experimental and structured JAX/Optax gradient transformations and full optimizer wrappers, including first-order
 (`adam`, `adam8`), subspace-projected (`galore`, `apollo`), spectral/orthogonalized matrix (`muon`, `normuon`,
-`trasmuon`, `pion`, `prism`, `aurora`, `rmnp`, `orthogonalization`), Kronecker-preconditioned (`psgd`), norm-constrained
-(`hyperball`), initialization-anchored (`soda`), sharpness-aware (`sam`), and momentum-masked (`magma`) optimizers.
+`trasmuon`, `pion`, `prism`, `aurora`, `rmnp`, `orthogonalization`), tensor-preconditioned (`psgd`, `soap`, `shampoo`),
+norm-constrained (`hyperball`), initialization-anchored (`soda`), sharpness-aware (`sam`), and momentum-masked (`magma`)
+optimizers.
 
 ## Interface
 
 - Exported Submodule Namespaces (`[__init__.py:__all__]`):
+
   - `adam`, `adam8`, `apollo`, `aurora`, `dimension_numbers`, `galore`, `hyperball`, `magma`, `muon`, `normuon`,
-    `orthogonalization`, `pion`, `prism`, `psgd`, `rmnp`, `sam`, `soda`, `trasmuon`.
+    `orthogonalization`, `pion`, `prism`, `psgd`, `rmnp`, `sam`, `shampoo`, `soap`, `cautious`, `soda`, `trasmuon`.
+
 - Dimension Routing & Orthogonalization (`[dimension_numbers.py]`, `[orthogonalization.py]`):
+
   - `MatrixDimensionNumbers(reduction_axis=0, output_axis=1)` (`[dimension_numbers.py:MatrixDimensionNumbers]`),
     `DimNumsTree`, `WeightDimNumOrFn`, `MaskOrFn`, `ReshapeFn`.
   - `MUON_NS_COEFFS`, `DION_NS_COEFFS`, `NS_COEFFS_PRESETS`, `MuonPreconditioning`, `NsCoeffTriple`, `NsCoeffs`,
     `MuonNsCoeffs`, `OrthogonalizeFn`, `polar_express_coeffs`, `resolve_ns_coeffs`, `quintic_newton_schulz`,
     `orthogonalize_via_newton_schulz` (`[orthogonalization.py]`).
+
 - First-Order, Quantized & Subspace-Projected Optimizers (`[adam.py]`, `[adam8.py]`, `[galore.py]`, `[apollo.py]`):
+
   - `ScaleByAdamState`, `scale_by_adam`, `adamw` (`[adam.py]`).
   - `DYNAMIC_SIGNED_CODEBOOK_ID`, `DYNAMIC_UNSIGNED_CODEBOOK_ID`, `SYMMETRIC_INT8_CODEBOOK_ID`, `BlockLayout`,
     `CodebookQuantizer`, `QuantizedBlocks`, `ScaleByAdam8State`, `quantize_blocks`, `dequantize_blocks`,
@@ -29,8 +35,10 @@ Experimental and structured JAX/Optax gradient transformations and full optimize
   - `APOLLOLeafState`, `ScaleByAPOLLOState`, `apollo_adamw`, `apollo_state_nbytes` (`[apollo.py:__all__]`), plus module
     aliases/constants `Scaling`, `Orientation`, `REFERENCE_EPS`, and `SCALING_FACTOR_EPS` (`[apollo.py:Scaling]`,
     `[apollo.py:Orientation]`, `[apollo.py:REFERENCE_EPS]`, `[apollo.py:SCALING_FACTOR_EPS]`).
+
 - Matrix, Spectral & Preconditioned Optimizers (`[muon.py]`, `[normuon.py]`, `[trasmuon.py]`, `[pion.py]`, `[prism.py]`,
   `[aurora.py]`, `[rmnp.py]`, `[psgd.py]`):
+
   - `MomentumAccumulator`, `MuonState`, `MuonDimensionNumbers`, `MuonNsCoeffs`, `scale_by_muon`, `scale_by_muon_shape`
     (`scale_by_shape`), `muon`, plus re-exported `orthogonalize_via_newton_schulz`, `polar_express_coeffs`, and
     `resolve_ns_coeffs` (`[muon.py:__all__]`).
@@ -44,13 +52,24 @@ Experimental and structured JAX/Optax gradient transformations and full optimize
   - `ScaleByRmnpState`, `scale_by_rmnp`, `scale_by_rmnp_shape`, `rmnp` (`[rmnp.py:__all__]`).
   - `PreconditionerMode`, `GradClipMode`, `KronState`, `precond_update_prob_schedule`, `scale_by_kron`, `kron`
     (`[psgd.py]`).
+
 - Wrappers & Perturbation Utilities (`[hyperball.py]`, `[soda.py]`, `[sam.py]`, `[magma.py]`):
+
   - `HyperballState`, `apply_hyperball` (`scale_by_hyperball`), `adamw_hyperball`, `muon_hyperball`, `rmnp_hyperball`,
     `kron_hyperball`, `prism_hyperball`, `aurora_hyperball`, `riemannian_aurora_hyperball`
     (`hyperball_riemannian_aurora`) (`[hyperball.py]`).
   - `SodaState`, `soda`, `soda_adam`, `soda_prism`, `soda_kron`, `soda_muon`, `soda_rmnp` (`[soda.py:__all__]`).
   - `global_l2_norm`, `sam_perturbation`, `add_perturbation` (`[sam.py:__all__]`).
   - `validate_magma_args`, `apply_magma_internal` (`[magma.py]`).
+
+- `soap` and `shampoo` maintain FP32 per-mode statistics. SOAP refreshes its projected Adam basis by QR. Shampoo batches
+  full and ragged blocks by shape and refreshes inverse roots with EIGH. Its scalable profile tests native shape
+  eligibility before merging or allocating factors. Skipped tensors use grafting with one momentum buffer. Both share
+  axis layout helpers in `_tensor_factors.py`. Shampoo floors inverse-root eigenvalues at the per-block FP32 resolution
+  and respects the remaining diagonal prior after statistics decay.
+
+- `cautious_preconditioner` masks positive preconditioned directions before learning rate and decay, using the accepted
+  sign fraction across a parameter's shards.
 
 ## Invariants
 
@@ -116,11 +135,12 @@ Experimental and structured JAX/Optax gradient transformations and full optimize
 - Distributed SPMD collectives (`[_matrix_runtime.py:_tree_global_norm]`, `[magma.py:apply_magma_internal]`,
   `[psgd.py:scale_by_kron]`, `[hyperball.py:_leaf_l2_norm]`, `[sam.py:global_l2_norm]`): Emits cross-device reductions
   (`dist_reduce` / `jax.lax.psum` / `jax.lax.pmean` / `jax.lax.pmax` / `jax.lax.pmin`) across `axis_name` or
-  partition/replicated axes when configured.
+  partition/replicated axes when configured. Magma reduces cosine statistics across shards of a block and shares replica
+  zero's entire typed key for a single Bernoulli draw.
 - Console logging (`[psgd.py:scale_by_kron]`, `[psgd.py:kron]`): Prints learning-rate guidance and
   preconditioner/momentum byte summaries to `stdout` on `jax.process_index() == 0` when `verbose=True`.
 
 ## Verification
 
 - Run:
-  `uv run pytest tests/test_adam.py tests/test_adam8.py tests/test_aurora.py tests/test_hyperball.py tests/test_magma.py tests/test_matrix_runtime.py tests/test_muon.py tests/test_normuon.py tests/test_optimizer_performance.py tests/test_orthogonalization.py tests/test_pion.py tests/test_prism.py tests/test_psgd.py tests/test_rmnp.py tests/test_sam.py tests/test_soda.py tests/test_trasmuon.py`
+  `uv run pytest tests/test_adam.py tests/test_adam8.py tests/test_aurora.py tests/test_hyperball.py tests/test_magma.py tests/test_matrix_runtime.py tests/test_muon.py tests/test_normuon.py tests/test_optimizer_performance.py tests/test_orthogonalization.py tests/test_pion.py tests/test_prism.py tests/test_psgd.py tests/test_rmnp.py tests/test_sam.py tests/test_soda.py tests/test_trasmuon.py tests/test_research_profiles.py`

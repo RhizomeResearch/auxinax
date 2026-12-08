@@ -14,15 +14,16 @@ PyTrees under `jax.jit`, mixed precision, and multi-device SPMD sharding.
   (`utils.py`).
   - `auxinax/optim`: [`./auxinax/optim/EGM.md`](./auxinax/optim/EGM.md) - First-order (`adam`, `adam8`),
     subspace-projected (`galore`, `apollo`), spectral/orthogonalized matrix (`muon`, `normuon`, `trasmuon`, `pion`,
-    `prism`, `aurora`, `rmnp`, `orthogonalization`), Kronecker-preconditioned (`psgd`), norm-projected (`hyperball`),
-    initialization-anchored (`soda`), sharpness-aware (`sam`), and momentum-masked (`magma`) Optax transformations.
+    `prism`, `aurora`, `rmnp`, `orthogonalization`), tensor-preconditioned (`soap`, `shampoo`, `psgd`), norm-projected
+    (`hyperball`), initialization-anchored (`soda`), sharpness-aware (`sam`), and momentum-masked (`magma`) Optax
+    transformations.
   - `auxinax/schedules`: [`./auxinax/schedules/EGM.md`](./auxinax/schedules/EGM.md) - Learning-rate schedules
     (`wsd_schedule`, `power_decay_schedule`, `cosine_annealing_schedule`, `interval_schedule`) and Schedule-Free /
     Schedule-Free+ iterate-averaging wrappers (`schedulefree.py`).
   - `auxinax/finetune`: [`./auxinax/finetune/EGM.md`](./auxinax/finetune/EGM.md) - Plan validation, parameter-group
-    rules, recipes, optimizer/step compilation, AdaLoRA controllers, EMA/SWA/Schedule-Free evaluation views,
-    memory/precision diagnostics, host offload, state migration, and single-file pickle or multi-host NPY array
-    checkpoints.
+    rules, recipes, optimizer/step compilation, paired adapter updates, AdaLoRA controllers, EMA/SWA/Schedule-Free
+    evaluation views, memory/precision diagnostics, host offload, state migration, and single-file pickle or multi-host
+    NPY array checkpoints.
   - `auxinax/integrations`: [`./auxinax/integrations/EGM.md`](./auxinax/integrations/EGM.md) - Optional duck-typed
     third-party plan adapters (`meristax.py`) isolated from core imports.
 

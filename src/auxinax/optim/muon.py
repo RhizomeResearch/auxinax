@@ -77,12 +77,16 @@ def _get_shape_products(
 
 
 def _scale_update_for_width_transfer(
-    update: Any, dim_nums: MuonDimensionNumbers | None
+    update: Any,
+    dim_nums: MuonDimensionNumbers | None,
+    *,
+    rows_over_columns: bool = False,
 ) -> Any:
     if _is_aux_leaf(update) or dim_nums is None:
         return update
     fan_in, fan_out = _get_shape_products(update, dim_nums)
-    return update * jnp.sqrt(jnp.maximum(1.0, fan_out / fan_in))
+    ratio = fan_in / fan_out if rows_over_columns else fan_out / fan_in
+    return update * math.sqrt(max(1.0, ratio))
 
 
 def _scale_update_for_consistent_rms(
@@ -104,10 +108,14 @@ def _scale_muon_shape_tree(
     updates: optax.Updates,
     dim_nums: optax.Params,
     consistent_rms: jax.typing.ArrayLike | None,
+    *,
+    rows_over_columns: bool = False,
 ) -> optax.Updates:
     if consistent_rms is None:
         return jax.tree.map(
-            _scale_update_for_width_transfer,
+            lambda u, d: _scale_update_for_width_transfer(
+                u, d, rows_over_columns=rows_over_columns
+            ),
             updates,
             dim_nums,
             is_leaf=_is_dimension_numbers_leaf,
@@ -125,6 +133,12 @@ def scale_by_muon_shape(
     consistent_rms: jax.typing.ArrayLike | None = None,
 ) -> optax.GradientTransformation:
     """Scale Muon updates by width-transfer or consistent-RMS shape factors."""
+    return _scale_by_shape(
+        weight_dimension_numbers, consistent_rms, rows_over_columns=False
+    )
+
+
+def _scale_by_shape(weight_dimension_numbers, consistent_rms, *, rows_over_columns):
     _validate_positive_static_scalar("consistent_rms", consistent_rms)
 
     def update_fn(updates, state, params=None):
@@ -134,7 +148,9 @@ def scale_by_muon_shape(
             updates=updates,
             transform_name="scale_by_muon_shape",
         )
-        return _scale_muon_shape_tree(updates, dim_nums, consistent_rms), state
+        return _scale_muon_shape_tree(
+            updates, dim_nums, consistent_rms, rows_over_columns=rows_over_columns
+        ), state
 
     return optax.GradientTransformation(optax.init_empty_state, update_fn)
 

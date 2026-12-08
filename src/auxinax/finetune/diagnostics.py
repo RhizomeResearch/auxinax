@@ -67,6 +67,7 @@ class OptimizerStateMemorySummary:
     preconditioner_bytes: int
     preconditioner_factors: tuple[StateLeafSummary, ...]
     leaves: tuple[StateLeafSummary, ...]
+    bytes_by_addressable_device: Mapping[str, int]
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -77,6 +78,7 @@ class OptimizerStateMemorySummary:
             "by_category": dict(self.by_category),
             "by_group": dict(self.by_group),
             "by_placement": dict(self.by_placement),
+            "bytes_by_addressable_device": dict(self.bytes_by_addressable_device),
             "replicated_bytes": self.replicated_bytes,
             "globally_sharded_bytes": self.globally_sharded_bytes,
             "unsharded_bytes": self.unsharded_bytes,
@@ -159,6 +161,16 @@ def _state_memory_totals(leaves: tuple[StateLeafSummary, ...]) -> _StateMemoryTo
     )
 
 
+def _bytes_by_addressable_device(tree: Any) -> dict[str, int]:
+    """Logical resident shard bytes, including replicas, without transferring array values."""
+    sizes: dict[str, int] = {}
+    for value in jax.tree.leaves(tree):
+        for shard in getattr(value, "addressable_shards", ()):
+            key = str(shard.device)
+            sizes[key] = sizes.get(key, 0) + shard.data.size * value.dtype.itemsize
+    return sizes
+
+
 def optimizer_state_memory_summary(
     bundle: OptimizerBundle,
     state: Any,
@@ -195,6 +207,9 @@ def optimizer_state_memory_summary(
         preconditioner_bytes=totals.by_category.get("preconditioner", 0),
         preconditioner_factors=totals.preconditioner_factors,
         leaves=leaves,
+        bytes_by_addressable_device=_bytes_by_addressable_device(
+            (state, master_params)
+        ),
     )
 
 
@@ -229,6 +244,21 @@ def estimate_optimizer_state_memory(
         normalized.trainable, bundle.precision_config
     )
     leaves = []
+    traced = bundle.optimizer_config.name in (
+        "soap",
+        "shampoo",
+        "galore_adamw",
+        "apollo_adamw",
+        "lora_fa",
+        "lora_pro",
+    )
+    if traced:
+        abstract_state = jax.eval_shape(bundle.init, normalized.trainable)
+        leaves.extend(
+            summary
+            for path, leaf in _path_leaves(abstract_state)
+            if (summary := _summarize_leaf(path, leaf)) is not None
+        )
     if bundle.optimizer_config.name == "adamw8":
         leaves.extend(
             _estimate_adamw8_moment_leaves(
@@ -238,7 +268,7 @@ def estimate_optimizer_state_memory(
             )
         )
     for path, leaf, label in plan_leaves:
-        if bundle.optimizer_config.name != "adamw8":
+        if not traced and bundle.optimizer_config.name != "adamw8":
             leaves.extend(_estimate_moment_leaves(path, leaf, label, bundle))
         if bundle.optimizer_config.name == "kron_adam":
             leaves.extend(
@@ -272,12 +302,16 @@ def estimate_optimizer_state_memory(
         + totals.by_category.get("second_moment", 0)
         + totals.by_category.get("moments", 0)
     )
-    warnings = [
-        (
-            "static estimates exclude wrapper counters, finite guards, RNG keys, "
-            "schedule-free averaging state, and accumulation buffers."
-        )
-    ]
+    warnings = (
+        []
+        if traced
+        else [
+            (
+                "static estimates exclude wrapper counters, finite guards, RNG keys, "
+                "schedule-free averaging state, and accumulation buffers."
+            )
+        ]
+    )
     if not include_master_params and uses_master_params(
         normalized.trainable, bundle.precision_config
     ):
@@ -654,13 +688,23 @@ def _shape_size(shape: tuple[int, ...]) -> int:
 
 
 def _category_from_tokens(tokens: tuple[str, ...]) -> str:
-    if "attr:Qs_preconditioners" in tokens:
+    factor_fields = {
+        "attr:Qs_preconditioners",
+        "attr:statistics",
+        "attr:roots",
+        "attr:bases",
+        "attr:basis_left",
+        "attr:basis_right",
+        "attr:projection",
+        "attr:corrections",
+    }
+    if factor_fields.intersection(tokens):
         return "preconditioner"
     if "attr:Ls_lipschitz" in tokens:
         return "preconditioner_aux"
-    if "attr:mu" in tokens:
+    if {"attr:mu", "attr:momentum", "attr:graft_momentum"}.intersection(tokens):
         return "first_moment"
-    if "attr:nu" in tokens:
+    if {"attr:nu", "attr:diagonal"}.intersection(tokens):
         return "second_moment"
     if _is_counter_path(tokens):
         return "counter"

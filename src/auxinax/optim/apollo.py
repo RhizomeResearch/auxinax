@@ -13,11 +13,16 @@ import optax
 from optax._src import utils
 
 from auxinax.utils import (
+    _is_aux_leaf,
     _reject_complex_tree,
     _resolve_mask,
+    _resolve_scalar,
     _run_if,
     _safe_increment,
 )
+
+from ._projected_adam import corrected_step_size, decay_after_step, moments
+from ._tensor_factors import factor_sharding
 
 Scaling = Literal["channel", "tensor"]
 Orientation = Literal["left", "right", "full"]
@@ -25,7 +30,7 @@ REFERENCE_EPS = 1e-6
 SCALING_FACTOR_EPS = 1e-8
 
 
-@jax.tree_util.register_pytree_node_class
+@jax.tree_util.register_pytree_with_keys_class
 @dataclass(frozen=True)
 class APOLLOLeafState:
     """Per-leaf APOLLO or fallback Adam state."""
@@ -46,6 +51,13 @@ class APOLLOLeafState:
             self.shape,
             self.leaf_index,
         )
+
+    def tree_flatten_with_keys(self):
+        children, metadata = self.tree_flatten()
+        keys = map(
+            jax.tree_util.GetAttrKey, ("projection", "mu", "nu", "prev_update_norm")
+        )
+        return tuple(zip(keys, children, strict=True)), metadata
 
     @classmethod
     def tree_unflatten(cls, aux_data, children):
@@ -81,10 +93,10 @@ def apollo_adamw(
     *,
     rank: int = 256,
     projection_seed: int = 0,
-    projection_refresh_interval: int | None = None,
+    projection_refresh_interval: int | None = 200,
     scaling: Scaling = "channel",
     mini: bool = False,
-    scale: float = 1.0,
+    scale: float | None = None,
     scale_front: bool = False,
     disable_norm_growth_limiter: bool = False,
     norm_growth_limiter: float = 1.01,
@@ -109,6 +121,8 @@ def apollo_adamw(
         raise ValueError("projection_refresh_interval must be >= 1 when provided.")
     if scaling not in {"channel", "tensor"}:
         raise ValueError("APOLLO scaling must be 'channel' or 'tensor'.")
+    if scale is None:
+        scale = 128.0 if mini else 1.0
     if scale <= 0.0:
         raise ValueError("APOLLO scale must be positive.")
     if norm_growth_limiter <= 1.0:
@@ -133,6 +147,7 @@ def apollo_adamw(
         )
         return ScaleByAPOLLOState(count=jnp.zeros([], jnp.int32), leaves=leaves)
 
+    @jax.default_matmul_precision("highest")
     def update_fn(updates, state, params=None):
         _reject_complex_tree(updates, "APOLLO")
         if params is not None:
@@ -150,19 +165,11 @@ def apollo_adamw(
                 lambda param, decays: param if decays else None,
                 params,
                 _resolve_mask(weight_decay_mask, params),
-                is_leaf=_is_passthrough,
+                is_leaf=_is_aux_leaf,
             )
         count_inc = _safe_increment(state.count)
-        wd_step = (
-            cast(Callable[[jax.Array], Any], weight_decay)(state.count)
-            if callable(weight_decay)
-            else weight_decay
-        )
-        lr = (
-            cast(Callable[[jax.Array], Any], learning_rate)(state.count)
-            if callable(learning_rate)
-            else learning_rate
-        )
+        wd_step = _resolve_scalar(weight_decay, state.count)
+        lr = _resolve_scalar(learning_rate, state.count)
 
         leaves = _refresh_projections(
             state.leaves,
@@ -223,7 +230,7 @@ def apollo_state_nbytes(
     moment_itemsize = jnp.dtype(moment_dtype).itemsize
     projection_itemsize = jnp.dtype(projection_dtype).itemsize
     if len(shape) != 2:
-        return int(_numel(shape) * moment_itemsize * 2)
+        return int(math.prod(shape) * moment_itemsize * 2) + 4
 
     rows, cols = shape
     orientation = _resolve_orientation(rows, cols)
@@ -235,7 +242,7 @@ def apollo_state_nbytes(
     return (
         int(projection_items * projection_itemsize)
         + int(moment_items * moment_itemsize * 2)
-        + int(moment_itemsize)
+        + 4
     )
 
 
@@ -247,7 +254,7 @@ def _init_leaf_state(
     projection_seed: int,
     mu_dtype,
 ) -> Any:
-    if _is_passthrough(param):
+    if _is_aux_leaf(param):
         return param
     if not _eligible(param):
         zeros = jnp.zeros_like(param, dtype=mu_dtype)
@@ -255,8 +262,8 @@ def _init_leaf_state(
         return APOLLOLeafState(
             empty,
             zeros,
-            zeros,
-            jnp.zeros([], dtype=mu_dtype),
+            jnp.zeros_like(zeros),
+            jnp.zeros([], dtype=jnp.float32),
             "full",
             False,
             tuple(param.shape),
@@ -275,12 +282,18 @@ def _init_leaf_state(
         shape=(resolved_rank, projected_dim),
         dtype=jnp.float32,
     )
-    zeros = jnp.zeros((resolved_rank, channel_dim), dtype=mu_dtype)
+    axis = 0 if orientation == "left" else 1
+    projection = jax.device_put(projection, factor_sharding(param, None, axis))
+    zeros = jnp.zeros(
+        (resolved_rank, channel_dim),
+        dtype=mu_dtype,
+        device=factor_sharding(param, None, 1 - axis),
+    )
     return APOLLOLeafState(
         projection,
         zeros,
-        zeros,
-        jnp.zeros([], dtype=mu_dtype),
+        jnp.zeros_like(zeros),
+        jnp.zeros([], dtype=jnp.float32),
         orientation,
         True,
         tuple(param.shape),
@@ -308,7 +321,7 @@ def _update_leaf(
     learning_rate,
     mu_dtype,
 ) -> _LeafUpdateResult:
-    if _is_passthrough(grad) or _is_passthrough(state):
+    if _is_aux_leaf(grad) or _is_aux_leaf(state):
         return _LeafUpdateResult(grad, state)
     projected = isinstance(state, APOLLOLeafState) and state.projected
     projection = state.projection
@@ -317,12 +330,10 @@ def _update_leaf(
     moment_grad = grad.astype(jnp.float32)
     if projected:
         moment_grad = _project(moment_grad, projection, state.orientation)
-    mu = (b1 * state.mu + (1.0 - b1) * moment_grad).astype(mu_dtype)
-    nu = (b2 * state.nu + (1.0 - b2) * jnp.square(moment_grad)).astype(mu_dtype)
-    step_size = _reference_step_size(learning_rate, count_inc, b1, b2)
-    update = mu.astype(jnp.float32) / (
-        jnp.sqrt(nu.astype(jnp.float32) + eps_root) + eps
-    )
+    mu, nu = moments(moment_grad, state.mu, state.nu, b1, b2)
+    step_size = corrected_step_size(learning_rate, count_inc, b1, b2)
+    update = mu / (jnp.sqrt(nu + eps_root) + eps)
+    update_norm = state.prev_update_norm
     if projected:
         factors = _scaling_factors(
             moment_grad,
@@ -331,38 +342,30 @@ def _update_leaf(
             eps=SCALING_FACTOR_EPS,
         )
         update = _apply_scaling(grad.astype(jnp.float32), factors, state.orientation)
-    update, update_norm = _apply_reference_scale_and_limiter(
-        update,
-        previous_norm=state.prev_update_norm,
-        scale=scale,
-        scale_front=scale_front,
-        disable_norm_growth_limiter=disable_norm_growth_limiter,
-        norm_growth_limiter=norm_growth_limiter,
-    )
-    update = -step_size * update
-    if param is not None:
-        decay = jnp.asarray(weight_decay, dtype=jnp.float32)
-        update = update - learning_rate * decay * param.astype(jnp.float32)
+        update, update_norm = _apply_reference_scale_and_limiter(
+            update,
+            previous_norm=state.prev_update_norm,
+            first_step=count_inc == 1,
+            scale=scale,
+            scale_front=scale_front,
+            disable_norm_growth_limiter=disable_norm_growth_limiter,
+            norm_growth_limiter=norm_growth_limiter,
+        )
+    update = decay_after_step(-step_size * update, param, learning_rate, weight_decay)
     update = update.astype(grad.dtype)
     return _LeafUpdateResult(
         update,
         APOLLOLeafState(
             projection,
-            mu,
-            nu,
-            update_norm.astype(mu_dtype),
+            mu.astype(mu_dtype),
+            nu.astype(mu_dtype),
+            update_norm.astype(jnp.float32),
             state.orientation,
             state.projected,
             state.shape,
             state.leaf_index,
         ),
     )
-
-
-def _reference_step_size(learning_rate, count_inc, b1, b2):
-    bias_correction1 = 1.0 - b1**count_inc
-    bias_correction2 = 1.0 - b2**count_inc
-    return learning_rate * jnp.sqrt(bias_correction2) / bias_correction1
 
 
 def _refresh_projections(
@@ -400,7 +403,7 @@ def _refresh_projections(
     # One skip for all leaves: each _run_if is a while loop that splits the
     # update's CUDA graph, which costs ~20 us per loop on A100 GPUs.
     projections = _run_if(
-        (count % projection_refresh_interval) == 0,
+        (count > 0) & (count % projection_refresh_interval == 0),
         redraw,
         [flat[index].projection for index in projected],
     )
@@ -469,6 +472,7 @@ def _apply_reference_scale_and_limiter(
     update: jax.Array,
     *,
     previous_norm: jax.Array,
+    first_step: jax.Array,
     scale: float,
     scale_front: bool,
     disable_norm_growth_limiter: bool,
@@ -479,27 +483,11 @@ def _apply_reference_scale_and_limiter(
     if disable_norm_growth_limiter:
         tracked_norm = jnp.linalg.norm(update)
         return (update if scale_front else update * scale_factor), tracked_norm
-    update, tracked_norm = _limit_norm_growth(
-        update,
-        previous_norm=previous_norm,
-        norm_growth_limiter=norm_growth_limiter,
-    )
-    return (update if scale_front else update * scale_factor), tracked_norm
-
-
-def _limit_norm_growth(
-    update: jax.Array,
-    *,
-    previous_norm: jax.Array,
-    norm_growth_limiter: float,
-) -> tuple[jax.Array, jax.Array]:
-    update_norm = jnp.linalg.norm(update)
-    max_norm = previous_norm * norm_growth_limiter
-    should_limit = (previous_norm > 0.0) & (update_norm > max_norm)
-    limited = update / (update_norm + jnp.finfo(update.dtype).tiny) * max_norm
-    limited_update = jnp.where(should_limit, limited, update)
-    tracked_norm = jnp.where(should_limit, max_norm, update_norm)
-    return limited_update, tracked_norm
+    norm = jnp.linalg.norm(update)
+    ratio = norm / ((previous_norm + SCALING_FACTOR_EPS) * norm_growth_limiter)
+    limiter = jnp.where(first_step, 1.0, jnp.maximum(ratio, 1.0))
+    update = update / limiter
+    return (update if scale_front else update * scale_factor), norm / limiter
 
 
 def _eligible(param: Any) -> bool:
@@ -510,25 +498,14 @@ def _resolve_orientation(rows: int, cols: int) -> Literal["left", "right"]:
     return "right" if rows >= cols else "left"
 
 
-def _numel(shape: tuple[int, ...]) -> int:
-    total = 1
-    for dim in shape:
-        total *= int(dim)
-    return total
-
-
 def _tree_map_with_index(fn, tree):
-    leaves, treedef = jax.tree.flatten(tree, is_leaf=_is_passthrough)
+    leaves, treedef = jax.tree.flatten(tree, is_leaf=_is_aux_leaf)
     mapped = [fn(index, leaf) for index, leaf in enumerate(leaves)]
     return jax.tree.unflatten(treedef, mapped)
 
 
-def _is_passthrough(value: Any) -> bool:
-    return value is None or isinstance(value, optax.MaskedNode)
-
-
 def _is_state_or_passthrough(value: Any) -> bool:
-    return isinstance(value, APOLLOLeafState) or _is_passthrough(value)
+    return isinstance(value, APOLLOLeafState) or _is_aux_leaf(value)
 
 
 __all__ = (

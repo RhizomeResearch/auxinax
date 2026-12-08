@@ -9,7 +9,7 @@ while organizing plan-based fine-tuning and third-party adapters into dedicated 
 ## Interface
 
 - Top-Level Package Exports (`[__init__.py:__all__]`):
-  - `__version__` (`[__init__.py:__version__]`): Package version string (`"1.7.0"`).
+  - `__version__` (`[__init__.py:__version__]`): Package version string (`"3.0.0"`).
   - Parameter Update Application (`[utils.py:apply_updates]`, `[utils.py:apply_updates_prefix]`):
     - `apply_updates(params, updates, key=None, stochastic=True) -> optax.Params`
     - `apply_updates_prefix(model, updates, key=None, stochastic=True) -> optax.Params`
@@ -24,7 +24,7 @@ while organizing plan-based fine-tuning and third-party adapters into dedicated 
     `scale_by_aurora`, `scale_by_hyperball`, `scale_by_kron`, `scale_by_muon`, `scale_by_muon_shape`,
     `scale_by_normuon`, `scale_by_normuon_shape`, `scale_by_pion`, `scale_by_prism`, `scale_by_riemannian_aurora`,
     `scale_by_rmnp`, `scale_by_rmnp_shape`, `scale_by_trasmuon`, `soda`, `soda_adam`, `soda_kron`, `soda_muon`,
-    `soda_prism`, `soda_rmnp`, `trasmuon`.
+    `soda_prism`, `soda_rmnp`, `trasmuon`, `soap`, `shampoo`, `cautious_preconditioner`.
   - Re-exported Schedule Symbols (`[__init__.py:__all__]` from `./schedules`): `WeightingMode`,
     `cosine_annealing_schedule`, `interval_schedule`, `power_decay_schedule`, `schedule_free`, `schedule_free_adam`,
     `schedule_free_aurora`, `schedule_free_eval_params`, `schedule_free_kron`, `schedule_free_prism`, `wsd_schedule`.
@@ -81,4 +81,5 @@ while organizing plan-based fine-tuning and third-party adapters into dedicated 
 
 ## Verification
 
-- Run: `uv run pytest tests/test_api.py tests/test_utils.py tests/test_stochastic_rounding.py`
+- Run:
+  `uv run pytest tests/test_api.py tests/test_utils.py tests/test_stochastic_rounding.py tests/test_research_profiles.py`

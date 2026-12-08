@@ -159,6 +159,10 @@ separate RNG streams, fill an array shared across processes only when every proc
 POSIX filesystem is required for multiple processes because a process may read shards written by another. Run only one
 writer per path at a time.
 
+A concrete template from `bundle.init(sharded_params)` may contain uncommitted scalar counters on a single device. The
+loader preserves their ability to move onto the mesh when JIT compiles the next update. An explicitly placed template
+leaf restores to its requested sharding.
+
 Writers create immutable generations and atomically replace a small index after every participant has written and synced
 its shards. A failed write leaves the previous completed generation readable. Incomplete generations are never loaded;
 administrators can remove them after excluding concurrent writers and readers. Old generations remain available until
@@ -186,9 +190,10 @@ example.
 
 `make_step_state_checkpoint` packages a `FineTuneStepState` from `make_finetune_update_step` or
 `make_finetune_sam_step`: the optimizer state, master parameters, accumulation record, model state, loss scale, RNG
-streams, and counters. Restoring all of them resumes the next step exactly, including the stochastic-rounding stream of
-`parameter_rounding="stochastic"`. EMA, SWA, AdaLoRA, projection, and Schedule-Free fields of the step state are not
-stored; checkpoint them separately or leave them `None`.
+streams, counters and optional AdaLoRA controller state. Include the same controller tree in the restore template.
+Restoring these components preserves the stochastic-rounding stream used by `parameter_rounding="stochastic"`. Averaging
+and projection state held inside the optimizer travels with it. Store separately any application-owned EMA, SWA,
+projection or Schedule-Free fields on the step state.
 
 ```python
 checkpoint = axft.make_step_state_checkpoint(

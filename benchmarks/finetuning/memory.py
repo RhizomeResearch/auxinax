@@ -4,8 +4,20 @@ from __future__ import annotations
 
 import io
 from contextlib import redirect_stdout
+from dataclasses import replace
 
-from _common import axft, emit, large_plan, metadata, tiny_plan
+import jax
+import jax.numpy as jnp
+from _common import (
+    TinyGroup,
+    _make_plan,
+    axft,
+    compiled_memory_bytes,
+    emit,
+    large_plan,
+    metadata,
+    tiny_plan,
+)
 
 
 def _compact_summary(summary):
@@ -15,6 +27,7 @@ def _compact_summary(summary):
         "estimated_state_bytes": summary.estimated_state_bytes,
         "by_category": dict(summary.by_category),
         "by_group": dict(summary.by_group),
+        "bytes_by_addressable_device": dict(summary.bytes_by_addressable_device),
         "preconditioner_bytes": summary.preconditioner_bytes,
         "preconditioner_factors": [
             {
@@ -113,6 +126,45 @@ def main() -> None:
             ),
         },
     }
+    a = jnp.eye(8, 768, dtype=jnp.bfloat16)
+    b = jnp.zeros((512, 8), dtype=jnp.bfloat16)
+    plan = _make_plan(
+        {"a": a, "b": b},
+        {"a": "adapter", "b": "adapter"},
+        {"adapter": TinyGroup("adapter", "peft", None, 1.0, False)},
+    )
+    frozen_a = replace(
+        plan,
+        trainable={"a": None, "b": b},
+        labels={"a": None, "b": "adapter"},
+        frozen={"a": a, "b": None},
+    )
+    pair = (axft.AdapterPair("a", "b", 2.0),)
+    for name, adapter, method in (
+        ("lora_adamw", plan, None),
+        ("lora_fa", frozen_a, axft.LoRAFAConfig(pair)),
+        ("lora_pro", plan, axft.LoRAProConfig(pair)),
+    ):
+        bundle = axft.compile_optimizer(
+            adapter,
+            method=method,
+            precision=axft.bf16_mixed_precision(),
+            schedule=axft.ScheduleConfig(kind="constant"),
+        )
+        step = axft.init_finetune_step_state(bundle, adapter.trainable)
+        scenario = _compact_summary(
+            axft.optimizer_state_memory_summary(
+                bundle, step.optimizer_state, master_params=step.master_params
+            )
+        )
+        grads = jax.tree.map(jnp.ones_like, step.master_params)
+        executable = (
+            jax.jit(bundle.update, donate_argnums=(1,))
+            .lower(grads, step.optimizer_state, step.master_params)
+            .compile()
+        )
+        scenario["compiled_optimizer_update_bytes"] = compiled_memory_bytes(executable)
+        payload["scenarios"][name] = scenario
     emit(payload)
 
 

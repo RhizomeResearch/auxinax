@@ -1,0 +1,182 @@
+# Choosing a research optimizer
+
+Use `compile_optimizer(plan, method=...)` for a structural fine-tuning plan. The method object selects the algorithm and
+its numerical settings. With only a method supplied, the compiler uses a constant learning rate, FP32 moments and no
+global gradient clipping. An explicit `OptimizerConfig` supplies the common hyperparameters as a complete set. Inspect
+`bundle.report.group_table()` for the effective learning rates and decay and `bundle.manifest()` for the configuration
+that travels with the optimizer state.
+
+```python
+import auxinax.finetune as ft
+
+bundle = ft.compile_optimizer(
+    plan,
+    method=ft.SOAPConfig(max_precond_dim=2048, precondition_frequency=10),
+    precision=ft.bf16_mixed_precision(),
+)
+state = ft.init_finetune_step_state(bundle, plan.trainable)
+```
+
+Choose the method based on the parameters you can train and the state you can afford. Full-parameter GaLore and APOLLO
+still update the original weights. LoRA methods update adapter factors. The forward parameterization and the optimizer's
+interpretation of its gradients must agree.
+
+## Tensor and projected optimizers
+
+| Method           | Defaults and controls                                                                                                                                                                                                                                                                                                            | Local reference evidence                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| SOAP             | The first gradient initializes per-axis eigenbases and returns a zero delta. Adam uses `b1=b2=0.95`, `eps=1e-8` and LR 0.003. QR refreshes every 10 updates. Axes over `max_precond_dim` skip preconditioning. A retained axis of width d needs two d-by-d FP32 matrices. Set the limit before initialization.                   | Six rectangular updates span initialization and two QR refreshes. [Paper](https://arxiv.org/abs/2409.11321) and [authors' SOAP](https://github.com/nikhilvyas/SOAP/tree/a1e553530fde97d0e6b307d7c82ac6d38b072340).                                                                                                                                                                                                                            |
+| Scalable Shampoo | The default uses blocks of 128, relative damping, SGD norm grafting, momentum and Nesterov. Change `precondition_frequency` to amortize inverse roots. `merge_dims=False` preserves the original modes. `ShampooConfig.beta2`, `momentum` and `matrix_epsilon` control the statistics decay, momentum and damping.               | Six steps of Google's EIGH implementation cover partial blocks, delayed application and root refreshes. Local EIGH runs in FP32. [Scalable Shampoo paper](https://arxiv.org/abs/2002.09018) and [Google implementation](https://github.com/google-research/precondition/tree/f0fb8a789643f54b8be7c12a7263024107abc1a1).                                                                                                                       |
+| Original Shampoo | `ShampooConfig(profile="paper")` uses cumulative statistics, an absolute diagonal prior, unblocked factors, and no grafting or momentum. An explicit block size bounds the square allocations.                                                                                                                                   | An independent NumPy recurrence checks both inverse fourth roots and every parameter delta on a nonsquare matrix. [Gupta, Koren and Singer](https://proceedings.mlr.press/v80/gupta18a.html).                                                                                                                                                                                                                                                 |
+| GaLore           | Supply a rank or per-group rank mapping. `projection="std"` selects the authors' side. `"auto"` minimizes projected-state size. The default reuses moment coordinates across refreshes. `"reset"` and `"transport"` implement different experiments.                                                                             | Five steps compare against upstream GaLore AdamW, including decay and two SVD refreshes. Singular vectors have arbitrary signs. The fixture aligns coordinates across libraries. `canonicalize_basis=True` selects deterministic signs for well-separated singular values. [Paper](https://proceedings.mlr.press/v235/zhao24s.html) and [authors' code](https://github.com/jiaweizzhao/GaLore/tree/2cc66f88cce189e505affbb91042a8e77f5bf4e9). |
+| APOLLO           | Gaussian projections refresh every 200 updates. Set `projection_refresh_interval=None` to hold the initial draw. Channel scaling is the default. `mini=True` selects rank one, tensor scaling and a default scale of 128.                                                                                                        | Five FP32 updates per profile cover channel scaling on a wide matrix and Mini tensor scaling on a tall matrix, including the norm-growth limiter and decay. The tests share the upstream projection matrices because JAX and PyTorch use different PRNGs. [Paper](https://arxiv.org/abs/2412.05270) and [authors' code](https://github.com/zhuhanqing/APOLLO/tree/830f7646472497c742ffd5863e18e5156a46a5cc).                                  |
+| Pion and RMNP    | Pion defaults to bilateral Lie-algebra first momentum, a second-order exponential and target RMS 0.2. Set `b2` to allocate second moments or `alternating=True` for one side per step. RMNP normalizes native matrix rows with heavy-ball Nesterov momentum and scales by the square root of the larger of one and rows/columns. | Pion has four-step author traces in both modes. Model-specific QKV splitting and transported ambient momentum are outside this Pion profile. RMNP has native-layout and shape-scaling checks. [Pion](https://github.com/Sphere-AI-Lab/pion/tree/bb596aa2d855384a254baf60fe9f6756bd777636) and [RMNP](https://github.com/Dominator-Index/RMNP/tree/a662ebcfc5a76c23f6ddee7a0d9d4b883c847478).                                                  |
+
+Scalable Shampoo uses its graft direction on scalars and on tensors with any native dimension above 4,096. A typical
+32,000 by 4,096 embedding table therefore keeps one momentum buffer with the default SGD graft. It allocates no Gram
+matrices, inverse roots or separate warmup momentum. Set `max_precond_dim` and `min_precond_ndim` to change eligibility.
+On eligible tensors, `merge_max_dim` limits the product of adjacent dimensions that may merge before blocking. Merging a
+64 by 64 matrix into a vector of length 4,096 can increase factor storage considerably. Compare `merge_dims=False` with
+the scalable default using the state estimator for your own shapes.
+[Google Shampoo implementation](https://github.com/google-research/precondition/blob/f0fb8a789643f54b8be7c12a7263024107abc1a1/precondition/distributed_shampoo.py).
+
+Both Shampoo profiles floor inverse-root eigenvalues at the FP32 resolution of each block. This matters for
+rank-deficient gradients, where roundoff in a nominally zero eigenvalue can amplify an update by orders of magnitude.
+Below that resolution, a smaller `matrix_epsilon` cannot recover the missing precision.
+
+### Cautious updates
+
+`SOAPConfig(caution=True)` masks the preconditioned direction in parameter coordinates before applying decay. The mask
+compares sign bits, including signed zero. Surviving coordinates are scaled by the tensor size divided by the number
+retained, with a zero update when all coordinates disagree. This optional rule follows HeavyBall's implementation. Its
+CPU outputs are replayed in FP32, BF16 and FP16. [Cautious Optimizers](https://arxiv.org/abs/2411.16085) and
+[HeavyBall implementation](https://github.com/HomebrewML/HeavyBall/blob/44b4bb46483da14d81f2417c2bb39e0c9da42fb3/heavyball/utils.py).
+
+The same rule composes with positive Optax directions. Keep weight decay and the negative learning-rate scale outside
+the wrapped preconditioner.
+
+```python
+import auxinax as ax
+import optax
+
+optimizer = optax.chain(
+    ax.cautious_preconditioner(ax.scale_by_adam()),
+    optax.add_decayed_weights(0.01),
+    optax.scale_by_learning_rate(1e-3),
+)
+```
+
+## Adapter optimization and averaging
+
+| Method             | Selection and state                                                                                                                                                                                                                                                                                | Local reference evidence                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| LoRA+              | Pass `lora_plus=ft.LoRAPlusConfig(ratio_B_over_A=16, anchor="A")`. Choose `"B"` or `"geometric_mean"` to hold a different rate fixed. The multipliers compose with plan group rates. Explicit A/B decay applies to groups eligible for decay.                                                      | Tests check all three anchors and explicit recipe overrides. [LoRA+ paper](https://arxiv.org/abs/2402.12354).                                                                                                                                                                                                                                                                                                                                                                  |
+| LoRA-FA            | Freeze A and optimize B. Raw gradients receive the cached inverse-Gram correction and forward-scale adjustment once. For a producer that already corrects B gradients, select `gradient_input="corrected"`.                                                                                        | Four updates against Hugging Face PEFT cover raw and corrected inputs, non-unit scale and weight decay. [Paper](https://arxiv.org/abs/2308.03303) and [PEFT optimizer](https://github.com/huggingface/peft/blob/173dca9bd48a9252f56030a3e0e8763608b93b86/src/peft/optimizers/lorafa.py).                                                                                                                                                                                       |
+| LoRA-Pro           | Train both A and B. The full adjustment solves a rank-space Sylvester equation and keeps **two dense FP32 moments per adapted weight**, shaped output by input. Include that cost in the memory budget.                                                                                            | Four steps exercise the zero-B initialization and later coupled updates. The reference uses BF16 for a squared-gradient operand after the first step. Auxinax keeps it FP32. The fixture records this precision difference. [Paper](https://arxiv.org/abs/2407.18242) and [authors' implementation](https://github.com/mrflogs/LoRA-Pro/tree/fe2602725b21f6b1c689462d73553f3e50b3d565).                                                                                        |
+| AdaLoRA            | Initialize the controller with named `AdaLoRATriplet(P, singular, Q)` values. Pass the post-update factors and the gradients used for that update. Apply `rank_pattern` to the singular values when `mask_due` is true. Ties at the cutoff can leave fewer active ranks than the requested budget. | An eight-step author trace covers unequal ranks, cubic decay, masking and final allocation. An independent test checks the per-weight EMAs and skipped updates. The compact precomputed-score API remains available for custom policies. [Paper](https://arxiv.org/abs/2303.10512), [authors' allocator](https://github.com/QingruZhang/AdaLoRA/tree/d10f5ebee16c478fa2f41a44a237b38e8c9b0338) and [Meristax training example](../../examples/finetuning/meristax_adalora.py). |
+| Schedule-Free Adam | `ScheduleFreeConfig()` selects the constant-LR AdamW profile with learning rate 0.0025, outer momentum 0.9 and no inner first momentum. Use `bundle.eval_params(params, state)` for evaluation. Weighting, LR schedule and Schedule-Free+ are configurable.                                        | Six training and evaluation iterates match the authors' optimizer with nonzero decay. Schedule-Free+ has separate implementation tests. [Paper](https://arxiv.org/abs/2405.15682) and [authors' code](https://github.com/facebookresearch/schedule_free/tree/70785b53e778d0e872c0bbb75ff4ee54ee10c291).                                                                                                                                                                        |
+
+Structural plans identify factors with `ft.AdapterPair(a=..., b=..., scale=...)`. The logical IDs must resolve uniquely.
+A has shape (rank, input), B has shape (output, rank), and scale is the multiplier in the forward pass. LoRA-Pro
+supports a weights-only warm start. When B already contains trained weights, the first update uses the coupled
+adjustment for both factors. A zero B uses the initialization formula. Meristax can supply these bindings, including its
+custom-gradient mode.
+
+```python
+from auxinax.integrations.meristax import adapter_method_from_plan
+
+method = adapter_method_from_plan(plan, "lora_fa")
+bundle = ft.compile_optimizer(plan, method=method)
+```
+
+## Other optimizer families
+
+Muon, Aurora and PRISM route matrices and AdamW fallbacks by layout. Kron applies its preconditioner to every leaf in
+the selected group. Their typed method configs and `*_from_plan` builders share one compiler. Five successive Muon
+matrix updates match Optax 0.2.8 in FP32 on both tall and wide weights with decay. The matrix branch uses Optax's
+dimension convention and bias-corrected lookahead. Local tests also exercise matrix routing, numerical invariants and
+finite updates. Cross-framework training trajectories for these profiles remain unqualified.
+[Optax Muon](https://github.com/google-deepmind/optax/blob/v0.2.8/optax/contrib/_muon.py),
+[Muon](https://github.com/KellerJordan/Muon/tree/f98f1cacc0263b04290753e32be8d498c1efc806),
+[Aurora](https://github.com/tilde-research/aurora-release/tree/12e30810e1a2226fba77dcb7d6e23f3c4c79726b),
+[bidirectional PRISM](https://leloykun.github.io/ponder/shampoo-prism/) and
+[PSGD](https://github.com/lixilinx/psgd_torch/tree/5060d946587d3f79893ec8db74ccca685874c91b).
+
+NorMuon, ContraMuon and TrasMuon have separate normalization or trust-region policies. Hyperball, SODA, SAM/ASAM,
+EMA/SWA, 8-bit AdamW and the learning-rate schedules retain their family-specific tests. Combining these methods changes
+the experiment. Consult the algorithm's tests and the effective group and evaluation policies for the combination being
+trained. [Algorithm guide](../../README.md#algorithms),
+[NorMuon reference](https://github.com/zichongli5/NorMuon/tree/c6989a8354730695d9f5a9faa6c55eeb24865209) and
+[test coverage](../dev/testing_audit.md).
+
+### SAM and ASAM
+
+Auxinax's SAM ascent perturbation matches the reference with weights and biases. For ASAM, Auxinax applies the diagonal
+scale `abs(param) + eta` to every included leaf. The reference applies it to parameters whose name contains `weight` and
+uses an unscaled SAM direction for biases. A weights-only FP32 comparison agreed within 1e-8. Excluding a bias with
+Auxinax's perturbation mask removes its direction entirely, which changes the normalization across the remaining leaves.
+[ASAM paper](https://proceedings.mlr.press/v139/kwon21b.html) and
+[reference ascent step, archived source](https://github.com/shi27feng/ASAM/blob/f156a680171db16d551c0d85cba2514fa3bff6a2/asam.py).
+
+### Magma
+
+For each tensor, Magma computes the cosine between the raw gradient and the **current** first moment. It divides by
+`magma_tau`, applies a sigmoid and updates the score using an EMA with decay 0.9. One independent Bernoulli draw with
+keep probability `magma_p` selects either zero or the full proposed update times this score. The base optimizer
+accumulates moments on every step. Auxinax initializes each score at 0.5. Algorithm 1 leaves the initial score
+unspecified. [Joo et al., Algorithm 1 and Appendix C](https://arxiv.org/html/2602.15322v1).
+
+The ten-step AdamW fixture records weights, both moments, scores and mask draws from an independent PyTorch
+implementation. It sets that implementation's starting score to 0.5 (its default is 1.0) and replays its draws so the
+comparison is independent of the two frameworks' random generators. Separate tests check JAX's mask on a sharded tensor
+and alignment at small FP16 and FP32 magnitudes and large BF16 magnitudes.
+[PyTorch implementation](https://github.com/andrijdavid/magma-optimizer/blob/222980f7df4bd2e2d024e6274022a5159ba8f909/magma/magma.py)
+and [fixture settings](../../tests/reference/README.md).
+
+For a 512 by 768 BF16 parameter and gradient with FP32 AdamW moments, JAX 0.10.2 on CPU reported 1,578,304 temporary
+bytes for a compiled Magma update with optimizer-state donation. The previous Magma kernel used 3,146,496 bytes, and
+plain AdamW used 1,573,444. Magma added four persistent bytes for this tensor's FP32 score. In the FP32 parameter and
+gradient case, temporary bytes changed from 1,574,464 to 1,578,304. These figures exclude model activations and
+allocator overhead.
+
+## Precision, sharding and reproduction
+
+- Use `bf16_mixed_precision()` or `fp16_mixed_precision()` with the stateful update helper. The latter uses dynamic loss
+  scaling. FP32 masters retain sub-ULP updates to low-precision weights. SOAP, Shampoo and the paired adapter methods
+  require FP32 moment storage. [Precision guide](precision.md).
+- Initialize from placed global arrays. With `jax.jit`, global array operations perform the required communication.
+  Explicit collective axis names belong to mapped local-shard programs. SOAP factors can partition along a source axis.
+  Shampoo batches equal-sized blocks and partitions the batch when it divides the available mesh. A partitioned GaLore
+  matrix may require an all-gather for SVD. Set `allow_gathered_svd=False` to reject that configuration.
+- Repeating the gradient that constructed SOAP's initial basis can produce nearly zero projected coordinates. FP32
+  reduction order can then change a normalized update with the authors' `eps=1e-8`. A four-device regression compares a
+  repeated batch at `eps=1e-4`, and the default on distinct batches. Shared or nearly equal eigenvalues also allow
+  different bases across linear algebra backends.
+- Replay the small upstream CPU fixtures with `uv run pytest tests/test_research_profiles.py`. Fixtures contain the
+  original inputs, outputs and source revision. The torch traces used PyTorch 2.10 on CPU. The Google trace used JAX
+  0.6.2 with EIGH, block size two, shape merging disabled, a two-step start and a two-step refresh. The tests specify
+  the remaining settings, including LR and decay. The tests require only the normal Auxinax test dependencies.
+- For sharding, run
+  `XLA_FLAGS=--xla_force_host_platform_device_count=4 uv run pytest tests/test_multidevice_cpu.py tests/finetune/test_array_storage.py`.
+  The CPU mesh checks parameter and state placement, FP32 masters, finite updates and restore. Accelerator throughput,
+  peak memory and task convergence require measurements on the target workload.
+  [Benchmark commands](../../benchmarks/finetuning/README.md).
+
+### Comparing memory before training
+
+`estimate_optimizer_state_memory(plan, bundle, include_master_params=True)` reports logical bytes before allocating
+optimizer state. For SOAP, Shampoo, the projected Adam methods and the paired adapters, it traces the actual state
+initializer, including optional buffers. After initialization, `optimizer_state_memory_summary` also reports
+`bytes_by_addressable_device`, which counts each replica on its device. Both measures exclude model activations.
+
+For one rank-eight adapter on a 512 by 768 matrix, the CPU benchmark measured **49,422 bytes** for LoRA-FA, **122,910
+bytes** for LoRA with AdamW and **3,186,702 bytes** for LoRA-Pro. These counts include optimizer state, the
+finite-gradient guard and FP32 masters for the trainable BF16 factors. The frozen base model, batch and activations are
+outside those totals. LoRA-Pro alone stores 3,145,728 bytes in its two dense moments.
+[Reproduce the measurement](../../benchmarks/finetuning/memory.py).
+
+For the same dimensions, XLA on CPU with JAX 0.10.2 reported 4,720,472 temporary bytes for the donated LoRA-Pro
+optimizer update with FP32 gradients and master weights. Combining the two low-rank contributions into a single matrix
+multiplication and reusing the rank-space eigendecompositions reduced that estimate by 25% from 6,293,592 bytes. The
+benchmark emits this figure in `compiled_optimizer_update_bytes.temporary`. Runtime peak memory also depends on the
+backend, model, batch and allocator. [Benchmark guide](../../benchmarks/finetuning/README.md).

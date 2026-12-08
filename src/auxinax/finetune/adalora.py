@@ -32,6 +32,45 @@ class AdaLoRAState(NamedTuple):
         return jnp.sum(self.current_support, axis=1)
 
 
+class AdaLoRATriplet(NamedTuple):
+    """SVD adapter factors in output × rank, rank, and rank × input layout."""
+
+    p: jax.Array
+    singular: jax.Array
+    q: jax.Array
+
+
+class AdaLoRAFactorState(NamedTuple):
+    sensitivity: dict[str, AdaLoRATriplet]
+    uncertainty: dict[str, AdaLoRATriplet]
+    current_support: jax.Array
+    current_budget: jax.Array
+    successful_update: jax.Array
+    mask_due: jax.Array
+
+    @property
+    def ranks(self):
+        return self.current_support.sum(axis=1)
+
+
+@jax.default_matmul_precision("highest")
+def adalora_orthogonality_loss(factors: Mapping[str, AdaLoRATriplet]):
+    """Mean Frobenius residual across the two orthogonality constraints per adapter."""
+    if not factors:
+        raise ValueError("AdaLoRA requires at least one triplet.")
+    total = jnp.zeros((), dtype=jnp.float32)
+    for p, _, q in factors.values():
+        p, q = p.astype(jnp.float32), q.astype(jnp.float32)
+        eye = jnp.eye(p.shape[1], dtype=jnp.float32)
+        for residual in (p.T @ p - eye, q @ q.T - eye):
+            # The Frobenius norm admits a zero subgradient at exact orthogonality.
+            squared = jnp.sum(residual**2)
+            total += jnp.where(
+                squared > 0, jnp.sqrt(jnp.where(squared > 0, squared, 1.0)), 0.0
+            )
+    return total / (2 * len(factors))
+
+
 @dataclass(frozen=True)
 class AdaLoRAController:
     """Fixed-group AdaLoRA controller.
@@ -79,7 +118,37 @@ class AdaLoRAController:
     def allocation_interval(self) -> int:
         return self.config.resolved_interval(self.total_steps)
 
-    def init(self) -> AdaLoRAState:
+    def init(self, factors: Mapping[str, AdaLoRATriplet] | None = None):
+        """Initialize elementwise EMAs from factors, or the compact external-score controller."""
+        if factors is not None:
+            self._validate_factors(factors)
+            if (
+                self.config.initial_budget not in (None, sum(self.max_ranks))
+                or self.config.min_rank
+            ):
+                raise ValueError(
+                    "Factor-level AdaLoRA starts with all ranks and requires min_rank=0."
+                )
+            if not self.config.final_support_frozen:
+                raise ValueError(
+                    "Factor-level AdaLoRA freezes final importance statistics."
+                )
+            if self.config.target_budget > sum(self.max_ranks):
+                raise ValueError("AdaLoRA target_budget exceeds the available rank.")
+            if self.t_init + self.t_final >= self.total_steps:
+                raise ValueError("AdaLoRA requires at least one budget decay step.")
+            zeros = jax.tree.map(
+                lambda x: jnp.zeros_like(x, dtype=jnp.float32), dict(factors)
+            )
+            valid = _valid_mask(self.max_ranks, self.max_rank)
+            return AdaLoRAFactorState(
+                zeros,
+                jax.tree.map(jnp.zeros_like, zeros),
+                valid,
+                valid.sum(),
+                jnp.zeros((), jnp.int32),
+                jnp.asarray(False),
+            )
         budget = jnp.asarray(
             _clipped_budget(
                 self.config.initial_budget,
@@ -97,7 +166,7 @@ class AdaLoRAController:
         )
         return AdaLoRAState(
             sensitivity_ema=zeros,
-            uncertainty_ema=zeros,
+            uncertainty_ema=jnp.zeros_like(zeros),
             current_support=support,
             current_budget=budget,
             last_allocation_step=jnp.zeros([], jnp.int32),
@@ -127,20 +196,29 @@ class AdaLoRAController:
         decayed = target_budget + (init_budget - target_budget) * (1.0 - progress) ** 3
         before = jnp.asarray(step < decay_start)
         after = jnp.asarray(step >= decay_end)
-        budget = jnp.where(before, init_budget, jnp.rint(decayed).astype(jnp.int32))
+        budget = jnp.where(before, init_budget, decayed.astype(jnp.int32))
         budget = jnp.where(after, target_budget, budget)
         return jnp.clip(budget, target_budget, init_budget).astype(jnp.int32)
 
     def update(
         self,
-        state: AdaLoRAState,
-        importance: jax.Array,
+        state: AdaLoRAState | AdaLoRAFactorState,
+        importance: Any,
+        grads: Mapping[str, AdaLoRATriplet] | None = None,
         *,
         applied: bool | jax.Array = True,
-    ) -> AdaLoRAState:
+    ):
         """Advance EMAs and rank masks after one applied optimizer step."""
 
         applied = jnp.asarray(applied, dtype=jnp.bool_)
+        if isinstance(state, AdaLoRAFactorState):
+            if grads is None:
+                raise ValueError("Factor-level AdaLoRA requires parameter gradients.")
+            return self._update_factors(state, importance, grads, applied)
+        if grads is not None:
+            raise ValueError(
+                "Initialize AdaLoRA with factor triplets for factor gradients."
+            )
         importance = self._padded_scores(importance)
         sensitivity = self.config.beta_sensitivity * state.sensitivity_ema + (
             1.0 - self.config.beta_sensitivity
@@ -195,7 +273,86 @@ class AdaLoRAController:
             last_allocation_step=next_step,
         )
 
-    def rank_pattern(self, state: AdaLoRAState) -> dict[str, jax.Array]:
+    def _validate_factors(self, factors):
+        if set(factors) != set(self.group_names):
+            raise ValueError("AdaLoRA factor groups must match the controller.")
+        for name, rank in zip(self.group_names, self.max_ranks, strict=True):
+            p, singular, q = factors[name]
+            if (
+                p.ndim != 2
+                or q.ndim != 2
+                or p.shape[1] != rank
+                or q.shape[0] != rank
+                or singular.shape != (rank,)
+            ):
+                raise ValueError(f"Invalid AdaLoRA triplet shapes for {name!r}.")
+
+    def _update_factors(self, state, factors, grads, applied):
+        self._validate_factors(factors)
+        self._validate_factors(grads)
+        if any(
+            p.shape != g.shape
+            for p, g in zip(
+                jax.tree.leaves(factors), jax.tree.leaves(grads), strict=True
+            )
+        ):
+            raise ValueError("AdaLoRA factor and gradient shapes must agree.")
+        step = state.successful_update + applied.astype(jnp.int32)
+        final = self.total_steps - self.t_final
+        observe = applied & (step < final)
+        signal = jax.tree.map(
+            lambda p, g: jnp.abs(p.astype(jnp.float32) * g.astype(jnp.float32)),
+            factors,
+            grads,
+        )
+
+        def ema(old, value, beta):
+            return jax.tree.map(
+                lambda o, v: jnp.where(observe, beta * o + (1.0 - beta) * v, o),
+                old,
+                value,
+            )
+
+        sensitivity = ema(state.sensitivity, signal, self.config.beta_sensitivity)
+        uncertainty = ema(
+            state.uncertainty,
+            jax.tree.map(lambda x, y: jnp.abs(x - y), signal, sensitivity),
+            self.config.beta_uncertainty,
+        )
+        valid = _valid_mask(self.max_ranks, self.max_rank)
+        total = sum(self.max_ranks)
+        budget = self.budget_at(step)
+        allocate = (
+            applied
+            & (step > self.t_init)
+            & ((step % self.allocation_interval == 0) | (step > final))
+        )
+
+        def mask(_):
+            scores = jax.tree.map(lambda x, y: x * y, sensitivity, uncertainty)
+            rows = []
+            for name in self.group_names:
+                p, sv, q = scores[name]
+                rank_scores = p.mean(axis=0) + sv + q.mean(axis=1)
+                rows.append(jnp.pad(rank_scores, (0, self.max_rank - rank_scores.size)))
+            scores = jnp.stack(rows)
+            ordered = jnp.sort(jnp.where(valid, scores, jnp.inf).ravel())
+            threshold = ordered[jnp.maximum(total - budget - 1, 0)]
+            return valid & ((budget == total) | (scores > threshold))
+
+        support = _run_if(allocate, mask, state.current_support)
+        return AdaLoRAFactorState(
+            sensitivity,
+            uncertainty,
+            support,
+            budget,
+            step,
+            allocate,
+        )
+
+    def rank_pattern(
+        self, state: AdaLoRAState | AdaLoRAFactorState
+    ) -> dict[str, jax.Array]:
         """Return a mapping from static group name to fixed-shape rank mask."""
 
         return {
@@ -203,7 +360,9 @@ class AdaLoRAController:
             for index, name in enumerate(self.group_names)
         }
 
-    def rank_report(self, state: AdaLoRAState) -> tuple[dict[str, Any], ...]:
+    def rank_report(
+        self, state: AdaLoRAState | AdaLoRAFactorState
+    ) -> tuple[dict[str, Any], ...]:
         return tuple(
             {
                 "group": name,
@@ -234,7 +393,7 @@ class AdaLoRAController:
                 f"{(self.group_count, self.max_rank)}, got {scores.shape}."
             )
         valid = _valid_mask(self.max_ranks, self.max_rank)
-        return jnp.where(valid, scores, -jnp.inf)
+        return jnp.where(valid, scores, 0.0)
 
 
 def make_adalora_controller(
@@ -267,9 +426,15 @@ def adalora_triplet_importance(
 ) -> jax.Array:
     """Return AdaLoRA per-rank instantaneous importance for one SVD triplet."""
 
-    p_signal = jnp.mean(jnp.abs(p * grad_p), axis=0)
-    lambda_signal = jnp.abs(lambda_ * grad_lambda)
-    q_signal = jnp.mean(jnp.abs(q * grad_q), axis=-1)
+    p_signal = jnp.mean(
+        jnp.abs(p.astype(jnp.float32) * grad_p.astype(jnp.float32)), axis=0
+    )
+    lambda_signal = jnp.abs(
+        lambda_.astype(jnp.float32) * grad_lambda.astype(jnp.float32)
+    )
+    q_signal = jnp.mean(
+        jnp.abs(q.astype(jnp.float32) * grad_q.astype(jnp.float32)), axis=-1
+    )
     if p_signal.shape != lambda_signal.shape or q_signal.shape != lambda_signal.shape:
         raise ValueError(
             "AdaLoRA triplet factors must agree on rank dimension; got "
@@ -299,9 +464,8 @@ def allocate_rank_mask(
     candidate = jnp.logical_and(valid, jnp.logical_not(mandatory))
     flat_scores = jnp.reshape(scores, (-1,))
     flat_candidate = jnp.reshape(candidate, (-1,))
-    tie_break = jnp.arange(flat_scores.size, dtype=jnp.float32) * 1e-12
-    adjusted = jnp.where(flat_candidate, flat_scores - tie_break, -jnp.inf)
-    order = jnp.argsort(-adjusted)
+    adjusted = jnp.where(flat_candidate, flat_scores, -jnp.inf)
+    order = jnp.argsort(-adjusted, stable=True)
     selected_flat = jnp.arange(flat_scores.size) < remaining
     selected = (
         jnp.zeros(flat_scores.shape, dtype=jnp.bool_).at[order].set(selected_flat)
@@ -316,12 +480,14 @@ def _valid_mask(max_ranks: tuple[int, ...], max_rank: int) -> jax.Array:
 
 
 def _clipped_budget(
-    requested_budget: int,
+    requested_budget: int | None,
     max_ranks: tuple[int, ...],
     min_rank: int,
 ) -> jax.Array:
     min_budget = sum(min(max_rank, min_rank) for max_rank in max_ranks)
     max_budget = sum(max_ranks)
+    if requested_budget is None:
+        requested_budget = max_budget
     return jnp.asarray(
         max(min_budget, min(max_budget, requested_budget)),
         dtype=jnp.int32,
@@ -330,7 +496,10 @@ def _clipped_budget(
 
 __all__ = (
     "AdaLoRAController",
+    "AdaLoRAFactorState",
     "AdaLoRAState",
+    "AdaLoRATriplet",
+    "adalora_orthogonality_loss",
     "adalora_triplet_importance",
     "allocate_rank_mask",
     "make_adalora_controller",

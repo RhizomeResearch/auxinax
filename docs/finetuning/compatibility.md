@@ -40,3 +40,22 @@ format. Retain that pinned reader for historical resume or export. Do not pass i
 `restore_state_checkpoint` or treat a freshly initialized optimizer as a resumed run. New training runs can use the
 current fine-tuning checkpoint APIs without changing historical artifacts. If conversion is needed later, qualify it
 against actual saved artifacts and compare the next update and random state before relying on it.
+
+## Resuming a 2.x run
+
+Keep the original model and optimizer checkpoints together. Rebuild the 3.0 bundle with the same plan, precision policy,
+schedule, group settings and model checkpoint ID. Load with a template and strict validation. The logical and array
+formats remain at version 1. Checkpoint compatibility also depends on the update equations and saved settings.
+
+| 2.x state                                          | 3.0 behavior                                                                                                                                                                                                                                                                                                            |
+| -------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Grouped AdamW, AdamW8, PSGD/Kron                   | Compatible state can resume. A local CPU replay loaded actual 2.x array checkpoints and reproduced the next update bit for bit with the same parameters, gradient and settings. Kron's historical generic first-moment coefficient maps to its method beta. The restore template still checks factor shapes and dtypes. |
+| Runs with Magma enabled                            | Use the original runtime for bitwise replay. The 3.0 cosine preserves the direction of tiny gradients, and explicitly mapped shards now draw from replica zero's complete key.                                                                                                                                          |
+| GaLore, APOLLO, APOLLO-Mini                        | Use the saved model weights and initialize a fresh optimizer in 3.0. The projected Adam step size, decay and profile semantics changed. The reader diagnoses the incompatible equation version before reconstructing arrays.                                                                                            |
+| Grouped Muon, Aurora, PRISM and Schedule-Free Adam | 2.x omitted the fallback first-moment coefficient or the complete averaging settings from its manifest. For exact continuation, use the original environment. The 3.0 reader reports a weights-only warm start for those older manifests.                                                                               |
+| External AdaLoRA allocation and raw Optax states   | Keep the original application reader for exact continuation. Per-rank EMAs cannot reconstruct the new per-weight sensitivity and uncertainty history. Pion and RMNP also changed matrix defaults.                                                                                                                       |
+
+For a weights-only warm start, restore the model or adapter tensors with their producer, then initialize the 3.0 bundle,
+masters, counters, RNG streams and controller as a new training run. A 3.0 composite step checkpoint can include
+`adalora_state`. To restore a factor-level controller, initialize the template with the same rank groups and factor
+shapes. [State and checkpoints](state_and_checkpoints.md).

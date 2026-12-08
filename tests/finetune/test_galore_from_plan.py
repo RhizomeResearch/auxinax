@@ -72,7 +72,7 @@ def test_galore_auto_projection_manifest_marks_auxinax_profile():
     assert any("projection='auto'" in warning for warning in bundle.report.warnings)
 
 
-def test_galore_explicit_projection_manifest_can_be_reference_validated():
+def test_galore_explicit_projection_alone_does_not_establish_parity():
     plan = tiny_plan()
     bundle = axft.galore_adamw_from_plan(
         plan,
@@ -85,8 +85,8 @@ def test_galore_explicit_projection_manifest_can_be_reference_validated():
 
     assert method_config["projection_profile"] == "galore_explicit_right"
     assert method_config["known_deviations"] == ()
-    assert method_config["profile_fidelity"] == "reference_implementation"
-    assert method_config["reference_validated"] is True
+    assert method_config["profile_fidelity"] == "experimental"
+    assert method_config["reference_validated"] is False
 
 
 def test_galore_min_matrix_size_falls_back_to_full_moments():
@@ -110,7 +110,9 @@ def test_galore_basis_refresh_canonicalizes_svd_signs():
     plan = tiny_plan()
     bundle = axft.galore_adamw_from_plan(
         plan,
-        galore=axft.GaLoreConfig(rank=1, min_matrix_size=1, update_interval=1),
+        galore=axft.GaLoreConfig(
+            rank=1, min_matrix_size=1, update_interval=1, canonicalize_basis=True
+        ),
         total_steps=10,
         schedule="constant",
         clip_global_norm=None,
@@ -202,10 +204,12 @@ def test_galore_sharded_refresh_rejects_hidden_all_gather():
         allow_host_materialization=False,
     )
 
-    with pytest.raises(ValueError, match="hidden .*all-gather"):
+    with pytest.raises(ValueError, match="device all-gather"):
         axft.galore_adamw_from_plan(
             plan,
-            galore=axft.GaLoreConfig(rank=1, min_matrix_size=1, update_interval=1),
+            galore=axft.GaLoreConfig(
+                rank=1, min_matrix_size=1, update_interval=1, allow_gathered_svd=False
+            ),
             total_steps=10,
             schedule="constant",
             clip_global_norm=None,
@@ -234,13 +238,13 @@ def test_galore_sharded_refresh_allows_no_projected_matrices():
     assert bundle.manifest()["method_config"]["basis_refresh_communication_bytes"] == 0
 
 
-def test_galore_sharded_refresh_opt_in_reports_communication_cost():
+def test_galore_sharded_refresh_reports_device_communication_without_host_opt_in():
     plan = tiny_plan()
     sharding = axft.ShardingPolicy(
         mesh_axes=("data", "model"),
         data_axes=("data",),
         parameter_axes=("model",),
-        allow_host_materialization=True,
+        allow_host_materialization=False,
     )
 
     bundle = axft.galore_adamw_from_plan(
@@ -253,9 +257,9 @@ def test_galore_sharded_refresh_opt_in_reports_communication_cost():
     )
     method_config = bundle.manifest()["method_config"]
 
-    assert method_config["basis_refresh_collective"] == "host_or_device_all_gather"
+    assert method_config["basis_refresh_collective"] == "possible_device_all_gather"
     assert method_config["basis_refresh_communication_bytes"] > 0
-    assert method_config["allow_host_materialization"] is True
+    assert method_config["allow_host_materialization"] is False
     assert any(
         "estimated refresh communication bytes" in warning
         for warning in bundle.report.warnings

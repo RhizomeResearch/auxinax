@@ -368,3 +368,209 @@ def test_low_precision_finetune_step_preserves_parameter_sharding(precision):
     assert updated["w"].sharding.is_equivalent_to(sharding, 2)
     if state.master_params is not None:
         assert state.master_params["w"].sharding.is_equivalent_to(sharding, 2)
+
+
+@pytest.mark.parametrize(
+    "name", ["soap", "shampoo", "galore", "apollo", "lora_fa", "lora_pro"]
+)
+@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float16])
+def test_preconditioned_finetuning_matches_single_device_on_a_mesh(name, dtype):
+    from tests.test_research_profiles import adapter_plan
+
+    if jax.local_device_count() < 4:
+        pytest.skip("requires a 2-by-2 device mesh")
+    mesh = Mesh(np.array(jax.local_devices()[:4]).reshape(2, 2), ("data", "model"))
+    placement = NamedSharding(mesh, P("data", "model"))
+    rng = np.random.default_rng(42)
+    a = jnp.asarray(rng.normal(size=(4, 4)), dtype=dtype)
+    b = jnp.asarray(rng.normal(size=(4, 4)), dtype=dtype)
+    pairs = (axft.AdapterPair("a", "b", 2.0),)
+    methods = {
+        "soap": axft.SOAPConfig(precondition_frequency=2),
+        "shampoo": axft.ShampooConfig(
+            block_size=2, merge_dims=False, start_preconditioning_step=1
+        ),
+        "galore": axft.GaLoreConfig(
+            rank=2, min_matrix_size=1, update_interval=2, canonicalize_basis=True
+        ),
+        "apollo": axft.APOLLOConfig(rank=2, projection_refresh_interval=2),
+        "lora_fa": axft.LoRAFAConfig(pairs),
+        "lora_pro": axft.LoRAProConfig(pairs),
+    }
+    precision = (
+        axft.fp16_mixed_precision(static_loss_scale=16.0)
+        if dtype == jnp.float16
+        else axft.bf16_mixed_precision()
+    )
+
+    def run(a, b):
+        plan = adapter_plan(a, b, freeze_a=name == "lora_fa")
+        bundle = axft.compile_optimizer(
+            plan,
+            method=methods[name],
+            precision=precision,
+            gradient_policy=axft.GradientPolicy(clip_global_norm=1.0),
+            sharding=axft.ShardingPolicy(
+                mesh_axes=("data", "model"), parameter_axes=("model",)
+            ),
+        )
+        p = plan.trainable
+        state = axft.init_finetune_step_state(bundle, p)
+
+        def loss(params, model_state, key, target):
+            left = a if params["a"] is None else params["a"]
+            product = params["b"].astype(jnp.float32) @ left.astype(jnp.float32)
+            return jnp.mean((product - target) ** 2), model_state
+
+        step = jax.jit(axft.make_finetune_update_step(plan, loss, bundle))
+        for target in (
+            np.random.default_rng(16).normal(size=(4, 4, 4)).astype(np.float32)
+        ):
+            p, state, info = step(p, state, target)
+            assert bool(info.update_applied)
+        return p, state.master_params
+
+    expected = run(a, b)
+    actual = run(jax.device_put(a, placement), jax.device_put(b, placement))
+    for got, want in zip(
+        jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True
+    ):
+        assert got.sharding.is_equivalent_to(placement, got.ndim)
+        np.testing.assert_allclose(
+            np.asarray(got, np.float32),
+            np.asarray(want, np.float32),
+            atol=0.0005,
+            rtol=0.002,
+        )
+
+
+@pytest.mark.parametrize("eps", [1e-8, 1e-4])
+def test_soap_repeated_gradient_in_its_initial_eigenbasis(eps):
+    import auxinax as ax
+
+    mesh = Mesh(np.array(jax.local_devices()), ("model",))
+    placement = NamedSharding(mesh, P("model", None))
+    size = 2 * mesh.size
+    grad = np.random.default_rng(42).normal(size=(size, 4)).astype(np.float16)
+    tx = ax.soap(0.003, eps=eps, weight_decay=0.0)
+    update = jax.jit(tx.update)
+
+    def run(g):
+        p = jnp.zeros_like(g, dtype=jnp.float32)
+        state = tx.init(p)
+        for _ in range(3):
+            delta, state = update(g.astype(jnp.float32), state, p)
+            p = ax.apply_updates(p, delta, stochastic=False)
+        return p
+
+    actual = run(jax.device_put(grad, placement))
+    expected = run(jnp.asarray(grad))
+    assert np.isfinite(actual).all() and np.isfinite(expected).all()
+    # Identical batches can put off-diagonal coordinates below FP32 roundoff.
+    # A larger epsilon bounds how much their reduction order affects the update.
+    if eps == 1e-4:
+        np.testing.assert_allclose(actual, expected, atol=5e-5, rtol=0.002)
+
+
+@pytest.mark.parametrize("impl", ["threefry2x32", "rbg"])
+def test_magma_draws_one_mask_for_the_complete_sharded_block(impl):
+    from auxinax.optim.magma import apply_magma_internal
+
+    n = jax.local_device_count()
+    g = jnp.arange(1, n * 2 + 1, dtype=jnp.float32).reshape(n, 2)
+    m = jnp.ones_like(g).at[0].set(-3)
+
+    def apply(g, m, key, axis_name):
+        return apply_magma_internal(g, m, g, jnp.float32(0.5), key, axis_name=axis_name)
+
+    mapped = jax.pmap(lambda g, m, k: apply(g, m, k, "shards"), axis_name="shards")
+    for seed in range(5):
+        keys = jax.random.split(jax.random.key(seed, impl=impl), n)
+        expected, score = apply(g, m, keys[0], None)
+        deltas, scores = mapped(g, m, keys)
+        np.testing.assert_allclose(deltas, expected, rtol=2e-6)
+        np.testing.assert_allclose(scores, score, rtol=1e-6)
+
+
+def test_cautious_normalization_counts_all_parameter_shards():
+    from auxinax import cautious_preconditioner
+
+    count = jax.local_device_count()
+    g = jnp.arange(2 * count, dtype=jnp.float32).reshape(count, 2) - 1
+    inner = optax.GradientTransformation(
+        optax.identity().init,
+        lambda updates, state, params=None: (jnp.ones_like(updates), state),
+    )
+    local = cautious_preconditioner(inner, partition_axis_names="model")
+    out = jax.pmap(lambda x: local.update(x, local.init(x))[0], axis_name="model")(g)
+    np.testing.assert_allclose(out, jnp.where(g < 0, 0.0, g.size / (g.size - 1)))
+
+
+def test_matrix_factor_storage_on_a_two_dimensional_mesh():
+    import auxinax as ax
+
+    if jax.local_device_count() < 4:
+        pytest.skip("requires a 2-by-2 device mesh")
+    mesh = Mesh(np.array(jax.local_devices()[:4]).reshape(2, 2), ("data", "model"))
+    p = jax.device_put(jnp.eye(8), NamedSharding(mesh, P("data", "model")))
+    soap = ax.soap(weight_decay=0)
+    state = soap.init(p)
+    for axis, m in zip(("data", "model"), state.leaves[0].statistics, strict=True):
+        assert m.sharding.is_equivalent_to(NamedSharding(mesh, P(axis, None)), 2)
+    shampoo = ax.shampoo(0.01, block_size=2, merge_dims=False)
+    state = shampoo.init(p)
+    for blocks in (*state.leaves[0].statistics, *state.leaves[0].roots):
+        for factor in blocks:
+            assert factor.sharding.is_equivalent_to(
+                NamedSharding(mesh, P(("data", "model"), None, None)), 3
+            )
+
+
+def test_projected_moments_follow_the_uncontracted_parameter_axis():
+    from auxinax.optim.apollo import apollo_adamw
+    from auxinax.optim.galore import galore_adamw
+    from auxinax.optim.pion import scale_by_pion
+
+    if jax.local_device_count() < 4:
+        pytest.skip("requires a 2-by-2 device mesh")
+    mesh = Mesh(np.array(jax.local_devices()[:4]).reshape(2, 2), ("data", "model"))
+    p = jax.device_put(jnp.ones((8, 4)), NamedSharding(mesh, P("data", "model")))
+    for mode, axes in (
+        ("left", P(None, "model")),
+        ("right", P("data", None)),
+        ("two_sided", P()),
+    ):
+        state = (
+            galore_adamw(0.01, rank=2, min_matrix_size=1, projection=mode)
+            .init(p)
+            .leaves
+        )
+        assert state.mu.sharding.is_equivalent_to(NamedSharding(mesh, axes), 2)
+        assert state.nu.sharding.is_equivalent_to(state.mu.sharding, 2)
+    state = apollo_adamw(0.01, rank=2).init(p).leaves
+    assert state.mu.sharding.is_equivalent_to(NamedSharding(mesh, P(None, "data")), 2)
+    assert state.projection.sharding.is_equivalent_to(
+        NamedSharding(mesh, P(None, "model")), 2
+    )
+    pion = scale_by_pion(0.01).init(p)
+    assert pion.m_in.sharding.is_equivalent_to(
+        NamedSharding(mesh, P(None, "model", None)), 3
+    )
+    assert pion.m_out.sharding.is_equivalent_to(
+        NamedSharding(mesh, P(None, "data", None)), 3
+    )
+
+
+def test_galore_gather_policy_uses_actual_matrix_placement():
+    mesh = Mesh(np.array(jax.local_devices()), ("model",))
+    p = jax.device_put(
+        jnp.ones((mesh.size * 2, 4)), NamedSharding(mesh, P("model", None))
+    )
+    plan = TinyPlan(
+        {"w": p}, {"w": "head"}, {"head": TinyGroup("head", "head", None, 1.0, False)}
+    )
+    method = axft.GaLoreConfig(rank=1, min_matrix_size=1)
+    with pytest.raises(ValueError, match="device all-gather"):
+        axft.compile_optimizer(plan, method=replace(method, allow_gathered_svd=False))
+    bundle = axft.compile_optimizer(plan, method=method)
+    assert bundle.method_config["basis_refresh_communication_bytes"] == p.size * 4

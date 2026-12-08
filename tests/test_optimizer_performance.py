@@ -274,20 +274,25 @@ def test_apollo_projection_refresh_retains_seed_and_cadence(monkeypatch):
             ).projection
         )
     )
-    reference = jax.jit(
-        lambda count: original(
+
+    def reference(count):
+        return original(
             projection_seed=0,
             leaf_index=state.leaf_index,
             step=count,
             shape=state.projection.shape,
             dtype=state.projection.dtype,
         )
-    )
+
+    initial = reference(0)
+    _assert_exact(state.projection, initial)
+    compiled_reference = jax.jit(reference)
     for count in range(5):
         actual = jax.block_until_ready(refresh(state, count))
-        expected = reference(count) if count % 3 == 0 else state.projection
+        expected = compiled_reference(count) if count == 3 else initial
         _assert_exact(actual, expected)
-    assert len(calls) == 2
+    # Initialization supplied the step-zero projection. Only step three draws again.
+    assert len(calls) == 1
 
 
 def test_aurora_cg_stops_matvecs_after_convergence(monkeypatch):

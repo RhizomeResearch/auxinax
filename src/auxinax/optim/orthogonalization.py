@@ -267,7 +267,7 @@ def orthogonalize_via_newton_schulz(
             "Input must have shape (m, n) or weight dimension numbers must be "
             f"provided. Got shape={x.shape} and {dimension_numbers=}."
         )
-    if x.ndim == 2:
+    if dimension_numbers is None:
         dimension_numbers = MatrixDimensionNumbers(reduction_axis=0, output_axis=1)
     assert dimension_numbers is not None
 
