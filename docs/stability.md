@@ -43,7 +43,7 @@ require workload-specific validation.
 ## Supported Runtime
 
 The supported runtime range is declared in `pyproject.toml`. CI exercises both the minimum supported JAX/Optax versions
-and the current resolver on Python 3.12. Optional Equinox and Equimo integration is tested separately from the minimal
+and the current resolver on Python 3.12. Optional Equinox and Meristax integration is tested separately from the minimal
 base import.
 
 Collective behavior is tested with multiple CPU devices. GPU-specific kernels, performance, memory use, and production

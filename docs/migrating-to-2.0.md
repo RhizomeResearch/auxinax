@@ -26,12 +26,21 @@ grep -rlw rollfast --include='*.py' . | xargs sed -i 's/\brollfast\b/auxinax/g'
 
 The documentation aliases `auxinax.finetune` as `axft`; keeping your own `rfft` alias also works.
 
+## Meristax integration
+
+Equimo was renamed to Meristax, and the integration follows it. `auxinax.integrations.equimo` is now
+`auxinax.integrations.meristax`, with `adamw_from_meristax_plan` and `make_meristax_update_step` replacing
+`adamw_from_equimo_plan` and `make_equimo_update_step`; `from_meristax_plan` replaces `from_equimo_plan`. The tested
+integration requires `meristax>=3.0.0,<4.0.0`, the first Meristax release. Plans keep the same structure, so the
+structural `auxinax.finetune` builders accept Meristax plans unchanged. The examples now alias `meristax.finetune` as
+`mxft` and `meristax.vision.models` as `mxvm`.
+
 ## Checkpoints
 
 Auxinax does not restore optimizer-state checkpoints written by Rollfast, whether pickle or array checkpoints. Their
 format tags and recorded module paths name `rollfast`, and the loaders raise `OptimizerStateRestoreError` saying the
 checkpoint was written by Rollfast 1.x. Finish or restore those runs with Rollfast 1.x, or start the optimizer state
-afresh with Auxinax. Model weights saved by Equimo or your own code are unaffected.
+afresh with Auxinax. Model weights saved by Meristax or your own code are unaffected.
 
 ## Manifest fields
 

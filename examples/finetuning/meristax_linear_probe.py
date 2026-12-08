@@ -1,19 +1,19 @@
-"""Compile Auxinax AdamW for an Equimo linear-probe plan."""
+"""Compile Auxinax AdamW for an Meristax linear-probe plan."""
 
-import equimo.finetune as eqft
-import equimo.vision.models as em
 import jax
 import jax.numpy as jnp
+import meristax.finetune as mxft
+import meristax.vision.models as mxvm
 import optax
 
 import auxinax.finetune as axft
 from auxinax import apply_updates
 
 key = jax.random.PRNGKey(0)
-model = em.vit_tiny_patch16_224(num_classes=10, key=key)
-plan = eqft.prepare_finetune(
+model = mxvm.vit_tiny_patch16_224(num_classes=10, key=key)
+plan = mxft.prepare_finetune(
     model,
-    trainable=eqft.TrainableSpec(mode="head"),
+    trainable=mxft.TrainableSpec(mode="head"),
 )
 
 recipe = axft.linear_probe_adamw(total_steps=2_000)

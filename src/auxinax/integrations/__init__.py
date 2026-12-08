@@ -1,5 +1,5 @@
 """Optional integration helpers for external model libraries."""
 
-from . import equimo as equimo
+from . import meristax as meristax
 
-__all__ = ("equimo",)
+__all__ = ("meristax",)

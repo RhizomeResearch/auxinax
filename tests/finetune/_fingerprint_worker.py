@@ -104,13 +104,13 @@ def checkpoint(mode: str, path: Path) -> dict:
     return {"fingerprint": bundle.report.fingerprint, "mode": mode}
 
 
-def equimo_fingerprints() -> dict:
-    import equimo.finetune as eqft
-    import equimo.finetune.vision as eqv
-    from equimo.vision.models.eomt import EoMT
-    from equimo.vision.models.pmd import PMTConfig
-    from equimo.vision.models.pmt import PMT
-    from equimo.vision.models.vit import VisionTransformer
+def meristax_fingerprints() -> dict:
+    import meristax.finetune as mxft
+    import meristax.finetune.vision as mxftv
+    from meristax.vision.models.eomt import EoMT
+    from meristax.vision.models.pmd import PMTConfig
+    from meristax.vision.models.pmt import PMT
+    from meristax.vision.models.vit import VisionTransformer
 
     key = jax.random.key(0)
     backbone = VisionTransformer(
@@ -130,15 +130,15 @@ def equimo_fingerprints() -> dict:
     )
     fingerprints = {}
     for name, factory, pooling in (
-        ("pooled", eqft.make_linear_probe, "mean_patch"),
-        ("pointwise", eqv.make_dense_probe, "none"),
+        ("pooled", mxft.make_linear_probe, "mean_patch"),
+        ("pointwise", mxftv.make_dense_probe, "none"),
     ):
         model = factory(
             backbone,
             in_features=8,
             out_features=2,
             key=key,
-            feature_spec=eqft.FeatureSpec(
+            feature_spec=mxft.FeatureSpec(
                 endpoint="features",
                 output_layout="BNC",
                 token_selection="patches",
@@ -147,15 +147,15 @@ def equimo_fingerprints() -> dict:
             ),
         )
         fingerprints[name] = axft.validate_plan(
-            eqft.prepare_finetune(model, trainable=eqft.TrainableSpec(mode="head"))
+            mxft.prepare_finetune(model, trainable=mxft.TrainableSpec(mode="head"))
         ).fingerprint
     fingerprints["eomt"] = axft.validate_plan(
-        eqv.eomt_full_finetune(
+        mxftv.eomt_full_finetune(
             EoMT(backbone, num_classes=2, num_queries=2, num_blocks=1, key=key)
         )
     ).fingerprint
     fingerprints["pmt"] = axft.validate_plan(
-        eqv.pmt_head_finetune(
+        mxftv.pmt_head_finetune(
             PMT(
                 backbone,
                 num_classes=2,
@@ -177,8 +177,8 @@ def equimo_fingerprints() -> dict:
 if __name__ == "__main__":
     print(
         json.dumps(
-            equimo_fingerprints()
-            if sys.argv[1] == "equimo"
+            meristax_fingerprints()
+            if sys.argv[1] == "meristax"
             else checkpoint(sys.argv[1], Path(sys.argv[2])),
             sort_keys=True,
         )

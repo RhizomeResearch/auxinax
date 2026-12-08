@@ -49,7 +49,7 @@ primitives.
 
 Implemented:
 
-- structural plan protocols with no Equimo import;
+- structural plan protocols with no Meristax import;
 - strict trainable/label PyTree validation;
 - normalized group metadata and stable structure fingerprints;
 - constant, warmup-cosine, WSD, linear, and polynomial schedules;
@@ -62,7 +62,7 @@ Implemented:
 - Optax finite guard and `MultiSteps` accumulation;
 - EMA and SWA evaluation views, with the accumulation caveat recorded below;
 - SAM/ASAM two-pass step helpers with exact microbatch accumulation;
-- AdaLoRA fixed-shape budget/rank-mask controller utilities with Equimo rank-pattern application;
+- AdaLoRA fixed-shape budget/rank-mask controller utilities with Meristax rank-pattern application;
 - measured optimizer-state memory summaries, including Kron preconditioner factors;
 - static optimizer-state memory estimates, including Kron preconditioner factors and Lipschitz auxiliaries before
   optimizer initialization;
@@ -73,7 +73,7 @@ Implemented:
 - runnable benchmark smoke harnesses for state memory, tiny-step throughput, and toy AdamW/AdamW8 convergence with
   environment metadata.
 
-Stable-release gates run the benchmark harnesses as CPU smoke tests. Target hardware, target Equimo models, real batch
+Stable-release gates run the benchmark harnesses as CPU smoke tests. Target hardware, target Meristax models, real batch
 shapes, and production sharding must still be measured before making task-quality or accelerator-specific performance
 claims; they are not prerequisites for the CPU-validated API release.
 
@@ -107,7 +107,7 @@ Final validation on Python 3.12 / CPU:
 
 - `uv run --frozen --no-sync pytest -q --tb=short`: 692 passed, 2 skipped.
 - An isolated JAX 0.6.2 / Optax 0.2.8 / Equinox 0.13.6 environment ran the CI minimum-version suite, excluding the
-  optional Equimo integrations: 674 passed, 2 skipped. The base import also passed before installing Equinox.
+  optional Meristax integrations: 674 passed, 2 skipped. The base import also passed before installing Equinox.
 - `XLA_FLAGS=--xla_force_host_platform_device_count=4 uv run --frozen --no-sync pytest tests/test_multidevice_cpu.py -q`:
   2 passed.
 - Ruff lint, Ruff format checks, Ty, version consistency, and all six CI example/benchmark smoke commands passed.

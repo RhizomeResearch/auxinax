@@ -1,6 +1,6 @@
 # Fine-Tuning Averaging
 
-Auxinax keeps EMA and SWA on the optimizer side. Equimo still owns the model tree and frozen/trainable partition;
+Auxinax keeps EMA and SWA on the optimizer side. Meristax still owns the model tree and frozen/trainable partition;
 Auxinax maintains extra parameter views inside the optimizer state.
 
 ```python

@@ -1,35 +1,34 @@
 from types import SimpleNamespace
 
-import equimo.finetune as eqft
-import equimo.finetune.vision as eqv
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import meristax.finetune as mxft
+import meristax.finetune.vision as mxftv
 import pytest
 
 import auxinax.finetune as axft
 from auxinax import apply_updates
-from auxinax.integrations import equimo
+from auxinax.integrations import meristax
 from tests.finetune.helpers import ARRAY_LIMITS, fingerprint_process, tiny_plan
 
 
 @pytest.mark.integration
-def test_default_no_decay_tags_mirror_equimo():
-    # equimo.core.parameters first ships in Equimo 2.8.
-    parameters = pytest.importorskip("equimo.core.parameters")
+def test_default_no_decay_tags_mirror_meristax():
+    parameters = pytest.importorskip("meristax.core.parameters")
 
     assert axft.DEFAULT_NO_DECAY_TAGS == parameters.DEFAULT_NO_DECAY_TAGS
 
 
 @pytest.mark.integration
-def test_real_equimo_plan_compiles_and_updates_finitely():
+def test_real_meristax_plan_compiles_and_updates_finitely():
     key = jax.random.PRNGKey(0)
     model = eqx.nn.MLP(4, 2, 8, 2, key=key)
-    plan = eqft.prepare_finetune(
+    plan = mxft.prepare_finetune(
         model,
-        trainable=eqft.TrainableSpec(mode="full"),
+        trainable=mxft.TrainableSpec(mode="full"),
     )
-    optimizer = equimo.adamw_from_equimo_plan(
+    optimizer = meristax.adamw_from_meristax_plan(
         plan,
         total_steps=10,
         base_lr=1e-3,
@@ -52,8 +51,8 @@ def test_real_equimo_plan_compiles_and_updates_finitely():
     assert all(bool(jnp.all(jnp.isfinite(leaf))) for leaf in jax.tree.leaves(updated))
 
 
-def test_equimo_integration_accepts_structural_plan_without_importing_equimo():
-    bundle = equimo.adamw_from_equimo_plan(
+def test_meristax_integration_accepts_structural_plan_without_importing_meristax():
+    bundle = meristax.adamw_from_meristax_plan(
         tiny_plan(),
         total_steps=10,
         schedule="constant",
@@ -63,7 +62,7 @@ def test_equimo_integration_accepts_structural_plan_without_importing_equimo():
     assert bundle.report.trainable_params == 14
 
 
-def test_equimo_compiler_integration_does_not_require_combine():
+def test_meristax_compiler_integration_does_not_require_combine():
     source = tiny_plan()
     plan = SimpleNamespace(
         trainable=source.trainable,
@@ -73,7 +72,7 @@ def test_equimo_compiler_integration_does_not_require_combine():
         identities=source.identities,
     )
 
-    bundle = equimo.adamw_from_equimo_plan(
+    bundle = meristax.adamw_from_meristax_plan(
         plan,
         total_steps=10,
         schedule="constant",
@@ -83,7 +82,7 @@ def test_equimo_compiler_integration_does_not_require_combine():
     assert bundle.report.trainable_params == 14
 
 
-def test_equimo_update_integration_requires_combine():
+def test_meristax_update_integration_requires_combine():
     source = tiny_plan()
     plan = SimpleNamespace(
         trainable=source.trainable,
@@ -93,7 +92,7 @@ def test_equimo_update_integration_requires_combine():
         identities=source.identities,
     )
 
-    optimizer = equimo.adamw_from_equimo_plan(
+    optimizer = meristax.adamw_from_meristax_plan(
         plan,
         total_steps=10,
         schedule="constant",
@@ -101,7 +100,7 @@ def test_equimo_update_integration_requires_combine():
     )
 
     with pytest.raises(TypeError, match="combine"):
-        equimo.make_equimo_update_step(plan, lambda _: 0.0, optimizer)
+        meristax.make_meristax_update_step(plan, lambda _: 0.0, optimizer)
 
 
 class _TinyVision(eqx.Module):
@@ -122,10 +121,10 @@ class _TinyVision(eqx.Module):
 @pytest.mark.integration
 @pytest.mark.parametrize("task", ("classification", "dense"))
 @pytest.mark.parametrize("trainability", ("head", "full"))
-def test_safe_checkpoint_resumes_equimo_probe_plans(tmp_path, task, trainability):
+def test_safe_checkpoint_resumes_meristax_probe_plans(tmp_path, task, trainability):
     backbone = _TinyVision(jnp.ones((2, 3), dtype=jnp.float32))
     key = jax.random.key(0)
-    spec = eqft.FeatureSpec(
+    spec = mxft.FeatureSpec(
         endpoint="features",
         output_layout="BNC",
         token_selection="patches",
@@ -133,14 +132,14 @@ def test_safe_checkpoint_resumes_equimo_probe_plans(tmp_path, task, trainability
         return_metadata=True,
     )
     if task == "classification":
-        model = eqft.make_linear_probe(
+        model = mxft.make_linear_probe(
             backbone, in_features=3, out_features=2, key=key, feature_spec=spec
         )
     else:
-        model = eqv.make_dense_probe(
+        model = mxftv.make_dense_probe(
             backbone, in_features=3, out_features=3, key=key, feature_spec=spec
         )
-    plan = eqft.prepare_finetune(model, trainable=eqft.TrainableSpec(mode=trainability))
+    plan = mxft.prepare_finetune(model, trainable=mxft.TrainableSpec(mode=trainability))
     bundle = axft.adamw_from_plan(
         plan, total_steps=4, schedule="constant", clip_global_norm=None
     )
@@ -191,10 +190,10 @@ def test_safe_checkpoint_resumes_equimo_probe_plans(tmp_path, task, trainability
 
 
 @pytest.mark.integration
-def test_equimo_fingerprints_survive_restart(tmp_path):
-    first = fingerprint_process("equimo", 1, tmp_path)
+def test_meristax_fingerprints_survive_restart(tmp_path):
+    first = fingerprint_process("meristax", 1, tmp_path)
     other_directory = tmp_path / "reader"
     other_directory.mkdir()
-    second = fingerprint_process("equimo", 42, other_directory)
+    second = fingerprint_process("meristax", 42, other_directory)
     assert set(first) == {"pooled", "pointwise", "eomt", "pmt"}
     assert first == second

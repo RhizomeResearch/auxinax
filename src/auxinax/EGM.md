@@ -39,7 +39,7 @@ while organizing plan-based fine-tuning and third-party adapters into dedicated 
   - [`finetune`](./finetune/EGM.md): Plan validation, parameter-group rules, recipes, optimizer/step compilation,
     AdaLoRA, evaluation views, diagnostics, host offload, state migration, and checkpoints.
   - [`integrations`](./integrations/EGM.md): Structural duck-typed adapters for optional third-party fine-tuning plans
-    (`equimo`).
+    (`meristax`).
   - [`optim`](./optim/EGM.md): First-order, 8-bit quantized, subspace-projected, spectral/orthogonalized matrix,
     Kronecker-preconditioned, norm-projected, initialization-anchored, and SAM optimizers.
   - [`schedules`](./schedules/EGM.md): Learning-rate schedules (`wsd`, `cosine_annealing`, `power_decay`, `interval`)
@@ -48,7 +48,7 @@ while organizing plan-based fine-tuning and third-party adapters into dedicated 
 ## Invariants
 
 - Minimal base import path (`[__init__.py:__all__]`): Importing `auxinax` loads only core `jax`/`optax`-backed `.optim`,
-  `.schedules`, and `.utils` symbols; `.finetune`, `.integrations`, and optional `equinox`/`equimo` dependencies are
+  `.schedules`, and `.utils` symbols; `.finetune`, `.integrations`, and optional `equinox`/`meristax` dependencies are
   never pulled into the base import path.
 - Explicit stochastic-rounding PRNG ownership (`[utils.py:apply_updates]`, `[utils.py:apply_updates_prefix]`,
   `[utils.py:_stochastic_round_bf16]`): `apply_updates` and `apply_updates_prefix` raise `ValueError` when

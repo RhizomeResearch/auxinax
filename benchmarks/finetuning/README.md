@@ -23,5 +23,5 @@ PYTHONPATH=src uv run python benchmarks/finetuning/update_paths.py --size small 
 ```
 
 Each payload records Python/JAX/Auxinax versions, devices, warmup iterations, measured iterations, and whether metrics
-are model-only or end-to-end. For publishable comparisons, rerun these patterns with the target Equimo model, real batch
-shape, dtype, sharding, and enough warmup/measured iterations for the hardware.
+are model-only or end-to-end. For publishable comparisons, rerun these patterns with the target Meristax model, real
+batch shape, dtype, sharding, and enough warmup/measured iterations for the hardware.

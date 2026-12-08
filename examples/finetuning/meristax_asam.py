@@ -1,16 +1,16 @@
-"""Configure Auxinax ASAM from an Equimo fine-tuning plan."""
+"""Configure Auxinax ASAM from an Meristax fine-tuning plan."""
 
-import equimo.finetune as eqft
 import equinox as eqx
 import jax
+import meristax.finetune as mxft
 
 import auxinax.finetune as axft
 
 key = jax.random.PRNGKey(0)
 model = eqx.nn.MLP(4, 2, 8, 2, key=key)
-plan = eqft.prepare_finetune(
+plan = mxft.prepare_finetune(
     model,
-    trainable=eqft.TrainableSpec(mode="full"),
+    trainable=mxft.TrainableSpec(mode="full"),
 )
 
 base = axft.adamw_from_plan(

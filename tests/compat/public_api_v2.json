@@ -258,6 +258,6 @@
     "with_state_offload"
   ],
   "auxinax.integrations": [
-    "equimo"
+    "meristax"
   ]
 }

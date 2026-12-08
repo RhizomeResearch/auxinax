@@ -1,8 +1,8 @@
-import equimo.vision.models as em
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
+import meristax.vision.models as mxvm
 import pytest
 
 from auxinax import apply_updates
@@ -35,7 +35,7 @@ def vit_and_data():
     key = jr.PRNGKey(42)
     x = jr.normal(key, (3, 64, 64))
     y = jnp.ones((10,))
-    model = em.VisionTransformer(  # ty: ignore[unresolved-attribute]
+    model = mxvm.VisionTransformer(  # ty: ignore[unresolved-attribute]
         img_size=64,
         in_channels=3,
         dim=32,

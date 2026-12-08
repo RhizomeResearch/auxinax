@@ -1,10 +1,10 @@
 # Fine-Tuning Compatibility and Migration
 
 Auxinax accepts a structural fine-tuning plan: `trainable`, `frozen`, `labels`, `group_specs`, and `identities`. The
-trees must align, and trainable leaves need stable logical IDs. Compilation does not import Equimo; plan-aware update
-helpers additionally require `combine(trainable)`. Equimo is an optional integration dependency. The declared
+trees must align, and trainable leaves need stable logical IDs. Compilation does not import Meristax; plan-aware update
+helpers additionally require `combine(trainable)`. Meristax is an optional integration dependency. The declared
 development range in `pyproject.toml` is an API range, not a claim that every release in it has been tested. Record the
-exact Python, Equimo, Equinox, JAX, jaxlib, Optax, and Auxinax versions used for each training run.
+exact Python, Meristax, Equinox, JAX, jaxlib, Optax, and Auxinax versions used for each training run.
 
 ## Moving to the current fine-tuning APIs
 

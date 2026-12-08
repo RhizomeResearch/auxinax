@@ -205,21 +205,21 @@ evaluation parameters, and stochastic rounding helpers.
 
 Runnable examples live under [`examples/`](./examples):
 
-| Script                                                                           | Covers                                                                                            |
-| -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| [`examples/adamw_quickstart.py`](./examples/adamw_quickstart.py)                 | AdamW on a small PyTree with a weight-decay mask                                                  |
-| [`examples/schedule_free_eval.py`](./examples/schedule_free_eval.py)             | Schedule-Free Adam training parameters and averaged eval parameters                               |
-| [`examples/finetuning/`](./examples/finetuning)                                  | Equimo plan-aware optimizers, EMA/SWA, SAM/ASAM, AdaLoRA, state migration, and memory diagnostics |
-| [`examples/finetuning/low_precision.py`](./examples/finetuning/low_precision.py) | BF16 precision modes, stochastic parameter rounding, and exact step-state resume, without Equimo  |
+| Script                                                                           | Covers                                                                                              |
+| -------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| [`examples/adamw_quickstart.py`](./examples/adamw_quickstart.py)                 | AdamW on a small PyTree with a weight-decay mask                                                    |
+| [`examples/schedule_free_eval.py`](./examples/schedule_free_eval.py)             | Schedule-Free Adam training parameters and averaged eval parameters                                 |
+| [`examples/finetuning/`](./examples/finetuning)                                  | Meristax plan-aware optimizers, EMA/SWA, SAM/ASAM, AdaLoRA, state migration, and memory diagnostics |
+| [`examples/finetuning/low_precision.py`](./examples/finetuning/low_precision.py) | BF16 precision modes, stochastic parameter rounding, and exact step-state resume, without Meristax  |
 
-`auxinax.finetune` compiles model-library fine-tuning plans into grouped Optax optimizers. It is designed for Equimo's
-`equimo.finetune.FineTunePlan`, but the core only requires a structural plan with five fields: `trainable`, `frozen`,
+`auxinax.finetune` compiles model-library fine-tuning plans into grouped Optax optimizers. It is designed for Meristax's
+`meristax.finetune.FineTunePlan`, but the core only requires a structural plan with five fields: `trainable`, `frozen`,
 `labels`, `group_specs`, and `identities`. The `frozen`, `labels`, and `identities` trees must align structurally with
 `trainable`, and each trainable identity must provide a stable `logical_id`. Plan-aware step helpers additionally
 require a `combine(trainable)` method; compiler-only plans do not.
 
-The development integration supports Equimo `>=2.4.0,<3.0.0`. Equimo 1.x does not provide the `equimo.finetune` plan
-API, and a future 3.x API must be verified before widening this interval.
+The development integration supports Meristax `>=3.0.0,<4.0.0`. A future 4.x API must be verified before widening this
+interval.
 
 ```python
 import auxinax.finetune as axft
@@ -808,9 +808,9 @@ def step(model, opt_state, batch, key):
     return new_model, new_opt_state, loss
 ```
 
-For Equimo models, select the optimized leaves with `equimo.core.parameters.trainable_mask(model)` instead of
+For Meristax models, select the optimized leaves with `meristax.core.parameters.trainable_mask(model)` instead of
 `eqx.is_inexact_array`, so that buffers such as frozen PEFT bases stay out of the optimizer, and pass
-`weight_decay_mask=equimo.core.parameters.weight_decay_mask` to optimizers that decay weights (Equimo 2.8 or later).
+`weight_decay_mask=meristax.core.parameters.weight_decay_mask` to optimizers that decay weights.
 
 Plan-aware fine-tuning applies the same rounding through
 `PrecisionConfig(master_params="never", parameter_rounding="stochastic")`, or the `axft.bf16_master_free_precision()`

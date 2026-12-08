@@ -23,7 +23,7 @@ Repository-specific reference for `auxinax` (Python 3.12+ JAX/Optax optimizers, 
 ## Cross-Cutting Code Conventions
 
 - **Base import firewall & public API snapshot:** Base `import auxinax` depends only on `jax` and `optax`—never pull
-  `equinox`, `equimo`, `auxinax.finetune`, or `auxinax.integrations` into the base import path. Intentional `__all__`
+  `equinox`, `meristax`, `auxinax.finetune`, or `auxinax.integrations` into the base import path. Intentional `__all__`
   changes across public packages ([docs/stability.md](docs/stability.md)) must update `tests/compat/public_api_v2.json`.
   Keep `version` in `pyproject.toml` and `src/auxinax/__init__.py` identical (CI asserts equality).
 - **Optax PyTree, sharding, precision, and `apply_updates`:** Keep `init`/`update` pure over JAX PyTrees (`None` and
@@ -57,6 +57,6 @@ uv run mdformat --check --wrap 120 ./*.md benchmarks docs examples src tests
   while local runs use the local lock, and `.gitlab-ci.yml` (`test-minimum`) also tests minimum `jax==0.6.2` and
   `optax==0.2.8`. Code and `ty` annotations must work across both bounds; to reproduce CI's fresh resolution, install
   `--group pyproject.toml:dev` into an external venv and run `ty check --python <venv>/bin/python`.
-- **Local `Equimo` integration testing:** Integration tests default to the `equimo` release in `uv.lock`; test against a
-  local checkout without mutating the lock via
-  `devenv shell -- uv run --with-editable ../Equimo pytest tests/test_equimo_integration.py tests/integrations`.
+- **Local `Meristax` integration testing:** Integration tests default to the `meristax` release in `uv.lock`; test
+  against a local checkout without mutating the lock via
+  `devenv shell -- uv run --with-editable ../Equimo pytest tests/test_meristax_integration.py tests/integrations`.

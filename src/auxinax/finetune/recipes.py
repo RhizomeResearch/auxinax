@@ -34,7 +34,7 @@ class FineTuneOptimizerRecipe:
     group_rules: tuple[GroupRule, ...] = ()
 
 
-# Mirrors equimo.core.parameters.DEFAULT_NO_DECAY_TAGS, which Equimo plans
+# Mirrors meristax.core.parameters.DEFAULT_NO_DECAY_TAGS, which Meristax plans
 # already apply; these rules matter for plans from other producers.
 DEFAULT_NO_DECAY_TAGS = (
     "bias",

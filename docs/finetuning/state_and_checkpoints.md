@@ -174,8 +174,8 @@ Auxinax does not restore checkpoints written by Rollfast 1.x, the package's name
 recorded module paths name `rollfast`, and every loader raises `OptimizerStateRestoreError` saying the checkpoint was
 written by Rollfast 1.x. Finish or restore those runs with Rollfast 1.x.
 
-Equimo model/delta serialization remains separate. Save the Equimo model or fine-tuning bundle with Equimo, and save the
-Auxinax optimizer state alongside it with the same training step metadata.
+Meristax model/delta serialization remains separate. Save the Meristax model or fine-tuning bundle with Meristax, and
+save the Auxinax optimizer state alongside it with the same training step metadata.
 
 For evaluation, retain the matching model-state snapshot and successful-update count in the checkpoint. Pass the loaded
 checkpoint to `bind_evaluation_view` with an explicit view and both artifact IDs; the returned model, model state and

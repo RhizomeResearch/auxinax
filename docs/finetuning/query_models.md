@@ -19,7 +19,7 @@ Start with a physical batch and `accumulation_steps=1`. Declare whether each los
 points, pixels, or another explicit denominator. Query classification, mask BCE, and Dice can have different
 denominators: sum each component's numerators and denominators across the physical batch before dividing and applying
 its coefficient. Averaging per-image scalar losses gives different weighting. A weighted sum of these ratios cannot
-generally use one `LossBundle.normalizer` for exact accumulation. With Equimo's query-training utilities, use
+generally use one `LossBundle.normalizer` for exact accumulation. With Meristax's query-training utilities, use
 `reduce_query_losses` on the vmapped results. Its named-axis reduction combines loss statistics; the caller still owns
 parameter-gradient aggregation.
 
@@ -33,7 +33,7 @@ accumulation is needed later, qualify each loss denominator and normalization-st
 effective batch sizes.
 
 Prepare assignments and sampled-point context from the same forward whose predictions enter the differentiated loss.
-Equimo's `prepare_query_loss` and `query_segmentation_loss` can run together inside that loss callback; preparation
+Meristax's `prepare_query_loss` and `query_segmentation_loss` can run together inside that loss callback; preparation
 stops differentiation through matching and point selection and does not require a second model forward. Return the
 proposed normalization state with the loss and commit it once through the update helper. Keep images, targets, and
 incoming model state as explicit compiled-step arguments. If a forward is intentionally recomputed, replay its keys,

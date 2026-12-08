@@ -8,14 +8,14 @@ policy was changed in this test pass.
 
 ## Protected behavior and audit coverage
 
-| Area                                                                              | Evidence retained                                                                                                                                                                                                                      |
-| --------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Optimizer primitives and wrappers (`tests/test_*.py`)                             | Mathematical references, fallback routing, masks, dimensions, defaults, moment state, complex values, low precision, finite guards, PRNG and schedule semantics. Primitive, wrapper, and integration tests remain distinct boundaries. |
-| Fine-tuning compilers and policies (`tests/finetune/`)                            | Group rules, plan validation, quantization eligibility, schedules, clipping, accumulation, SAM, stateful updates, master parameters, loss scaling, averaging, and AdaLoRA.                                                             |
-| Persistence and state management (`tests/finetune/`)                              | Checkpoint trust, schema and metadata compatibility, next-update equivalence, migration clocks, rollback, memory accounting, offload, and sharding.                                                                                    |
-| Public compatibility (`tests/compat/`, `tests/test_api.py`)                       | Exact exports, attribute availability, aliases, required signature parameters, and safe key defaults.                                                                                                                                  |
-| Optional integrations (`tests/test_equimo_integration.py`, `tests/integrations/`) | All 14 ViT optimizer configurations and the four Equimo plan integration cases.                                                                                                                                                        |
-| Distributed behavior                                                              | Logical partition/replica axes, named sharding, and physical CPU device collectives.                                                                                                                                                   |
+| Area                                                                                | Evidence retained                                                                                                                                                                                                                      |
+| ----------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Optimizer primitives and wrappers (`tests/test_*.py`)                               | Mathematical references, fallback routing, masks, dimensions, defaults, moment state, complex values, low precision, finite guards, PRNG and schedule semantics. Primitive, wrapper, and integration tests remain distinct boundaries. |
+| Fine-tuning compilers and policies (`tests/finetune/`)                              | Group rules, plan validation, quantization eligibility, schedules, clipping, accumulation, SAM, stateful updates, master parameters, loss scaling, averaging, and AdaLoRA.                                                             |
+| Persistence and state management (`tests/finetune/`)                                | Checkpoint trust, schema and metadata compatibility, next-update equivalence, migration clocks, rollback, memory accounting, offload, and sharding.                                                                                    |
+| Public compatibility (`tests/compat/`, `tests/test_api.py`)                         | Exact exports, attribute availability, aliases, required signature parameters, and safe key defaults.                                                                                                                                  |
+| Optional integrations (`tests/test_meristax_integration.py`, `tests/integrations/`) | All 14 ViT optimizer configurations and the four Meristax plan integration cases.                                                                                                                                                      |
+| Distributed behavior                                                                | Logical partition/replica axes, named sharding, and physical CPU device collectives.                                                                                                                                                   |
 
 ## Changes and preservation evidence
 
@@ -65,8 +65,8 @@ equivalence of execution, inputs, assertions, metadata, and isolation rather tha
   remain intentional.
 - Quantizer codebook hashes remain checkpoint-compatibility evidence. Public export lists are small enough to review
   directly, whereas these hashes protect exact numeric byte sequences.
-- Primitive, compiler, ViT, and real Equimo-plan tests are not interchangeable. Model fixtures remain function-scoped to
-  preserve isolation.
+- Primitive, compiler, ViT, and real Meristax-plan tests are not interchangeable. Model fixtures remain function-scoped
+  to preserve isolation.
 - Named-axis `vmap` tests do not replace physical device tests. GPU verification was unavailable; the existing CPU
   device checks remain in CI.
 - No remaining material candidate had sufficient justification for another merge or removal. Further cross-optimizer
@@ -83,7 +83,7 @@ compatibility used a separate temporary environment with the same Python 3.12 an
 - Focused checks passed after each conceptual change: fine-tuning (286), collectives (6), ViT integration (14),
   export/config compatibility (29), signatures (14), rounding (23), NorMuon (28), Hyperball (26), and SODA (25).
 - Minimum JAX/JAXlib 0.6.2, Optax 0.2.8, Equinox 0.13.6:
-  `pytest -q --ignore=tests/test_equimo_integration.py --ignore=tests/integrations` — 678 passed, 2 skipped in 86.55
+  `pytest -q --ignore=tests/test_meristax_integration.py --ignore=tests/integrations` — 678 passed, 2 skipped in 86.55
   seconds.
 - Physical CPU devices:
   `XLA_FLAGS=--xla_force_host_platform_device_count=4 uv run --frozen --no-sync pytest tests/test_multidevice_cpu.py -q`

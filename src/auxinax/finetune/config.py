@@ -1076,7 +1076,7 @@ class LossBundle:
 
 @dataclass(frozen=True)
 class AuxLossRule:
-    """How Auxinax combines one Equimo-provided auxiliary loss."""
+    """How Auxinax combines one Meristax-provided auxiliary loss."""
 
     name: str
     coefficient: float | ScheduleConfig

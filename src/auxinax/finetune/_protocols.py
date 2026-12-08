@@ -24,8 +24,8 @@ class GroupSpecProtocol(Protocol):
 class FineTunePlanProtocol(Protocol):
     """Minimum structural protocol for compiling a fine-tuning plan.
 
-    Equimo's ``FineTunePlan`` satisfies this protocol, but Auxinax does not
-    import Equimo to check it.
+    Meristax's ``FineTunePlan`` satisfies this protocol, but Auxinax does not
+    import Meristax to check it.
     """
 
     trainable: PyTree

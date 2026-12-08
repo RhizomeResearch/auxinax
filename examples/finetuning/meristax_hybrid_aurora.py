@@ -1,16 +1,16 @@
-"""Compile Auxinax Aurora/Adam for an Equimo fine-tuning plan."""
+"""Compile Auxinax Aurora/Adam for an Meristax fine-tuning plan."""
 
-import equimo.finetune as eqft
-import equimo.vision.models as em
 import jax
+import meristax.finetune as mxft
+import meristax.vision.models as mxvm
 
 import auxinax.finetune as axft
 
 key = jax.random.PRNGKey(0)
-model = em.vit_tiny_patch16_224(num_classes=10, key=key)
-plan = eqft.prepare_finetune(
+model = mxvm.vit_tiny_patch16_224(num_classes=10, key=key)
+plan = mxft.prepare_finetune(
     model,
-    trainable=eqft.TrainableSpec(mode="head"),
+    trainable=mxft.TrainableSpec(mode="head"),
 )
 
 optim = axft.hybrid_aurora_adam_from_plan(

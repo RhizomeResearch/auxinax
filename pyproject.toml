@@ -52,7 +52,7 @@ wheel-exclude = ["EGM.md"]
 
 [dependency-groups]
 dev = [
-    "equimo>=2.4.0,<3.0.0",
+    "meristax>=3.0.0,<4.0.0",
     "equinox>=0.13.6",
     "pre-commit>=4.5.1",
     "pytest>=9.0.2",

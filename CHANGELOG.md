@@ -24,6 +24,10 @@ release notes are available in [`docs/releases/2.0.0.md`](./docs/releases/2.0.0.
 - **Breaking:** manifests record the installed version as `auxinax_revision` instead of `rollfast_revision`, and
   fine-tuning method profiles name `auxinax` (`implemented_profile="auxinax_muon"`,
   `matrix_optimizer="auxinax.optim.muon"`, `projection_profile="auxinax_memory_min_auto"`, and the like).
+- **Breaking:** the Equimo integration follows Equimo's rename to Meristax. `auxinax.integrations.equimo` is now
+  `auxinax.integrations.meristax`, exporting `adamw_from_meristax_plan`, `from_meristax_plan`,
+  `make_meristax_update_step`, and `transition_lpft_stage`. The development integration requires
+  `meristax>=3.0.0,<4.0.0`, and the fine-tuning examples are named `examples/finetuning/meristax_*.py`.
 - Project links point to the public repository at https://github.com/RhizomeResearch/auxinax.
 
 ## [1.7.1] - 2026-12-08

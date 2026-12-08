@@ -24,7 +24,7 @@ PyTrees under `jax.jit`, mixed precision, and multi-device SPMD sharding.
     memory/precision diagnostics, host offload, state migration, and single-file pickle or multi-host NPY array
     checkpoints.
   - `auxinax/integrations`: [`./auxinax/integrations/EGM.md`](./auxinax/integrations/EGM.md) - Optional duck-typed
-    third-party plan adapters (`equimo.py`) isolated from core imports.
+    third-party plan adapters (`meristax.py`) isolated from core imports.
 
 ## Global Invariants
 
@@ -41,7 +41,7 @@ PyTrees under `jax.jit`, mixed precision, and multi-device SPMD sharding.
 - CUDA-Graph-Safe Branching (`[auxinax/utils.py:_run_if]`, `[auxinax/finetune/transforms.py:always_skip_nonfinite]`):
   Traced update paths avoid top-level `jax.lax.cond`, using `jnp.where` for cheap elementwise selection and shared
   `_run_if` zero-or-one-trip `while_loop` gates for expensive periodic or probabilistic work.
-- Optional Dependency & Trust Boundaries (`[auxinax/__init__.py]`, `[auxinax/integrations/equimo.py]`,
+- Optional Dependency & Trust Boundaries (`[auxinax/__init__.py]`, `[auxinax/integrations/meristax.py]`,
   `[auxinax/finetune/serialization.py]`, `[auxinax/finetune/array_storage.py]`): Base imports depend only on `jax` and
   `optax`; `load_state_checkpoint` rejects pickle deserialization unless `trusted=True`, and
   `load_array_state_checkpoint` enforces resource limits, `O_NOFOLLOW` regular-file checks, SHA-256 verification, and

@@ -1,27 +1,27 @@
-"""Build grouped Schedule-Free Adam for an Equimo LoRA plan."""
+"""Build an Auxinax optimizer for an Meristax LoRA plan."""
 
-import equimo.finetune as eqft
-import equimo.vision.models as em
 import jax
 import jax.numpy as jnp
+import meristax.finetune as mxft
+import meristax.vision.models as mxvm
 import optax
 
 import auxinax.finetune as axft
 from auxinax import apply_updates
 
 key = jax.random.PRNGKey(0)
-model = em.vit_tiny_patch16_224(num_classes=10, key=key)
-lora_model = eqft.apply_lora(
+model = mxvm.vit_tiny_patch16_224(num_classes=10, key=key)
+lora_model = mxft.apply_lora(
     model,
-    eqft.LoRAConfig(rank=8, alpha=16.0),
+    mxft.LoRAConfig(rank=8, alpha=16.0),
     key=jax.random.PRNGKey(1),
 )
-plan = eqft.prepare_finetune(
+plan = mxft.prepare_finetune(
     lora_model,
-    trainable=eqft.TrainableSpec(mode="peft", method_name="lora"),
+    trainable=mxft.TrainableSpec(mode="peft", method_name="lora"),
 )
 
-optim = axft.schedule_free_adam_from_plan(
+optim = axft.adamw_from_plan(
     plan,
     total_steps=10_000,
     base_lr=2e-4,
@@ -42,9 +42,6 @@ y = jnp.array([0, 1], dtype=jnp.int32)
 loss, grads = jax.value_and_grad(loss_fn)(plan.trainable, x, y)
 updates, opt_state = optim.update(grads, opt_state, plan.trainable)
 trainable = apply_updates(plan.trainable, updates, stochastic=False)
+model = plan.combine(trainable)
 
-# Use eval params for validation/checkpointing with Schedule-Free optimizers.
-eval_model = plan.combine(optim.eval_params(trainable, opt_state))
-del eval_model
-
-print(loss, optim.report.group_table())
+print(loss, optim.report)

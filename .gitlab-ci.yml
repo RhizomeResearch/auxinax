@@ -51,7 +51,7 @@ test-minimum:
     - uv sync --no-dev
     - uv pip install "jax==$MIN_JAX_VERSION" "jaxlib==$MIN_JAX_VERSION" "optax==$MIN_OPTAX_VERSION" "equinox==0.13.6" "pytest>=9.0.2"
   script:
-    - uv run --no-sync pytest --ignore=tests/test_equimo_integration.py --ignore=tests/integrations --junitxml=report-minimum.xml
+    - uv run --no-sync pytest --ignore=tests/test_meristax_integration.py --ignore=tests/integrations --junitxml=report-minimum.xml
   artifacts:
     reports:
       junit: report-minimum.xml
