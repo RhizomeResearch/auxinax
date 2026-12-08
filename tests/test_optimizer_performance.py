@@ -8,12 +8,12 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from rollfast.optim.adam import scale_by_adam
-from rollfast.optim.adam8 import _init_moment_leaf, quantize_blocks, scale_by_adam8
-from rollfast.optim.apollo import apollo_adamw
-from rollfast.optim.galore import galore_adamw
-from rollfast.optim.hyperball import apply_hyperball
-from rollfast.optim.psgd import _init_Q_exprs, _precond_grad, scale_by_kron
+from auxinax.optim.adam import scale_by_adam
+from auxinax.optim.adam8 import _init_moment_leaf, quantize_blocks, scale_by_adam8
+from auxinax.optim.apollo import apollo_adamw
+from auxinax.optim.galore import galore_adamw
+from auxinax.optim.hyperball import apply_hyperball
+from auxinax.optim.psgd import _init_Q_exprs, _precond_grad, scale_by_kron
 
 
 def _assert_exact(actual, expected):
@@ -61,7 +61,7 @@ def _conds_outside_loops(jaxpr):
 
 
 def _optimizers():
-    import rollfast as r
+    import auxinax as r
 
     sf = {"learning_rate": 0.01, "total_steps": 10}
     return {
@@ -96,20 +96,20 @@ def test_optimizer_updates_keep_conds_out_of_cuda_graphs(name):
 
 
 def test_finetune_update_paths_keep_conds_out_of_cuda_graphs():
-    import rollfast.finetune as rfft
+    import auxinax.finetune as axft
     from tests.finetune.helpers import tiny_plan
 
     plan = tiny_plan()
-    averaged = rfft.adamw_from_plan(
+    averaged = axft.adamw_from_plan(
         plan,
         total_steps=10,
-        ema=rfft.EMAConfig(enabled=True),
-        swa=rfft.SWAConfig(enabled=True, start_step=0),
+        ema=axft.EMAConfig(enabled=True),
+        swa=axft.SWAConfig(enabled=True, start_step=0),
     )
 
     def bundle_loss(params, value):
         loss = sum(jnp.sum((leaf - value) ** 2) for leaf in jax.tree.leaves(params))
-        return rfft.LossBundle(
+        return axft.LossBundle(
             loss_sum=loss,
             normalizer=jnp.asarray(1.0),
             metrics_sums={},
@@ -117,11 +117,11 @@ def test_finetune_update_paths_keep_conds_out_of_cuda_graphs():
             new_model_state=None,
         )
 
-    accumulation = rfft.AccumulationConfig(steps=2)
-    accumulate = rfft.make_accumulating_loss_bundle_update_step(
+    accumulation = axft.AccumulationConfig(steps=2)
+    accumulate = axft.make_accumulating_loss_bundle_update_step(
         bundle_loss, averaged, accumulation=accumulation
     )
-    controller = rfft.make_adalora_controller({"a": 4, "b": 4}, total_steps=10)
+    controller = axft.make_adalora_controller({"a": 4, "b": 4}, total_steps=10)
     params = plan.trainable
 
     graphs = [
@@ -129,7 +129,7 @@ def test_finetune_update_paths_keep_conds_out_of_cuda_graphs():
         jax.make_jaxpr(accumulate)(
             params,
             averaged.init(params),
-            rfft.init_accumulation_state(params, accumulation),
+            axft.init_accumulation_state(params, accumulation),
             jnp.asarray(0.5),
         ),
         jax.make_jaxpr(controller.update)(controller.init(), jnp.ones((2, 4))),
@@ -184,7 +184,7 @@ def test_static_zero_weight_decay_skips_parameter_work(build_tx, use_jit):
 @pytest.mark.parametrize("projection", ["left", "right", "two_sided"])
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16])
 def test_galore_only_computes_basis_on_refresh(monkeypatch, projection, dtype):
-    module = importlib.import_module("rollfast.optim.galore")
+    module = importlib.import_module("auxinax.optim.galore")
     grad = jax.random.normal(jax.random.PRNGKey(7), (6, 4))
     state = (
         module.galore_adamw(
@@ -220,7 +220,7 @@ def test_galore_only_computes_basis_on_refresh(monkeypatch, projection, dtype):
 
 @pytest.mark.parametrize("projection", ["left", "right", "two_sided"])
 def test_galore_transport_matches_reconstructed_first_moment(projection):
-    module = importlib.import_module("rollfast.optim.galore")
+    module = importlib.import_module("auxinax.optim.galore")
     grad = jax.random.normal(jax.random.PRNGKey(7), (6, 4))
     state = (
         module.galore_adamw(0.01, rank=2, projection=projection, min_matrix_size=0)
@@ -257,7 +257,7 @@ def test_galore_transport_matches_reconstructed_first_moment(projection):
 
 
 def test_apollo_projection_refresh_retains_seed_and_cadence(monkeypatch):
-    module = importlib.import_module("rollfast.optim.apollo")
+    module = importlib.import_module("auxinax.optim.apollo")
     state = module.apollo_adamw(0.01, rank=2).init(jnp.ones((6, 4))).leaves
     original = module._make_projection
     calls = []
@@ -291,7 +291,7 @@ def test_apollo_projection_refresh_retains_seed_and_cadence(monkeypatch):
 
 
 def test_aurora_cg_stops_matvecs_after_convergence(monkeypatch):
-    module = importlib.import_module("rollfast.optim.aurora")
+    module = importlib.import_module("auxinax.optim.aurora")
     u = jnp.full((6, 2), 0.05)
     calls = []
     original = jnp.matmul
@@ -309,7 +309,7 @@ def test_aurora_cg_stops_matvecs_after_convergence(monkeypatch):
 
 
 def test_aurora_cg_matches_dense_solve_and_remains_differentiable():
-    module = importlib.import_module("rollfast.optim.aurora")
+    module = importlib.import_module("auxinax.optim.aurora")
     u = jax.random.normal(jax.random.PRNGKey(2), (6, 2)) * 0.05
     b = jnp.arange(1, 7, dtype=jnp.float32)
     r = jnp.asarray(0.5)

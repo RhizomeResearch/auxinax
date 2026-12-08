@@ -6,9 +6,9 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-import rollfast.finetune as rfft
-from rollfast.schedules import interval_schedule
-from rollfast.schedules.wsd import wsd_schedule
+import auxinax.finetune as axft
+from auxinax.schedules import interval_schedule
+from auxinax.schedules.wsd import wsd_schedule
 
 
 def _pytorch_cosine_annealing(index, *, base, t_max, eta_min=0.0):
@@ -21,8 +21,8 @@ def _pytorch_cosine_annealing(index, *, base, t_max, eta_min=0.0):
 @pytest.mark.parametrize(("total", "warmup"), [(1, 0), (2, 0), (7, 2), (4, 9)])
 def test_decay_schedules_match_reference_at_and_beyond_boundaries(kind, total, warmup):
     peak, end, power = 0.3, 0.06, 1.7
-    schedule = rfft.build_schedule(
-        rfft.ScheduleConfig(
+    schedule = axft.build_schedule(
+        axft.ScheduleConfig(
             kind=kind,
             total_steps=total,
             warmup_steps=warmup,
@@ -53,13 +53,13 @@ def test_decay_schedules_match_reference_at_and_beyond_boundaries(kind, total, w
 
 
 def test_warmup_cosine_schedule_boundaries():
-    config = rfft.ScheduleConfig(
+    config = axft.ScheduleConfig(
         kind="warmup_cosine",
         total_steps=10,
         warmup_steps=2,
         end_lr_ratio=0.1,
     )
-    schedule = rfft.build_schedule(config, peak_lr=1.0)
+    schedule = axft.build_schedule(config, peak_lr=1.0)
 
     assert float(schedule(0)) == pytest.approx(0.5)
     assert float(schedule(1)) == pytest.approx(1.0)
@@ -67,7 +67,7 @@ def test_warmup_cosine_schedule_boundaries():
 
 
 def test_constant_schedule_does_not_require_total_steps():
-    schedule = rfft.build_schedule(rfft.ScheduleConfig(kind="constant"), peak_lr=0.2)
+    schedule = axft.build_schedule(axft.ScheduleConfig(kind="constant"), peak_lr=0.2)
 
     assert float(schedule(0)) == pytest.approx(0.2)
     assert float(schedule(10_000)) == pytest.approx(0.2)
@@ -91,7 +91,7 @@ def test_constant_schedule_does_not_require_total_steps():
 )
 def test_wsd_schedule_config_matches_wsd_schedule_at_every_slot(shapes):
     peak, total = 0.4, 40
-    config = rfft.ScheduleConfig(
+    config = axft.ScheduleConfig(
         kind="wsd",
         total_steps=total,
         warmup_steps=6,
@@ -99,7 +99,7 @@ def test_wsd_schedule_config_matches_wsd_schedule_at_every_slot(shapes):
         end_lr_ratio=0.05,
         **shapes,
     )
-    schedule = rfft.build_schedule(config, peak_lr=peak)
+    schedule = axft.build_schedule(config, peak_lr=peak)
     reference = wsd_schedule(
         peak,
         total,
@@ -119,8 +119,8 @@ def test_wsd_schedule_config_matches_wsd_schedule_at_every_slot(shapes):
 
 def test_wsd_schedule_config_expresses_decay_below_peak_on_first_slot():
     peak, floor, slots, warmup, decay = 0.8, 0.08, 50, 5, 12
-    schedule = rfft.build_schedule(
-        rfft.ScheduleConfig(
+    schedule = axft.build_schedule(
+        axft.ScheduleConfig(
             kind="wsd",
             total_steps=slots,
             warmup_steps=warmup - 1,
@@ -139,7 +139,7 @@ def test_wsd_schedule_config_expresses_decay_below_peak_on_first_slot():
 
 
 def test_wsd_schedule_config_explicit_steps_override_fractions():
-    config = rfft.ScheduleConfig(
+    config = axft.ScheduleConfig(
         kind="wsd",
         total_steps=10,
         warmup_steps=2,
@@ -147,7 +147,7 @@ def test_wsd_schedule_config_explicit_steps_override_fractions():
         decay_steps=3,
         decay_fraction=0.0,
     )
-    schedule = rfft.build_schedule(config, peak_lr=1.0)
+    schedule = axft.build_schedule(config, peak_lr=1.0)
 
     assert float(schedule(0)) == pytest.approx(1.0 / 3.0)
     assert float(schedule(1)) == pytest.approx(2.0 / 3.0)
@@ -157,22 +157,22 @@ def test_wsd_schedule_config_explicit_steps_override_fractions():
 
 
 def test_wsd_schedule_config_one_step_decay_reaches_end_lr_ratio():
-    config = rfft.ScheduleConfig(
+    config = axft.ScheduleConfig(
         kind="wsd",
         total_steps=10,
         warmup_steps=0,
         decay_steps=1,
         end_lr_ratio=0.2,
     )
-    schedule = rfft.build_schedule(config, peak_lr=2.0)
+    schedule = axft.build_schedule(config, peak_lr=2.0)
 
     assert float(schedule(8)) == pytest.approx(2.0)
     assert float(schedule(9)) == pytest.approx(0.4)
 
 
 def test_preview_uses_schedule_factory():
-    preview = rfft.preview_schedule(
-        rfft.ScheduleConfig(kind="linear", total_steps=5, warmup_steps=0),
+    preview = axft.preview_schedule(
+        axft.ScheduleConfig(kind="linear", total_steps=5, warmup_steps=0),
         peak_lr=1.0,
     )
 
@@ -189,8 +189,8 @@ def test_cosine_annealing_matches_pytorch_stepped_once_per_epoch(
     epochs, per_epoch, end_lr_ratio
 ):
     base = 1e-3
-    schedule = rfft.build_schedule(
-        rfft.ScheduleConfig(
+    schedule = axft.build_schedule(
+        axft.ScheduleConfig(
             kind="cosine_annealing",
             total_steps=epochs,
             steps_per_interval=per_epoch,
@@ -218,8 +218,8 @@ def test_cosine_annealing_matches_values_measured_with_pytorch():
     # torch 2.11.0 CosineAnnealingLR(T_max=4) on AdamW(lr=1e-3), stepped after
     # each epoch of three updates.
     measured = [1.0e-3, 8.535534e-4, 5.0e-4, 1.464466e-4]
-    schedule = rfft.build_schedule(
-        rfft.ScheduleConfig(
+    schedule = axft.build_schedule(
+        axft.ScheduleConfig(
             kind="cosine_annealing",
             total_steps=4,
             steps_per_interval=3,
@@ -239,8 +239,8 @@ def test_cosine_annealing_matches_values_measured_with_pytorch():
 @pytest.mark.parametrize("after_end", ("clamp", "cycle"))
 def test_cosine_annealing_after_end(after_end):
     peak, end, t_max = 0.5, 0.05, 4
-    schedule = rfft.build_schedule(
-        rfft.ScheduleConfig(
+    schedule = axft.build_schedule(
+        axft.ScheduleConfig(
             kind="cosine_annealing",
             total_steps=10,
             t_max=t_max,
@@ -265,8 +265,8 @@ def test_cosine_annealing_after_end(after_end):
 
 def test_cosine_annealing_warms_up_like_warmup_cosine():
     peak, end = 1.0, 0.1
-    schedule = rfft.build_schedule(
-        rfft.ScheduleConfig(
+    schedule = axft.build_schedule(
+        axft.ScheduleConfig(
             kind="cosine_annealing",
             total_steps=10,
             warmup_steps=2,
@@ -283,8 +283,8 @@ def test_cosine_annealing_warms_up_like_warmup_cosine():
 
 
 def test_cosine_annealing_uses_the_shared_warmup_and_floor_defaults():
-    schedule = rfft.build_schedule(
-        rfft.ScheduleConfig(kind="cosine_annealing", total_steps=40), peak_lr=1.0
+    schedule = axft.build_schedule(
+        axft.ScheduleConfig(kind="cosine_annealing", total_steps=40), peak_lr=1.0
     )
 
     # warmup_fraction=0.05 gives two warmup slots and t_max=38.
@@ -299,7 +299,7 @@ def test_cosine_annealing_uses_the_shared_warmup_and_floor_defaults():
 )
 def test_steps_per_interval_holds_every_kind_at_its_interval_index(kind):
     per_interval = 4
-    config = rfft.ScheduleConfig(
+    config = axft.ScheduleConfig(
         kind=kind,
         total_steps=6,
         warmup_steps=1,
@@ -308,8 +308,8 @@ def test_steps_per_interval_holds_every_kind_at_its_interval_index(kind):
         power=2.0,
         steps_per_interval=per_interval,
     )
-    held = rfft.build_schedule(config, peak_lr=0.3)
-    per_count = rfft.build_schedule(replace(config, steps_per_interval=1), peak_lr=0.3)
+    held = axft.build_schedule(config, peak_lr=0.3)
+    per_count = axft.build_schedule(replace(config, steps_per_interval=1), peak_lr=0.3)
     counts = jnp.arange(config.total_updates + 2 * per_interval)
 
     for evaluate in (jax.vmap, lambda fn: jax.jit(jax.vmap(fn))):
@@ -332,7 +332,7 @@ def test_interval_schedule_rejects_non_positive_integers(steps_per_interval):
 
 
 def test_preview_spans_updates_and_shows_held_values():
-    config = rfft.ScheduleConfig(
+    config = axft.ScheduleConfig(
         kind="cosine_annealing",
         total_steps=4,
         steps_per_interval=3,
@@ -340,8 +340,8 @@ def test_preview_spans_updates_and_shows_held_values():
         end_lr_ratio=0.0,
     )
 
-    default = rfft.preview_schedule(config, peak_lr=1.0)
-    every_update = rfft.preview_schedule(config, peak_lr=1.0, steps=tuple(range(12)))
+    default = axft.preview_schedule(config, peak_lr=1.0)
+    every_update = axft.preview_schedule(config, peak_lr=1.0, steps=tuple(range(12)))
 
     assert [point.step for point in default] == [0, 6, 11]
     for point in every_update:
@@ -351,7 +351,7 @@ def test_preview_spans_updates_and_shows_held_values():
 
 
 def test_warmup_cosine_from_epochs_resolves_step_counts():
-    config = rfft.ScheduleConfig.warmup_cosine_from_epochs(
+    config = axft.ScheduleConfig.warmup_cosine_from_epochs(
         num_epochs=5,
         num_batches=100,
         warmup_epochs=2,
@@ -366,13 +366,13 @@ def test_warmup_cosine_from_epochs_resolves_step_counts():
 
 def test_warmup_cosine_from_epochs_rejects_invalid_counts():
     with pytest.raises(ValueError, match="num_epochs"):
-        rfft.ScheduleConfig.warmup_cosine_from_epochs(
+        axft.ScheduleConfig.warmup_cosine_from_epochs(
             num_epochs=0,
             num_batches=100,
             warmup_epochs=2,
         )
     with pytest.raises(ValueError, match="warmup_epochs"):
-        rfft.ScheduleConfig.warmup_cosine_from_epochs(
+        axft.ScheduleConfig.warmup_cosine_from_epochs(
             num_epochs=5,
             num_batches=100,
             warmup_epochs=-1,

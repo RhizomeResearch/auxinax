@@ -1,11 +1,11 @@
-"""Compile Rollfast AdamW with blockwise 8-bit state for an Equimo plan."""
+"""Compile Auxinax AdamW with blockwise 8-bit state for an Equimo plan."""
 
 import equimo.finetune as eqft
 import equimo.vision.models as em
 import jax
 
-import rollfast.finetune as rfft
-from rollfast.optim.adam8 import tree_state_nbytes
+import auxinax.finetune as axft
+from auxinax.optim.adam8 import tree_state_nbytes
 
 key = jax.random.PRNGKey(0)
 model = em.vit_tiny_patch16_224(num_classes=10, key=key)
@@ -15,12 +15,12 @@ plan = eqft.prepare_finetune(
     labels=eqft.LLRDConfig(decay=0.75),
 )
 
-optim = rfft.adamw8_from_plan(
+optim = axft.adamw8_from_plan(
     plan,
     total_steps=20_000,
     base_lr=5e-4,
     weight_decay=0.05,
-    state_quantization=rfft.StateQuantizationConfig(
+    state_quantization=axft.StateQuantizationConfig(
         enabled=True,
         block_size=2048,
         min_size=4096,

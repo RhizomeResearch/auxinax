@@ -3,7 +3,7 @@
 import jax
 import jax.numpy as jnp
 
-from rollfast import adamw, apply_updates
+from auxinax import adamw, apply_updates
 
 
 def main() -> None:

@@ -1,11 +1,11 @@
-"""Build a Rollfast AdaLoRA rank controller for Equimo AdaLoRA modules."""
+"""Build an Auxinax AdaLoRA rank controller for Equimo AdaLoRA modules."""
 
 import equimo.finetune as eqft
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 
-import rollfast.finetune as rfft
+import auxinax.finetune as axft
 
 key = jax.random.PRNGKey(0)
 model = eqx.nn.MLP(4, 2, 8, 2, key=key)
@@ -19,10 +19,10 @@ adalora_model = eqft.apply_adalora(
 )
 
 rank_groups = eqft.lora_rank_groups(adalora_model)
-controller = rfft.make_adalora_controller(
+controller = axft.make_adalora_controller(
     rank_groups,
     total_steps=1_000,
-    config=rfft.AdaLoRAControllerConfig(
+    config=axft.AdaLoRAControllerConfig(
         initial_budget=4,
         target_budget=2,
         min_rank=1,

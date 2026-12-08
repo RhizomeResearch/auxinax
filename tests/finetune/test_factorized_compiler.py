@@ -5,14 +5,14 @@ from __future__ import annotations
 import jax.numpy as jnp
 import pytest
 
-import rollfast.finetune as rfft
+import auxinax.finetune as axft
 
 from .helpers import ones_like_trainable, tiny_plan
 
 
 def test_factorized_adamw_has_no_partition_state():
     plan = tiny_plan()
-    bundle = rfft.adamw_from_plan(
+    bundle = axft.adamw_from_plan(
         plan,
         total_steps=10,
         schedule="constant",
@@ -26,7 +26,7 @@ def test_factorized_adamw_has_no_partition_state():
 
 def test_factorized_adamw_matches_manual_first_group_updates():
     plan = tiny_plan()
-    bundle = rfft.adamw_from_plan(
+    bundle = axft.adamw_from_plan(
         plan,
         total_steps=10,
         base_lr=1e-3,
@@ -54,7 +54,7 @@ def test_factorized_adamw_matches_manual_first_group_updates():
 
 def test_factorized_adamw_requires_params():
     plan = tiny_plan()
-    bundle = rfft.adamw_from_plan(
+    bundle = axft.adamw_from_plan(
         plan,
         total_steps=10,
         schedule="constant",

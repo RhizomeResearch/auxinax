@@ -7,11 +7,11 @@ import optax
 import pytest
 from optax._src import base
 
-import rollfast
-import rollfast.schedules.schedulefree as schedulefree_module
-from rollfast import apply_updates, schedules
-from rollfast.optim.dimension_numbers import MatrixDimensionNumbers
-from rollfast.schedules.schedulefree import (
+import auxinax
+import auxinax.schedules.schedulefree as schedulefree_module
+from auxinax import apply_updates, schedules
+from auxinax.optim.dimension_numbers import MatrixDimensionNumbers
+from auxinax.schedules.schedulefree import (
     ScheduleFreeState,
     schedule_free,
     schedule_free_adam,
@@ -137,7 +137,7 @@ def test_schedule_free_implicit_fp32_state_matches_explicit_fp32_reference():
 
 
 def test_public_schedule_free_exports():
-    assert rollfast.schedule_free is schedule_free
+    assert auxinax.schedule_free is schedule_free
     assert schedules.schedule_free is schedule_free
     assert "schedule_free" in schedules.__all__
     assert "schedule_free_adam" in schedulefree_module.__all__

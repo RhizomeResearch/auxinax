@@ -1,10 +1,10 @@
-"""Configure Rollfast ASAM from an Equimo fine-tuning plan."""
+"""Configure Auxinax ASAM from an Equimo fine-tuning plan."""
 
 import equimo.finetune as eqft
 import equinox as eqx
 import jax
 
-import rollfast.finetune as rfft
+import auxinax.finetune as axft
 
 key = jax.random.PRNGKey(0)
 model = eqx.nn.MLP(4, 2, 8, 2, key=key)
@@ -13,7 +13,7 @@ plan = eqft.prepare_finetune(
     trainable=eqft.TrainableSpec(mode="full"),
 )
 
-base = rfft.adamw_from_plan(
+base = axft.adamw_from_plan(
     plan,
     total_steps=1_000,
     base_lr=1e-3,
@@ -22,10 +22,10 @@ base = rfft.adamw_from_plan(
     clip_global_norm=None,
 )
 
-asam = rfft.ASAMConfig(
+asam = axft.ASAMConfig(
     rho=0.5,
     eta=0.01,
 )
 
-print(rfft.sam_cost_report(plan, asam))
+print(axft.sam_cost_report(plan, asam))
 print(base.report.group_table())

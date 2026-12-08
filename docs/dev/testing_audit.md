@@ -35,7 +35,7 @@ policy was changed in this test pass.
 
 ## Discriminating mutations
 
-Mutations ran only in a temporary copy of the current production source. The copy imported its own `rollfast` package.
+Mutations ran only in a temporary copy of the current production source. The copy imported its own `auxinax` package.
 Each original source file was restored between trials. All nine mutations failed at the intended surviving assertions;
 all corresponding unmutated selections passed.
 
@@ -47,9 +47,9 @@ all corresponding unmutated selections passed.
 | Pass `axis_name=None` to terminal Hyperball projection               | Muon/RMNP global projection cases                 | Both differed from global-sphere projection.      |
 | Force the Adam fallback's Nesterov flag to `True`                    | PRISM/Aurora plain Adam reference cases           | Both update comparisons failed.                   |
 | Force that flag to `False`                                           | PRISM/Aurora Nesterov reference cases             | Both update comparisons failed.                   |
-| Remove `sam_perturbation` from root `__all__`                        | `test_v1_public_api[rollfast]`                    | Export list mismatch.                             |
-| Delete the root `sam_perturbation` attribute                         | `test_v1_public_api[rollfast]`                    | Missing attribute.                                |
-| Duplicate its root `__all__` entry                                   | `test_v1_public_api[rollfast]`                    | Export list mismatch.                             |
+| Remove `sam_perturbation` from root `__all__`                        | `test_v1_public_api[auxinax]`                     | Export list mismatch.                             |
+| Delete the root `sam_perturbation` attribute                         | `test_v1_public_api[auxinax]`                     | Missing attribute.                                |
+| Duplicate its root `__all__` entry                                   | `test_v1_public_api[auxinax]`                     | Export list mismatch.                             |
 
 These trials establish detection of the named defects, not exhaustive mutation coverage. Pure consolidations used static
 equivalence of execution, inputs, assertions, metadata, and isolation rather than coverage percentages.

@@ -5,8 +5,8 @@ compiled bundle resolves the policy against the plan and reports the result in `
 recorded in the manifest as `resolved_precision`:
 
 ```python
-optim = rfft.adamw_from_plan(
-    plan, total_steps=10_000, precision=rfft.bf16_mixed_precision()
+optim = axft.adamw_from_plan(
+    plan, total_steps=10_000, precision=axft.bf16_mixed_precision()
 )
 print(optim.report.precision)
 # master_mixed_precision: params=bfloat16 masters=float32 cast_back=nearest moments=float32 loss_scale=none
@@ -34,21 +34,21 @@ than its model leaf, and complex leaves keep complex masters.
 ## Steps that honor the policy
 
 Use the composite steps, which carry masters, loss scale, RNG streams, and counters in one `FineTuneStepState` PyTree
-and therefore run under `jax.jit` and `jax.lax.scan`. Rollfast never casts the model: partition the float32 model as
+and therefore run under `jax.jit` and `jax.lax.scan`. Auxinax never casts the model: partition the float32 model as
 `fp32_plan`, then its BF16 copy as `plan`. Compile the bundle on `plan`, because `master_params="auto"` resolves against
 the dtypes of the plan it compiles, and pass the float32 partition as the masters:
 
 ```python
-optim = rfft.adamw_from_plan(
-    plan, total_steps=10_000, precision=rfft.bf16_mixed_precision()
+optim = axft.adamw_from_plan(
+    plan, total_steps=10_000, precision=axft.bf16_mixed_precision()
 )
-state = rfft.init_finetune_step_state(
+state = axft.init_finetune_step_state(
     optim,
     plan.trainable,
     master_params=fp32_plan.trainable,  # The original float32 weights, before the cast.
     rng_seed=0,
 )
-step = jax.jit(rfft.make_finetune_update_step(plan, loss_fn, optim))
+step = jax.jit(axft.make_finetune_update_step(plan, loss_fn, optim))
 trainable, state, info = step(plan.trainable, state, batch)
 ```
 
@@ -113,18 +113,18 @@ policy keeps masters but the checkpoint omits them, and requires the RNG streams
 
 ## Field semantics
 
-| Field                          | Effect                                                                                                |
-| ------------------------------ | ----------------------------------------------------------------------------------------------------- |
-| `expected_model_compute_dtype` | Recorded metadata. Rollfast never casts the model; the trainable tree's dtypes define the model copy. |
-| `gradient_dtype`               | Gradients are cast to this dtype after unscaling, before the optimizer.                               |
-| `accumulation_dtype`           | Must equal `AccumulationConfig.accumulate_dtype`.                                                     |
-| `master_params`                | `"auto"`, `"always"`, or `"never"`.                                                                   |
-| `master_param_dtype`           | At least float32 when masters are kept.                                                               |
-| `moment_dtype`                 | Moment storage. `report.precision.moment_rounding` states whether BF16 moments round stochastically.  |
-| `preconditioner_dtype`         | Kron preconditioner storage; other optimizers reject a non-float32 value.                             |
-| `update_compute_dtype`         | Float32 only; Rollfast optimizers compute updates in float32.                                         |
-| `cast_back`                    | `"nearest"` only.                                                                                     |
-| `parameter_rounding`           | `"nearest"` or `"stochastic"`; `"stochastic"` requires `master_params="never"` and BF16 parameters.   |
+| Field                          | Effect                                                                                               |
+| ------------------------------ | ---------------------------------------------------------------------------------------------------- |
+| `expected_model_compute_dtype` | Recorded metadata. Auxinax never casts the model; the trainable tree's dtypes define the model copy. |
+| `gradient_dtype`               | Gradients are cast to this dtype after unscaling, before the optimizer.                              |
+| `accumulation_dtype`           | Must equal `AccumulationConfig.accumulate_dtype`.                                                    |
+| `master_params`                | `"auto"`, `"always"`, or `"never"`.                                                                  |
+| `master_param_dtype`           | At least float32 when masters are kept.                                                              |
+| `moment_dtype`                 | Moment storage. `report.precision.moment_rounding` states whether BF16 moments round stochastically. |
+| `preconditioner_dtype`         | Kron preconditioner storage; other optimizers reject a non-float32 value.                            |
+| `update_compute_dtype`         | Float32 only; Auxinax optimizers compute updates in float32.                                         |
+| `cast_back`                    | `"nearest"` only.                                                                                    |
+| `parameter_rounding`           | `"nearest"` or `"stochastic"`; `"stochastic"` requires `master_params="never"` and BF16 parameters.  |
 
 Builders accept a full `precision=PrecisionConfig(...)`. Their `moment_dtype` and `preconditioner_dtype` arguments are
 shorthands for the same fields and must agree with `precision` when both are given.

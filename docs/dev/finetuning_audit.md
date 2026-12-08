@@ -1,7 +1,7 @@
 # Fine-Tuning Optimization Audit
 
 Status: compatibility baseline with grouped AdamW, Schedule-Free Adam, and structured hybrid wrappers for
-`rollfast.finetune`.
+`auxinax.finetune`.
 
 ## Public Surface Kept
 
@@ -42,7 +42,7 @@ Two private helpers remain because Optax has no public equivalents:
 - `optax._src.numerics.abs_sq`, used for real and complex squared magnitudes.
 - `optax._src.utils.canonicalize_dtype`, used by optimizer dtype policies.
 
-The `rollfast.finetune` modules use public Optax entry points and delegate optimizer-specific behavior to Rollfast
+The `auxinax.finetune` modules use public Optax entry points and delegate optimizer-specific behavior to Auxinax
 primitives.
 
 ## Fine-Tuning Compiler Baseline
@@ -53,10 +53,10 @@ Implemented:
 - strict trainable/label PyTree validation;
 - normalized group metadata and stable structure fingerprints;
 - constant, warmup-cosine, WSD, linear, and polynomial schedules;
-- grouped AdamW using existing `rollfast.optim.adam.adamw`;
+- grouped AdamW using existing `auxinax.optim.adam.adamw`;
 - grouped blockwise 8-bit AdamW state for eligible moment leaves;
 - grouped Schedule-Free Adam with schedule-free evaluation-parameter extraction;
-- grouped Aurora/PRISM/Kron hybrid builders using existing Rollfast primitives;
+- grouped Aurora/PRISM/Kron hybrid builders using existing Auxinax primitives;
 - LoRA+ `lora_B` LR ratio;
 - global-norm clipping with optional named-axis reduction;
 - Optax finite guard and `MultiSteps` accumulation;

@@ -28,14 +28,14 @@ lint:
     - uv run ruff format --check .
     - uv run mdformat --check --wrap 120 ./*.md benchmarks docs examples src tests
     - uv run ty check
-    - uv run python -c "import tomllib, rollfast; version = tomllib.load(open('pyproject.toml', 'rb'))['project']['version']; assert rollfast.__version__ == version, f'rollfast.__version__={rollfast.__version__} != pyproject.toml version={version}'"
+    - uv run python -c "import tomllib, auxinax; version = tomllib.load(open('pyproject.toml', 'rb'))['project']['version']; assert auxinax.__version__ == version, f'auxinax.__version__={auxinax.__version__} != pyproject.toml version={version}'"
 
 minimal-import:
   stage: test
   before_script:
     - uv sync --no-dev
   script:
-    - uv run --no-dev python -c "import rollfast"
+    - uv run --no-dev python -c "import auxinax"
 
 test:
   stage: test
@@ -89,9 +89,9 @@ package:
     - smoke
   script:
     - uv build
-    - uv venv --clear /tmp/rollfast-wheel-venv
-    - uv pip install --python /tmp/rollfast-wheel-venv/bin/python dist/*.whl
-    - (cd /tmp && /tmp/rollfast-wheel-venv/bin/python -c "import rollfast")
+    - uv venv --clear /tmp/auxinax-wheel-venv
+    - uv pip install --python /tmp/auxinax-wheel-venv/bin/python dist/*.whl
+    - (cd /tmp && /tmp/auxinax-wheel-venv/bin/python -c "import auxinax")
   artifacts:
     paths:
       - dist/
@@ -117,7 +117,7 @@ publish:
       aud: pypi
   environment:
     name: release
-    url: https://pypi.org/project/rollfast/
+    url: https://pypi.org/project/auxinax/
   script:
     - git fetch origin "$CI_DEFAULT_BRANCH"
     - |

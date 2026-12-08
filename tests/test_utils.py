@@ -6,7 +6,7 @@ import optax
 import pytest
 from optax.transforms import _masking
 
-from rollfast.utils import (
+from auxinax.utils import (
     _map_non_aux,
     apply_updates,
     apply_updates_prefix,

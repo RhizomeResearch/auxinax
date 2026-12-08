@@ -4,7 +4,7 @@ import equimo.finetune as eqft
 import equimo.vision.models as em
 import jax
 
-import rollfast.finetune as rfft
+import auxinax.finetune as axft
 
 key = jax.random.PRNGKey(0)
 model = em.vit_tiny_patch16_224(num_classes=10, key=key)
@@ -13,7 +13,7 @@ plan = eqft.prepare_finetune(
     trainable=eqft.TrainableSpec(mode="head"),
 )
 
-optim = rfft.hybrid_kron_adam_from_plan(
+optim = axft.hybrid_kron_adam_from_plan(
     plan,
     total_steps=2_000,
     schedule="constant",
@@ -21,7 +21,7 @@ optim = rfft.hybrid_kron_adam_from_plan(
     clip_global_norm=None,
 )
 state = optim.init(plan.trainable)
-summary = rfft.optimizer_state_memory_summary(optim, state)
+summary = axft.optimizer_state_memory_summary(optim, state)
 
 print(
     {

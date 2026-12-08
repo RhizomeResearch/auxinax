@@ -5,19 +5,19 @@ import jax.numpy as jnp
 import jax.random as jr
 import pytest
 
-from rollfast import apply_updates
-from rollfast.optim.adam import adamw
-from rollfast.optim.aurora import aurora, get_equinox_aurora_spec
-from rollfast.optim.hyperball import (
+from auxinax import apply_updates
+from auxinax.optim.adam import adamw
+from auxinax.optim.aurora import aurora, get_equinox_aurora_spec
+from auxinax.optim.hyperball import (
     adamw_hyperball,
     aurora_hyperball,
     kron_hyperball,
     prism_hyperball,
     riemannian_aurora_hyperball,
 )
-from rollfast.optim.prism import get_equinox_prism_spec, prism
-from rollfast.optim.psgd import kron
-from rollfast.schedules.schedulefree import (
+from auxinax.optim.prism import get_equinox_prism_spec, prism
+from auxinax.optim.psgd import kron
+from auxinax.schedules.schedulefree import (
     schedule_free_adam,
     schedule_free_aurora,
     schedule_free_kron,

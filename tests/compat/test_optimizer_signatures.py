@@ -5,22 +5,22 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-import rollfast
-import rollfast.finetune as rfft
-import rollfast.finetune.builders as builders_module
-import rollfast.optim.adam as adam_module
-import rollfast.optim.adam8 as adam8_module
-import rollfast.optim.aurora as aurora_module
-import rollfast.optim.hyperball as hyperball_module
-import rollfast.optim.muon as muon_module
-import rollfast.optim.normuon as normuon_module
-import rollfast.optim.pion as pion_module
-import rollfast.optim.prism as prism_module
-import rollfast.optim.psgd as psgd_module
-import rollfast.optim.rmnp as rmnp_module
-import rollfast.optim.soda as soda_module
-import rollfast.optim.trasmuon as trasmuon_module
-import rollfast.schedules.schedulefree as schedulefree_module
+import auxinax
+import auxinax.finetune as axft
+import auxinax.finetune.builders as builders_module
+import auxinax.optim.adam as adam_module
+import auxinax.optim.adam8 as adam8_module
+import auxinax.optim.aurora as aurora_module
+import auxinax.optim.hyperball as hyperball_module
+import auxinax.optim.muon as muon_module
+import auxinax.optim.normuon as normuon_module
+import auxinax.optim.pion as pion_module
+import auxinax.optim.prism as prism_module
+import auxinax.optim.psgd as psgd_module
+import auxinax.optim.rmnp as rmnp_module
+import auxinax.optim.soda as soda_module
+import auxinax.optim.trasmuon as trasmuon_module
+import auxinax.schedules.schedulefree as schedulefree_module
 
 HYBRID_PLAN_PARAMETERS = (
     "plan",
@@ -40,11 +40,11 @@ HYBRID_PLAN_PARAMETERS = (
 @pytest.mark.parametrize(
     "function",
     (
-        rollfast.scale_by_kron,
-        rollfast.kron,
-        rollfast.kron_hyperball,
-        rollfast.soda_kron,
-        rollfast.schedule_free_kron,
+        auxinax.scale_by_kron,
+        auxinax.kron,
+        auxinax.kron_hyperball,
+        auxinax.soda_kron,
+        auxinax.schedule_free_kron,
     ),
 )
 def test_kron_default_schedule_preserves_annealing(function):
@@ -80,7 +80,7 @@ def test_key_defaults_are_not_jax_arrays():
 
     for module in modules:
         for name, fn in inspect.getmembers(module, inspect.isfunction):
-            if not fn.__module__.startswith("rollfast."):
+            if not fn.__module__.startswith("auxinax."):
                 continue
             parameter = inspect.signature(fn).parameters.get("key")
             if parameter is None or parameter.default is inspect.Parameter.empty:
@@ -94,7 +94,7 @@ def test_key_defaults_are_not_jax_arrays():
     "function, required_parameters",
     [
         pytest.param(
-            rollfast.adamw,
+            auxinax.adamw,
             (
                 "learning_rate",
                 "b1",
@@ -105,10 +105,10 @@ def test_key_defaults_are_not_jax_arrays():
                 "weight_decay_mask",
                 "axis_name",
             ),
-            id="rollfast.adamw",
+            id="auxinax.adamw",
         ),
         pytest.param(
-            rollfast.adamw8,
+            auxinax.adamw8,
             (
                 "learning_rate",
                 "b1",
@@ -121,10 +121,10 @@ def test_key_defaults_are_not_jax_arrays():
                 "fallback_dtype",
                 "stochastic_rounding",
             ),
-            id="rollfast.adamw8",
+            id="auxinax.adamw8",
         ),
         pytest.param(
-            rfft.adamw_from_plan,
+            axft.adamw_from_plan,
             (
                 "plan",
                 "total_steps",
@@ -139,10 +139,10 @@ def test_key_defaults_are_not_jax_arrays():
                 "ema",
                 "swa",
             ),
-            id="rfft.adamw_from_plan",
+            id="axft.adamw_from_plan",
         ),
         pytest.param(
-            rfft.adamw8_from_plan,
+            axft.adamw8_from_plan,
             (
                 "plan",
                 "total_steps",
@@ -157,10 +157,10 @@ def test_key_defaults_are_not_jax_arrays():
                 "ema",
                 "swa",
             ),
-            id="rfft.adamw8_from_plan",
+            id="axft.adamw8_from_plan",
         ),
         pytest.param(
-            rfft.schedule_free_adam_from_plan,
+            axft.schedule_free_adam_from_plan,
             (
                 "plan",
                 "total_steps",
@@ -179,25 +179,25 @@ def test_key_defaults_are_not_jax_arrays():
                 "ema",
                 "swa",
             ),
-            id="rfft.schedule_free_adam_from_plan",
+            id="axft.schedule_free_adam_from_plan",
         ),
         pytest.param(
-            rfft.hybrid_aurora_adam_from_plan,
+            axft.hybrid_aurora_adam_from_plan,
             HYBRID_PLAN_PARAMETERS,
-            id="rfft.hybrid_aurora_adam_from_plan",
+            id="axft.hybrid_aurora_adam_from_plan",
         ),
         pytest.param(
-            rfft.hybrid_prism_adam_from_plan,
+            axft.hybrid_prism_adam_from_plan,
             HYBRID_PLAN_PARAMETERS,
-            id="rfft.hybrid_prism_adam_from_plan",
+            id="axft.hybrid_prism_adam_from_plan",
         ),
         pytest.param(
-            rfft.hybrid_kron_adam_from_plan,
+            axft.hybrid_kron_adam_from_plan,
             HYBRID_PLAN_PARAMETERS,
-            id="rfft.hybrid_kron_adam_from_plan",
+            id="axft.hybrid_kron_adam_from_plan",
         ),
         pytest.param(
-            rfft.make_sam_step,
+            axft.make_sam_step,
             (
                 "plan",
                 "base_optimizer",
@@ -208,15 +208,15 @@ def test_key_defaults_are_not_jax_arrays():
                 "microbatch_count",
                 "microbatch_reduction",
             ),
-            id="rfft.make_sam_step",
+            id="axft.make_sam_step",
         ),
         pytest.param(
-            rfft.make_adalora_controller,
+            axft.make_adalora_controller,
             ("rank_groups", "total_steps", "config"),
-            id="rfft.make_adalora_controller",
+            id="axft.make_adalora_controller",
         ),
         pytest.param(
-            rfft.reconfigure_optimizer,
+            axft.reconfigure_optimizer,
             (
                 "old_plan",
                 "old_bundle",
@@ -227,17 +227,17 @@ def test_key_defaults_are_not_jax_arrays():
                 "state_policy",
                 "counter_policy",
             ),
-            id="rfft.reconfigure_optimizer",
+            id="axft.reconfigure_optimizer",
         ),
         pytest.param(
-            rfft.optimizer_state_memory_summary,
+            axft.optimizer_state_memory_summary,
             ("bundle", "state"),
-            id="rfft.optimizer_state_memory_summary",
+            id="axft.optimizer_state_memory_summary",
         ),
         pytest.param(
-            rfft.estimate_optimizer_state_memory,
+            axft.estimate_optimizer_state_memory,
             ("plan", "bundle", "preconditioner_dtype"),
-            id="rfft.estimate_optimizer_state_memory",
+            id="axft.estimate_optimizer_state_memory",
         ),
     ],
 )

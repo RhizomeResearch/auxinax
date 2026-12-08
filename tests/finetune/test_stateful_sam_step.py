@@ -7,13 +7,13 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-import rollfast.finetune as rfft
+import auxinax.finetune as axft
 
 from .helpers import assert_rng_equal, tiny_plan
 
 
 def _bundle(plan, *, accumulation_steps: int = 1):
-    return rfft.adamw_from_plan(
+    return axft.adamw_from_plan(
         plan,
         total_steps=10,
         base_lr=1e-3,
@@ -54,8 +54,8 @@ def test_stateful_sam_replays_same_key_and_commits_first_pass_state_only():
     bundle = _bundle(plan)
     opt_state = bundle.init(plan.trainable)
     model_state = {"updates": jnp.asarray(0, dtype=jnp.int32)}
-    rng = rfft.init_rng_streams(42)
-    step = rfft.make_stateful_sam_step(
+    rng = axft.init_rng_streams(42)
+    step = axft.make_stateful_sam_step(
         plan=plan,
         base_optimizer=bundle,
         loss_fn=_loss_with_state,
@@ -87,7 +87,7 @@ def test_stateful_sam_skips_transaction_when_second_pass_is_nonfinite():
     opt_state = bundle.init(plan.trainable)
     old_opt_state = opt_state
     model_state = {"updates": jnp.asarray(0, dtype=jnp.int32)}
-    rng = rfft.init_rng_streams(42)
+    rng = axft.init_rng_streams(42)
     base_head_sum = jnp.sum(plan.trainable["head"]["w"])
 
     def loss_fn(model, model_state, key):
@@ -97,7 +97,7 @@ def test_stateful_sam_skips_transaction_when_second_pass_is_nonfinite():
         loss = jnp.where(perturbed, jnp.asarray(jnp.inf), loss)
         return loss, {"updates": model_state["updates"] + 1}
 
-    step = rfft.make_stateful_sam_step(
+    step = axft.make_stateful_sam_step(
         plan=plan,
         base_optimizer=bundle,
         loss_fn=loss_fn,
@@ -134,12 +134,12 @@ def test_stateful_sam_reuses_equinox_state_across_both_passes():
         )(jnp.asarray([[1.0], [3.0]]))
         return jnp.sum(model["head"]["w"]) * jnp.mean(values**2), next_state
 
-    step = rfft.make_stateful_sam_step(plan=plan, base_optimizer=bundle, loss_fn=loss)
+    step = axft.make_stateful_sam_step(plan=plan, base_optimizer=bundle, loss_fn=loss)
     params, opt_state, next_state, rng, info = step(
         plan.trainable,
         bundle.init(plan.trainable),
         initial_state,
-        rfft.init_rng_streams(42),
+        axft.init_rng_streams(42),
     )
     assert bool(info.all_finite)
     assert len(jax.tree.leaves(initial_state)) == 3
@@ -153,8 +153,8 @@ def test_stateful_sam_aggregate_policy_commits_first_pass_via_hook():
     bundle = _bundle(plan)
     opt_state = bundle.init(plan.trainable)
     model_state = {"updates": jnp.asarray(5, dtype=jnp.int32)}
-    rng = rfft.init_rng_streams(42)
-    step = rfft.make_stateful_sam_step(
+    rng = axft.init_rng_streams(42)
+    step = axft.make_stateful_sam_step(
         plan=plan,
         base_optimizer=bundle,
         loss_fn=_loss_with_aggregate_state,
@@ -180,13 +180,13 @@ def test_stateful_sam_rejects_accumulation_and_aggregate_state_policy():
     plan = tiny_plan()
 
     with pytest.raises(ValueError, match="accumulation_steps=1"):
-        rfft.make_stateful_sam_step(
+        axft.make_stateful_sam_step(
             plan=plan,
             base_optimizer=_bundle(plan, accumulation_steps=2),
             loss_fn=_loss_with_state,
         )
     with pytest.raises(NotImplementedError, match="aggregation hook"):
-        rfft.make_stateful_sam_step(
+        axft.make_stateful_sam_step(
             plan=plan,
             base_optimizer=_bundle(plan),
             loss_fn=_loss_with_state,

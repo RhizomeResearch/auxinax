@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 import jax
 import jax.numpy as jnp
 
-import rollfast.finetune as rfft
+import auxinax.finetune as axft
 
 STEPS = 300
 
@@ -60,8 +60,8 @@ def loss_fn(model, model_state, key):
     return jnp.mean((inputs @ weight - targets) ** 2), model_state
 
 
-def train(precision: rfft.PrecisionConfig):
-    optimizer = rfft.adamw_from_plan(
+def train(precision: axft.PrecisionConfig):
+    optimizer = axft.adamw_from_plan(
         plan,
         total_steps=STEPS,
         base_lr=1e-3,
@@ -70,8 +70,8 @@ def train(precision: rfft.PrecisionConfig):
         clip_global_norm=None,
         precision=precision,
     )
-    state = rfft.init_finetune_step_state(optimizer, plan.trainable, rng_seed=0)
-    step = rfft.make_finetune_update_step(plan, loss_fn, optimizer)
+    state = axft.init_finetune_step_state(optimizer, plan.trainable, rng_seed=0)
+    step = axft.make_finetune_update_step(plan, loss_fn, optimizer)
 
     @jax.jit
     def run(params, state):
@@ -86,16 +86,16 @@ def train(precision: rfft.PrecisionConfig):
 
 
 adam_sized_update = jax.tree.map(lambda p: jnp.full(p.shape, 1e-3), plan.trainable)
-metrics = rfft.low_precision_update_metrics(plan.trainable, adam_sized_update)
+metrics = axft.low_precision_update_metrics(plan.trainable, adam_sized_update)
 print(
     "Fraction of 1e-3 updates that round-to-nearest BF16 storage discards: "
     f"{float(metrics['below_half_spacing_fraction']):.2f}"
 )
 
 modes = {
-    "nearest, no masters": rfft.PrecisionConfig(master_params="never"),
-    "float32 masters": rfft.bf16_mixed_precision(),
-    "stochastic, no masters": rfft.bf16_master_free_precision(),
+    "nearest, no masters": axft.PrecisionConfig(master_params="never"),
+    "float32 masters": axft.bf16_mixed_precision(),
+    "stochastic, no masters": axft.bf16_master_free_precision(),
 }
 for name, precision in modes.items():
     optimizer, params, state, losses = train(precision)
@@ -104,7 +104,7 @@ for name, precision in modes.items():
 
 # The stochastic run's checkpoint carries its rounding stream and counters, so
 # the resumed run continues exactly where it stopped.
-limits = rfft.ArrayCheckpointLimits(
+limits = axft.ArrayCheckpointLimits(
     max_manifest_bytes=1_000_000,
     max_arrays=1_000,
     max_shards=2_000,
@@ -112,17 +112,17 @@ limits = rfft.ArrayCheckpointLimits(
     max_total_bytes=10_000_000,
 )
 with TemporaryDirectory() as directory:
-    path = Path(directory) / "optimizer.rfarr"
-    saved = rfft.make_step_state_checkpoint(
+    path = Path(directory) / "optimizer.axarr"
+    saved = axft.make_step_state_checkpoint(
         optimizer, state, model_checkpoint_id="bf16-run"
     )
-    rfft.save_array_state_checkpoint(path, saved, limits=limits)
-    template = rfft.make_step_state_checkpoint(
+    axft.save_array_state_checkpoint(path, saved, limits=limits)
+    template = axft.make_step_state_checkpoint(
         optimizer,
-        rfft.init_finetune_step_state(optimizer, plan.trainable),
+        axft.init_finetune_step_state(optimizer, plan.trainable),
         model_checkpoint_id="bf16-run",
     )
-    loaded = rfft.load_array_state_checkpoint(
+    loaded = axft.load_array_state_checkpoint(
         path,
         optimizer,
         template=template,
@@ -130,8 +130,8 @@ with TemporaryDirectory() as directory:
         applied_updates=int(state.counters.successful_update),
         limits=limits,
     )
-    resumed = rfft.step_state_from_checkpoint(loaded)
-    step = jax.jit(rfft.make_finetune_update_step(plan, loss_fn, optimizer))
+    resumed = axft.step_state_from_checkpoint(loaded)
+    step = jax.jit(axft.make_finetune_update_step(plan, loss_fn, optimizer))
     expected, _, _ = step(params, state)
     actual, _, _ = step(params, resumed)
     print(

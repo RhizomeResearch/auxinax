@@ -6,9 +6,9 @@ import jax
 import jax.numpy as jnp
 import pytest
 
-import rollfast.finetune as rfft
-from rollfast import apply_updates
-from rollfast.optim.apollo import APOLLOLeafState, apollo_adamw
+import auxinax.finetune as axft
+from auxinax import apply_updates
+from auxinax.optim.apollo import APOLLOLeafState, apollo_adamw
 
 from .helpers import TinyGroup, TinyPlan, ones_like_trainable, tiny_plan
 
@@ -41,9 +41,9 @@ def _matrix_plan() -> TinyPlan:
 
 def test_apollo_from_plan_updates_and_reports_projected_state():
     plan = _matrix_plan()
-    bundle = rfft.apollo_adamw_from_plan(
+    bundle = axft.apollo_adamw_from_plan(
         plan,
-        apollo=rfft.APOLLOConfig(rank=1, projection_seed=7),
+        apollo=axft.APOLLOConfig(rank=1, projection_seed=7),
         total_steps=10,
         schedule="constant",
         clip_global_norm=None,
@@ -69,7 +69,7 @@ def test_apollo_from_plan_updates_and_reports_projected_state():
 
 def test_apollo_manifest_records_projection_contract():
     plan = tiny_plan()
-    config = rfft.APOLLOConfig(
+    config = axft.APOLLOConfig(
         rank=3,
         projection_seed=123,
         projection_refresh_interval=5,
@@ -79,7 +79,7 @@ def test_apollo_manifest_records_projection_contract():
         disable_norm_growth_limiter=True,
         norm_growth_limiter=1.02,
     )
-    bundle = rfft.apollo_adamw_from_plan(
+    bundle = axft.apollo_adamw_from_plan(
         plan,
         apollo=config,
         total_steps=10,
@@ -117,15 +117,15 @@ def test_apollo_manifest_records_projection_contract():
 
 
 def test_apollo_default_eps_matches_author_profile():
-    assert rfft.APOLLOConfig().eps == 1e-6
-    assert rfft.APOLLOConfig.from_dict({}).eps == 1e-6
+    assert axft.APOLLOConfig().eps == 1e-6
+    assert axft.APOLLOConfig.from_dict({}).eps == 1e-6
 
 
 def test_apollo_mini_uses_rank_one_tensor_scaling():
     plan = tiny_plan()
-    bundle = rfft.apollo_adamw_from_plan(
+    bundle = axft.apollo_adamw_from_plan(
         plan,
-        apollo=rfft.APOLLOConfig(rank=8, mini=True),
+        apollo=axft.APOLLOConfig(rank=8, mini=True),
         total_steps=10,
         schedule="constant",
         clip_global_norm=None,
@@ -146,9 +146,9 @@ def test_apollo_mini_uses_rank_one_tensor_scaling():
 
 def test_apollo_projection_refresh_changes_projection_matrix():
     plan = _matrix_plan()
-    bundle = rfft.apollo_adamw_from_plan(
+    bundle = axft.apollo_adamw_from_plan(
         plan,
-        apollo=rfft.APOLLOConfig(
+        apollo=axft.APOLLOConfig(
             rank=1,
             projection_seed=11,
             projection_refresh_interval=1,
@@ -169,17 +169,17 @@ def test_apollo_projection_refresh_changes_projection_matrix():
 
 def test_apollo_mini_builder_default_scale_matches_reference_profile():
     plan = _matrix_plan()
-    reference_scaled = rfft.apollo_adamw_from_plan(
+    reference_scaled = axft.apollo_adamw_from_plan(
         plan,
-        apollo=rfft.APOLLOConfig(rank=8, mini=True),
+        apollo=axft.APOLLOConfig(rank=8, mini=True),
         total_steps=10,
         base_lr=1.0,
         schedule="constant",
         clip_global_norm=None,
     )
-    unit_scaled = rfft.apollo_adamw_from_plan(
+    unit_scaled = axft.apollo_adamw_from_plan(
         plan,
-        apollo=rfft.APOLLOConfig(rank=8, mini=True, scale=1.0),
+        apollo=axft.APOLLOConfig(rank=8, mini=True, scale=1.0),
         total_steps=10,
         base_lr=1.0,
         schedule="constant",
@@ -359,9 +359,9 @@ def test_apollo_scheduled_weight_decay_matches_eager_under_jit():
 
 def test_apollo_updates_bf16_gradients_like_their_float32_values():
     plan = _matrix_plan()
-    bundle = rfft.apollo_adamw_from_plan(
+    bundle = axft.apollo_adamw_from_plan(
         plan,
-        apollo=rfft.APOLLOConfig(rank=1, projection_seed=7),
+        apollo=axft.APOLLOConfig(rank=1, projection_seed=7),
         total_steps=10,
         schedule="constant",
         clip_global_norm=None,

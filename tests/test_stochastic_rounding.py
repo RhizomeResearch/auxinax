@@ -3,17 +3,17 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from rollfast.optim.adam import adamw
-from rollfast.optim.aurora import aurora
-from rollfast.optim.prism import prism
-from rollfast.optim.psgd import kron
-from rollfast.schedules.schedulefree import (
+from auxinax.optim.adam import adamw
+from auxinax.optim.aurora import aurora
+from auxinax.optim.prism import prism
+from auxinax.optim.psgd import kron
+from auxinax.schedules.schedulefree import (
     schedule_free_adam,
     schedule_free_aurora,
     schedule_free_kron,
     schedule_free_prism,
 )
-from rollfast.utils import _stochastic_round_bf16, apply_updates, apply_updates_prefix
+from auxinax.utils import _stochastic_round_bf16, apply_updates, apply_updates_prefix
 from tests._typing import as_array_dict
 
 all_optimizers = [

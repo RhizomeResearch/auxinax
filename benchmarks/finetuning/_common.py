@@ -12,8 +12,8 @@ import jax
 import jax.numpy as jnp
 import jax.tree_util as jtu
 
-import rollfast
-import rollfast.finetune as rfft
+import auxinax
+import auxinax.finetune as axft
 
 
 @dataclass(frozen=True)
@@ -215,7 +215,7 @@ def metadata(*, warmup_steps: int, measured_steps: int) -> dict[str, Any]:
         "processor": platform.processor(),
         "jax": jax.__version__,
         "jaxlib": getattr(jax.lib, "__version__", "unknown"),
-        "rollfast": getattr(rollfast, "__version__", "unknown"),
+        "auxinax": getattr(auxinax, "__version__", "unknown"),
         "devices": [str(device) for device in devices],
         "warmup_steps": warmup_steps,
         "measured_steps": measured_steps,
@@ -258,13 +258,13 @@ def emit(payload: dict[str, Any]) -> None:
 
 
 __all__ = (
+    "axft",
     "benchmark_step",
     "emit",
     "large_plan",
     "matrix_plan",
     "metadata",
     "ones_like_trainable",
-    "rfft",
     "tiny_plan",
     "tree_l2_loss",
 )

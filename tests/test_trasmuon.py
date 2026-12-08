@@ -4,9 +4,9 @@ import jax
 import jax.numpy as jnp
 import pytest
 
-from rollfast import apply_updates
-from rollfast.optim.dimension_numbers import MatrixDimensionNumbers
-from rollfast.optim.trasmuon import ScaleByTrasMuonState, scale_by_trasmuon, trasmuon
+from auxinax import apply_updates
+from auxinax.optim.dimension_numbers import MatrixDimensionNumbers
+from auxinax.optim.trasmuon import ScaleByTrasMuonState, scale_by_trasmuon, trasmuon
 
 
 def test_scale_by_trasmuon_calibrates_matrix_update_norm():

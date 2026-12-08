@@ -9,9 +9,9 @@ import numpy as np
 import optax
 import pytest
 
-import rollfast.finetune as rfft
-from rollfast.finetune import step as steps
-from rollfast.optim.adam8 import quantize_blocks
+import auxinax.finetune as axft
+from auxinax.finetune import step as steps
+from auxinax.optim.adam8 import quantize_blocks
 
 from .helpers import TinyGroup, TinyPlan, tiny_plan
 
@@ -24,17 +24,17 @@ def _assert_close(actual, expected, *, rtol=1e-6):
 
 
 def _bundle():
-    return rfft.adamw_from_plan(
+    return axft.adamw_from_plan(
         tiny_plan(), total_steps=10, schedule="constant", clip_global_norm=None
     )
 
 
 def test_adalora_allocates_only_at_cadence_and_final_boundary(monkeypatch):
-    module = importlib.import_module("rollfast.finetune.adalora")
-    controller = rfft.make_adalora_controller(
+    module = importlib.import_module("auxinax.finetune.adalora")
+    controller = axft.make_adalora_controller(
         {"a": 4, "b": 4},
         total_steps=10,
-        config=rfft.AdaLoRAControllerConfig(
+        config=axft.AdaLoRAControllerConfig(
             initial_budget=8,
             target_budget=4,
             t_init=2,
@@ -70,13 +70,13 @@ def test_adalora_allocates_only_at_cadence_and_final_boundary(monkeypatch):
 @pytest.mark.parametrize("kind", ["ema", "swa"])
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16])
 def test_averaging_preserves_cadence(kind, dtype):
-    module = importlib.import_module("rollfast.finetune.averaging")
+    module = importlib.import_module("auxinax.finetune.averaging")
     config = (
-        rfft.EMAConfig(
+        axft.EMAConfig(
             enabled=True, state_dtype=dtype, start_step=2, update_every=3, decay=0.5
         )
         if kind == "ema"
-        else rfft.SWAConfig(enabled=True, state_dtype=dtype, frequency=3)
+        else axft.SWAConfig(enabled=True, state_dtype=dtype, frequency=3)
     )
 
     def update(old, count, params, step, applied):
@@ -163,7 +163,7 @@ def test_loss_bundle_scan_preserves_all_totals_and_last_model_state():
     values = jnp.arange(1, 5, dtype=jnp.float32)
 
     def loss(params, value):
-        return rfft.LossBundle(
+        return axft.LossBundle(
             loss_sum=(params["w"] - value) ** 2,
             normalizer=value,
             metrics_sums={"metric": value**2},
@@ -288,8 +288,8 @@ def test_offload_batches_only_eligible_leaves(monkeypatch):
         return original(value)
 
     monkeypatch.setattr(jax, "device_get", observed)
-    actual = rfft.offload_optimizer_state(
-        state, policy=rfft.StateOffloadPolicy(enabled=True, min_bytes=16)
+    actual = axft.offload_optimizer_state(
+        state, policy=axft.StateOffloadPolicy(enabled=True, min_bytes=16)
     )
     assert calls == [3]
     assert actual["small"] is state["small"]
@@ -300,7 +300,7 @@ def test_offload_batches_only_eligible_leaves(monkeypatch):
 
 
 def test_factorized_adamw_evaluates_each_group_schedule_once(monkeypatch):
-    module = importlib.import_module("rollfast.finetune.builders")
+    module = importlib.import_module("auxinax.finetune.builders")
     original = module.build_schedule
     calls = []
 
@@ -319,10 +319,10 @@ def test_factorized_adamw_evaluates_each_group_schedule_once(monkeypatch):
         labels={"a": "head", "b": "head"},
         group_specs={"head": TinyGroup("head", "head", None, 1.0, False)},
     )
-    bundle = rfft.compile_optimizer(
+    bundle = axft.compile_optimizer(
         plan,
-        schedule=rfft.ScheduleConfig(kind="warmup_cosine", total_steps=10),
-        gradient_policy=rfft.GradientPolicy(clip_global_norm=None, nonfinite="none"),
+        schedule=axft.ScheduleConfig(kind="warmup_cosine", total_steps=10),
+        gradient_policy=axft.GradientPolicy(clip_global_norm=None, nonfinite="none"),
     )
     state = bundle.init(plan.trainable)
     calls.clear()

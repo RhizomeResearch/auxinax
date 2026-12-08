@@ -1,16 +1,16 @@
 import pytest
 
-import rollfast.finetune as rfft
+import auxinax.finetune as axft
 
 from .helpers import tiny_lora_plan, tiny_plan
 
 
-def test_compile_groups_applies_llrd_and_rollfast_rules_once():
-    normalized = rfft.validate_plan(tiny_plan())
-    groups = rfft.compile_groups(
+def test_compile_groups_applies_llrd_and_auxinax_rules_once():
+    normalized = axft.validate_plan(tiny_plan())
+    groups = axft.compile_groups(
         normalized.groups,
-        rfft.OptimizerConfig(base_lr=1e-3, weight_decay=0.05),
-        (rfft.GroupRule(label="head_decay", lr_multiplier=3.0, name="head_lr"),),
+        axft.OptimizerConfig(base_lr=1e-3, weight_decay=0.05),
+        (axft.GroupRule(label="head_decay", lr_multiplier=3.0, name="head_lr"),),
     )
     by_label = {group.source_label: group for group in groups}
 
@@ -23,13 +23,13 @@ def test_compile_groups_applies_llrd_and_rollfast_rules_once():
 
 
 def test_compile_groups_supports_wd_ft_weight_decay_values():
-    normalized = rfft.validate_plan(tiny_plan())
-    groups = rfft.compile_groups(
+    normalized = axft.validate_plan(tiny_plan())
+    groups = axft.compile_groups(
         normalized.groups,
-        rfft.OptimizerConfig(base_lr=1e-3, weight_decay=0.123),
+        axft.OptimizerConfig(base_lr=1e-3, weight_decay=0.123),
         (
-            rfft.GroupRule(role="backbone", weight_decay_value=0.05),
-            rfft.GroupRule(role="head", weight_decay_value=0.01),
+            axft.GroupRule(role="backbone", weight_decay_value=0.05),
+            axft.GroupRule(role="head", weight_decay_value=0.01),
         ),
     )
     by_label = {group.source_label: group for group in groups}
@@ -44,10 +44,10 @@ def test_compile_groups_supports_wd_ft_weight_decay_values():
 
 
 def test_lora_b_ratio_applies_only_to_lora_b_labels():
-    normalized = rfft.validate_plan(tiny_lora_plan())
-    groups = rfft.compile_groups(
+    normalized = axft.validate_plan(tiny_lora_plan())
+    groups = axft.compile_groups(
         normalized.groups,
-        rfft.OptimizerConfig(base_lr=2e-4, weight_decay=0.0, lora_b_lr_ratio=16.0),
+        axft.OptimizerConfig(base_lr=2e-4, weight_decay=0.0, lora_b_lr_ratio=16.0),
     )
     by_label = {group.source_label: group for group in groups}
 
@@ -56,52 +56,52 @@ def test_lora_b_ratio_applies_only_to_lora_b_labels():
 
 
 def test_conflicting_equal_priority_rules_raise():
-    normalized = rfft.validate_plan(tiny_plan())
+    normalized = axft.validate_plan(tiny_plan())
 
     with pytest.raises(ValueError, match="conflicting weight_decay"):
-        rfft.compile_groups(
+        axft.compile_groups(
             normalized.groups,
-            rfft.OptimizerConfig(),
+            axft.OptimizerConfig(),
             (
-                rfft.GroupRule(role="head", weight_decay=True, priority=1),
-                rfft.GroupRule(role="head", weight_decay=False, priority=1),
+                axft.GroupRule(role="head", weight_decay=True, priority=1),
+                axft.GroupRule(role="head", weight_decay=False, priority=1),
             ),
         )
 
 
 def test_conflicting_equal_priority_weight_decay_values_raise():
-    normalized = rfft.validate_plan(tiny_plan())
+    normalized = axft.validate_plan(tiny_plan())
 
     with pytest.raises(ValueError, match="conflicting weight_decay"):
-        rfft.compile_groups(
+        axft.compile_groups(
             normalized.groups,
-            rfft.OptimizerConfig(),
+            axft.OptimizerConfig(),
             (
-                rfft.GroupRule(role="backbone", weight_decay_value=0.05, priority=1),
-                rfft.GroupRule(tag="block", weight_decay_value=0.01, priority=1),
+                axft.GroupRule(role="backbone", weight_decay_value=0.05, priority=1),
+                axft.GroupRule(tag="block", weight_decay_value=0.01, priority=1),
             ),
         )
 
 
 def test_preview_groups_includes_matched_rule_names():
-    normalized = rfft.validate_plan(tiny_plan())
-    groups = rfft.compile_groups(
+    normalized = axft.validate_plan(tiny_plan())
+    groups = axft.compile_groups(
         normalized.groups,
-        rfft.OptimizerConfig(),
-        (rfft.GroupRule(label="head_decay", lr_multiplier=2.0, name="head_lr"),),
+        axft.OptimizerConfig(),
+        (axft.GroupRule(label="head_decay", lr_multiplier=2.0, name="head_lr"),),
     )
-    rows = {row["label"]: row for row in rfft.preview_groups(groups)}
+    rows = {row["label"]: row for row in axft.preview_groups(groups)}
 
     assert rows["head_decay"]["matched_rules"] == ("head_lr",)
 
 
 def test_required_group_rule_accepts_populated_match_from_iterator():
     plan = tiny_plan()
-    rules = iter((rfft.GroupRule(label="head_decay", required=True, name="head"),))
+    rules = iter((axft.GroupRule(label="head_decay", required=True, name="head"),))
 
-    groups = rfft.compile_groups(
-        rfft.validate_plan(plan).groups,
-        rfft.OptimizerConfig(),
+    groups = axft.compile_groups(
+        axft.validate_plan(plan).groups,
+        axft.OptimizerConfig(),
         rules,
     )
 
@@ -115,16 +115,16 @@ def test_required_group_rule_rejects_missing_and_empty_matches():
     plan = tiny_plan()
 
     with pytest.raises(ValueError, match="required group rule 'missing'"):
-        rfft.compile_optimizer(
+        axft.compile_optimizer(
             plan,
             total_steps=2,
             group_rules=(
-                rfft.GroupRule(label="missing", required=True, name="missing"),
+                axft.GroupRule(label="missing", required=True, name="missing"),
             ),
         )
 
-    groups = rfft.validate_plan(plan).groups
-    empty_group = rfft.PlanGroup(
+    groups = axft.validate_plan(plan).groups
+    empty_group = axft.PlanGroup(
         label="empty_decay",
         role="head",
         depth=None,
@@ -133,8 +133,8 @@ def test_required_group_rule_rejects_missing_and_empty_matches():
         tags=frozenset(),
     )
     with pytest.raises(ValueError, match="required group rule 'empty'"):
-        rfft.compile_groups(
+        axft.compile_groups(
             {**groups, "empty_decay": empty_group},
-            rfft.OptimizerConfig(),
-            (rfft.GroupRule(label="empty_decay", required=True, name="empty"),),
+            axft.OptimizerConfig(),
+            (axft.GroupRule(label="empty_decay", required=True, name="empty"),),
         )

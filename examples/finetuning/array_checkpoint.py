@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 import jax
 import jax.numpy as jnp
 
-import rollfast.finetune as rfft
+import auxinax.finetune as axft
 
 
 @dataclass(frozen=True)
@@ -41,8 +41,8 @@ class Plan:
 
 
 plan = Plan()
-optimizer = rfft.adamw_from_plan(plan, total_steps=4, schedule="constant")
-limits = rfft.ArrayCheckpointLimits(
+optimizer = axft.adamw_from_plan(plan, total_steps=4, schedule="constant")
+limits = axft.ArrayCheckpointLimits(
     max_manifest_bytes=1_000_000,
     max_arrays=1_000,
     max_shards=2_000,
@@ -51,24 +51,24 @@ limits = rfft.ArrayCheckpointLimits(
 )
 
 with TemporaryDirectory() as directory:
-    path = Path(directory) / "optimizer.rfarr"
+    path = Path(directory) / "optimizer.axarr"
     state = optimizer.init(plan.trainable)
-    saved = rfft.make_state_checkpoint(
+    saved = axft.make_state_checkpoint(
         optimizer,
         state,
         model_checkpoint_id="training-model-0",
         counters={"successful_update": 0},
     )
-    rfft.save_array_state_checkpoint(path, saved, limits=limits)
+    axft.save_array_state_checkpoint(path, saved, limits=limits)
 
     # Build the trusted template from the same compiled plan and expected parts.
-    template = rfft.make_state_checkpoint(
+    template = axft.make_state_checkpoint(
         optimizer,
         optimizer.init(plan.trainable),
         model_checkpoint_id="training-model-0",
         counters={"successful_update": 0},
     )
-    restored = rfft.load_array_state_checkpoint(
+    restored = axft.load_array_state_checkpoint(
         path,
         optimizer,
         template=template,

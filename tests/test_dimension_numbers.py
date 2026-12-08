@@ -5,21 +5,21 @@ import jax.numpy as jnp
 import pytest
 from optax.transforms import _masking
 
-import rollfast
-from rollfast.optim.aurora import (
+import auxinax
+from auxinax.optim.aurora import (
     AuroraDimensionNumbers,
     scale_by_aurora,
     scale_by_riemannian_aurora,
 )
-from rollfast.optim.dimension_numbers import (
+from auxinax.optim.dimension_numbers import (
     MatrixDimensionNumbers,
     _compute_matrix_reshape,
     _get_dimension_numbers,
     _make_matrix_partition_fns,
     _mask_dimension_numbers,
 )
-from rollfast.optim.muon import scale_by_muon
-from rollfast.optim.prism import PrismDimensionNumbers, scale_by_prism
+from auxinax.optim.muon import scale_by_muon
+from auxinax.optim.prism import PrismDimensionNumbers, scale_by_prism
 
 
 def test_prism_dimension_numbers_is_compatibility_alias():
@@ -28,11 +28,11 @@ def test_prism_dimension_numbers_is_compatibility_alias():
 
 def test_public_matrix_dimension_aliases_are_exported():
     assert AuroraDimensionNumbers is MatrixDimensionNumbers
-    assert rollfast.PrismDimensionNumbers is MatrixDimensionNumbers
-    assert rollfast.AuroraDimensionNumbers is MatrixDimensionNumbers
-    assert rollfast.scale_by_prism is scale_by_prism
-    assert rollfast.scale_by_aurora is scale_by_aurora
-    assert rollfast.scale_by_riemannian_aurora is scale_by_riemannian_aurora
+    assert auxinax.PrismDimensionNumbers is MatrixDimensionNumbers
+    assert auxinax.AuroraDimensionNumbers is MatrixDimensionNumbers
+    assert auxinax.scale_by_prism is scale_by_prism
+    assert auxinax.scale_by_aurora is scale_by_aurora
+    assert auxinax.scale_by_riemannian_aurora is scale_by_riemannian_aurora
 
 
 def test_get_dimension_numbers_defaults_to_rank_two_leaves():

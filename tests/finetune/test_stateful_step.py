@@ -7,22 +7,22 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-import rollfast.finetune as rfft
+import auxinax.finetune as axft
 
 from .helpers import assert_rng_equal, assert_tree_allclose, tiny_plan
 
 
 def _bundle(plan, precision):
-    return rfft.compile_optimizer(
+    return axft.compile_optimizer(
         plan,
-        optimizer=rfft.OptimizerConfig(
+        optimizer=axft.OptimizerConfig(
             base_lr=1e-3,
             weight_decay=0.0,
             b1=0.0,
             b2=0.0,
         ),
-        schedule=rfft.ScheduleConfig(kind="constant", total_steps=10),
-        gradient_policy=rfft.GradientPolicy(clip_global_norm=None),
+        schedule=axft.ScheduleConfig(kind="constant", total_steps=10),
+        gradient_policy=axft.GradientPolicy(clip_global_norm=None),
         precision=precision,
     )
 
@@ -65,13 +65,13 @@ def _aggregate_updates(old_state, proposed_state):
 
 def test_stateful_step_commits_model_state_and_advances_rng_on_success():
     plan = tiny_plan()
-    precision = rfft.PrecisionConfig(master_params="always")
+    precision = axft.PrecisionConfig(master_params="always")
     bundle = _bundle(plan, precision)
-    master = rfft.make_master_params(plan.trainable, precision)
+    master = axft.make_master_params(plan.trainable, precision)
     state = bundle.init(master)
     model_state = {"updates": jnp.asarray(0, dtype=jnp.int32)}
-    rng = rfft.init_rng_streams(0)
-    step = rfft.make_stateful_loss_scaled_master_update_step(
+    rng = axft.init_rng_streams(0)
+    step = axft.make_stateful_loss_scaled_master_update_step(
         plan,
         _loss_with_state,
         bundle,
@@ -98,18 +98,18 @@ def test_stateful_step_commits_model_state_and_advances_rng_on_success():
 
 def test_stateful_step_skips_state_and_rng_on_nonfinite_update():
     plan = tiny_plan()
-    precision = rfft.PrecisionConfig(
+    precision = axft.PrecisionConfig(
         master_params="always",
         loss_scale="dynamic",
         static_loss_scale=8.0,
     )
     bundle = _bundle(plan, precision)
-    master = rfft.make_master_params(plan.trainable, precision)
+    master = axft.make_master_params(plan.trainable, precision)
     state = bundle.init(master)
     model_state = {"updates": jnp.asarray(0, dtype=jnp.int32)}
-    scale_state = rfft.init_loss_scale_state(precision)
-    rng = rfft.init_rng_streams(0)
-    step = rfft.make_stateful_loss_scaled_master_update_step(
+    scale_state = axft.init_loss_scale_state(precision)
+    rng = axft.init_rng_streams(0)
+    step = axft.make_stateful_loss_scaled_master_update_step(
         plan,
         _nonfinite_loss_with_state,
         bundle,
@@ -137,10 +137,10 @@ def test_stateful_step_skips_state_and_rng_on_nonfinite_update():
 
 def test_stateful_step_rejects_aggregate_policy_without_hook():
     plan = tiny_plan()
-    bundle = _bundle(plan, rfft.PrecisionConfig())
+    bundle = _bundle(plan, axft.PrecisionConfig())
 
     with pytest.raises(NotImplementedError, match="aggregation hook"):
-        rfft.make_stateful_loss_scaled_master_update_step(
+        axft.make_stateful_loss_scaled_master_update_step(
             plan,
             _loss_with_state,
             bundle,
@@ -150,13 +150,13 @@ def test_stateful_step_rejects_aggregate_policy_without_hook():
 
 def test_stateful_step_aggregate_policy_commits_via_hook():
     plan = tiny_plan()
-    precision = rfft.PrecisionConfig(master_params="always")
+    precision = axft.PrecisionConfig(master_params="always")
     bundle = _bundle(plan, precision)
-    master = rfft.make_master_params(plan.trainable, precision)
+    master = axft.make_master_params(plan.trainable, precision)
     state = bundle.init(master)
     model_state = {"updates": jnp.asarray(5, dtype=jnp.int32)}
-    rng = rfft.init_rng_streams(0)
-    step = rfft.make_stateful_loss_scaled_master_update_step(
+    rng = axft.init_rng_streams(0)
+    step = axft.make_stateful_loss_scaled_master_update_step(
         plan,
         _loss_with_aggregate_state,
         bundle,
@@ -180,13 +180,13 @@ def test_stateful_step_aggregate_policy_commits_via_hook():
 
 def test_stateful_step_aggregate_policy_withholds_nonfinite_hook_result():
     plan = tiny_plan()
-    precision = rfft.PrecisionConfig(master_params="always")
+    precision = axft.PrecisionConfig(master_params="always")
     bundle = _bundle(plan, precision)
-    master = rfft.make_master_params(plan.trainable, precision)
+    master = axft.make_master_params(plan.trainable, precision)
     state = bundle.init(master)
     model_state = {"updates": jnp.asarray(5, dtype=jnp.int32)}
-    rng = rfft.init_rng_streams(0)
-    step = rfft.make_stateful_loss_scaled_master_update_step(
+    rng = axft.init_rng_streams(0)
+    step = axft.make_stateful_loss_scaled_master_update_step(
         plan,
         _nonfinite_loss_with_aggregate_state,
         bundle,
@@ -210,14 +210,14 @@ def test_stateful_step_aggregate_policy_withholds_nonfinite_hook_result():
 
 def test_finetune_step_state_initializes_master_loss_scale_accumulators_and_rng():
     plan = tiny_plan()
-    precision = rfft.PrecisionConfig(
+    precision = axft.PrecisionConfig(
         master_params="always",
         loss_scale="static",
         static_loss_scale=16.0,
     )
     bundle = _bundle(plan, precision)
 
-    state = rfft.init_finetune_step_state(
+    state = axft.init_finetune_step_state(
         bundle,
         plan.trainable,
         model_state={"updates": jnp.asarray(0, dtype=jnp.int32)},
@@ -244,14 +244,14 @@ def test_finetune_step_state_initializes_master_loss_scale_accumulators_and_rng(
 
 def test_finetune_update_step_advances_success_counters_and_commits_state():
     plan = tiny_plan()
-    precision = rfft.PrecisionConfig(master_params="always")
+    precision = axft.PrecisionConfig(master_params="always")
     bundle = _bundle(plan, precision)
-    step_state = rfft.init_finetune_step_state(
+    step_state = axft.init_finetune_step_state(
         bundle,
         plan.trainable,
         model_state={"updates": jnp.asarray(0, dtype=jnp.int32)},
     )
-    step = rfft.make_finetune_update_step(
+    step = axft.make_finetune_update_step(
         plan,
         _loss_with_state,
         bundle,
@@ -275,13 +275,13 @@ def test_finetune_update_step_advances_success_counters_and_commits_state():
 
 def test_finetune_update_step_skips_success_counters_on_nonfinite_update():
     plan = tiny_plan()
-    precision = rfft.PrecisionConfig(
+    precision = axft.PrecisionConfig(
         master_params="always",
         loss_scale="dynamic",
         static_loss_scale=8.0,
     )
     bundle = _bundle(plan, precision)
-    step_state = rfft.init_finetune_step_state(
+    step_state = axft.init_finetune_step_state(
         bundle,
         plan.trainable,
         model_state={"updates": jnp.asarray(0, dtype=jnp.int32)},
@@ -289,7 +289,7 @@ def test_finetune_update_step_skips_success_counters_on_nonfinite_update():
     old_master = step_state.master_params
     old_optimizer_state = step_state.optimizer_state
     old_rng = step_state.rng
-    step = rfft.make_finetune_update_step(
+    step = axft.make_finetune_update_step(
         plan,
         _nonfinite_loss_with_state,
         bundle,
@@ -316,21 +316,21 @@ def test_finetune_update_step_skips_success_counters_on_nonfinite_update():
 
 def test_gradient_cast_overflow_rolls_back_then_accepts_next_step():
     plan = tiny_plan()
-    precision = rfft.PrecisionConfig(
+    precision = axft.PrecisionConfig(
         master_params="always",
         gradient_dtype=jnp.float16,
         loss_scale="dynamic",
         static_loss_scale=8.0,
     )
-    bundle = rfft.compile_optimizer(
+    bundle = axft.compile_optimizer(
         plan,
-        optimizer=rfft.OptimizerConfig(base_lr=1e-3, weight_decay=0.0),
-        schedule=rfft.ScheduleConfig(kind="constant", total_steps=10),
-        gradient_policy=rfft.GradientPolicy(clip_global_norm=None),
+        optimizer=axft.OptimizerConfig(base_lr=1e-3, weight_decay=0.0),
+        schedule=axft.ScheduleConfig(kind="constant", total_steps=10),
+        gradient_policy=axft.GradientPolicy(clip_global_norm=None),
         precision=precision,
-        ema=rfft.EMAConfig(enabled=True, decay=0.5),
+        ema=axft.EMAConfig(enabled=True, decay=0.5),
     )
-    initial = rfft.init_finetune_step_state(
+    initial = axft.init_finetune_step_state(
         bundle,
         plan.trainable,
         model_state={"updates": jnp.asarray(0)},
@@ -344,7 +344,7 @@ def test_gradient_cast_overflow_rolls_back_then_accepts_next_step():
             {"updates": model_state["updates"] + 1},
         )
 
-    step = rfft.make_finetune_update_step(
+    step = axft.make_finetune_update_step(
         plan, loss, bundle, state_policy="microbatch_sequential"
     )
     rejected_params, rejected, info = step(plan.trainable, initial, jnp.asarray(1e10))
@@ -375,10 +375,10 @@ def test_gradient_cast_overflow_rolls_back_then_accepts_next_step():
 
 def test_jitted_stateful_step_rejects_gradient_cast_overflow():
     plan = tiny_plan()
-    precision = rfft.PrecisionConfig(gradient_dtype=jnp.float16)
+    precision = axft.PrecisionConfig(gradient_dtype=jnp.float16)
     bundle = _bundle(plan, precision)
     step = jax.jit(
-        rfft.make_stateful_loss_scaled_master_update_step(
+        axft.make_stateful_loss_scaled_master_update_step(
             plan,
             lambda model, state, key, factor: (
                 jnp.sum(model["head"]["w"]) * factor,
@@ -411,7 +411,7 @@ def test_equinox_state_is_preserved_for_forward_rollback():
         1, axis_name="batch", mode="batch"
     )
     plan = tiny_plan()
-    bundle = _bundle(plan, rfft.PrecisionConfig())
+    bundle = _bundle(plan, axft.PrecisionConfig())
 
     def loss(model, model_state, key, factor):
         del key
@@ -422,7 +422,7 @@ def test_equinox_state_is_preserved_for_forward_rollback():
         )(jnp.asarray([[1.0], [3.0]]))
         return jnp.sum(model["head"]["w"]) * jnp.mean(values**2) * factor, next_state
 
-    step = rfft.make_stateful_loss_scaled_master_update_step(
+    step = axft.make_stateful_loss_scaled_master_update_step(
         plan, loss, bundle, state_policy="microbatch_sequential"
     )
     initial_opt_state = bundle.init(plan.trainable)
@@ -455,20 +455,20 @@ def test_equinox_state_is_preserved_for_forward_rollback():
 
 
 def _accumulating_bundle(plan, nonfinite="skip"):
-    return rfft.compile_optimizer(
+    return axft.compile_optimizer(
         plan,
-        optimizer=rfft.OptimizerConfig(base_lr=1e-2, weight_decay=0.0),
-        schedule=rfft.ScheduleConfig(kind="constant", total_steps=10),
-        gradient_policy=rfft.GradientPolicy(clip_global_norm=None, nonfinite=nonfinite),
-        precision=rfft.PrecisionConfig(master_params="always"),
-        accumulation=rfft.AccumulationConfig(steps=2),
+        optimizer=axft.OptimizerConfig(base_lr=1e-2, weight_decay=0.0),
+        schedule=axft.ScheduleConfig(kind="constant", total_steps=10),
+        gradient_policy=axft.GradientPolicy(clip_global_norm=None, nonfinite=nonfinite),
+        precision=axft.PrecisionConfig(master_params="always"),
+        accumulation=axft.AccumulationConfig(steps=2),
     )
 
 
 def test_finetune_update_step_accumulates_windows_and_discards_nonfinite_ones():
     plan = tiny_plan()
     bundle = _accumulating_bundle(plan)
-    state = rfft.init_finetune_step_state(
+    state = axft.init_finetune_step_state(
         bundle, plan.trainable, model_state={"updates": jnp.asarray(0)}
     )
 
@@ -480,7 +480,7 @@ def test_finetune_update_step_accumulates_windows_and_discards_nonfinite_ones():
         )
 
     step = jax.jit(
-        rfft.make_finetune_update_step(
+        axft.make_finetune_update_step(
             plan, loss, bundle, state_policy="microbatch_sequential"
         )
     )
@@ -509,7 +509,7 @@ def test_finetune_update_step_accumulates_windows_and_discards_nonfinite_ones():
     assert int(state.counters.successful_update) == 1
     assert int(state.counters.microstep) == 4
     assert int(state.model_state["updates"]) == 3
-    rfft.validate_accumulation_complete(state, bundle.accumulation_config)
+    axft.validate_accumulation_complete(state, bundle.accumulation_config)
 
 
 def test_finetune_update_step_accumulation_requires_skip_guard():
@@ -517,4 +517,4 @@ def test_finetune_update_step_accumulation_requires_skip_guard():
     bundle = _accumulating_bundle(plan, nonfinite="none")
 
     with pytest.raises(NotImplementedError, match="nonfinite='skip'"):
-        rfft.make_finetune_update_step(plan, _loss_with_state, bundle)
+        axft.make_finetune_update_step(plan, _loss_with_state, bundle)

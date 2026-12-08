@@ -5,7 +5,7 @@ import jax.numpy as jnp
 import pytest
 from optax.transforms import _masking
 
-from rollfast.optim._matrix_runtime import (
+from auxinax.optim._matrix_runtime import (
     apply_matrix_post_shape_lookahead,
     finish_matrix_runtime_step,
     init_matrix_magma_state,

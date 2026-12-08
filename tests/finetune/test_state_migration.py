@@ -4,8 +4,8 @@ import jax
 import jax.numpy as jnp
 import pytest
 
-import rollfast.finetune as rfft
-from rollfast.finetune import state_migration as migration_module
+import auxinax.finetune as axft
+from auxinax.finetune import state_migration as migration_module
 
 from .helpers import TinyGroup, TinyPlan, ones_like_trainable, tiny_plan
 
@@ -153,13 +153,13 @@ class _MysteryCounterState(NamedTuple):
 def test_reconfigure_preserves_shared_head_moments_and_initializes_backbone():
     old_plan = _head_only_plan()
     new_plan = tiny_plan()
-    old_bundle = rfft.adamw_from_plan(
+    old_bundle = axft.adamw_from_plan(
         old_plan,
         total_steps=10,
         schedule="constant",
         clip_global_norm=None,
     )
-    new_bundle = rfft.adamw_from_plan(
+    new_bundle = axft.adamw_from_plan(
         new_plan,
         total_steps=20,
         schedule="constant",
@@ -169,7 +169,7 @@ def test_reconfigure_preserves_shared_head_moments_and_initializes_backbone():
     grads = ones_like_trainable(old_plan.trainable)
     _, old_state = old_bundle.update(grads, old_state, old_plan.trainable)
 
-    _, migrated_state, migration = rfft.reconfigure_optimizer(
+    _, migrated_state, migration = axft.reconfigure_optimizer(
         old_plan=old_plan,
         old_bundle=old_bundle,
         old_state=old_state,
@@ -200,13 +200,13 @@ def test_reconfigure_preserves_shared_head_moments_and_initializes_backbone():
 def test_transfer_optimizer_state_reports_new_preserved_and_warnings():
     old_plan = _head_only_plan()
     new_plan = tiny_plan()
-    old_bundle = rfft.adamw_from_plan(
+    old_bundle = axft.adamw_from_plan(
         old_plan,
         total_steps=10,
         schedule="constant",
         clip_global_norm=None,
     )
-    new_bundle = rfft.adamw_from_plan(
+    new_bundle = axft.adamw_from_plan(
         new_plan,
         total_steps=20,
         schedule="constant",
@@ -219,7 +219,7 @@ def test_transfer_optimizer_state_reports_new_preserved_and_warnings():
         old_plan.trainable,
     )
 
-    _, migrated_state, transfer = rfft.transfer_optimizer_state(
+    _, migrated_state, transfer = axft.transfer_optimizer_state(
         old_plan=old_plan,
         old_bundle=old_bundle,
         old_state=old_state,
@@ -252,7 +252,7 @@ def test_transfer_optimizer_state_reports_new_preserved_and_warnings():
 
 def test_transfer_optimizer_state_can_be_exact_for_identical_stage():
     plan = tiny_plan()
-    bundle = rfft.adamw_from_plan(
+    bundle = axft.adamw_from_plan(
         plan,
         total_steps=10,
         schedule="constant",
@@ -261,7 +261,7 @@ def test_transfer_optimizer_state_can_be_exact_for_identical_stage():
     state = bundle.init(plan.trainable)
     _, state = bundle.update(ones_like_trainable(plan.trainable), state, plan.trainable)
 
-    _, migrated_state, transfer = rfft.transfer_optimizer_state(
+    _, migrated_state, transfer = axft.transfer_optimizer_state(
         old_plan=plan,
         old_bundle=bundle,
         old_state=state,
@@ -287,14 +287,14 @@ def test_transfer_optimizer_state_can_be_exact_for_identical_stage():
 def test_transfer_optimizer_state_reports_group_conversion():
     old_plan = tiny_plan()
     new_plan = _renamed_groups_plan()
-    old_bundle = rfft.hybrid_kron_adam_from_plan(
+    old_bundle = axft.hybrid_kron_adam_from_plan(
         old_plan,
         total_steps=10,
         schedule="constant",
         clip_global_norm=None,
         preconditioner_update_probability=1.0,
     )
-    new_bundle = rfft.hybrid_kron_adam_from_plan(
+    new_bundle = axft.hybrid_kron_adam_from_plan(
         new_plan,
         total_steps=20,
         schedule="constant",
@@ -308,7 +308,7 @@ def test_transfer_optimizer_state_reports_group_conversion():
         old_plan.trainable,
     )
 
-    _, migrated_state, transfer = rfft.transfer_optimizer_state(
+    _, migrated_state, transfer = axft.transfer_optimizer_state(
         old_plan=old_plan,
         old_bundle=old_bundle,
         old_state=old_state,
@@ -345,13 +345,13 @@ def test_transfer_optimizer_state_reports_group_conversion():
 def test_reconfigure_reset_all_initializes_shared_state():
     old_plan = _head_only_plan()
     new_plan = tiny_plan()
-    old_bundle = rfft.adamw_from_plan(
+    old_bundle = axft.adamw_from_plan(
         old_plan,
         total_steps=10,
         schedule="constant",
         clip_global_norm=None,
     )
-    new_bundle = rfft.adamw_from_plan(
+    new_bundle = axft.adamw_from_plan(
         new_plan,
         total_steps=20,
         schedule="constant",
@@ -364,7 +364,7 @@ def test_reconfigure_reset_all_initializes_shared_state():
         old_plan.trainable,
     )
 
-    _, migrated_state, migration = rfft.reconfigure_optimizer(
+    _, migrated_state, migration = axft.reconfigure_optimizer(
         old_plan=old_plan,
         old_bundle=old_bundle,
         old_state=old_state,
@@ -383,13 +383,13 @@ def test_reconfigure_reset_all_initializes_shared_state():
 def test_reconfigure_counter_policy_is_explicit():
     old_plan = _head_only_plan()
     new_plan = tiny_plan()
-    old_bundle = rfft.adamw_from_plan(
+    old_bundle = axft.adamw_from_plan(
         old_plan,
         total_steps=10,
         schedule="constant",
         clip_global_norm=None,
     )
-    new_bundle = rfft.adamw_from_plan(
+    new_bundle = axft.adamw_from_plan(
         new_plan,
         total_steps=20,
         schedule="constant",
@@ -402,7 +402,7 @@ def test_reconfigure_counter_policy_is_explicit():
         old_plan.trainable,
     )
 
-    _, restart_state, _ = rfft.reconfigure_optimizer(
+    _, restart_state, _ = axft.reconfigure_optimizer(
         old_plan=old_plan,
         old_bundle=old_bundle,
         old_state=old_state,
@@ -410,7 +410,7 @@ def test_reconfigure_counter_policy_is_explicit():
         new_bundle=new_bundle,
         counter_policy="restart_schedule",
     )
-    _, continued_state, _ = rfft.reconfigure_optimizer(
+    _, continued_state, _ = axft.reconfigure_optimizer(
         old_plan=old_plan,
         old_bundle=old_bundle,
         old_state=old_state,
@@ -450,19 +450,19 @@ def test_reconfigure_counter_policy_is_explicit():
 )
 def test_reconfigure_applies_clock_policy_by_owner(counter_policy, preserved_owners):
     plan = tiny_plan()
-    bundle = rfft.adamw_from_plan(
+    bundle = axft.adamw_from_plan(
         plan,
         total_steps=10,
         schedule="constant",
         clip_global_norm=1.0,
         accumulation_steps=2,
-        ema=rfft.EMAConfig(enabled=True, decay=0.5),
-        swa=rfft.SWAConfig(enabled=True, start_step=0),
+        ema=axft.EMAConfig(enabled=True, decay=0.5),
+        swa=axft.SWAConfig(enabled=True, start_step=0),
     )
     old_state = _advance_clock_fixture(bundle, plan.trainable)
     initial_state = bundle.init(plan.trainable)
 
-    _, migrated_state, report = rfft.reconfigure_optimizer(
+    _, migrated_state, report = axft.reconfigure_optimizer(
         old_plan=plan,
         old_bundle=bundle,
         old_state=old_state,
@@ -514,7 +514,7 @@ def test_reconfigure_schedule_free_step_count_is_optimizer_clock(
     counter_policy, preserved
 ):
     plan = tiny_plan()
-    bundle = rfft.schedule_free_adam_from_plan(
+    bundle = axft.schedule_free_adam_from_plan(
         plan,
         total_steps=10,
         schedule="wsd",
@@ -526,7 +526,7 @@ def test_reconfigure_schedule_free_step_count_is_optimizer_clock(
     )
     del updates
 
-    _, migrated_state, report = rfft.reconfigure_optimizer(
+    _, migrated_state, report = axft.reconfigure_optimizer(
         old_plan=plan,
         old_bundle=bundle,
         old_state=old_state,
@@ -570,14 +570,14 @@ def test_counter_classification_covers_supported_legacy_names():
 def test_reconfigure_preserves_kron_preconditioners_across_group_relabel():
     old_plan = tiny_plan()
     new_plan = _renamed_groups_plan()
-    old_bundle = rfft.hybrid_kron_adam_from_plan(
+    old_bundle = axft.hybrid_kron_adam_from_plan(
         old_plan,
         total_steps=10,
         schedule="constant",
         clip_global_norm=None,
         preconditioner_update_probability=1.0,
     )
-    new_bundle = rfft.hybrid_kron_adam_from_plan(
+    new_bundle = axft.hybrid_kron_adam_from_plan(
         new_plan,
         total_steps=20,
         schedule="constant",
@@ -591,7 +591,7 @@ def test_reconfigure_preserves_kron_preconditioners_across_group_relabel():
         old_plan.trainable,
     )
 
-    _, migrated_state, migration = rfft.reconfigure_optimizer(
+    _, migrated_state, migration = axft.reconfigure_optimizer(
         old_plan=old_plan,
         old_bundle=old_bundle,
         old_state=old_state,
@@ -644,13 +644,13 @@ def test_reconfigure_rejects_incompatible_shared_parameter_shape():
         labels={"head": {"w": "head_decay"}},
         group_specs=old_plan.group_specs,
     )
-    old_bundle = rfft.adamw_from_plan(
+    old_bundle = axft.adamw_from_plan(
         old_plan,
         total_steps=10,
         schedule="constant",
         clip_global_norm=None,
     )
-    new_bundle = rfft.adamw_from_plan(
+    new_bundle = axft.adamw_from_plan(
         new_plan,
         total_steps=20,
         schedule="constant",
@@ -658,7 +658,7 @@ def test_reconfigure_rejects_incompatible_shared_parameter_shape():
     )
 
     with pytest.raises(ValueError, match="incompatible shared parameter"):
-        rfft.reconfigure_optimizer(
+        axft.reconfigure_optimizer(
             old_plan=old_plan,
             old_bundle=old_bundle,
             old_state=old_bundle.init(old_plan.trainable),

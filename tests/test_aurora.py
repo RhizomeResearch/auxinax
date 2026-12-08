@@ -3,14 +3,14 @@ from typing import cast
 import jax
 import jax.numpy as jnp
 
-from rollfast.optim.aurora import (
+from auxinax.optim.aurora import (
     ScaleByAuroraState,
     _riemannian_balanced_polar_matrix,
     aurora,
     scale_by_aurora,
     scale_by_riemannian_aurora,
 )
-from rollfast.optim.dimension_numbers import MatrixDimensionNumbers
+from auxinax.optim.dimension_numbers import MatrixDimensionNumbers
 from tests._typing import as_array_dict
 
 

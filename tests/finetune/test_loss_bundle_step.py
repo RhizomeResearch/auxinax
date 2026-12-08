@@ -9,7 +9,7 @@ import jax.numpy as jnp
 import optax
 import pytest
 
-import rollfast.finetune as rfft
+import auxinax.finetune as axft
 
 from .helpers import TinyGroup, TinyPlan
 
@@ -34,7 +34,7 @@ def test_loss_bundle_microbatch_accumulation_uses_true_normalizer():
     plan = _single_weight_plan()
     x = jnp.asarray([0.0, 2.0, 4.0], dtype=jnp.float32)
     normalizers = jnp.asarray([1.0, 3.0, 6.0], dtype=jnp.float32)
-    bundle = rfft.adamw_from_plan(
+    bundle = axft.adamw_from_plan(
         plan,
         total_steps=10,
         base_lr=1e-2,
@@ -51,7 +51,7 @@ def test_loss_bundle_microbatch_accumulation_uses_true_normalizer():
         residual = params["w"] - values
         loss_sum = jnp.sum(weights * residual**2)
         normalizer = jnp.sum(weights)
-        return rfft.LossBundle(
+        return axft.LossBundle(
             loss_sum=loss_sum,
             normalizer=normalizer,
             metrics_sums={},
@@ -59,8 +59,8 @@ def test_loss_bundle_microbatch_accumulation_uses_true_normalizer():
             new_model_state=None,
         )
 
-    scalar_step = rfft.make_update_step(scalar_loss, bundle)
-    bundle_step = rfft.make_loss_bundle_update_step(
+    scalar_step = axft.make_update_step(scalar_loss, bundle)
+    bundle_step = axft.make_loss_bundle_update_step(
         bundled_loss,
         bundle,
         microbatch_axis=0,
@@ -91,7 +91,7 @@ def test_stateful_loss_bundle_accumulation_matches_full_weighted_update(jit):
     plan = _single_weight_plan()
     x = jnp.asarray([0.0, 2.0, 4.0], dtype=jnp.float32)
     normalizers = jnp.asarray([1.0, 3.0, 6.0], dtype=jnp.float32)
-    bundle = rfft.adamw_from_plan(
+    bundle = axft.adamw_from_plan(
         plan,
         total_steps=10,
         base_lr=1e-2,
@@ -101,7 +101,7 @@ def test_stateful_loss_bundle_accumulation_matches_full_weighted_update(jit):
         b1=0.0,
         b2=0.0,
     )
-    accumulation = rfft.AccumulationConfig(steps=3)
+    accumulation = axft.AccumulationConfig(steps=3)
 
     def scalar_loss(params, values, weights):
         residual = params["w"] - values
@@ -109,7 +109,7 @@ def test_stateful_loss_bundle_accumulation_matches_full_weighted_update(jit):
 
     def bundled_loss(params, value, weight):
         residual = params["w"] - value
-        return rfft.LossBundle(
+        return axft.LossBundle(
             loss_sum=weight * residual**2,
             normalizer=weight,
             metrics_sums={},
@@ -117,8 +117,8 @@ def test_stateful_loss_bundle_accumulation_matches_full_weighted_update(jit):
             new_model_state=None,
         )
 
-    scalar_step = rfft.make_update_step(scalar_loss, bundle)
-    accumulating_step = rfft.make_accumulating_loss_bundle_update_step(
+    scalar_step = axft.make_update_step(scalar_loss, bundle)
+    accumulating_step = axft.make_accumulating_loss_bundle_update_step(
         bundled_loss,
         bundle,
         accumulation=accumulation,
@@ -127,7 +127,7 @@ def test_stateful_loss_bundle_accumulation_matches_full_weighted_update(jit):
         accumulating_step = jax.jit(accumulating_step)
     scalar_state = bundle.init(plan.trainable)
     accum_state = bundle.init(plan.trainable)
-    accumulation_state = rfft.init_accumulation_state(plan.trainable, accumulation)
+    accumulation_state = axft.init_accumulation_state(plan.trainable, accumulation)
 
     scalar_params, _, _ = scalar_step(
         plan.trainable,
@@ -155,9 +155,9 @@ def test_stateful_loss_bundle_accumulation_matches_full_weighted_update(jit):
 
 def test_accumulation_state_initializes_complete_loss_bundle_storage():
     plan = _single_weight_plan()
-    accumulation = rfft.AccumulationConfig(steps=2, accumulate_dtype=jnp.float32)
+    accumulation = axft.AccumulationConfig(steps=2, accumulate_dtype=jnp.float32)
 
-    state = rfft.init_accumulation_state(plan.trainable, accumulation)
+    state = axft.init_accumulation_state(plan.trainable, accumulation)
 
     assert state.loss_sum == 0.0
     assert state.loss_sum.dtype == accumulation.accumulate_dtype
@@ -169,7 +169,7 @@ def test_accumulation_state_initializes_complete_loss_bundle_storage():
 
 def test_stateful_loss_bundle_accumulation_returns_complete_weighted_bundle():
     plan = _single_weight_plan()
-    optimizer = rfft.adamw_from_plan(
+    optimizer = axft.adamw_from_plan(
         plan,
         total_steps=10,
         base_lr=1e-2,
@@ -177,11 +177,11 @@ def test_stateful_loss_bundle_accumulation_returns_complete_weighted_bundle():
         weight_decay=0.0,
         clip_global_norm=None,
     )
-    accumulation = rfft.AccumulationConfig(steps=2)
+    accumulation = axft.AccumulationConfig(steps=2)
 
     def bundled_loss(params, value, weight, aux_weight):
         residual = params["w"] - value
-        return rfft.LossBundle(
+        return axft.LossBundle(
             loss_sum=weight * residual**2,
             normalizer=weight,
             metrics_sums={"absolute_error": weight * jnp.abs(residual)},
@@ -191,14 +191,14 @@ def test_stateful_loss_bundle_accumulation_returns_complete_weighted_bundle():
             aux_normalizers={"penalty": aux_weight},
         )
 
-    step = rfft.make_accumulating_loss_bundle_update_step(
+    step = axft.make_accumulating_loss_bundle_update_step(
         bundled_loss,
         optimizer,
         accumulation=accumulation,
     )
     params = plan.trainable
     optimizer_state = optimizer.init(params)
-    state = rfft.init_accumulation_state(params, accumulation)
+    state = axft.init_accumulation_state(params, accumulation)
     inputs = (
         (jnp.asarray(0.0), jnp.asarray(1.0), jnp.asarray(2.0)),
         (jnp.asarray(3.0), jnp.asarray(3.0), jnp.asarray(4.0)),
@@ -231,7 +231,7 @@ def test_stateful_loss_bundle_accumulation_aggregates_model_state_payloads():
     plan = _single_weight_plan()
     x = jnp.asarray([0.0, 2.0, 4.0, 6.0], dtype=jnp.float32)
     normalizers = jnp.asarray([1.0, 3.0, 6.0, 2.0], dtype=jnp.float32)
-    bundle = rfft.adamw_from_plan(
+    bundle = axft.adamw_from_plan(
         plan,
         total_steps=10,
         base_lr=1e-2,
@@ -241,7 +241,7 @@ def test_stateful_loss_bundle_accumulation_aggregates_model_state_payloads():
         b1=0.0,
         b2=0.0,
     )
-    accumulation = rfft.AccumulationConfig(steps=2)
+    accumulation = axft.AccumulationConfig(steps=2)
 
     def aggregate(left, right):
         return {
@@ -251,7 +251,7 @@ def test_stateful_loss_bundle_accumulation_aggregates_model_state_payloads():
 
     def bundled_loss(params, value, weight):
         residual = params["w"] - value
-        return rfft.LossBundle(
+        return axft.LossBundle(
             loss_sum=weight * residual**2,
             normalizer=weight,
             metrics_sums={},
@@ -262,7 +262,7 @@ def test_stateful_loss_bundle_accumulation_aggregates_model_state_payloads():
             },
         )
 
-    accumulating_step = rfft.make_accumulating_loss_bundle_update_step(
+    accumulating_step = axft.make_accumulating_loss_bundle_update_step(
         bundled_loss,
         bundle,
         accumulation=accumulation,
@@ -270,7 +270,7 @@ def test_stateful_loss_bundle_accumulation_aggregates_model_state_payloads():
     )
     params = plan.trainable
     state = bundle.init(params)
-    accumulation_state = rfft.init_accumulation_state(params, accumulation)
+    accumulation_state = axft.init_accumulation_state(params, accumulation)
     completed_counts = []
     for value, weight in zip(x, normalizers, strict=True):
         params, state, accumulation_state, info = accumulating_step(
@@ -295,7 +295,7 @@ def test_stateful_loss_bundle_accumulation_aggregates_model_state_payloads():
 
 def test_stateful_loss_bundle_accumulation_discards_nonfinite_window():
     plan = _single_weight_plan()
-    bundle = rfft.adamw_from_plan(
+    bundle = axft.adamw_from_plan(
         plan,
         total_steps=10,
         base_lr=1e-2,
@@ -305,13 +305,13 @@ def test_stateful_loss_bundle_accumulation_discards_nonfinite_window():
         b1=0.0,
         b2=0.0,
     )
-    accumulation = rfft.AccumulationConfig(steps=2)
+    accumulation = axft.AccumulationConfig(steps=2)
 
     def aggregate(left, right):
         return {"count": left["count"] + right["count"]}
 
     def bundled_loss(params, multiplier):
-        return rfft.LossBundle(
+        return axft.LossBundle(
             loss_sum=params["w"] * multiplier,
             normalizer=jnp.asarray(1.0, dtype=jnp.float32),
             metrics_sums={"value": multiplier},
@@ -323,8 +323,8 @@ def test_stateful_loss_bundle_accumulation_discards_nonfinite_window():
 
     state = bundle.init(plan.trainable)
     old_state = state
-    accumulation_state = rfft.init_accumulation_state(plan.trainable, accumulation)
-    step = rfft.make_accumulating_loss_bundle_update_step(
+    accumulation_state = axft.init_accumulation_state(plan.trainable, accumulation)
+    step = axft.make_accumulating_loss_bundle_update_step(
         bundled_loss,
         bundle,
         accumulation=accumulation,
@@ -381,17 +381,17 @@ def test_stateful_loss_bundle_accumulation_discards_nonfinite_window():
 @pytest.mark.parametrize("use_jit", (False, True))
 def test_accumulated_overflow_reports_discard_and_recovers(use_jit):
     plan = _single_weight_plan()
-    optimizer = rfft.adamw_from_plan(
+    optimizer = axft.adamw_from_plan(
         plan,
         total_steps=10,
         schedule="constant",
         weight_decay=0.0,
         clip_global_norm=None,
     )
-    accumulation = rfft.AccumulationConfig(steps=2)
+    accumulation = axft.AccumulationConfig(steps=2)
 
     def loss(params, factor):
-        return rfft.LossBundle(
+        return axft.LossBundle(
             loss_sum=params["w"] * factor,
             normalizer=jnp.asarray(1.0),
             metrics_sums={},
@@ -399,14 +399,14 @@ def test_accumulated_overflow_reports_discard_and_recovers(use_jit):
             new_model_state=None,
         )
 
-    step = rfft.make_accumulating_loss_bundle_update_step(
+    step = axft.make_accumulating_loss_bundle_update_step(
         loss, optimizer, accumulation=accumulation
     )
     if use_jit:
         step = jax.jit(step)
     params = plan.trainable
     state = optimizer.init(params)
-    accumulator = rfft.init_accumulation_state(params, accumulation)
+    accumulator = axft.init_accumulation_state(params, accumulation)
     original = params["w"]
     for _ in range(2):
         params, state, accumulator, info = step(
@@ -416,7 +416,7 @@ def test_accumulated_overflow_reports_discard_and_recovers(use_jit):
     assert not bool(info.all_finite)
     assert int(accumulator.microsteps_in_window) == 0
     assert jnp.array_equal(params["w"], original)
-    rfft.validate_accumulation_complete(accumulator, accumulation)
+    axft.validate_accumulation_complete(accumulator, accumulation)
 
     for _ in range(2):
         params, state, accumulator, info = step(
@@ -429,7 +429,7 @@ def test_accumulated_overflow_reports_discard_and_recovers(use_jit):
 
 def test_jitted_accumulation_replaces_invalid_model_state_payload():
     plan = _single_weight_plan()
-    optimizer = rfft.adamw_from_plan(
+    optimizer = axft.adamw_from_plan(
         plan,
         total_steps=10,
         base_lr=1e-2,
@@ -439,13 +439,13 @@ def test_jitted_accumulation_replaces_invalid_model_state_payload():
         b1=0.0,
         b2=0.0,
     )
-    accumulation = rfft.AccumulationConfig(steps=2)
+    accumulation = axft.AccumulationConfig(steps=2)
 
     def aggregate(left, right):
         return {"count": left["count"] + right["count"]}
 
     def bundled_loss(params, multiplier):
-        return rfft.LossBundle(
+        return axft.LossBundle(
             loss_sum=params["w"] * multiplier,
             normalizer=jnp.asarray(1.0, dtype=jnp.float32),
             metrics_sums={},
@@ -454,7 +454,7 @@ def test_jitted_accumulation_replaces_invalid_model_state_payload():
         )
 
     step = jax.jit(
-        rfft.make_accumulating_loss_bundle_update_step(
+        axft.make_accumulating_loss_bundle_update_step(
             bundled_loss,
             optimizer,
             accumulation=accumulation,
@@ -463,7 +463,7 @@ def test_jitted_accumulation_replaces_invalid_model_state_payload():
     )
     params = plan.trainable
     optimizer_state = optimizer.init(params)
-    state = rfft.init_accumulation_state(
+    state = axft.init_accumulation_state(
         params,
         accumulation,
         pending_model_state={"count": jnp.asarray(0, dtype=jnp.int32)},
@@ -486,7 +486,7 @@ def test_jitted_accumulation_replaces_invalid_model_state_payload():
 
 def test_jitted_accumulation_executes_optimizer_only_at_finite_boundaries():
     plan = _single_weight_plan()
-    optimizer = rfft.adamw_from_plan(
+    optimizer = axft.adamw_from_plan(
         plan,
         total_steps=10,
         base_lr=1e-2,
@@ -510,10 +510,10 @@ def test_jitted_accumulation_executes_optimizer_only_at_finite_boundaries():
         counting_update,
     )
     optimizer = replace(optimizer, tx=optax.chain(counting_tx, optimizer.tx))
-    accumulation = rfft.AccumulationConfig(steps=3)
+    accumulation = axft.AccumulationConfig(steps=3)
 
     def bundled_loss(params, multiplier):
-        return rfft.LossBundle(
+        return axft.LossBundle(
             loss_sum=params["w"] * multiplier,
             normalizer=jnp.asarray(1.0, dtype=jnp.float32),
             metrics_sums={},
@@ -522,7 +522,7 @@ def test_jitted_accumulation_executes_optimizer_only_at_finite_boundaries():
         )
 
     step = jax.jit(
-        rfft.make_accumulating_loss_bundle_update_step(
+        axft.make_accumulating_loss_bundle_update_step(
             bundled_loss,
             optimizer,
             accumulation=accumulation,
@@ -532,7 +532,7 @@ def test_jitted_accumulation_executes_optimizer_only_at_finite_boundaries():
     def run_window(multipliers):
         params = plan.trainable
         optimizer_state = optimizer.init(params)
-        state = rfft.init_accumulation_state(params, accumulation)
+        state = axft.init_accumulation_state(params, accumulation)
         observed_counts = []
         for multiplier in multipliers:
             params, optimizer_state, state, info = step(
@@ -553,7 +553,7 @@ def test_jitted_accumulation_executes_optimizer_only_at_finite_boundaries():
 
 def test_stateful_loss_bundle_accumulation_rejects_pre_wrapped_optimizer():
     plan = _single_weight_plan()
-    bundle = rfft.adamw_from_plan(
+    bundle = axft.adamw_from_plan(
         plan,
         total_steps=10,
         schedule="constant",
@@ -563,7 +563,7 @@ def test_stateful_loss_bundle_accumulation_rejects_pre_wrapped_optimizer():
     )
 
     def bundled_loss(params):
-        return rfft.LossBundle(
+        return axft.LossBundle(
             loss_sum=params["w"] ** 2,
             normalizer=jnp.asarray(1.0, dtype=jnp.float32),
             metrics_sums={},
@@ -572,10 +572,10 @@ def test_stateful_loss_bundle_accumulation_rejects_pre_wrapped_optimizer():
         )
 
     with pytest.raises(ValueError, match="accumulation steps=1"):
-        rfft.make_accumulating_loss_bundle_update_step(
+        axft.make_accumulating_loss_bundle_update_step(
             bundled_loss,
             bundle,
-            accumulation=rfft.AccumulationConfig(steps=2),
+            accumulation=axft.AccumulationConfig(steps=2),
         )
 
 
@@ -583,16 +583,16 @@ def test_loss_bundle_microbatch_sums_accumulate_bf16_terms_in_float32():
     plan = replace(
         _single_weight_plan(), trainable={"w": jnp.asarray(1.0, dtype=jnp.bfloat16)}
     )
-    bundle = rfft.adamw_from_plan(
+    bundle = axft.adamw_from_plan(
         plan,
         total_steps=10,
         schedule="constant",
         clip_global_norm=None,
-        precision=rfft.PrecisionConfig(master_params="never"),
+        precision=axft.PrecisionConfig(master_params="never"),
     )
 
     def bundled_loss(params, value):
-        return rfft.LossBundle(
+        return axft.LossBundle(
             loss_sum=params["w"] * value,
             normalizer=jnp.asarray(1.0, dtype=jnp.float32),
             metrics_sums={},
@@ -601,7 +601,7 @@ def test_loss_bundle_microbatch_sums_accumulate_bf16_terms_in_float32():
         )
 
     step = jax.jit(
-        rfft.make_loss_bundle_update_step(bundled_loss, bundle, microbatch_axis=0)
+        axft.make_loss_bundle_update_step(bundled_loss, bundle, microbatch_axis=0)
     )
     # A BF16 running sum of ones stops growing at 256.
     _, _, normalized = step(

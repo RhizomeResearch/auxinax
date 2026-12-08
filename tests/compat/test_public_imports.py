@@ -1,39 +1,33 @@
-import importlib
 import json
 from pathlib import Path
 from typing import Literal, get_args, get_origin
 
 import pytest
 
-import rollfast
-import rollfast.finetune as rfft
-from rollfast import integrations, optim, schedules
+import auxinax
+import auxinax.finetune as axft
+from auxinax import integrations, optim, schedules
 
-V1_PUBLIC_API = json.loads(Path(__file__).with_name("public_api_v1.json").read_text())
+V2_PUBLIC_API = json.loads(Path(__file__).with_name("public_api_v2.json").read_text())
 
 
 def test_public_typing_aliases_preserve_runtime_introspection():
-    assert get_origin(rollfast.MomentumAccumulator) is Literal
-    assert get_args(rollfast.MomentumAccumulator) == ("ema", "heavy_ball")
-    assert rollfast.MuonNsCoeffs is rollfast.NsCoeffs
-    assert str in get_args(rollfast.NsCoeffs)
+    assert get_origin(auxinax.MomentumAccumulator) is Literal
+    assert get_args(auxinax.MomentumAccumulator) == ("ema", "heavy_ball")
+    assert auxinax.MuonNsCoeffs is auxinax.NsCoeffs
+    assert str in get_args(auxinax.NsCoeffs)
 
 
 @pytest.mark.parametrize(
     "module",
-    (rollfast, optim, schedules, rfft, integrations),
+    (auxinax, optim, schedules, axft, integrations),
     ids=lambda module: module.__name__,
 )
-def test_v1_public_api(module):
-    expected = V1_PUBLIC_API[module.__name__]
+def test_v2_public_api(module):
+    expected = V2_PUBLIC_API[module.__name__]
     assert sorted(module.__all__) == expected, (
         f"{module.__name__} public API changed; review compatibility and update "
-        "the v1 baseline only for an intentional release change"
+        "the v2 baseline only for an intentional release change"
     )
     for name in expected:
         assert hasattr(module, name), f"{module.__name__}.{name}"
-
-
-def test_import_announces_rename_to_auxinax():
-    with pytest.warns(FutureWarning, match="renamed to auxinax"):
-        importlib.reload(rollfast)

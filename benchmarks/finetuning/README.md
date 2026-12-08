@@ -1,10 +1,10 @@
 # Fine-Tuning Benchmark Smoke Scripts
 
 These scripts emit JSON with environment metadata and small local measurements. They are meant to prevent undocumented
-performance claims in the Rollfast fine-tuning integration; they are not substitutes for task-specific reports on target
+performance claims in the Auxinax fine-tuning integration; they are not substitutes for task-specific reports on target
 hardware.
 
-Run from the Rollfast repo root:
+Run from the Auxinax repo root:
 
 ```bash
 PYTHONPATH=src uv run python benchmarks/finetuning/memory.py
@@ -22,6 +22,6 @@ PYTHONPATH=src uv run python benchmarks/finetuning/update_paths.py --size small 
     --output update_paths.jsonl
 ```
 
-Each payload records Python/JAX/Rollfast versions, devices, warmup iterations, measured iterations, and whether metrics
+Each payload records Python/JAX/Auxinax versions, devices, warmup iterations, measured iterations, and whether metrics
 are model-only or end-to-end. For publishable comparisons, rerun these patterns with the target Equimo model, real batch
 shape, dtype, sharding, and enough warmup/measured iterations for the hardware.

@@ -1,4 +1,4 @@
-"""Time jitted update steps for every Rollfast optimizer and fine-tuning path.
+"""Time jitted update steps for every Auxinax optimizer and fine-tuning path.
 
 Each case compiles one donated training step (forward, backward, optimizer
 update, parameter update) and reports its compile time and steady-state time.
@@ -6,7 +6,7 @@ Run the script twice, once with default XLA flags and once with
 ``XLA_FLAGS=--xla_gpu_enable_command_buffer=FUSION,CUBLAS,CUBLASLT,CUSTOM_CALL,CUDNN``,
 to see which update paths stall in CUDA-graph control flow on a given GPU.
 
-Run from the Rollfast repo root:
+Run from the Auxinax repo root:
 
     PYTHONPATH=src uv run python benchmarks/finetuning/update_paths.py \
         --size small --suites optim,finetune,multi --output update_paths.jsonl
@@ -25,12 +25,12 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
-from _common import matrix_plan, metadata, rfft
+from _common import axft, matrix_plan, metadata
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
-import rollfast
-from rollfast import apply_updates
+import auxinax
+from auxinax import apply_updates
 
 SIZES = {"tiny": (2, 64), "small": (8, 2048), "large": (12, 4096)}
 BATCH = 256
@@ -54,9 +54,9 @@ def _batch(width: int, sharding: Any | None = None) -> dict[str, jax.Array]:
 
 
 def _optimizers() -> dict[str, Callable[[], Any]]:
-    """Complete optimizers exported by ``rollfast``, with branch-selecting variants."""
+    """Complete optimizers exported by ``auxinax``, with branch-selecting variants."""
 
-    r = rollfast
+    r = auxinax
     sf = {"learning_rate": LR, "total_steps": TOTAL_STEPS}
     return {
         "adamw": lambda: r.adamw(LR),
@@ -127,7 +127,7 @@ def _bundle_loss(model, batch):
     hidden = batch["x"]
     for layer in model.values():
         hidden = jnp.tanh(hidden @ layer["w"] + layer["b"])
-    return rfft.LossBundle(
+    return axft.LossBundle(
         loss_sum=jnp.sum((hidden - batch["y"]) ** 2),
         normalizer=jnp.asarray(hidden.size, jnp.float32),
         metrics_sums={},
@@ -139,51 +139,51 @@ def _bundle_loss(model, batch):
 def _bundles(plan: Any) -> dict[str, Callable[[], Any]]:
     common = {"total_steps": TOTAL_STEPS, "base_lr": LR, "schedule": "wsd"}
     averaging = {
-        "ema": rfft.EMAConfig(enabled=True, decay=0.999),
-        "swa": rfft.SWAConfig(enabled=True, start_step=0, frequency=1),
+        "ema": axft.EMAConfig(enabled=True, decay=0.999),
+        "swa": axft.SWAConfig(enabled=True, start_step=0, frequency=1),
     }
     return {
-        "adamw": lambda: rfft.adamw_from_plan(plan, **common),
-        "adamw_magma": lambda: rfft.adamw_from_plan(plan, use_magma=True, **common),
-        "adamw8": lambda: rfft.adamw8_from_plan(plan, **common),
-        "adamw_ema_swa": lambda: rfft.adamw_from_plan(plan, **averaging, **common),
-        "adamw_ema_swa_every4": lambda: rfft.adamw_from_plan(
+        "adamw": lambda: axft.adamw_from_plan(plan, **common),
+        "adamw_magma": lambda: axft.adamw_from_plan(plan, use_magma=True, **common),
+        "adamw8": lambda: axft.adamw8_from_plan(plan, **common),
+        "adamw_ema_swa": lambda: axft.adamw_from_plan(plan, **averaging, **common),
+        "adamw_ema_swa_every4": lambda: axft.adamw_from_plan(
             plan,
-            ema=rfft.EMAConfig(enabled=True, decay=0.999, update_every=4),
-            swa=rfft.SWAConfig(enabled=True, start_step=0, frequency=4),
+            ema=axft.EMAConfig(enabled=True, decay=0.999, update_every=4),
+            swa=axft.SWAConfig(enabled=True, start_step=0, frequency=4),
             **common,
         ),
-        "adamw_accum4": lambda: rfft.adamw_from_plan(
+        "adamw_accum4": lambda: axft.adamw_from_plan(
             plan, accumulation_steps=4, **common
         ),
-        "apollo_adamw": lambda: rfft.apollo_adamw_from_plan(
+        "apollo_adamw": lambda: axft.apollo_adamw_from_plan(
             plan,
-            apollo=rfft.APOLLOConfig(rank=64, projection_refresh_interval=10),
+            apollo=axft.APOLLOConfig(rank=64, projection_refresh_interval=10),
             **common,
         ),
-        "galore_adamw": lambda: rfft.galore_adamw_from_plan(
+        "galore_adamw": lambda: axft.galore_adamw_from_plan(
             plan,
-            galore=rfft.GaLoreConfig(rank=64, update_interval=10),
+            galore=axft.GaLoreConfig(rank=64, update_interval=10),
             **common,
         ),
-        "schedule_free_adam": lambda: rfft.schedule_free_adam_from_plan(plan, **common),
-        "muon_adam": lambda: rfft.muon_adam_from_plan(plan, **common),
-        "muon_adam_aol": lambda: rfft.muon_adam_from_plan(
-            plan, muon=rfft.MuonConfig(preconditioning="aol"), **common
+        "schedule_free_adam": lambda: axft.schedule_free_adam_from_plan(plan, **common),
+        "muon_adam": lambda: axft.muon_adam_from_plan(plan, **common),
+        "muon_adam_aol": lambda: axft.muon_adam_from_plan(
+            plan, muon=axft.MuonConfig(preconditioning="aol"), **common
         ),
-        "muon_adam_schatten": lambda: rfft.muon_adam_from_plan(
-            plan, muon=rfft.MuonConfig(preconditioning="schatten"), **common
+        "muon_adam_schatten": lambda: axft.muon_adam_from_plan(
+            plan, muon=axft.MuonConfig(preconditioning="schatten"), **common
         ),
-        "aurora_adam": lambda: rfft.hybrid_aurora_adam_from_plan(plan, **common),
-        "prism_adam": lambda: rfft.hybrid_prism_adam_from_plan(plan, **common),
-        "kron_adam": lambda: rfft.hybrid_kron_adam_from_plan(plan, **common),
-        "kron_adam_p0.1": lambda: rfft.hybrid_kron_adam_from_plan(
+        "aurora_adam": lambda: axft.hybrid_aurora_adam_from_plan(plan, **common),
+        "prism_adam": lambda: axft.hybrid_prism_adam_from_plan(plan, **common),
+        "kron_adam": lambda: axft.hybrid_kron_adam_from_plan(plan, **common),
+        "kron_adam_p0.1": lambda: axft.hybrid_kron_adam_from_plan(
             plan, preconditioner_update_probability=0.1, **common
         ),
-        "kron_adam_accum4": lambda: rfft.hybrid_kron_adam_from_plan(
+        "kron_adam_accum4": lambda: axft.hybrid_kron_adam_from_plan(
             plan, accumulation_steps=4, **common
         ),
-        "kron_adam_ema_swa": lambda: rfft.hybrid_kron_adam_from_plan(
+        "kron_adam_ema_swa": lambda: axft.hybrid_kron_adam_from_plan(
             plan, **averaging, **common
         ),
     }
@@ -194,7 +194,7 @@ def _finetune_case(name: str, plan: Any, sharding: Any | None):
     params = plan.trainable
     if sharding is not None:
         params = jax.device_put(params, sharding["params"])
-    update = rfft.make_finetune_update_step(plan, _finetune_loss, bundle)
+    update = axft.make_finetune_update_step(plan, _finetune_loss, bundle)
 
     def step(carry, batch):
         params, step_state = carry
@@ -203,7 +203,7 @@ def _finetune_case(name: str, plan: Any, sharding: Any | None):
 
     return (
         step,
-        (params, rfft.init_finetune_step_state(bundle, params)),
+        (params, axft.init_finetune_step_state(bundle, params)),
         bundle.accumulation_config.steps,
     )
 
@@ -211,11 +211,11 @@ def _finetune_case(name: str, plan: Any, sharding: Any | None):
 def _loss_bundle_case(name: str, plan: Any, sharding: Any | None):
     family = name.removeprefix("loss_bundle_accum4_")
     bundle = _bundles(plan)[family]()
-    accumulation = rfft.AccumulationConfig(steps=4)
+    accumulation = axft.AccumulationConfig(steps=4)
     params = plan.trainable
     if sharding is not None:
         params = jax.device_put(params, sharding["params"])
-    update = rfft.make_accumulating_loss_bundle_update_step(
+    update = axft.make_accumulating_loss_bundle_update_step(
         _bundle_loss, bundle, accumulation=accumulation
     )
 
@@ -224,16 +224,16 @@ def _loss_bundle_case(name: str, plan: Any, sharding: Any | None):
         params, opt_state, window, _ = update(params, opt_state, window, batch)
         return params, opt_state, window
 
-    window = rfft.init_accumulation_state(params, accumulation)
+    window = axft.init_accumulation_state(params, accumulation)
     return step, (params, bundle.init(params), window), 4
 
 
 def _adalora_case(name: str, plan: Any, sharding: Any | None):
     del name, plan, sharding
-    controller = rfft.make_adalora_controller(
+    controller = axft.make_adalora_controller(
         {f"group_{index:02d}": 16 for index in range(32)},
         total_steps=TOTAL_STEPS,
-        config=rfft.AdaLoRAControllerConfig(
+        config=axft.AdaLoRAControllerConfig(
             initial_budget=384, target_budget=256, allocation_interval=10
         ),
     )

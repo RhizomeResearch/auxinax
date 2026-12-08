@@ -9,7 +9,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-import rollfast.finetune as rfft
+import auxinax.finetune as axft
 
 from .helpers import TinyGroup, TinyPlan, assert_rng_equal, assert_tree_allclose
 
@@ -22,12 +22,12 @@ def _plan(dtype, values=(1.0, -2.0, 0.5, 3.0)) -> TinyPlan:
     )
 
 
-def _bundle(plan, precision, *, base_lr=1e-2, **kwargs) -> rfft.OptimizerBundle:
-    return rfft.compile_optimizer(
+def _bundle(plan, precision, *, base_lr=1e-2, **kwargs) -> axft.OptimizerBundle:
+    return axft.compile_optimizer(
         plan,
-        optimizer=rfft.OptimizerConfig(base_lr=base_lr, weight_decay=0.0),
-        schedule=rfft.ScheduleConfig(kind="constant", total_steps=100),
-        gradient_policy=rfft.GradientPolicy(clip_global_norm=None),
+        optimizer=axft.OptimizerConfig(base_lr=base_lr, weight_decay=0.0),
+        schedule=axft.ScheduleConfig(kind="constant", total_steps=100),
+        gradient_policy=axft.GradientPolicy(clip_global_norm=None),
         precision=precision,
         **kwargs,
     )
@@ -44,13 +44,13 @@ def _scaled_linear_loss(model, model_state, key, factor):
 
 
 _MODES = {
-    "full_precision": (jnp.float32, rfft.PrecisionConfig()),
-    "master_mixed_precision": (jnp.bfloat16, rfft.bf16_mixed_precision()),
+    "full_precision": (jnp.float32, axft.PrecisionConfig()),
+    "master_mixed_precision": (jnp.bfloat16, axft.bf16_mixed_precision()),
     "fp16_dynamic_loss_scale": (
         jnp.float16,
-        rfft.fp16_mixed_precision(static_loss_scale=2.0**8),
+        axft.fp16_mixed_precision(static_loss_scale=2.0**8),
     ),
-    "master_free_stochastic": (jnp.bfloat16, rfft.bf16_master_free_precision()),
+    "master_free_stochastic": (jnp.bfloat16, axft.bf16_master_free_precision()),
 }
 
 
@@ -59,8 +59,8 @@ def test_finetune_update_step_trains_under_jit_and_scan_in_each_mode(mode):
     dtype, precision = _MODES[mode]
     plan = _plan(dtype)
     bundle = _bundle(plan, precision)
-    state = rfft.init_finetune_step_state(bundle, plan.trainable, rng_seed=0)
-    step = rfft.make_finetune_update_step(plan, _quadratic_loss, bundle)
+    state = axft.init_finetune_step_state(bundle, plan.trainable, rng_seed=0)
+    step = axft.make_finetune_update_step(plan, _quadratic_loss, bundle)
 
     @jax.jit
     def train(params, state):
@@ -92,13 +92,13 @@ def test_master_free_stochastic_rounding_keeps_updates_below_bf16_spacing():
     steps = 8
     means = {}
     for rounding in ("nearest", "stochastic"):
-        precision = rfft.PrecisionConfig(
+        precision = axft.PrecisionConfig(
             master_params="never", parameter_rounding=rounding
         )
         bundle = _bundle(plan, precision, base_lr=learning_rate)
-        state = rfft.init_finetune_step_state(bundle, plan.trainable, rng_seed=3)
+        state = axft.init_finetune_step_state(bundle, plan.trainable, rng_seed=3)
         step = jax.jit(
-            rfft.make_finetune_update_step(plan, _scaled_linear_loss, bundle)
+            axft.make_finetune_update_step(plan, _scaled_linear_loss, bundle)
         )
         params = plan.trainable
         for _ in range(steps):
@@ -116,9 +116,9 @@ def test_master_free_stochastic_rounding_keeps_updates_below_bf16_spacing():
 
 def test_stochastic_rounding_stream_advances_only_with_applied_updates():
     plan = _plan(jnp.bfloat16)
-    bundle = _bundle(plan, rfft.bf16_master_free_precision())
-    initial = rfft.init_finetune_step_state(bundle, plan.trainable, rng_seed=0)
-    step = jax.jit(rfft.make_finetune_update_step(plan, _scaled_linear_loss, bundle))
+    bundle = _bundle(plan, axft.bf16_master_free_precision())
+    initial = axft.init_finetune_step_state(bundle, plan.trainable, rng_seed=0)
+    step = jax.jit(axft.make_finetune_update_step(plan, _scaled_linear_loss, bundle))
 
     params, rejected, info = step(plan.trainable, initial, jnp.asarray(jnp.inf))
     assert not bool(info.update_applied)
@@ -136,8 +136,8 @@ def test_stochastic_rounding_stream_advances_only_with_applied_updates():
 
 def test_stochastic_rounding_requires_rng_and_an_rng_aware_helper():
     plan = _plan(jnp.bfloat16)
-    bundle = _bundle(plan, rfft.bf16_master_free_precision())
-    stateful = rfft.make_stateful_loss_scaled_master_update_step(
+    bundle = _bundle(plan, axft.bf16_master_free_precision())
+    stateful = axft.make_stateful_loss_scaled_master_update_step(
         plan, _scaled_linear_loss, bundle
     )
 
@@ -152,11 +152,11 @@ def test_stochastic_rounding_requires_rng_and_an_rng_aware_helper():
             jnp.asarray(1.0),
         )
     for make in (
-        lambda: rfft.make_master_update_step(lambda p: jnp.sum(p["w"]), bundle),
-        lambda: rfft.make_loss_scaled_master_update_step(
+        lambda: axft.make_master_update_step(lambda p: jnp.sum(p["w"]), bundle),
+        lambda: axft.make_loss_scaled_master_update_step(
             lambda p: jnp.sum(p["w"]), bundle
         ),
-        lambda: rfft.make_update_step(lambda p: jnp.sum(p["w"]), bundle),
+        lambda: axft.make_update_step(lambda p: jnp.sum(p["w"]), bundle),
     ):
         with pytest.raises(ValueError, match="parameter_rounding='stochastic'"):
             make()
@@ -166,23 +166,23 @@ def test_direct_update_helpers_warn_about_ignored_precision_policy():
     def loss(params):
         return jnp.sum(params["w"].astype(jnp.float32))
 
-    masters = _bundle(_plan(jnp.bfloat16), rfft.bf16_mixed_precision())
-    scaled = _bundle(_plan(jnp.float16), rfft.fp16_mixed_precision())
+    masters = _bundle(_plan(jnp.bfloat16), axft.bf16_mixed_precision())
+    scaled = _bundle(_plan(jnp.float16), axft.fp16_mixed_precision())
 
     with pytest.warns(UserWarning, match="ignores the bundle's master parameters;"):
-        rfft.make_update_step(loss, masters)
+        axft.make_update_step(loss, masters)
     with pytest.warns(UserWarning, match="master parameters and loss scaling"):
-        rfft.make_update_step(loss, scaled)
+        axft.make_update_step(loss, scaled)
 
 
 def test_candidate_overflow_is_rejected_without_lowering_the_loss_scale():
     # A finite gradient whose update leaves the float16 range must be rejected
     # without being mistaken for a gradient overflow.
     plan = _plan(jnp.float16, values=(65000.0,))
-    precision = rfft.fp16_mixed_precision(static_loss_scale=8.0)
+    precision = axft.fp16_mixed_precision(static_loss_scale=8.0)
     bundle = _bundle(plan, precision, base_lr=1000.0)
-    initial = rfft.init_finetune_step_state(bundle, plan.trainable)
-    step = rfft.make_finetune_update_step(plan, _scaled_linear_loss, bundle)
+    initial = axft.init_finetune_step_state(bundle, plan.trainable)
+    step = axft.make_finetune_update_step(plan, _scaled_linear_loss, bundle)
 
     params, state, info = step(plan.trainable, initial, jnp.asarray(-1.0))
 
@@ -197,7 +197,7 @@ def test_candidate_overflow_is_rejected_without_lowering_the_loss_scale():
 
 def test_dynamic_loss_scale_stays_within_its_bounds():
     plan = _plan(jnp.float16)
-    precision = rfft.PrecisionConfig(
+    precision = axft.PrecisionConfig(
         loss_scale="dynamic",
         static_loss_scale=4.0,
         min_loss_scale=2.0,
@@ -206,15 +206,15 @@ def test_dynamic_loss_scale_stays_within_its_bounds():
     )
     bundle = _bundle(plan, precision)
     step = jax.jit(
-        rfft.make_loss_scaled_master_update_step(
+        axft.make_loss_scaled_master_update_step(
             lambda params, factor: jnp.sum(params["w"].astype(jnp.float32)) * factor,
             bundle,
         )
     )
     visible = plan.trainable
-    master = rfft.make_master_params(visible, precision)
+    master = axft.make_master_params(visible, precision)
     opt_state = bundle.init(master)
-    scale = rfft.init_loss_scale_state(precision)
+    scale = axft.init_loss_scale_state(precision)
 
     observed = []
     for factor in (1.0, 1.0, jnp.inf, jnp.inf, jnp.inf):
@@ -228,15 +228,15 @@ def test_dynamic_loss_scale_stays_within_its_bounds():
 
 def test_finetune_sam_step_matches_stateful_sam_without_masters():
     plan = _plan(jnp.float32)
-    bundle = _bundle(plan, rfft.PrecisionConfig())
-    rng = rfft.init_rng_streams(7)
-    state = rfft.init_finetune_step_state(bundle, plan.trainable, rng=rng)
+    bundle = _bundle(plan, axft.PrecisionConfig())
+    rng = axft.init_rng_streams(7)
+    state = axft.init_finetune_step_state(bundle, plan.trainable, rng=rng)
     target = jnp.full(4, 3.0)
 
-    composite = rfft.make_finetune_sam_step(
+    composite = axft.make_finetune_sam_step(
         plan=plan, base_optimizer=bundle, loss_fn=_quadratic_loss
     )
-    direct = rfft.make_stateful_sam_step(
+    direct = axft.make_stateful_sam_step(
         plan=plan, base_optimizer=bundle, loss_fn=_quadratic_loss
     )
     params, state, info = composite(plan.trainable, state, target)
@@ -254,11 +254,11 @@ def test_finetune_sam_step_matches_stateful_sam_without_masters():
 
 def test_finetune_sam_step_updates_masters_and_backs_off_on_overflow():
     plan = _plan(jnp.float16)
-    precision = rfft.fp16_mixed_precision(static_loss_scale=8.0)
+    precision = axft.fp16_mixed_precision(static_loss_scale=8.0)
     bundle = _bundle(plan, precision)
-    initial = rfft.init_finetune_step_state(bundle, plan.trainable)
+    initial = axft.init_finetune_step_state(bundle, plan.trainable)
     step = jax.jit(
-        rfft.make_finetune_sam_step(
+        axft.make_finetune_sam_step(
             plan=plan, base_optimizer=bundle, loss_fn=_quadratic_loss
         )
     )
@@ -283,11 +283,11 @@ def test_finetune_sam_step_updates_masters_and_backs_off_on_overflow():
 
 def test_finetune_steps_require_masters_in_step_state():
     plan = _plan(jnp.bfloat16)
-    bundle = _bundle(plan, rfft.bf16_mixed_precision())
+    bundle = _bundle(plan, axft.bf16_mixed_precision())
     state = replace(
-        rfft.init_finetune_step_state(bundle, plan.trainable), master_params=None
+        axft.init_finetune_step_state(bundle, plan.trainable), master_params=None
     )
-    step = rfft.make_finetune_update_step(plan, _quadratic_loss, bundle)
+    step = axft.make_finetune_update_step(plan, _quadratic_loss, bundle)
 
     with pytest.raises(ValueError, match="master_params is None"):
         step(plan.trainable, state, jnp.zeros(4))
@@ -295,16 +295,16 @@ def test_finetune_steps_require_masters_in_step_state():
 
 def test_step_state_rejects_masters_with_less_precision_than_visible_params():
     plan = _plan(jnp.float32)
-    bundle = _bundle(plan, rfft.PrecisionConfig(master_params="always"))
+    bundle = _bundle(plan, axft.PrecisionConfig(master_params="always"))
 
     with pytest.raises(ValueError, match="expected at least float32"):
-        rfft.init_finetune_step_state(
+        axft.init_finetune_step_state(
             bundle,
             plan.trainable,
             master_params={"w": plan.trainable["w"].astype(jnp.bfloat16)},
         )
     with pytest.raises(ValueError, match="shape"):
-        rfft.init_finetune_step_state(
+        axft.init_finetune_step_state(
             bundle, plan.trainable, master_params={"w": jnp.ones(3)}
         )
 
@@ -312,21 +312,21 @@ def test_step_state_rejects_masters_with_less_precision_than_visible_params():
 @pytest.mark.parametrize(
     ("dtype", "precision"),
     (
-        (jnp.float32, rfft.PrecisionConfig()),
-        (jnp.bfloat16, rfft.PrecisionConfig(master_params="never")),
-        (jnp.bfloat16, rfft.bf16_master_free_precision()),
+        (jnp.float32, axft.PrecisionConfig()),
+        (jnp.bfloat16, axft.PrecisionConfig(master_params="never")),
+        (jnp.bfloat16, axft.bf16_master_free_precision()),
     ),
 )
 def test_masters_are_rejected_when_the_policy_keeps_none(dtype, precision):
     plan = _plan(dtype)
     bundle = _bundle(plan, precision)
     masters = {"w": plan.trainable["w"].astype(jnp.float32)}
-    step = rfft.make_stateful_loss_scaled_master_update_step(
+    step = axft.make_stateful_loss_scaled_master_update_step(
         plan, _quadratic_loss, bundle
     )
 
     with pytest.raises(ValueError, match="keeps no master parameters"):
-        rfft.init_finetune_step_state(bundle, plan.trainable, master_params=masters)
+        axft.init_finetune_step_state(bundle, plan.trainable, master_params=masters)
     with pytest.raises(ValueError, match="keeps no master parameters"):
         step(
             plan.trainable,
@@ -334,7 +334,7 @@ def test_masters_are_rejected_when_the_policy_keeps_none(dtype, precision):
             bundle.init(masters),
             None,
             None,
-            rfft.init_rng_streams(0),
+            axft.init_rng_streams(0),
             jnp.zeros(4),
         )
 
@@ -342,9 +342,9 @@ def test_masters_are_rejected_when_the_policy_keeps_none(dtype, precision):
 def test_step_state_keeps_float32_masters_supplied_for_bf16_params():
     weights = jnp.asarray([1.0, -2.0, 0.5, 3.001], dtype=jnp.float32)
     plan = _plan(jnp.bfloat16, values=weights)
-    bundle = _bundle(plan, rfft.bf16_mixed_precision())
+    bundle = _bundle(plan, axft.bf16_mixed_precision())
 
-    state = rfft.init_finetune_step_state(
+    state = axft.init_finetune_step_state(
         bundle, plan.trainable, master_params={"w": weights}
     )
 
@@ -362,15 +362,15 @@ def test_complex_low_precision_trainables_keep_complex_masters():
         labels={"w": "head", "z": "head"},
         group_specs={"head": TinyGroup("head", "head", None, 1.0, False)},
     )
-    bundle = _bundle(plan, rfft.bf16_mixed_precision())
-    state = rfft.init_finetune_step_state(bundle, trainable)
+    bundle = _bundle(plan, axft.bf16_mixed_precision())
+    state = axft.init_finetune_step_state(bundle, trainable)
 
     def loss(model, model_state, key):
         del key
         value = jnp.sum(model["w"].astype(jnp.float32) ** 2)
         return value + jnp.sum(jnp.abs(model["z"]) ** 2), model_state
 
-    params, state, info = rfft.make_finetune_update_step(plan, loss, bundle)(
+    params, state, info = axft.make_finetune_update_step(plan, loss, bundle)(
         trainable, state
     )
 
@@ -383,23 +383,23 @@ def test_complex_low_precision_trainables_keep_complex_masters():
 @pytest.mark.parametrize(
     ("dtype", "precision", "mode", "masters"),
     (
-        (jnp.float32, rfft.PrecisionConfig(), "full_precision", ()),
+        (jnp.float32, axft.PrecisionConfig(), "full_precision", ()),
         (
             jnp.bfloat16,
-            rfft.bf16_mixed_precision(),
+            axft.bf16_mixed_precision(),
             "master_mixed_precision",
             ("float32",),
         ),
         (
             jnp.float16,
-            rfft.fp16_mixed_precision(),
+            axft.fp16_mixed_precision(),
             "master_mixed_precision",
             ("float32",),
         ),
-        (jnp.bfloat16, rfft.bf16_master_free_precision(), "master_free_stochastic", ()),
+        (jnp.bfloat16, axft.bf16_master_free_precision(), "master_free_stochastic", ()),
         (
             jnp.bfloat16,
-            rfft.PrecisionConfig(master_params="never"),
+            axft.PrecisionConfig(master_params="never"),
             "master_free_nearest",
             (),
         ),
@@ -421,50 +421,50 @@ def test_precision_report_describes_the_resolved_mode(dtype, precision, mode, ma
 
 def test_precision_report_describes_moment_rounding():
     plan = _plan(jnp.bfloat16)
-    bf16_moments = rfft.PrecisionConfig(moment_dtype=jnp.bfloat16)
+    bf16_moments = axft.PrecisionConfig(moment_dtype=jnp.bfloat16)
 
-    adamw = rfft.adamw_from_plan(plan, total_steps=4, precision=bf16_moments)
+    adamw = axft.adamw_from_plan(plan, total_steps=4, precision=bf16_moments)
     assert adamw.report.precision.moment_storage == "bfloat16"
     assert adamw.report.precision.moment_rounding == "stochastic"
-    galore = rfft.galore_adamw_from_plan(
+    galore = axft.galore_adamw_from_plan(
         _plan(jnp.bfloat16, values=np.ones((4, 4))),
         total_steps=4,
-        galore=rfft.GaLoreConfig(rank=1),
+        galore=axft.GaLoreConfig(rank=1),
         precision=bf16_moments,
     )
     assert galore.report.precision.moment_rounding == "nearest"
-    quantized = rfft.adamw8_from_plan(plan, total_steps=4)
+    quantized = axft.adamw8_from_plan(plan, total_steps=4)
     assert quantized.report.precision.moment_storage.startswith("blockwise_int8")
 
 
 def test_builders_accept_precision_and_reject_conflicting_shorthands():
     plan = _plan(jnp.bfloat16)
-    bundle = rfft.adamw_from_plan(
-        plan, total_steps=4, precision=rfft.bf16_master_free_precision()
+    bundle = axft.adamw_from_plan(
+        plan, total_steps=4, precision=axft.bf16_master_free_precision()
     )
-    assert bundle.precision_config == rfft.bf16_master_free_precision()
+    assert bundle.precision_config == axft.bf16_master_free_precision()
 
     with pytest.raises(ValueError, match="moment_dtype conflicts"):
-        rfft.adamw_from_plan(
+        axft.adamw_from_plan(
             plan,
             total_steps=4,
             moment_dtype=jnp.float32,
-            precision=rfft.PrecisionConfig(moment_dtype=jnp.bfloat16),
+            precision=axft.PrecisionConfig(moment_dtype=jnp.bfloat16),
         )
     with pytest.raises(ValueError, match="preconditioner_dtype conflicts"):
-        rfft.hybrid_kron_adam_from_plan(
+        axft.hybrid_kron_adam_from_plan(
             plan,
             total_steps=4,
             preconditioner_dtype=jnp.bfloat16,
-            precision=rfft.PrecisionConfig(),
+            precision=axft.PrecisionConfig(),
         )
     with pytest.raises(ValueError, match="kron_adam only"):
-        rfft.adamw_from_plan(
+        axft.adamw_from_plan(
             plan,
             total_steps=4,
-            precision=rfft.PrecisionConfig(preconditioner_dtype=jnp.bfloat16),
+            precision=axft.PrecisionConfig(preconditioner_dtype=jnp.bfloat16),
         )
-    kron = rfft.hybrid_kron_adam_from_plan(
+    kron = axft.hybrid_kron_adam_from_plan(
         plan, total_steps=4, preconditioner_dtype=jnp.bfloat16
     )
     assert kron.precision_config.preconditioner_dtype == jnp.bfloat16
@@ -475,7 +475,7 @@ def test_builders_accept_precision_and_reject_conflicting_shorthands():
     (
         (
             jnp.float16,
-            rfft.PrecisionConfig(
+            axft.PrecisionConfig(
                 master_params="never", parameter_rounding="stochastic"
             ),
             {},
@@ -483,7 +483,7 @@ def test_builders_accept_precision_and_reject_conflicting_shorthands():
         ),
         (
             jnp.float32,
-            rfft.PrecisionConfig(
+            axft.PrecisionConfig(
                 master_params="never", parameter_rounding="stochastic"
             ),
             {},
@@ -491,14 +491,14 @@ def test_builders_accept_precision_and_reject_conflicting_shorthands():
         ),
         (
             jnp.bfloat16,
-            rfft.PrecisionConfig(accumulation_dtype=jnp.bfloat16),
+            axft.PrecisionConfig(accumulation_dtype=jnp.bfloat16),
             {},
             "must match",
         ),
         (
             jnp.bfloat16,
-            rfft.PrecisionConfig(moment_dtype=jnp.bfloat16),
-            {"state_quantization": rfft.StateQuantizationConfig(enabled=True)},
+            axft.PrecisionConfig(moment_dtype=jnp.bfloat16),
+            {"state_quantization": axft.StateQuantizationConfig(enabled=True)},
             "fallback_dtype",
         ),
     ),
@@ -512,20 +512,20 @@ def test_compile_rejects_precision_the_plan_cannot_honor(
 
 def test_stochastic_rounding_noise_differs_across_partitions_not_replicas():
     plan = _plan(jnp.bfloat16, values=np.ones(256))
-    bundle = rfft.compile_optimizer(
+    bundle = axft.compile_optimizer(
         plan,
-        optimizer=rfft.OptimizerConfig(base_lr=2.0**-10, weight_decay=0.0),
-        schedule=rfft.ScheduleConfig(kind="constant", total_steps=10),
-        gradient_policy=rfft.GradientPolicy(
+        optimizer=axft.OptimizerConfig(base_lr=2.0**-10, weight_decay=0.0),
+        schedule=axft.ScheduleConfig(kind="constant", total_steps=10),
+        gradient_policy=axft.GradientPolicy(
             clip_global_norm=None,
             axis_name=("data", "model"),
             partition_axis_names=("model",),
             replicated_axis_names=("data",),
         ),
-        precision=rfft.bf16_master_free_precision(),
+        precision=axft.bf16_master_free_precision(),
     )
-    state = rfft.init_finetune_step_state(bundle, plan.trainable, rng_seed=0)
-    step = rfft.make_finetune_update_step(plan, _scaled_linear_loss, bundle)
+    state = axft.init_finetune_step_state(bundle, plan.trainable, rng_seed=0)
+    step = axft.make_finetune_update_step(plan, _scaled_linear_loss, bundle)
 
     def shard_step(params, state):
         return step(params, state, jnp.asarray(1.0))[0]["w"]

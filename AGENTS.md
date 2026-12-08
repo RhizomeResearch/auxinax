@@ -1,10 +1,10 @@
 # AGENTS.md
 
-Repository-specific reference for `rollfast` (Python 3.12+ JAX/Optax optimizers, schedules, and fine-tuning utilities).
+Repository-specific reference for `auxinax` (Python 3.12+ JAX/Optax optimizers, schedules, and fine-tuning utilities).
 
 ## Blueprints, Specs, And Docs
 
-- **Codebase map & invariants:** Read [src/rollfast/EGM.md](src/rollfast/EGM.md) (and [src/EGM.md](src/EGM.md)) for
+- **Codebase map & invariants:** Read [src/auxinax/EGM.md](src/auxinax/EGM.md) (and [src/EGM.md](src/EGM.md)) for
   package topology (`optim`, `schedules`, `finetune`, `integrations`), global invariants, and links to every
   per-directory `EGM.md`. Read the target directory's `EGM.md` (including its `## Verification` command) before
   modifying code in it.
@@ -22,20 +22,20 @@ Repository-specific reference for `rollfast` (Python 3.12+ JAX/Optax optimizers,
 
 ## Cross-Cutting Code Conventions
 
-- **Base import firewall & public API snapshot:** Base `import rollfast` depends only on `jax` and `optax`—never pull
-  `equinox`, `equimo`, `rollfast.finetune`, or `rollfast.integrations` into the base import path. Intentional `__all__`
-  changes across public packages ([docs/stability.md](docs/stability.md)) must update `tests/compat/public_api_v1.json`.
-  Keep `version` in `pyproject.toml` and `src/rollfast/__init__.py` identical (CI asserts equality).
+- **Base import firewall & public API snapshot:** Base `import auxinax` depends only on `jax` and `optax`—never pull
+  `equinox`, `equimo`, `auxinax.finetune`, or `auxinax.integrations` into the base import path. Intentional `__all__`
+  changes across public packages ([docs/stability.md](docs/stability.md)) must update `tests/compat/public_api_v2.json`.
+  Keep `version` in `pyproject.toml` and `src/auxinax/__init__.py` identical (CI asserts equality).
 - **Optax PyTree, sharding, precision, and `apply_updates`:** Keep `init`/`update` pure over JAX PyTrees (`None` and
   `optax.MaskedNode` preserved, static args validated at construction, input shardings preserved via helpers in
-  `src/rollfast/utils.py` and `src/rollfast/optim/_matrix_runtime.py`). Run sensitive reductions, norms, moments, bias
+  `src/auxinax/utils.py` and `src/auxinax/optim/_matrix_runtime.py`). Run sensitive reductions, norms, moments, bias
   correction, and matrix iterations in `float32` (or `complex64`) before casting to storage dtypes. Apply parameter
-  deltas with `rollfast.apply_updates` / `apply_updates_prefix` (pass `stochastic=False` on deterministic paths; reserve
+  deltas with `auxinax.apply_updates` / `apply_updates_prefix` (pass `stochastic=False` on deterministic paths; reserve
   `optax.apply_updates` for reference/compatibility tests).
 - **CUDA-graph-safe control flow & batched PRNG:** Avoid top-level `jax.lax.cond` in traced update paths (causes ~390 ms
   CUDA-graph capture stalls on some H100 drivers; guarded by `tests/test_optimizer_performance.py`). Use `jnp.where` for
   cheap elementwise or EMA/SWA selection, and gate expensive idle work once across all leaves with
-  `rollfast.utils._run_if` (keep `lax.cond` only inside loop bodies). On GPU, `vmap` `jax.random.split` / `normal` over
+  `auxinax.utils._run_if` (keep `lax.cond` only inside loop bodies). On GPU, `vmap` `jax.random.split` / `normal` over
   key batches to avoid per-leaf Threefry compile growth (except for gradient-sized noise, where stacking doubles peak
   memory).
 
@@ -48,7 +48,7 @@ uv run pytest tests/path/to/test_file.py -q                                 # fo
 uv run pytest                                                               # full suite
 XLA_FLAGS=--xla_force_host_platform_device_count=4 uv run pytest \
     tests/test_multidevice_cpu.py tests/finetune/test_array_storage.py      # 4-device sharding & checkpoint suite
-uv run --no-dev python -c "import rollfast"                                 # minimal base-dependency import check
+uv run --no-dev python -c "import auxinax"                                 # minimal base-dependency import check
 uv run ruff check . && uv run ruff format --check . && uv run ty check      # lint, format, type check
 uv run mdformat --check --wrap 120 ./*.md benchmarks docs examples src tests
 ```

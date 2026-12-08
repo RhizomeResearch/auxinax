@@ -13,8 +13,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-import rollfast.finetune as rfft
-from rollfast import apply_updates
+import auxinax.finetune as axft
+from auxinax import apply_updates
 
 from .helpers import ARRAY_LIMITS, TinyGroup, TinyPlan
 
@@ -41,7 +41,7 @@ def checkpoint(mode: str, path: Path) -> dict:
         labels=jax.tree.map(lambda _: "head", tree),
         group_specs={"head": TinyGroup("head", "head", None, 1.0, True)},
     )
-    bundle = rfft.adamw_from_plan(
+    bundle = axft.adamw_from_plan(
         plan, total_steps=4, schedule="constant", clip_global_norm=None
     )
     state = bundle.init(tree)
@@ -53,27 +53,27 @@ def checkpoint(mode: str, path: Path) -> dict:
         updates, state = update(gradient(tree), state, tree)
         tree = apply_updates(tree, updates, stochastic=False)
         np.save(model_path, np.asarray(tree.weight), allow_pickle=False)
-        saved = rfft.make_state_checkpoint(
+        saved = axft.make_state_checkpoint(
             bundle,
             state,
             model_checkpoint_id="toy-step-1",
             base_model_value_hash=hashlib.sha256(model_path.read_bytes()).hexdigest(),
             counters={"successful_update": 1},
         )
-        rfft.save_array_state_checkpoint(path, saved, limits=ARRAY_LIMITS)
+        axft.save_array_state_checkpoint(path, saved, limits=ARRAY_LIMITS)
     else:
         tree = eqx.tree_at(
             lambda model: model.weight,
             tree,
             jnp.asarray(np.load(model_path, allow_pickle=False)),
         )
-        template = rfft.make_state_checkpoint(
+        template = axft.make_state_checkpoint(
             bundle,
             state,
             model_checkpoint_id="toy-step-1",
             counters={"successful_update": 0},
         )
-        restored = rfft.load_array_state_checkpoint(
+        restored = axft.load_array_state_checkpoint(
             path,
             bundle,
             template=template,
@@ -146,15 +146,15 @@ def equimo_fingerprints() -> dict:
                 return_metadata=True,
             ),
         )
-        fingerprints[name] = rfft.validate_plan(
+        fingerprints[name] = axft.validate_plan(
             eqft.prepare_finetune(model, trainable=eqft.TrainableSpec(mode="head"))
         ).fingerprint
-    fingerprints["eomt"] = rfft.validate_plan(
+    fingerprints["eomt"] = axft.validate_plan(
         eqv.eomt_full_finetune(
             EoMT(backbone, num_classes=2, num_queries=2, num_blocks=1, key=key)
         )
     ).fingerprint
-    fingerprints["pmt"] = rfft.validate_plan(
+    fingerprints["pmt"] = axft.validate_plan(
         eqv.pmt_head_finetune(
             PMT(
                 backbone,

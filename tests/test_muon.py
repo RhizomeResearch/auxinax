@@ -4,7 +4,7 @@ import jax
 import jax.numpy as jnp
 import pytest
 
-from rollfast.optim.muon import (
+from auxinax.optim.muon import (
     MuonDimensionNumbers,
     MuonState,
     muon,
@@ -46,7 +46,7 @@ def test_scale_by_muon_orthogonalizes_isotropic_matrix_direction():
     assert jnp.allclose(singular_values, singular_values[0], rtol=1e-6, atol=1e-6)
 
 
-def test_muon_partitions_vectors_to_rollfast_adamw():
+def test_muon_partitions_vectors_to_auxinax_adamw():
     params = _params()
     grads = _grads(params)
     tx = muon(learning_rate=0.01, ns_steps=2)

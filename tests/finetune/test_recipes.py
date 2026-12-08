@@ -1,7 +1,7 @@
 import jax.numpy as jnp
 import pytest
 
-import rollfast.finetune as rfft
+import auxinax.finetune as axft
 
 from .helpers import TinyGroup, TinyPlan
 
@@ -59,9 +59,9 @@ def _head_backbone_plan() -> TinyPlan:
 
 
 def test_head_backbone_adamw_recipe_compiles_expected_policy():
-    bundle = rfft.compile_optimizer(
+    bundle = axft.compile_optimizer(
         _head_backbone_plan(),
-        recipe=rfft.head_backbone_adamw(
+        recipe=axft.head_backbone_adamw(
             total_steps=10,
             backbone_lr=1e-5,
             head_lr=1e-3,
@@ -70,7 +70,7 @@ def test_head_backbone_adamw_recipe_compiles_expected_policy():
             no_decay_tags=("bias",),
             eps=1e-8,
         ),
-        gradient_policy=rfft.GradientPolicy(clip_global_norm=None),
+        gradient_policy=axft.GradientPolicy(clip_global_norm=None),
     )
     groups = {group.source_label: group for group in bundle.report.groups}
 
@@ -89,14 +89,14 @@ def test_head_backbone_adamw_recipe_compiles_expected_policy():
 
 
 def test_discriminative_adamw_rules_return_direct_builder_inputs():
-    base_lr, weight_decay, rules = rfft.discriminative_adamw_rules(
+    base_lr, weight_decay, rules = axft.discriminative_adamw_rules(
         backbone_lr=2e-5,
         head_lr=2e-3,
         backbone_weight_decay=0.02,
         head_weight_decay=0.01,
         no_decay_tags=("bias",),
     )
-    bundle = rfft.adamw_from_plan(
+    bundle = axft.adamw_from_plan(
         _head_backbone_plan(),
         total_steps=10,
         base_lr=base_lr,
@@ -114,22 +114,22 @@ def test_discriminative_adamw_rules_return_direct_builder_inputs():
 
 
 def test_precision_presets_name_supported_low_precision_policies():
-    mixed = rfft.bf16_mixed_precision()
+    mixed = axft.bf16_mixed_precision()
     assert mixed.master_params == "auto"
     assert mixed.moment_dtype == jnp.float32
-    assert rfft.bf16_mixed_precision(moment_dtype=jnp.bfloat16).moment_dtype == (
+    assert axft.bf16_mixed_precision(moment_dtype=jnp.bfloat16).moment_dtype == (
         jnp.bfloat16
     )
 
-    master_free = rfft.bf16_master_free_precision()
+    master_free = axft.bf16_master_free_precision()
     assert master_free.master_params == "never"
     assert master_free.parameter_rounding == "stochastic"
     assert master_free.moment_dtype == jnp.bfloat16
 
-    fp16 = rfft.fp16_mixed_precision(static_loss_scale=1024.0, growth_interval=10)
+    fp16 = axft.fp16_mixed_precision(static_loss_scale=1024.0, growth_interval=10)
     assert fp16.master_params == "auto"
     assert fp16.loss_scale == "dynamic"
     assert fp16.static_loss_scale == 1024.0
     assert fp16.growth_interval == 10
     with pytest.raises(ValueError, match="static_loss_scale"):
-        rfft.fp16_mixed_precision(static_loss_scale=0.0)
+        axft.fp16_mixed_precision(static_loss_scale=0.0)

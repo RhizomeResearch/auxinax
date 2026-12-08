@@ -4,10 +4,10 @@ import optax
 import pytest
 from optax._src import base
 
-import rollfast
-import rollfast.optim.soda as soda_module
-from rollfast import apply_updates, schedules
-from rollfast.optim.soda import (
+import auxinax
+import auxinax.optim.soda as soda_module
+from auxinax import apply_updates, schedules
+from auxinax.optim.soda import (
     soda,
     soda_adam,
     soda_kron,
@@ -19,14 +19,14 @@ from tests._typing import as_array_dict
 
 
 def test_public_soda_wrappers_are_exported_from_optim_soda():
-    assert rollfast.soda is soda_module.soda
-    assert rollfast.soda_adam is soda_module.soda_adam
-    assert rollfast.soda_kron is soda_module.soda_kron
-    assert rollfast.soda_prism is soda_module.soda_prism
-    assert rollfast.soda_muon is soda_module.soda_muon
-    assert rollfast.soda_rmnp is soda_module.soda_rmnp
-    assert "soda_adam" in rollfast.__all__
-    assert "soda_kron" in rollfast.__all__
+    assert auxinax.soda is soda_module.soda
+    assert auxinax.soda_adam is soda_module.soda_adam
+    assert auxinax.soda_kron is soda_module.soda_kron
+    assert auxinax.soda_prism is soda_module.soda_prism
+    assert auxinax.soda_muon is soda_module.soda_muon
+    assert auxinax.soda_rmnp is soda_module.soda_rmnp
+    assert "soda_adam" in auxinax.__all__
+    assert "soda_kron" in auxinax.__all__
     assert "soda_adam" in soda_module.__all__
     assert "soda_kron" in soda_module.__all__
     assert not hasattr(schedules, "soda")
@@ -341,7 +341,7 @@ def test_soda_wrappers_accept_bf16_mu_dtype(make_tx):
     tx = make_tx()
     updates, _ = tx.update(grads, tx.init(params), params)
     updates = as_array_dict(updates)
-    next_params = rollfast.apply_updates(
+    next_params = auxinax.apply_updates(
         params,
         updates,
         key=jax.random.PRNGKey(0),

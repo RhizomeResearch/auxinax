@@ -1,14 +1,14 @@
 import jax.numpy as jnp
 import pytest
 
-from rollfast.optim.aurora import aurora, scale_by_aurora
-from rollfast.optim.dimension_numbers import MatrixDimensionNumbers
-from rollfast.optim.muon import muon, scale_by_muon
-from rollfast.optim.normuon import normuon, scale_by_normuon
-from rollfast.optim.pion import pion, scale_by_pion
-from rollfast.optim.prism import prism, scale_by_prism
-from rollfast.optim.rmnp import rmnp, scale_by_rmnp
-from rollfast.optim.trasmuon import scale_by_trasmuon, trasmuon
+from auxinax.optim.aurora import aurora, scale_by_aurora
+from auxinax.optim.dimension_numbers import MatrixDimensionNumbers
+from auxinax.optim.muon import muon, scale_by_muon
+from auxinax.optim.normuon import normuon, scale_by_normuon
+from auxinax.optim.pion import pion, scale_by_pion
+from auxinax.optim.prism import prism, scale_by_prism
+from auxinax.optim.rmnp import rmnp, scale_by_rmnp
+from auxinax.optim.trasmuon import scale_by_trasmuon, trasmuon
 
 
 @pytest.mark.parametrize(

@@ -4,9 +4,9 @@ import jax
 import jax.numpy as jnp
 import pytest
 
-from rollfast import apply_updates
-from rollfast.optim.dimension_numbers import MatrixDimensionNumbers
-from rollfast.optim.rmnp import (
+from auxinax import apply_updates
+from auxinax.optim.dimension_numbers import MatrixDimensionNumbers
+from auxinax.optim.rmnp import (
     ScaleByRmnpState,
     rmnp,
     scale_by_rmnp,

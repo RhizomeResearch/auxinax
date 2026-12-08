@@ -2,8 +2,8 @@ from typing import Any, cast
 
 import pytest
 
-import rollfast.schedules.wsd as wsd_module
-from rollfast.schedules.wsd import power_decay_schedule, wsd_schedule
+import auxinax.schedules.wsd as wsd_module
+from auxinax.schedules.wsd import power_decay_schedule, wsd_schedule
 
 
 def test_wsd_module_all_lists_public_schedules():

@@ -8,7 +8,7 @@ import jax
 import jax.numpy as jnp
 import pytest
 
-import rollfast.finetune as rfft
+import auxinax.finetune as axft
 
 from .helpers import TinyGroup, TinyPlan, tiny_plan
 
@@ -66,11 +66,11 @@ def _minimal_compiler_plan() -> _MinimalCompilerPlan:
 def test_minimal_compiler_plan_requires_only_five_fields():
     plan = _minimal_compiler_plan()
 
-    normalized = rfft.validate_plan(plan)
+    normalized = axft.validate_plan(plan)
 
     assert normalized.logical_id_table_hash
-    assert isinstance(plan, rfft.FineTunePlanProtocol)
-    assert not isinstance(plan, rfft.CombinableFineTunePlanProtocol)
+    assert isinstance(plan, axft.FineTunePlanProtocol)
+    assert not isinstance(plan, axft.CombinableFineTunePlanProtocol)
 
 
 @pytest.mark.parametrize(
@@ -86,18 +86,18 @@ def test_validation_names_each_missing_required_field(missing_field):
     }
 
     with pytest.raises(TypeError, match=missing_field):
-        rfft.validate_plan(SimpleNamespace(**fields))
+        axft.validate_plan(SimpleNamespace(**fields))
 
 
 def test_plan_update_step_calls_combine():
     plan = _CombinablePlan(_minimal_compiler_plan())
-    optimizer = rfft.adamw_from_plan(
+    optimizer = axft.adamw_from_plan(
         plan,
         total_steps=1,
         schedule="constant",
         clip_global_norm=None,
     )
-    step = rfft.make_plan_update_step(
+    step = axft.make_plan_update_step(
         plan,
         lambda model: jnp.sum(model["params"]["w"] ** 2),
         optimizer,
@@ -113,7 +113,7 @@ def test_validation_rejects_identity_without_logical_id():
     bad = replace(plan, identities={"w": object()})
 
     with pytest.raises(ValueError, match="logical_id"):
-        rfft.validate_plan(bad)
+        axft.validate_plan(bad)
 
 
 def test_validation_rejects_duplicate_trainable_logical_ids():
@@ -127,12 +127,12 @@ def test_validation_rejects_duplicate_trainable_logical_ids():
     with pytest.raises(
         ValueError, match="duplicate trainable logical_id.*blocks.0.w.*head.w"
     ):
-        rfft.validate_plan(bad)
+        axft.validate_plan(bad)
 
 
 def test_validate_tiny_plan_counts_groups_and_fingerprint():
     plan = tiny_plan()
-    normalized = rfft.validate_plan(plan)
+    normalized = axft.validate_plan(plan)
 
     assert normalized.groups["block_00_decay"].param_count == 4
     assert normalized.groups["block_00_no_decay"].param_count == 2
@@ -149,7 +149,7 @@ def test_validation_rejects_missing_label():
     bad = replace(plan, labels=bad_labels)
 
     with pytest.raises(ValueError, match="non-None label"):
-        rfft.validate_plan(bad)
+        axft.validate_plan(bad)
 
 
 def test_validation_rejects_unknown_label():
@@ -161,7 +161,7 @@ def test_validation_rejects_unknown_label():
     bad = replace(plan, labels=bad_labels)
 
     with pytest.raises(ValueError, match="missing from plan.group_specs"):
-        rfft.validate_plan(bad)
+        axft.validate_plan(bad)
 
 
 @pytest.mark.parametrize("label", [0, 1.5, b"w_decay"])
@@ -169,7 +169,7 @@ def test_validation_preserves_value_error_for_non_string_labels(label):
     plan = replace(_minimal_compiler_plan(), labels={"w": label})
 
     with pytest.raises(ValueError, match="plan labels must be strings"):
-        rfft.validate_plan(plan)
+        axft.validate_plan(plan)
 
 
 def test_validation_rejects_unused_group_by_default():
@@ -187,7 +187,7 @@ def test_validation_rejects_unused_group_by_default():
     bad = replace(plan, group_specs=groups)
 
     with pytest.raises(ValueError, match="unused group_specs"):
-        rfft.validate_plan(bad)
+        axft.validate_plan(bad)
 
 
 def test_validation_rejects_frozen_label():
@@ -204,7 +204,7 @@ def test_validation_rejects_frozen_label():
     }
 
     with pytest.raises(ValueError, match="not labeled 'frozen'"):
-        rfft.validate_plan(TinyPlan(trainable, labels, groups))
+        axft.validate_plan(TinyPlan(trainable, labels, groups))
 
 
 def test_validation_rejects_non_inexact_leaf():
@@ -221,13 +221,13 @@ def test_validation_rejects_non_inexact_leaf():
     }
 
     with pytest.raises(ValueError, match="inexact"):
-        rfft.validate_plan(TinyPlan(trainable, labels, groups))
+        axft.validate_plan(TinyPlan(trainable, labels, groups))
 
 
 def test_empty_all_frozen_plan_is_valid_with_warning():
     plan = TinyPlan(trainable={"w": None}, labels={"w": None}, group_specs={})
 
-    normalized = rfft.validate_plan(plan)
+    normalized = axft.validate_plan(plan)
 
     assert normalized.groups == {}
     assert normalized.warnings == ("plan has no trainable array leaves.",)
@@ -235,7 +235,7 @@ def test_empty_all_frozen_plan_is_valid_with_warning():
 
 def test_fingerprint_ignores_values_but_changes_labels():
     plan = tiny_plan()
-    normalized = rfft.validate_plan(plan)
+    normalized = axft.validate_plan(plan)
     changed_values = replace(
         plan,
         trainable=jax.tree.map(
@@ -249,9 +249,9 @@ def test_fingerprint_ignores_values_but_changes_labels():
         labels={**plan.labels, "head": {"w": "block_01_decay"}},
     )
 
-    assert rfft.validate_plan(changed_values).fingerprint == normalized.fingerprint
+    assert axft.validate_plan(changed_values).fingerprint == normalized.fingerprint
     assert (
-        rfft.validate_plan(changed_labels, allow_empty_groups=True).fingerprint
+        axft.validate_plan(changed_labels, allow_empty_groups=True).fingerprint
         != normalized.fingerprint
     )
 
@@ -292,7 +292,7 @@ def test_fingerprint_changes_when_identity_sharding_changes():
     )
 
     assert (
-        rfft.validate_plan(plan_a).fingerprint != rfft.validate_plan(plan_b).fingerprint
+        axft.validate_plan(plan_a).fingerprint != axft.validate_plan(plan_b).fingerprint
     )
 
 
@@ -303,10 +303,10 @@ def test_complex_plan_rejects_adamw8_before_state_initialization():
     )
 
     with pytest.raises(ValueError, match=r"adamw8.*complex.*w"):
-        rfft.compile_optimizer(
+        axft.compile_optimizer(
             plan,
-            optimizer=rfft.OptimizerConfig(name="adamw8"),
-            state_quantization=rfft.StateQuantizationConfig(enabled=True),
+            optimizer=axft.OptimizerConfig(name="adamw8"),
+            state_quantization=axft.StateQuantizationConfig(enabled=True),
             total_steps=1,
         )
 
@@ -314,12 +314,12 @@ def test_complex_plan_rejects_adamw8_before_state_initialization():
 def test_complex_plan_keeps_complex_master_parameters():
     trainable = {"w": jnp.asarray([1 + 2j, -3 + 0.5j], dtype=jnp.complex64)}
     plan = replace(_minimal_compiler_plan(), trainable=trainable)
-    precision = rfft.PrecisionConfig(
+    precision = axft.PrecisionConfig(
         master_params="always", master_param_dtype=jnp.float32
     )
-    bundle = rfft.compile_optimizer(plan, precision=precision, total_steps=1)
+    bundle = axft.compile_optimizer(plan, precision=precision, total_steps=1)
 
-    master = rfft.make_master_params(trainable, precision)
+    master = axft.make_master_params(trainable, precision)
 
     assert master["w"].dtype == jnp.complex64
     assert jnp.array_equal(master["w"], trainable["w"])
@@ -333,7 +333,7 @@ class _StaticToy(eqx.Module):
 
 def _static_fingerprint(configuration, *, value=1.0):
     tree = _StaticToy(jnp.full((2,), value), configuration)
-    return rfft.plan_fingerprint(tree, jax.tree.map(lambda _: "head", tree))
+    return axft.plan_fingerprint(tree, jax.tree.map(lambda _: "head", tree))
 
 
 @pytest.mark.parametrize(

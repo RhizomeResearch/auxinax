@@ -3,18 +3,18 @@
 For reader selection and migration from an application-owned checkpoint format, see
 [fine-tuning compatibility](compatibility.md).
 
-Rollfast optimizer checkpoints are backend-neutral: the logical object contains a serializable manifest and the
-optimizer state PyTree. Use your preferred array checkpoint backend, or the pickle helpers only for trusted local files
-in scripts and tests.
+Auxinax optimizer checkpoints are backend-neutral: the logical object contains a serializable manifest and the optimizer
+state PyTree. Use your preferred array checkpoint backend, or the pickle helpers only for trusted local files in scripts
+and tests.
 
 ```python
-checkpoint = rfft.make_state_checkpoint(
+checkpoint = axft.make_state_checkpoint(
     optim,
     opt_state,
     model_checkpoint_id="model-step-100",
     metadata={"step": step},
 )
-restored_state = rfft.restore_state_checkpoint(
+restored_state = axft.restore_state_checkpoint(
     optim,
     checkpoint,
     model_checkpoint_id="model-step-100",
@@ -25,7 +25,7 @@ Strict restore compares the plan fingerprint in the checkpoint manifest against 
 fails before the state is used, but the fingerprint and model checkpoint ID do not authenticate a checkpoint:
 
 ```python
-restored_state = rfft.restore_state_checkpoint(
+restored_state = axft.restore_state_checkpoint(
     optim,
     checkpoint,
     model_checkpoint_id="model-step-100",
@@ -35,7 +35,7 @@ restored_state = rfft.restore_state_checkpoint(
 
 ## Fingerprint format v1
 
-Rollfast 1.2.1 replaces the previous unversioned, textual PyTree fingerprint with a deterministic structural identity.
+Auxinax 1.2.1 replaces the previous unversioned, textual PyTree fingerprint with a deterministic structural identity.
 New manifests contain `plan_fingerprint_version: 1`; the logical checkpoint schema and array format remain at version 1.
 Strict restore rejects missing or unsupported fingerprint versions. Already-written optimizer checkpoints must be
 regenerated using the corrected release. There is no automatic migration: do not rewrite supplied manifests, copy a
@@ -69,14 +69,14 @@ The local helpers use pickle, which may execute code while loading. Pass `truste
 acknowledgement that the file is trusted and local:
 
 ```python
-rfft.save_state_checkpoint(
-    "optimizer.rfopt",
+axft.save_state_checkpoint(
+    "optimizer.axopt",
     optim,
     opt_state,
     model_checkpoint_id="model-step-100",
 )
-opt_state = rfft.load_state_checkpoint(
-    "optimizer.rfopt",
+opt_state = axft.load_state_checkpoint(
+    "optimizer.axopt",
     optim,
     trusted=True,
     model_checkpoint_id="model-step-100",
@@ -106,33 +106,33 @@ abstract_state = jax.tree.map(
 ```
 
 ```python
-limits = rfft.ArrayCheckpointLimits(
+limits = axft.ArrayCheckpointLimits(
     max_manifest_bytes=2_000_000,
     max_arrays=10_000,
     max_shards=20_000,
     max_array_bytes=100_000_000,
     max_total_bytes=1_000_000_000,
 )
-checkpoint = rfft.make_state_checkpoint(
+checkpoint = axft.make_state_checkpoint(
     optim,
     opt_state,
     model_checkpoint_id=training_model_id,
     base_model_value_hash=training_model_digest,
     counters={"successful_update": applied_updates},
 )
-rfft.save_array_state_checkpoint("optimizer.rfarr", checkpoint, limits=limits)
+axft.save_array_state_checkpoint("optimizer.axarr", checkpoint, limits=limits)
 
 # After restoring the matching training model, compile its plan again and
 # construct a template with matching optional component structures.
-template = rfft.make_state_checkpoint(
+template = axft.make_state_checkpoint(
     optim,
     optim.init(trainable),
     model_checkpoint_id=training_model_id,
     base_model_value_hash=training_model_digest,
     counters={"successful_update": 0},
 )
-checkpoint = rfft.load_array_state_checkpoint(
-    "optimizer.rfarr",
+checkpoint = axft.load_array_state_checkpoint(
+    "optimizer.axarr",
     optim,
     template=template,
     model_checkpoint_id=training_model_id,
@@ -171,7 +171,7 @@ through a temporary file before replacing its destination, but its read path sti
 `trusted=True`.
 
 Equimo model/delta serialization remains separate. Save the Equimo model or fine-tuning bundle with Equimo, and save the
-Rollfast optimizer state alongside it with the same training step metadata.
+Auxinax optimizer state alongside it with the same training step metadata.
 
 For evaluation, retain the matching model-state snapshot and successful-update count in the checkpoint. Pass the loaded
 checkpoint to `bind_evaluation_view` with an explicit view and both artifact IDs; the returned model, model state and
@@ -187,27 +187,27 @@ streams, and counters. Restoring all of them resumes the next step exactly, incl
 stored; checkpoint them separately or leave them `None`.
 
 ```python
-checkpoint = rfft.make_step_state_checkpoint(
+checkpoint = axft.make_step_state_checkpoint(
     optim,
     step_state,
     model_checkpoint_id=training_model_id,
 )
-rfft.save_array_state_checkpoint("optimizer.rfarr", checkpoint, limits=limits)
+axft.save_array_state_checkpoint("optimizer.axarr", checkpoint, limits=limits)
 
-template = rfft.make_step_state_checkpoint(
+template = axft.make_step_state_checkpoint(
     optim,
-    rfft.init_finetune_step_state(optim, trainable, model_state=model_state),
+    axft.init_finetune_step_state(optim, trainable, model_state=model_state),
     model_checkpoint_id=training_model_id,
 )
-loaded = rfft.load_array_state_checkpoint(
-    "optimizer.rfarr",
+loaded = axft.load_array_state_checkpoint(
+    "optimizer.axarr",
     optim,
     template=template,
     model_checkpoint_id=training_model_id,
     applied_updates=applied_updates,
     limits=limits,
 )
-step_state = rfft.step_state_from_checkpoint(loaded)
+step_state = axft.step_state_from_checkpoint(loaded)
 ```
 
 A checkpoint whose precision policy keeps master parameters should store them: rebuilding masters from the rounded model

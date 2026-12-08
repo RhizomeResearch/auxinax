@@ -5,9 +5,9 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from rollfast import apply_updates
-from rollfast.optim.adam import adamw
-from rollfast.optim.adam8 import (
+from auxinax import apply_updates
+from auxinax.optim.adam import adamw
+from auxinax.optim.adam8 import (
     DYNAMIC_SIGNED_CODEBOOK_ID,
     DYNAMIC_UNSIGNED_CODEBOOK_ID,
     SYMMETRIC_INT8_CODEBOOK_ID,

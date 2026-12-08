@@ -5,8 +5,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-import rollfast.finetune as rfft
-from rollfast.optim.adam8 import quantize_blocks
+import auxinax.finetune as axft
+from auxinax.optim.adam8 import quantize_blocks
 
 from .helpers import large_plan, leaf_estimation_plan, tiny_plan
 
@@ -21,13 +21,13 @@ def test_state_paths_keep_quantized_blocks_atomic_and_ignore_masked_nodes():
         pass
 
     plan = tiny_plan()
-    bundle = rfft.adamw_from_plan(plan, total_steps=8)
+    bundle = axft.adamw_from_plan(plan, total_steps=8)
     blocks = quantize_blocks(
         jnp.arange(4, dtype=jnp.float32),
         block_size=4,
         stochastic_rounding=False,
     )
-    summary = rfft.optimizer_state_memory_summary(
+    summary = axft.optimizer_state_memory_summary(
         bundle,
         State({"head_decay": (blocks, None, MaskedNode())}, jnp.asarray(3, jnp.int32)),
     )
@@ -44,14 +44,14 @@ def test_state_paths_keep_quantized_blocks_atomic_and_ignore_masked_nodes():
 
 def test_state_memory_summary_measures_adamw_state_categories():
     plan = tiny_plan()
-    bundle = rfft.adamw_from_plan(
+    bundle = axft.adamw_from_plan(
         plan,
         total_steps=10,
         schedule="constant",
         clip_global_norm=None,
     )
     state = bundle.init(plan.trainable)
-    summary = rfft.optimizer_state_memory_summary(bundle, state)
+    summary = axft.optimizer_state_memory_summary(bundle, state)
 
     assert summary.optimizer == "adamw"
     assert summary.total_bytes >= bundle.report.estimated_state_bytes
@@ -74,30 +74,30 @@ def test_state_memory_summary_measures_adamw_state_categories():
 
 def test_state_memory_summary_accounts_for_blockwise_int8_state():
     plan = large_plan()
-    quantization = rfft.StateQuantizationConfig(
+    quantization = axft.StateQuantizationConfig(
         enabled=True,
         block_size=512,
         min_size=1024,
         stochastic_rounding=False,
     )
-    fp32_bundle = rfft.adamw_from_plan(
+    fp32_bundle = axft.adamw_from_plan(
         plan,
         total_steps=10,
         schedule="constant",
         clip_global_norm=None,
     )
-    q_bundle = rfft.adamw8_from_plan(
+    q_bundle = axft.adamw8_from_plan(
         plan,
         total_steps=10,
         schedule="constant",
         clip_global_norm=None,
         state_quantization=quantization,
     )
-    fp32_summary = rfft.optimizer_state_memory_summary(
+    fp32_summary = axft.optimizer_state_memory_summary(
         fp32_bundle,
         fp32_bundle.init(plan.trainable),
     )
-    q_summary = rfft.optimizer_state_memory_summary(
+    q_summary = axft.optimizer_state_memory_summary(
         q_bundle,
         q_bundle.init(plan.trainable),
     )
@@ -111,7 +111,7 @@ def test_state_memory_summary_accounts_for_blockwise_int8_state():
 
 def test_state_memory_summary_reports_kron_preconditioner_factors():
     plan = tiny_plan()
-    bundle = rfft.hybrid_kron_adam_from_plan(
+    bundle = axft.hybrid_kron_adam_from_plan(
         plan,
         total_steps=10,
         schedule="constant",
@@ -119,7 +119,7 @@ def test_state_memory_summary_reports_kron_preconditioner_factors():
         preconditioner_update_probability=1.0,
     )
     state = bundle.init(plan.trainable)
-    summary = rfft.optimizer_state_memory_summary(bundle, state)
+    summary = axft.optimizer_state_memory_summary(bundle, state)
     factor_shapes = {factor.shape for factor in summary.preconditioner_factors}
     storages = {factor.storage for factor in summary.preconditioner_factors}
 
@@ -133,7 +133,7 @@ def test_state_memory_summary_reports_kron_preconditioner_factors():
 
 def test_state_memory_estimate_predicts_kron_preconditioner_factors_before_init():
     plan = tiny_plan()
-    bundle = rfft.hybrid_kron_adam_from_plan(
+    bundle = axft.hybrid_kron_adam_from_plan(
         plan,
         total_steps=10,
         schedule="constant",
@@ -141,8 +141,8 @@ def test_state_memory_estimate_predicts_kron_preconditioner_factors_before_init(
         preconditioner_update_probability=1.0,
     )
 
-    estimate = rfft.estimate_optimizer_state_memory(plan, bundle)
-    measured = rfft.optimizer_state_memory_summary(bundle, bundle.init(plan.trainable))
+    estimate = axft.estimate_optimizer_state_memory(plan, bundle)
+    measured = axft.optimizer_state_memory_summary(bundle, bundle.init(plan.trainable))
 
     assert estimate.optimizer == "kron_adam"
     assert estimate.preconditioner_bytes == measured.preconditioner_bytes
@@ -158,7 +158,7 @@ def test_state_memory_estimate_predicts_kron_preconditioner_factors_before_init(
 
 def test_state_memory_estimate_honors_kron_preconditioner_dtype():
     plan = tiny_plan()
-    bundle = rfft.hybrid_kron_adam_from_plan(
+    bundle = axft.hybrid_kron_adam_from_plan(
         plan,
         total_steps=10,
         schedule="constant",
@@ -167,12 +167,12 @@ def test_state_memory_estimate_honors_kron_preconditioner_dtype():
         preconditioner_update_probability=1.0,
     )
 
-    estimate = rfft.estimate_optimizer_state_memory(
+    estimate = axft.estimate_optimizer_state_memory(
         plan,
         bundle,
         preconditioner_dtype=jnp.bfloat16,
     )
-    measured = rfft.optimizer_state_memory_summary(bundle, bundle.init(plan.trainable))
+    measured = axft.optimizer_state_memory_summary(bundle, bundle.init(plan.trainable))
 
     assert estimate.preconditioner_bytes == measured.preconditioner_bytes
     assert {factor.dtype for factor in estimate.preconditioner_factors} == {"bfloat16"}
@@ -180,31 +180,31 @@ def test_state_memory_estimate_honors_kron_preconditioner_dtype():
 
 def test_state_memory_estimate_reports_replicated_and_sharded_policy_bytes():
     plan = tiny_plan()
-    replicated_bundle = rfft.adamw_from_plan(
+    replicated_bundle = axft.adamw_from_plan(
         plan,
         total_steps=10,
         schedule="constant",
         clip_global_norm=None,
-        sharding=rfft.ShardingPolicy(
+        sharding=axft.ShardingPolicy(
             mesh_axes=("data",),
             state_placement="replicate_small_follow_large",
             small_state_threshold=10_000,
         ),
     )
-    sharded_bundle = rfft.adamw_from_plan(
+    sharded_bundle = axft.adamw_from_plan(
         plan,
         total_steps=10,
         schedule="constant",
         clip_global_norm=None,
-        sharding=rfft.ShardingPolicy(
+        sharding=axft.ShardingPolicy(
             mesh_axes=("data",),
             state_placement="replicate_small_follow_large",
             small_state_threshold=0,
         ),
     )
 
-    replicated = rfft.estimate_optimizer_state_memory(plan, replicated_bundle)
-    sharded = rfft.estimate_optimizer_state_memory(plan, sharded_bundle)
+    replicated = axft.estimate_optimizer_state_memory(plan, replicated_bundle)
+    sharded = axft.estimate_optimizer_state_memory(plan, sharded_bundle)
 
     assert replicated.replicated_bytes == replicated.total_bytes
     assert replicated.globally_sharded_bytes == 0
@@ -216,8 +216,8 @@ def test_state_memory_estimate_reports_replicated_and_sharded_policy_bytes():
 def test_state_memory_summary_reports_no_preconditioners_for_aurora_prism():
     plan = tiny_plan()
     for builder in (
-        rfft.hybrid_aurora_adam_from_plan,
-        rfft.hybrid_prism_adam_from_plan,
+        axft.hybrid_aurora_adam_from_plan,
+        axft.hybrid_prism_adam_from_plan,
     ):
         bundle = builder(
             plan,
@@ -225,7 +225,7 @@ def test_state_memory_summary_reports_no_preconditioners_for_aurora_prism():
             schedule="constant",
             clip_global_norm=None,
         )
-        summary = rfft.optimizer_state_memory_summary(
+        summary = axft.optimizer_state_memory_summary(
             bundle, bundle.init(plan.trainable)
         )
 
@@ -235,19 +235,19 @@ def test_state_memory_summary_reports_no_preconditioners_for_aurora_prism():
 
 def test_state_memory_summary_serializes_quantized_leaf_metadata():
     plan = large_plan()
-    bundle = rfft.adamw8_from_plan(
+    bundle = axft.adamw8_from_plan(
         plan,
         total_steps=10,
         schedule="constant",
         clip_global_norm=None,
-        state_quantization=rfft.StateQuantizationConfig(
+        state_quantization=axft.StateQuantizationConfig(
             enabled=True,
             block_size=512,
             min_size=1024,
             stochastic_rounding=False,
         ),
     )
-    summary = rfft.optimizer_state_memory_summary(bundle, bundle.init(plan.trainable))
+    summary = axft.optimizer_state_memory_summary(bundle, bundle.init(plan.trainable))
     first_quantized = next(
         leaf for leaf in summary.leaves if leaf.storage == "blockwise_int8"
     )
@@ -260,13 +260,13 @@ def test_state_memory_summary_serializes_quantized_leaf_metadata():
 
 def test_adamw8_static_estimate_uses_real_leaf_shapes_and_storage():
     plan = leaf_estimation_plan(mixed=True)
-    quantization = rfft.StateQuantizationConfig(
+    quantization = axft.StateQuantizationConfig(
         enabled=True,
         block_size=512,
         min_size=4096,
         stochastic_rounding=False,
     )
-    bundle = rfft.adamw8_from_plan(
+    bundle = axft.adamw8_from_plan(
         plan,
         total_steps=10,
         schedule="constant",
@@ -274,8 +274,8 @@ def test_adamw8_static_estimate_uses_real_leaf_shapes_and_storage():
         state_quantization=quantization,
     )
 
-    estimate = rfft.estimate_optimizer_state_memory(plan, bundle)
-    measured = rfft.optimizer_state_memory_summary(
+    estimate = axft.estimate_optimizer_state_memory(plan, bundle)
+    measured = axft.optimizer_state_memory_summary(
         bundle,
         bundle.init(plan.trainable),
     )
@@ -303,16 +303,16 @@ def test_state_memory_counts_master_parameters_when_requested():
     plan = replace(
         plan, trainable=jax.tree.map(lambda x: x.astype(jnp.bfloat16), plan.trainable)
     )
-    bundle = rfft.adamw_from_plan(plan, total_steps=4)
-    masters = rfft.make_master_params(plan.trainable, bundle.precision_config)
+    bundle = axft.adamw_from_plan(plan, total_steps=4)
+    masters = axft.make_master_params(plan.trainable, bundle.precision_config)
 
-    summary = rfft.optimizer_state_memory_summary(
+    summary = axft.optimizer_state_memory_summary(
         bundle, bundle.init(masters), master_params=masters
     )
-    included = rfft.estimate_optimizer_state_memory(
+    included = axft.estimate_optimizer_state_memory(
         plan, bundle, include_master_params=True
     )
-    excluded = rfft.estimate_optimizer_state_memory(plan, bundle)
+    excluded = axft.estimate_optimizer_state_memory(plan, bundle)
 
     assert summary.by_category["master_params"] == 14 * 4
     assert included.by_category["master_params"] == 14 * 4
@@ -329,7 +329,7 @@ def test_low_precision_update_metrics_count_updates_rounding_would_discard():
         "frozen": None,
     }
 
-    metrics = rfft.low_precision_update_metrics
+    metrics = axft.low_precision_update_metrics
     for fn in (metrics, jax.jit(metrics)):
         result = fn(visible, updates)
         np.testing.assert_allclose(result["below_half_spacing_fraction"], 2 / 3)

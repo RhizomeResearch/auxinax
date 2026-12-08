@@ -8,9 +8,9 @@ import numpy as np
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
-import rollfast.finetune as rfft
-from rollfast import apply_updates
-from rollfast.optim.adam8 import QuantizedBlocks
+import auxinax.finetune as axft
+from auxinax import apply_updates
+from auxinax.optim.adam8 import QuantizedBlocks
 
 from .helpers import TinyGroup, TinyPlan
 
@@ -49,11 +49,11 @@ def _array_leaves(tree):
 
 def test_master_params_and_accumulators_preserve_named_sharding():
     plan, sharding = _sharded_matrix_plan(jnp.bfloat16)
-    precision = rfft.PrecisionConfig(master_params="always")
-    accumulation = rfft.AccumulationConfig(steps=2)
+    precision = axft.PrecisionConfig(master_params="always")
+    accumulation = axft.AccumulationConfig(steps=2)
 
-    master = rfft.make_master_params(plan.trainable, precision)
-    accumulation_state = rfft.init_accumulation_state(plan.trainable, accumulation)
+    master = axft.make_master_params(plan.trainable, precision)
+    accumulation_state = axft.init_accumulation_state(plan.trainable, accumulation)
 
     assert master["w"].dtype == jnp.float32
     assert master["w"].sharding == sharding
@@ -63,7 +63,7 @@ def test_master_params_and_accumulators_preserve_named_sharding():
 
 def test_adamw_moments_and_updates_preserve_named_sharding():
     plan, sharding = _sharded_matrix_plan()
-    bundle = rfft.adamw_from_plan(
+    bundle = axft.adamw_from_plan(
         plan,
         total_steps=4,
         schedule="constant",
@@ -87,13 +87,13 @@ def test_adamw_moments_and_updates_preserve_named_sharding():
 
 def test_averaging_state_preserves_named_sharding():
     plan, sharding = _sharded_matrix_plan()
-    bundle = rfft.adamw_from_plan(
+    bundle = axft.adamw_from_plan(
         plan,
         total_steps=4,
         schedule="constant",
         clip_global_norm=None,
-        ema=rfft.EMAConfig(enabled=True, debias=True),
-        swa=rfft.SWAConfig(enabled=True, start_step=0),
+        ema=axft.EMAConfig(enabled=True, debias=True),
+        swa=axft.SWAConfig(enabled=True, start_step=0),
     )
     state = bundle.init(plan.trainable)
 
@@ -103,12 +103,12 @@ def test_averaging_state_preserves_named_sharding():
 
 def test_adamw8_quantized_blocks_preserve_named_sharding():
     plan, sharding = _sharded_matrix_plan()
-    bundle = rfft.adamw8_from_plan(
+    bundle = axft.adamw8_from_plan(
         plan,
         total_steps=4,
         schedule="constant",
         clip_global_norm=None,
-        state_quantization=rfft.StateQuantizationConfig(
+        state_quantization=axft.StateQuantizationConfig(
             enabled=True,
             block_size=4,
             min_size=1,

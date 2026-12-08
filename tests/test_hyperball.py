@@ -6,10 +6,10 @@ import numpy as np
 import optax
 import pytest
 
-import rollfast
-import rollfast.optim.hyperball as hyperball_module
-from rollfast import apply_updates
-from rollfast.optim.hyperball import (
+import auxinax
+import auxinax.optim.hyperball as hyperball_module
+from auxinax import apply_updates
+from auxinax.optim.hyperball import (
     HyperballState,
     adamw_hyperball,
     apply_hyperball,
@@ -250,9 +250,9 @@ def test_hyperball_optimizer_wrappers(optimizer_fn, kwargs):
 def test_public_aliases():
     assert scale_by_hyperball is apply_hyperball
     assert hyperball_riemannian_aurora is riemannian_aurora_hyperball
-    assert rollfast.apply_hyperball is apply_hyperball
-    assert rollfast.scale_by_hyperball is apply_hyperball
-    assert rollfast.hyperball_riemannian_aurora is riemannian_aurora_hyperball
+    assert auxinax.apply_hyperball is apply_hyperball
+    assert auxinax.scale_by_hyperball is apply_hyperball
+    assert auxinax.hyperball_riemannian_aurora is riemannian_aurora_hyperball
 
 
 @pytest.mark.parametrize(

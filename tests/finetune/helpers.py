@@ -13,7 +13,7 @@ import jax.numpy as jnp
 import jax.tree_util as jtu
 import numpy as np
 
-from rollfast.finetune import ArrayCheckpointLimits
+from auxinax.finetune import ArrayCheckpointLimits
 
 # Generous reader and writer bounds for small test checkpoints.
 ARRAY_LIMITS = ArrayCheckpointLimits(

@@ -1,11 +1,11 @@
 import jax.numpy as jnp
 import pytest
 
-from rollfast.optim.adam import adamw
-from rollfast.optim.aurora import aurora, scale_by_aurora
-from rollfast.optim.magma import apply_magma_internal
-from rollfast.optim.prism import scale_by_prism
-from rollfast.optim.psgd import scale_by_kron
+from auxinax.optim.adam import adamw
+from auxinax.optim.aurora import aurora, scale_by_aurora
+from auxinax.optim.magma import apply_magma_internal
+from auxinax.optim.prism import scale_by_prism
+from auxinax.optim.psgd import scale_by_kron
 from tests._typing import as_array_dict
 
 

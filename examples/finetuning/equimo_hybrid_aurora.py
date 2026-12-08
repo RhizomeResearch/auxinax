@@ -1,10 +1,10 @@
-"""Compile Rollfast Aurora/Adam for an Equimo fine-tuning plan."""
+"""Compile Auxinax Aurora/Adam for an Equimo fine-tuning plan."""
 
 import equimo.finetune as eqft
 import equimo.vision.models as em
 import jax
 
-import rollfast.finetune as rfft
+import auxinax.finetune as axft
 
 key = jax.random.PRNGKey(0)
 model = em.vit_tiny_patch16_224(num_classes=10, key=key)
@@ -13,7 +13,7 @@ plan = eqft.prepare_finetune(
     trainable=eqft.TrainableSpec(mode="head"),
 )
 
-optim = rfft.hybrid_aurora_adam_from_plan(
+optim = axft.hybrid_aurora_adam_from_plan(
     plan,
     total_steps=2_000,
     base_lr=1e-3,

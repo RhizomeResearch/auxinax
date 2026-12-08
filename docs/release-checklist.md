@@ -26,16 +26,16 @@ uv run python benchmarks/finetuning/convergence.py
 uv build
 ```
 
-Install the built wheel into a fresh environment and import Rollfast from a directory outside the repository:
+Install the built wheel into a fresh environment and import Auxinax from a directory outside the repository:
 
 ```bash
-uv venv --clear /tmp/rollfast-wheel-venv
-uv pip install --python /tmp/rollfast-wheel-venv/bin/python dist/*.whl
-(cd /tmp && /tmp/rollfast-wheel-venv/bin/python -c "import rollfast")
+uv venv --clear /tmp/auxinax-wheel-venv
+uv pip install --python /tmp/auxinax-wheel-venv/bin/python dist/*.whl
+(cd /tmp && /tmp/auxinax-wheel-venv/bin/python -c "import auxinax")
 ```
 
 CI additionally runs the suite against the minimum supported JAX and Optax versions. The release tag, `pyproject.toml`,
-and `rollfast.__version__` must be identical.
+and `auxinax.__version__` must be identical.
 
 ## Accelerator Validation
 

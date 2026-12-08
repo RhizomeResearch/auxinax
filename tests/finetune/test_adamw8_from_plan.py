@@ -1,9 +1,9 @@
 import jax
 import jax.numpy as jnp
 
-import rollfast.finetune as rfft
-from rollfast import apply_updates
-from rollfast.optim.adam8 import (
+import auxinax.finetune as axft
+from auxinax import apply_updates
+from auxinax.optim.adam8 import (
     DYNAMIC_SIGNED_CODEBOOK_ID,
     DYNAMIC_UNSIGNED_CODEBOOK_ID,
     QuantizedBlocks,
@@ -26,13 +26,13 @@ def _quantized_leaves(tree):
 
 def test_adamw8_from_plan_quantizes_eligible_group_state_and_reports_bytes():
     plan = large_plan()
-    quantization = rfft.StateQuantizationConfig(
+    quantization = axft.StateQuantizationConfig(
         enabled=True,
         block_size=512,
         min_size=1024,
         stochastic_rounding=False,
     )
-    bundle = rfft.adamw8_from_plan(
+    bundle = axft.adamw8_from_plan(
         plan,
         total_steps=20,
         schedule="constant",
@@ -40,7 +40,7 @@ def test_adamw8_from_plan_quantizes_eligible_group_state_and_reports_bytes():
         weight_decay=0.0,
         state_quantization=quantization,
     )
-    fp32_bundle = rfft.adamw_from_plan(
+    fp32_bundle = axft.adamw_from_plan(
         plan,
         total_steps=20,
         schedule="constant",
@@ -63,7 +63,7 @@ def test_adamw8_from_plan_quantizes_eligible_group_state_and_reports_bytes():
         == DYNAMIC_UNSIGNED_CODEBOOK_ID
     )
     assert (
-        rfft.StateQuantizationConfig.from_dict(bundle.manifest()["state_quantization"])
+        axft.StateQuantizationConfig.from_dict(bundle.manifest()["state_quantization"])
         == quantization
     )
     group_rows = {row["label"]: row for row in bundle.report.group_table()}
@@ -86,12 +86,12 @@ def test_adamw8_from_plan_quantizes_eligible_group_state_and_reports_bytes():
 
 def test_adamw8_keeps_sensitive_tagged_group_in_fp32_state():
     plan = large_plan()
-    bundle = rfft.adamw8_from_plan(
+    bundle = axft.adamw8_from_plan(
         plan,
         total_steps=20,
         schedule="constant",
         clip_global_norm=None,
-        state_quantization=rfft.StateQuantizationConfig(
+        state_quantization=axft.StateQuantizationConfig(
             enabled=True,
             block_size=512,
             min_size=1,
@@ -112,12 +112,12 @@ def test_adamw8_keeps_sensitive_tagged_group_in_fp32_state():
 
 def test_adamw8_report_estimates_subthreshold_leaves_individually():
     plan = leaf_estimation_plan(mixed=False)
-    bundle = rfft.adamw8_from_plan(
+    bundle = axft.adamw8_from_plan(
         plan,
         total_steps=20,
         schedule="constant",
         clip_global_norm=None,
-        state_quantization=rfft.StateQuantizationConfig(
+        state_quantization=axft.StateQuantizationConfig(
             enabled=True,
             block_size=512,
             min_size=4096,
@@ -125,7 +125,7 @@ def test_adamw8_report_estimates_subthreshold_leaves_individually():
         ),
     )
     state = bundle.init(plan.trainable)
-    summary = rfft.optimizer_state_memory_summary(bundle, state)
+    summary = axft.optimizer_state_memory_summary(bundle, state)
     expected_moment_bytes = 3 * 2048 * 4 * 2
 
     assert not _quantized_leaves(state)
@@ -138,20 +138,20 @@ def test_adamw8_report_estimates_subthreshold_leaves_individually():
 
 def test_adamw8_from_plan_update_stays_close_to_fp32_after_quantized_storage():
     plan = large_plan()
-    quantization = rfft.StateQuantizationConfig(
+    quantization = axft.StateQuantizationConfig(
         enabled=True,
         block_size=512,
         min_size=1024,
         stochastic_rounding=False,
     )
-    fp32_bundle = rfft.adamw_from_plan(
+    fp32_bundle = axft.adamw_from_plan(
         plan,
         total_steps=20,
         schedule="constant",
         clip_global_norm=None,
         weight_decay=0.01,
     )
-    q_bundle = rfft.adamw8_from_plan(
+    q_bundle = axft.adamw8_from_plan(
         plan,
         total_steps=20,
         schedule="constant",

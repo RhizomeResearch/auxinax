@@ -5,8 +5,8 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from rollfast.optim.dimension_numbers import MatrixDimensionNumbers
-from rollfast.optim.prism import (
+from auxinax.optim.dimension_numbers import MatrixDimensionNumbers
+from auxinax.optim.prism import (
     ScaleByPrismState,
     _shampoo_prism_math,
     prism,

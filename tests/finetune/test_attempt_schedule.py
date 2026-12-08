@@ -10,8 +10,8 @@ import jax.numpy as jnp
 import optax
 import pytest
 
-import rollfast.finetune as rfft
-from rollfast.finetune.builders import _FactorizedAdamWState
+import auxinax.finetune as axft
+from auxinax.finetune.builders import _FactorizedAdamWState
 
 from .helpers import tiny_plan
 
@@ -22,7 +22,7 @@ FAMILIES = ("adamw", "muon_adam")
 def _schedule(step_counter):
     # Every slot of this WSD schedule has a distinct learning rate except the
     # plateau, and the last slot reaches the floor.
-    return rfft.ScheduleConfig(
+    return axft.ScheduleConfig(
         kind="wsd",
         total_steps=8,
         warmup_steps=1,
@@ -43,8 +43,8 @@ def _build(family, step_counter, **kwargs):
         **kwargs,
     )
     if family == "adamw":
-        return plan, rfft.adamw_from_plan(plan, **common)
-    return plan, rfft.muon_adam_from_plan(plan, **common)
+        return plan, axft.adamw_from_plan(plan, **common)
+    return plan, axft.muon_adam_from_plan(plan, **common)
 
 
 def _loss(model, model_state, key, scale):
@@ -88,12 +88,12 @@ def _assert_trees_equal(left, right):
 def test_applied_updates_use_the_learning_rate_of_their_attempt_slot(family):
     plan, bundle = _build(family, "attempt")
     _, reference = _build(family, "optimizer")
-    step = jax.jit(rfft.make_finetune_update_step(plan, _loss, bundle))
-    skip = jax.jit(rfft.make_skip_attempt_step(bundle))
-    reference_step = jax.jit(rfft.make_finetune_update_step(plan, _loss, reference))
+    step = jax.jit(axft.make_finetune_update_step(plan, _loss, bundle))
+    skip = jax.jit(axft.make_skip_attempt_step(bundle))
+    reference_step = jax.jit(axft.make_finetune_update_step(plan, _loss, reference))
     params = reference_params = plan.trainable
-    state = rfft.init_finetune_step_state(bundle, params)
-    reference_state = rfft.init_finetune_step_state(reference, reference_params)
+    state = axft.init_finetune_step_state(bundle, params)
+    reference_state = axft.init_finetune_step_state(reference, reference_params)
     attempts = (
         "apply",
         "apply",
@@ -149,7 +149,7 @@ def test_held_rate_follows_the_attempt_clock_across_skips():
 
     def build(step_counter):
         plan = tiny_plan()
-        schedule = rfft.ScheduleConfig(
+        schedule = axft.ScheduleConfig(
             kind="cosine_annealing",
             total_steps=3,
             steps_per_interval=per_interval,
@@ -157,7 +157,7 @@ def test_held_rate_follows_the_attempt_clock_across_skips():
             end_lr_ratio=0.0,
             step_counter=step_counter,
         )
-        bundle = rfft.adamw_from_plan(
+        bundle = axft.adamw_from_plan(
             plan,
             base_lr=1e-2,
             schedule=schedule,
@@ -168,12 +168,12 @@ def test_held_rate_follows_the_attempt_clock_across_skips():
 
     plan, bundle = build("attempt")
     _, reference = build("optimizer")
-    step = jax.jit(rfft.make_finetune_update_step(plan, _loss, bundle))
-    skip = jax.jit(rfft.make_skip_attempt_step(bundle))
-    reference_step = jax.jit(rfft.make_finetune_update_step(plan, _loss, reference))
+    step = jax.jit(axft.make_finetune_update_step(plan, _loss, bundle))
+    skip = jax.jit(axft.make_skip_attempt_step(bundle))
+    reference_step = jax.jit(axft.make_finetune_update_step(plan, _loss, reference))
     params = reference_params = plan.trainable
-    state = rfft.init_finetune_step_state(bundle, params)
-    reference_state = rfft.init_finetune_step_state(reference, reference_params)
+    state = axft.init_finetune_step_state(bundle, params)
+    reference_state = axft.init_finetune_step_state(reference, reference_params)
     # Slot 1 skips mid-interval, so slot 2 stays on interval 0. Slot 5 skips the
     # last slot of interval 1, so slot 6 starts interval 2.
     attempts = ("apply", "skip", "apply", "apply", "apply", "skip", "apply")
@@ -206,9 +206,9 @@ def test_attempt_clock_without_skips_matches_optimizer_clock(family):
     _, optimizer_bundle = _build(family, "optimizer")
     results = []
     for bundle in (attempt_bundle, optimizer_bundle):
-        step = jax.jit(rfft.make_finetune_update_step(plan, _loss, bundle))
+        step = jax.jit(axft.make_finetune_update_step(plan, _loss, bundle))
         params = plan.trainable
-        state = rfft.init_finetune_step_state(bundle, params)
+        state = axft.init_finetune_step_state(bundle, params)
         for _ in range(3):
             params, state, _ = step(params, state, jnp.asarray(1.0))
         results.append((params, state))
@@ -218,9 +218,9 @@ def test_attempt_clock_without_skips_matches_optimizer_clock(family):
 
 def test_skipped_attempt_leaves_the_optimizer_clock_alone():
     plan, bundle = _build("adamw", "optimizer")
-    state = rfft.init_finetune_step_state(bundle, plan.trainable)
+    state = axft.init_finetune_step_state(bundle, plan.trainable)
 
-    skipped = jax.jit(rfft.make_skip_attempt_step(bundle))(state)
+    skipped = jax.jit(axft.make_skip_attempt_step(bundle))(state)
 
     _assert_trees_equal(skipped.optimizer_state, state.optimizer_state)
     assert skipped.counters.microstep == 1
@@ -252,22 +252,22 @@ def test_rejected_bundle_update_consumes_its_slot_under_attempt_clock(
 
 def test_resume_after_skipped_attempt_matches_uninterrupted_run():
     plan, bundle = _build("adamw", "attempt")
-    step = jax.jit(rfft.make_finetune_update_step(plan, _loss, bundle))
-    skip = jax.jit(rfft.make_skip_attempt_step(bundle))
+    step = jax.jit(axft.make_finetune_update_step(plan, _loss, bundle))
+    skip = jax.jit(axft.make_skip_attempt_step(bundle))
     params, state, _ = step(
         plan.trainable,
-        rfft.init_finetune_step_state(bundle, plan.trainable),
+        axft.init_finetune_step_state(bundle, plan.trainable),
         jnp.asarray(1.0),
     )
     state = skip(state)
 
     checkpoint = pickle.loads(
         pickle.dumps(
-            rfft.make_step_state_checkpoint(bundle, state, model_checkpoint_id="m")
+            axft.make_step_state_checkpoint(bundle, state, model_checkpoint_id="m")
         )
     )
-    rfft.restore_state_checkpoint(bundle, checkpoint, model_checkpoint_id="m")
-    resumed = rfft.step_state_from_checkpoint(checkpoint)
+    axft.restore_state_checkpoint(bundle, checkpoint, model_checkpoint_id="m")
+    resumed = axft.step_state_from_checkpoint(checkpoint)
 
     def finish(params, state):
         params, state, _ = step(params, state, jnp.asarray(jnp.nan))
@@ -281,9 +281,9 @@ def test_resume_after_skipped_attempt_matches_uninterrupted_run():
 
 def test_accumulation_window_is_one_attempt():
     plan, bundle = _build("adamw", "attempt", accumulation_steps=2)
-    step = jax.jit(rfft.make_finetune_update_step(plan, _loss, bundle))
+    step = jax.jit(axft.make_finetune_update_step(plan, _loss, bundle))
     params = plan.trainable
-    state = rfft.init_finetune_step_state(bundle, params)
+    state = axft.init_finetune_step_state(bundle, params)
 
     clocks = []
     for scale in (1.0, 1.0, 1.0, jnp.nan, 1.0, 1.0):
@@ -296,14 +296,14 @@ def test_accumulation_window_is_one_attempt():
     assert state.counters.schedule_step == 3
     assert state.counters.successful_update == 2
     with pytest.raises(NotImplementedError, match="accumulation"):
-        rfft.make_skip_attempt_step(bundle)
+        axft.make_skip_attempt_step(bundle)
 
 
 def test_empty_loss_bundle_window_consumes_its_slot():
     plan, bundle = _build("adamw", "attempt")
 
     def bundled_loss(params, weight):
-        return rfft.LossBundle(
+        return axft.LossBundle(
             loss_sum=weight * sum(jnp.sum(leaf**2) for leaf in jax.tree.leaves(params)),
             normalizer=weight,
             metrics_sums={},
@@ -311,15 +311,15 @@ def test_empty_loss_bundle_window_consumes_its_slot():
             new_model_state=None,
         )
 
-    accumulation = rfft.AccumulationConfig(steps=2)
+    accumulation = axft.AccumulationConfig(steps=2)
     step = jax.jit(
-        rfft.make_accumulating_loss_bundle_update_step(
+        axft.make_accumulating_loss_bundle_update_step(
             bundled_loss, bundle, accumulation=accumulation
         )
     )
     params = plan.trainable
     opt_state = bundle.init(params)
-    window = rfft.init_accumulation_state(params, accumulation)
+    window = axft.init_accumulation_state(params, accumulation)
 
     applied = []
     for weight in (1.0, 1.0, 0.0, 0.0, 1.0, 1.0):
@@ -338,13 +338,13 @@ def test_empty_loss_bundle_window_consumes_its_slot():
 @pytest.mark.parametrize(
     "build",
     (
-        lambda plan, schedule: rfft.apollo_adamw_from_plan(
+        lambda plan, schedule: axft.apollo_adamw_from_plan(
             plan, total_steps=8, schedule=schedule
         ),
-        lambda plan, schedule: rfft.galore_adamw_from_plan(
-            plan, galore=rfft.GaLoreConfig(rank=1), total_steps=8, schedule=schedule
+        lambda plan, schedule: axft.galore_adamw_from_plan(
+            plan, galore=axft.GaLoreConfig(rank=1), total_steps=8, schedule=schedule
         ),
-        lambda plan, schedule: rfft.schedule_free_adam_from_plan(
+        lambda plan, schedule: axft.schedule_free_adam_from_plan(
             plan, total_steps=8, schedule=schedule
         ),
     ),

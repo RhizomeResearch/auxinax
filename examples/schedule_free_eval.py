@@ -2,7 +2,7 @@
 
 import jax.numpy as jnp
 
-from rollfast import apply_updates, schedule_free_adam, schedule_free_eval_params
+from auxinax import apply_updates, schedule_free_adam, schedule_free_eval_params
 
 
 def main() -> None:

@@ -8,8 +8,8 @@ import numpy as np
 import optax
 import pytest
 
-import rollfast.finetune as rfft
-from rollfast import apply_updates
+import auxinax.finetune as axft
+from auxinax import apply_updates
 
 from .helpers import ARRAY_LIMITS, TinyGroup, TinyPlan, tiny_plan
 
@@ -46,7 +46,7 @@ def _assert_trees_equal(actual, expected):
 
 
 def _bundle(plan, *, steps=2, averaging=True):
-    return rfft.adamw_from_plan(
+    return axft.adamw_from_plan(
         plan,
         total_steps=12,
         base_lr=0.1,
@@ -56,8 +56,8 @@ def _bundle(plan, *, steps=2, averaging=True):
         schedule="constant",
         clip_global_norm=None,
         accumulation_steps=steps,
-        ema=rfft.EMAConfig(enabled=averaging, decay=0.5),
-        swa=rfft.SWAConfig(enabled=averaging, start_step=1 if averaging else None),
+        ema=axft.EMAConfig(enabled=averaging, decay=0.5),
+        swa=axft.SWAConfig(enabled=averaging, start_step=1 if averaging else None),
     )
 
 
@@ -162,31 +162,31 @@ def test_accumulated_mean_matches_optax_adamw(use_jit):
 
 def test_complete_window_validation_accepts_both_accumulation_routes():
     plan = _plan()
-    config = rfft.AccumulationConfig(steps=2)
+    config = axft.AccumulationConfig(steps=2)
     bundle = _bundle(plan)
     state = bundle.init(plan.trainable)
-    rfft.validate_accumulation_complete(state, config)
+    axft.validate_accumulation_complete(state, config)
     _, pending, status = bundle.update_with_status(
         {"w": jnp.ones_like(plan.trainable["w"])}, state, plan.trainable
     )
     assert _outcome(status) == "accumulating"
     with pytest.raises(ValueError, match="1 of 2 microsteps"):
-        rfft.validate_accumulation_complete(pending, config)
+        axft.validate_accumulation_complete(pending, config)
     assert int(pending.inner_state.mini_step) == 1
     _, completed, status = bundle.update_with_status(
         {"w": jnp.ones_like(plan.trainable["w"])}, pending, plan.trainable
     )
     assert _outcome(status) == "update_applied"
-    rfft.validate_accumulation_complete(completed, config)
+    axft.validate_accumulation_complete(completed, config)
 
-    explicit = rfft.init_accumulation_state(plan.trainable, config)
-    rfft.validate_accumulation_complete(explicit, config)
+    explicit = axft.init_accumulation_state(plan.trainable, config)
+    axft.validate_accumulation_complete(explicit, config)
     with pytest.raises(ValueError, match="1 of 2 microsteps"):
-        rfft.validate_accumulation_complete(
+        axft.validate_accumulation_complete(
             replace(explicit, microsteps_in_window=jnp.asarray(1)), config
         )
     with pytest.raises(ValueError, match="no accumulation window"):
-        rfft.validate_accumulation_complete(jnp.array(0), config)
+        axft.validate_accumulation_complete(jnp.array(0), config)
 
 
 @pytest.mark.parametrize("first_bad", (False, True))
@@ -198,18 +198,18 @@ def test_safe_checkpoint_replays_partial_window(tmp_path, first_bad):
     grads = {"w": jnp.array([jnp.nan if first_bad else 1.0])}
     _, state, first = bundle.update_with_status(grads, initial, params)
     assert _outcome(first) == "accumulating"
-    checkpoint = rfft.make_state_checkpoint(
+    checkpoint = axft.make_state_checkpoint(
         bundle, state, model_checkpoint_id="model-1", counters={"successful_update": 0}
     )
-    template = rfft.make_state_checkpoint(
+    template = axft.make_state_checkpoint(
         bundle,
         initial,
         model_checkpoint_id="model-1",
         counters={"successful_update": 0},
     )
-    path = tmp_path / "partial.rfarr"
-    rfft.save_array_state_checkpoint(path, checkpoint, limits=ARRAY_LIMITS)
-    loaded = rfft.load_array_state_checkpoint(
+    path = tmp_path / "partial.axarr"
+    axft.save_array_state_checkpoint(path, checkpoint, limits=ARRAY_LIMITS)
+    loaded = axft.load_array_state_checkpoint(
         path,
         bundle,
         template=template,
@@ -218,7 +218,7 @@ def test_safe_checkpoint_replays_partial_window(tmp_path, first_bad):
         limits=ARRAY_LIMITS,
     )
     with pytest.raises(ValueError, match="1 of 2 microsteps"):
-        rfft.validate_accumulation_complete(loaded.state, bundle.accumulation_config)
+        axft.validate_accumulation_complete(loaded.state, bundle.accumulation_config)
     for factor in (1.0, 1.0, 1.0):
         step_grads = {"w": jnp.full_like(params["w"], factor)}
         expected, state, expected_status = bundle.update_with_status(

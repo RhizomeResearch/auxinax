@@ -1,6 +1,6 @@
 # Stability and Support Policy
 
-Rollfast 1.x provides a stable software contract for a library of experimental optimization algorithms. “Stable” refers
+Auxinax 1.x provides a stable software contract for a library of experimental optimization algorithms. “Stable” refers
 to API and compatibility guarantees; it does not claim that every research optimizer has equivalent convergence,
 throughput, or reference-profile fidelity on every workload.
 
@@ -8,16 +8,16 @@ throughput, or reference-profile fidelity on every workload.
 
 The following are public API when exported through the package's `__all__`:
 
-- `rollfast`;
-- `rollfast.optim`;
-- `rollfast.schedules`;
-- `rollfast.finetune`;
-- `rollfast.integrations`.
+- `auxinax`;
+- `auxinax.optim`;
+- `auxinax.schedules`;
+- `auxinax.finetune`;
+- `auxinax.integrations`.
 
 Modules and names beginning with `_` are private. Direct imports from other implementation modules are not covered
 unless the same object is also exported through one of the public surfaces above.
 
-Within a 1.x release, Rollfast preserves:
+Within a 1.x release, Auxinax preserves:
 
 - public import paths, call signatures, and documented defaults;
 - the Optax `init` and `update` contract;
@@ -51,8 +51,8 @@ sharding must be validated on the target accelerator; they are not implied by a 
 
 ## Checkpoints
 
-`rollfast.finetune.SCHEMA_VERSION` identifies the manifest/checkpoint schema. Compatible restores validate the schema,
-plan fingerprint, method metadata, state structure, and sharding policy. Raw Optax state created by a different Rollfast
+`auxinax.finetune.SCHEMA_VERSION` identifies the manifest/checkpoint schema. Compatible restores validate the schema,
+plan fingerprint, method metadata, state structure, and sharding policy. Raw Optax state created by a different Auxinax
 major version is not automatically portable.
 
 Pickle helpers are for trusted local files only. The versioned array checkpoint helpers use numeric NumPy files and a

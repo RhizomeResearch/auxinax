@@ -2,12 +2,12 @@ import jax.numpy as jnp
 import optax
 import pytest
 
-from rollfast.optim.adam8 import scale_by_adam8
-from rollfast.optim.apollo import apollo_adamw
-from rollfast.optim.galore import galore_adamw
-from rollfast.optim.hyperball import apply_hyperball
-from rollfast.optim.soda import soda
-from rollfast.schedules.schedulefree import schedule_free
+from auxinax.optim.adam8 import scale_by_adam8
+from auxinax.optim.apollo import apollo_adamw
+from auxinax.optim.galore import galore_adamw
+from auxinax.optim.hyperball import apply_hyperball
+from auxinax.optim.soda import soda
+from auxinax.schedules.schedulefree import schedule_free
 
 
 @pytest.mark.parametrize(

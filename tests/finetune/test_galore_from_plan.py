@@ -6,9 +6,9 @@ import jax
 import jax.numpy as jnp
 import pytest
 
-import rollfast.finetune as rfft
-from rollfast import apply_updates
-from rollfast.optim.galore import GaLoreLeafState, galore_adamw
+import auxinax.finetune as axft
+from auxinax import apply_updates
+from auxinax.optim.galore import GaLoreLeafState, galore_adamw
 
 from .helpers import ones_like_trainable, tiny_plan
 
@@ -25,9 +25,9 @@ def _galore_leaf_states(state):
 
 def test_galore_from_plan_updates_and_reports_projected_state():
     plan = tiny_plan()
-    bundle = rfft.galore_adamw_from_plan(
+    bundle = axft.galore_adamw_from_plan(
         plan,
-        galore=rfft.GaLoreConfig(rank=1, min_matrix_size=1, update_interval=1),
+        galore=axft.GaLoreConfig(rank=1, min_matrix_size=1, update_interval=1),
         total_steps=10,
         schedule="constant",
         clip_global_norm=None,
@@ -51,18 +51,18 @@ def test_galore_from_plan_updates_and_reports_projected_state():
     assert all(min(leaf.mu.shape) == 1 for leaf in projected_states)
 
 
-def test_galore_auto_projection_manifest_marks_rollfast_profile():
+def test_galore_auto_projection_manifest_marks_auxinax_profile():
     plan = tiny_plan()
-    bundle = rfft.galore_adamw_from_plan(
+    bundle = axft.galore_adamw_from_plan(
         plan,
-        galore=rfft.GaLoreConfig(rank=1, min_matrix_size=1, projection="auto"),
+        galore=axft.GaLoreConfig(rank=1, min_matrix_size=1, projection="auto"),
         total_steps=10,
         schedule="constant",
         clip_global_norm=None,
     )
     method_config = bundle.manifest()["method_config"]
 
-    assert method_config["projection_profile"] == "rollfast_memory_min_auto"
+    assert method_config["projection_profile"] == "auxinax_memory_min_auto"
     assert method_config["reference_projection"] == "galore_std"
     assert method_config["profile_fidelity"] == "safe_default"
     assert method_config["reference_validated"] is False
@@ -74,9 +74,9 @@ def test_galore_auto_projection_manifest_marks_rollfast_profile():
 
 def test_galore_explicit_projection_manifest_can_be_reference_validated():
     plan = tiny_plan()
-    bundle = rfft.galore_adamw_from_plan(
+    bundle = axft.galore_adamw_from_plan(
         plan,
-        galore=rfft.GaLoreConfig(rank=1, min_matrix_size=1, projection="right"),
+        galore=axft.GaLoreConfig(rank=1, min_matrix_size=1, projection="right"),
         total_steps=10,
         schedule="constant",
         clip_global_norm=None,
@@ -91,9 +91,9 @@ def test_galore_explicit_projection_manifest_can_be_reference_validated():
 
 def test_galore_min_matrix_size_falls_back_to_full_moments():
     plan = tiny_plan()
-    bundle = rfft.galore_adamw_from_plan(
+    bundle = axft.galore_adamw_from_plan(
         plan,
-        galore=rfft.GaLoreConfig(rank=1, min_matrix_size=5),
+        galore=axft.GaLoreConfig(rank=1, min_matrix_size=5),
         total_steps=10,
         schedule="constant",
         clip_global_norm=None,
@@ -108,9 +108,9 @@ def test_galore_min_matrix_size_falls_back_to_full_moments():
 
 def test_galore_basis_refresh_canonicalizes_svd_signs():
     plan = tiny_plan()
-    bundle = rfft.galore_adamw_from_plan(
+    bundle = axft.galore_adamw_from_plan(
         plan,
-        galore=rfft.GaLoreConfig(rank=1, min_matrix_size=1, update_interval=1),
+        galore=axft.GaLoreConfig(rank=1, min_matrix_size=1, update_interval=1),
         total_steps=10,
         schedule="constant",
         clip_global_norm=None,
@@ -130,9 +130,9 @@ def test_galore_basis_refresh_canonicalizes_svd_signs():
 
 def test_galore_transport_refresh_is_experimental_and_preserves_shapes():
     plan = tiny_plan()
-    bundle = rfft.galore_adamw_from_plan(
+    bundle = axft.galore_adamw_from_plan(
         plan,
-        galore=rfft.GaLoreConfig(
+        galore=axft.GaLoreConfig(
             rank=1,
             min_matrix_size=1,
             update_interval=1,
@@ -179,9 +179,9 @@ def test_galore_transport_refresh_is_experimental_and_preserves_shapes():
 def test_galore_rank_mapping_must_cover_labels():
     plan = tiny_plan()
     with pytest.raises(ValueError, match="missing label"):
-        rfft.galore_adamw_from_plan(
+        axft.galore_adamw_from_plan(
             plan,
-            galore=rfft.GaLoreConfig(
+            galore=axft.GaLoreConfig(
                 rank={
                     "block_00_decay": 1,
                 },
@@ -195,7 +195,7 @@ def test_galore_rank_mapping_must_cover_labels():
 
 def test_galore_sharded_refresh_rejects_hidden_all_gather():
     plan = tiny_plan()
-    sharding = rfft.ShardingPolicy(
+    sharding = axft.ShardingPolicy(
         mesh_axes=("data", "model"),
         data_axes=("data",),
         parameter_axes=("model",),
@@ -203,9 +203,9 @@ def test_galore_sharded_refresh_rejects_hidden_all_gather():
     )
 
     with pytest.raises(ValueError, match="hidden .*all-gather"):
-        rfft.galore_adamw_from_plan(
+        axft.galore_adamw_from_plan(
             plan,
-            galore=rfft.GaLoreConfig(rank=1, min_matrix_size=1, update_interval=1),
+            galore=axft.GaLoreConfig(rank=1, min_matrix_size=1, update_interval=1),
             total_steps=10,
             schedule="constant",
             clip_global_norm=None,
@@ -215,16 +215,16 @@ def test_galore_sharded_refresh_rejects_hidden_all_gather():
 
 def test_galore_sharded_refresh_allows_no_projected_matrices():
     plan = tiny_plan()
-    sharding = rfft.ShardingPolicy(
+    sharding = axft.ShardingPolicy(
         mesh_axes=("data", "model"),
         data_axes=("data",),
         parameter_axes=("model",),
         allow_host_materialization=False,
     )
 
-    bundle = rfft.galore_adamw_from_plan(
+    bundle = axft.galore_adamw_from_plan(
         plan,
-        galore=rfft.GaLoreConfig(rank=1, min_matrix_size=10_000),
+        galore=axft.GaLoreConfig(rank=1, min_matrix_size=10_000),
         total_steps=10,
         schedule="constant",
         clip_global_norm=None,
@@ -236,16 +236,16 @@ def test_galore_sharded_refresh_allows_no_projected_matrices():
 
 def test_galore_sharded_refresh_opt_in_reports_communication_cost():
     plan = tiny_plan()
-    sharding = rfft.ShardingPolicy(
+    sharding = axft.ShardingPolicy(
         mesh_axes=("data", "model"),
         data_axes=("data",),
         parameter_axes=("model",),
         allow_host_materialization=True,
     )
 
-    bundle = rfft.galore_adamw_from_plan(
+    bundle = axft.galore_adamw_from_plan(
         plan,
-        galore=rfft.GaLoreConfig(rank=1, min_matrix_size=1, update_interval=1),
+        galore=axft.GaLoreConfig(rank=1, min_matrix_size=1, update_interval=1),
         total_steps=10,
         schedule="constant",
         clip_global_norm=None,
@@ -378,9 +378,9 @@ def _bf16_gradients(trainable, seed=0):
 
 def test_galore_updates_bf16_gradients_like_their_float32_values():
     plan = tiny_plan()
-    bundle = rfft.galore_adamw_from_plan(
+    bundle = axft.galore_adamw_from_plan(
         plan,
-        galore=rfft.GaLoreConfig(rank=1, min_matrix_size=1, update_interval=1),
+        galore=axft.GaLoreConfig(rank=1, min_matrix_size=1, update_interval=1),
         total_steps=10,
         schedule="constant",
         clip_global_norm=None,

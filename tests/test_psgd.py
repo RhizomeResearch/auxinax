@@ -4,7 +4,7 @@ import jax
 import jax.numpy as jnp
 import pytest
 
-from rollfast.optim.psgd import (
+from auxinax.optim.psgd import (
     KronState,
     _batched_factor_seeds,
     _FactorSeeds,

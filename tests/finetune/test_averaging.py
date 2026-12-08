@@ -2,8 +2,8 @@ import jax
 import jax.numpy as jnp
 import pytest
 
-import rollfast.finetune as rfft
-from rollfast import apply_updates
+import auxinax.finetune as axft
+from auxinax import apply_updates
 
 from .helpers import ones_like_trainable, tiny_plan
 
@@ -27,16 +27,16 @@ def test_compilers_preserve_accumulation_guards_and_eval_views(family, clip):
     plan = tiny_plan()
     kwargs = {}
     if family == "galore_adamw":
-        kwargs["galore"] = rfft.GaLoreConfig(rank=1, min_matrix_size=0)
+        kwargs["galore"] = axft.GaLoreConfig(rank=1, min_matrix_size=0)
     if family == "apollo_adamw":
-        kwargs["apollo"] = rfft.APOLLOConfig(rank=1)
-    bundle = getattr(rfft, f"{family}_from_plan")(
+        kwargs["apollo"] = axft.APOLLOConfig(rank=1)
+    bundle = getattr(axft, f"{family}_from_plan")(
         plan,
         total_steps=8,
         clip_global_norm=clip,
         accumulation_steps=2,
-        ema=rfft.EMAConfig(enabled=True, decay=0.5),
-        swa=rfft.SWAConfig(enabled=True, start_step=1),
+        ema=axft.EMAConfig(enabled=True, decay=0.5),
+        swa=axft.SWAConfig(enabled=True, start_step=1),
         **kwargs,
     )
     params = plan.trainable
@@ -72,7 +72,7 @@ def test_compilers_preserve_accumulation_guards_and_eval_views(family, clip):
 
 def test_adamw_eval_params_identity_without_averaging():
     plan = tiny_plan()
-    bundle = rfft.adamw_from_plan(
+    bundle = axft.adamw_from_plan(
         plan,
         total_steps=10,
         schedule="constant",
@@ -86,12 +86,12 @@ def test_adamw_eval_params_identity_without_averaging():
 
 def test_ema_view_updates_after_optimizer_step():
     plan = tiny_plan()
-    bundle = rfft.adamw_from_plan(
+    bundle = axft.adamw_from_plan(
         plan,
         total_steps=10,
         schedule="constant",
         clip_global_norm=None,
-        ema=rfft.EMAConfig(enabled=True, decay=0.5),
+        ema=axft.EMAConfig(enabled=True, decay=0.5),
     )
     state = bundle.init(plan.trainable)
     updates, state = bundle.update(
@@ -111,12 +111,12 @@ def test_ema_view_updates_after_optimizer_step():
 
 def test_swa_view_starts_at_resolved_fraction():
     plan = tiny_plan()
-    bundle = rfft.adamw_from_plan(
+    bundle = axft.adamw_from_plan(
         plan,
         total_steps=4,
         schedule="constant",
         clip_global_norm=None,
-        swa=rfft.SWAConfig(enabled=True, start_fraction=0.5),
+        swa=axft.SWAConfig(enabled=True, start_fraction=0.5),
     )
     state = bundle.init(plan.trainable)
     params = plan.trainable
@@ -153,17 +153,17 @@ def test_swa_start_fraction_counts_updates_not_schedule_intervals(family):
     plan = tiny_plan()
     kwargs = {}
     if family == "galore_adamw":
-        kwargs["galore"] = rfft.GaLoreConfig(rank=1, min_matrix_size=0)
+        kwargs["galore"] = axft.GaLoreConfig(rank=1, min_matrix_size=0)
     if family == "apollo_adamw":
-        kwargs["apollo"] = rfft.APOLLOConfig(rank=1)
+        kwargs["apollo"] = axft.APOLLOConfig(rank=1)
     # Two intervals of three updates: half of the six-update run starts SWA at
     # update 3, so updates 3 through 6 are averaged.
-    bundle = getattr(rfft, f"{family}_from_plan")(
+    bundle = getattr(axft, f"{family}_from_plan")(
         plan,
         total_steps=2,
-        schedule=rfft.ScheduleConfig(kind="constant", steps_per_interval=3),
+        schedule=axft.ScheduleConfig(kind="constant", steps_per_interval=3),
         clip_global_norm=None,
-        swa=rfft.SWAConfig(enabled=True, start_fraction=0.5),
+        swa=axft.SWAConfig(enabled=True, start_fraction=0.5),
         **kwargs,
     )
     params = plan.trainable
@@ -180,13 +180,13 @@ def test_swa_start_fraction_counts_updates_not_schedule_intervals(family):
 
 def test_averaging_does_not_advance_on_withheld_accumulation_microstep():
     plan = tiny_plan()
-    bundle = rfft.adamw_from_plan(
+    bundle = axft.adamw_from_plan(
         plan,
         total_steps=10,
         schedule="constant",
         clip_global_norm=None,
         accumulation_steps=2,
-        ema=rfft.EMAConfig(enabled=True, decay=0.5),
+        ema=axft.EMAConfig(enabled=True, decay=0.5),
     )
     state = bundle.init(plan.trainable)
     grads = ones_like_trainable(plan.trainable)
@@ -208,12 +208,12 @@ def test_averaging_does_not_advance_on_withheld_accumulation_microstep():
 
 def test_schedule_free_keeps_named_eval_views_with_ema():
     plan = tiny_plan()
-    bundle = rfft.schedule_free_adam_from_plan(
+    bundle = axft.schedule_free_adam_from_plan(
         plan,
         total_steps=10,
         schedule="wsd",
         clip_global_norm=None,
-        ema=rfft.EMAConfig(enabled=True, decay=0.5),
+        ema=axft.EMAConfig(enabled=True, decay=0.5),
     )
     state = bundle.init(plan.trainable)
     updates, state = bundle.update(
@@ -238,12 +238,12 @@ def test_schedule_free_keeps_named_eval_views_with_ema():
 
 def test_schedule_free_ema_defaults_to_schedule_free_eval_source():
     plan = tiny_plan()
-    bundle = rfft.schedule_free_adam_from_plan(
+    bundle = axft.schedule_free_adam_from_plan(
         plan,
         total_steps=10,
         schedule="wsd",
         clip_global_norm=None,
-        ema=rfft.EMAConfig(enabled=True, decay=0.0),
+        ema=axft.EMAConfig(enabled=True, decay=0.0),
     )
     state = bundle.init(plan.trainable)
     params = plan.trainable
@@ -263,12 +263,12 @@ def test_schedule_free_ema_defaults_to_schedule_free_eval_source():
 
 def test_schedule_free_ema_can_use_optimizer_source_explicitly():
     plan = tiny_plan()
-    bundle = rfft.schedule_free_adam_from_plan(
+    bundle = axft.schedule_free_adam_from_plan(
         plan,
         total_steps=10,
         schedule="wsd",
         clip_global_norm=None,
-        ema=rfft.EMAConfig(enabled=True, decay=0.0, source_view="optimizer"),
+        ema=axft.EMAConfig(enabled=True, decay=0.0, source_view="optimizer"),
     )
     state = bundle.init(plan.trainable)
     updates, state = bundle.update(
@@ -287,23 +287,23 @@ def test_adamw_rejects_schedule_free_averaging_source():
     plan = tiny_plan()
 
     with pytest.raises(ValueError, match="schedule_free_eval averaging requires"):
-        rfft.adamw_from_plan(
+        axft.adamw_from_plan(
             plan,
             total_steps=10,
             schedule="constant",
             clip_global_norm=None,
-            ema=rfft.EMAConfig(enabled=True, source_view="schedule_free_eval"),
+            ema=axft.EMAConfig(enabled=True, source_view="schedule_free_eval"),
         )
 
 
 def test_ema_tag_filters_average_included_groups_only():
     plan = tiny_plan()
-    bundle = rfft.adamw_from_plan(
+    bundle = axft.adamw_from_plan(
         plan,
         total_steps=10,
         schedule="constant",
         clip_global_norm=None,
-        ema=rfft.EMAConfig(enabled=True, decay=0.5, include_tags=("head",)),
+        ema=axft.EMAConfig(enabled=True, decay=0.5, include_tags=("head",)),
     )
     state = bundle.init(plan.trainable)
     updates, state = bundle.update(

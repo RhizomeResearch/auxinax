@@ -5,7 +5,7 @@ from __future__ import annotations
 import io
 from contextlib import redirect_stdout
 
-from _common import emit, large_plan, metadata, rfft, tiny_plan
+from _common import axft, emit, large_plan, metadata, tiny_plan
 
 
 def _compact_summary(summary):
@@ -55,46 +55,46 @@ def _compact_estimate(estimate):
 def _measured_summary(bundle, trainable):
     with redirect_stdout(io.StringIO()):
         state = bundle.init(trainable)
-    return rfft.optimizer_state_memory_summary(bundle, state)
+    return axft.optimizer_state_memory_summary(bundle, state)
 
 
 def main() -> None:
     tiny = tiny_plan()
     large = large_plan()
 
-    adamw = rfft.adamw_from_plan(
+    adamw = axft.adamw_from_plan(
         tiny,
         total_steps=100,
         schedule="constant",
         clip_global_norm=None,
     )
-    kron = rfft.hybrid_kron_adam_from_plan(
+    kron = axft.hybrid_kron_adam_from_plan(
         tiny,
         total_steps=100,
         schedule="constant",
         clip_global_norm=None,
         preconditioner_update_probability=1.0,
     )
-    adamw8 = rfft.adamw8_from_plan(
+    adamw8 = axft.adamw8_from_plan(
         large,
         total_steps=100,
         schedule="constant",
         clip_global_norm=None,
-        state_quantization=rfft.StateQuantizationConfig(
+        state_quantization=axft.StateQuantizationConfig(
             enabled=True,
             block_size=2048,
             min_size=4096,
             stochastic_rounding=False,
         ),
     )
-    fp32_large = rfft.adamw_from_plan(
+    fp32_large = axft.adamw_from_plan(
         large,
         total_steps=100,
         schedule="constant",
         clip_global_norm=None,
     )
 
-    kron_estimate = rfft.estimate_optimizer_state_memory(tiny, kron)
+    kron_estimate = axft.estimate_optimizer_state_memory(tiny, kron)
     payload = {
         "metadata": metadata(warmup_steps=0, measured_steps=1),
         "scenarios": {

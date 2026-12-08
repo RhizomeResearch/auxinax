@@ -4,9 +4,9 @@ import jax
 import jax.numpy as jnp
 import pytest
 
-from rollfast import apply_updates
-from rollfast.optim.dimension_numbers import MatrixDimensionNumbers
-from rollfast.optim.pion import ScaleByPionState, pion, scale_by_pion
+from auxinax import apply_updates
+from auxinax.optim.dimension_numbers import MatrixDimensionNumbers
+from auxinax.optim.pion import ScaleByPionState, pion, scale_by_pion
 
 
 def test_scale_by_pion():

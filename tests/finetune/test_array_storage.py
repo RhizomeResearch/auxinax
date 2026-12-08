@@ -18,10 +18,10 @@ import pytest
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
-import rollfast.finetune as rfft
-from rollfast.finetune import array_storage
-from rollfast.finetune._checkpoint_tree import checkpoint_parts, describe_tree
-from rollfast.utils import zeros_like_preserving_sharding
+import auxinax.finetune as axft
+from auxinax.finetune import array_storage
+from auxinax.finetune._checkpoint_tree import checkpoint_parts, describe_tree
+from auxinax.utils import zeros_like_preserving_sharding
 
 from .helpers import (
     ARRAY_LIMITS,
@@ -40,22 +40,22 @@ requires_four_devices = pytest.mark.skipif(
 def _bundle(*, averaging=False, dtype=jnp.float32):
     plan = tiny_plan()
     averages = {
-        "ema": rfft.EMAConfig(enabled=averaging),
-        "swa": rfft.SWAConfig(enabled=averaging, start_step=0 if averaging else None),
+        "ema": axft.EMAConfig(enabled=averaging),
+        "swa": axft.SWAConfig(enabled=averaging, start_step=0 if averaging else None),
     }
     if dtype == jnp.float32:
-        bundle = rfft.adamw_from_plan(
+        bundle = axft.adamw_from_plan(
             plan, total_steps=5, schedule="constant", **averages
         )
     else:
         plan = replace(
             plan, trainable=jax.tree.map(lambda x: x.astype(dtype), plan.trainable)
         )
-        bundle = rfft.compile_optimizer(
+        bundle = axft.compile_optimizer(
             plan,
-            optimizer=rfft.OptimizerConfig(),
-            schedule=rfft.ScheduleConfig(kind="constant", total_steps=5),
-            gradient_policy=rfft.GradientPolicy(nonfinite="none"),
+            optimizer=axft.OptimizerConfig(),
+            schedule=axft.ScheduleConfig(kind="constant", total_steps=5),
+            gradient_policy=axft.GradientPolicy(nonfinite="none"),
             **averages,
         )
     return plan, bundle
@@ -64,21 +64,21 @@ def _bundle(*, averaging=False, dtype=jnp.float32):
 def _checkpoints(plan, bundle):
     state = bundle.init(plan.trainable)
     _, state = bundle.update(ones_like_trainable(plan.trainable), state, plan.trainable)
-    saved = rfft.make_state_checkpoint(
+    saved = axft.make_state_checkpoint(
         bundle,
         state,
         model_checkpoint_id="training-model-1",
         base_model_value_hash="model-digest",
         counters={"successful_update": 1},
-        rng=rfft.init_rng_streams(jax.random.key(123)),
+        rng=axft.init_rng_streams(jax.random.key(123)),
     )
-    template = rfft.make_state_checkpoint(
+    template = axft.make_state_checkpoint(
         bundle,
         bundle.init(plan.trainable),
         model_checkpoint_id="training-model-1",
         base_model_value_hash="model-digest",
         counters={"successful_update": 0},
-        rng=rfft.init_rng_streams(jax.random.key(0)),
+        rng=axft.init_rng_streams(jax.random.key(0)),
     )
     return saved, template
 
@@ -107,7 +107,7 @@ def _assert_restored_onto(restored, expected, template):
 
 
 def _placement_checkpoint(bundle, state, updates):
-    return rfft.make_state_checkpoint(
+    return axft.make_state_checkpoint(
         bundle,
         state,
         model_checkpoint_id="placement-model-0",
@@ -116,7 +116,7 @@ def _placement_checkpoint(bundle, state, updates):
 
 
 def _load_placement(path, bundle, template_state):
-    return rfft.load_array_state_checkpoint(
+    return axft.load_array_state_checkpoint(
         path,
         bundle,
         template=_placement_checkpoint(bundle, template_state, 0),
@@ -131,7 +131,7 @@ def _trained_placement_state(trainable):
         labels={name: "head" for name in trainable},
         group_specs={"head": TinyGroup("head", "head", None, 1.0, True)},
     )
-    bundle = rfft.adamw_from_plan(
+    bundle = axft.adamw_from_plan(
         plan, total_steps=4, schedule="constant", clip_global_norm=None
     )
     state = bundle.init(plan.trainable)
@@ -177,10 +177,10 @@ def _publish_index(path, index):
 def test_safe_adamw_round_trip_preserves_next_update(tmp_path, averaging, dtype):
     plan, bundle = _bundle(averaging=averaging, dtype=dtype)
     saved, template = _checkpoints(plan, bundle)
-    path = tmp_path / "optimizer.rfarr"
+    path = tmp_path / "optimizer.axarr"
 
-    rfft.save_array_state_checkpoint(path, saved, limits=ARRAY_LIMITS)
-    loaded = rfft.load_array_state_checkpoint(
+    axft.save_array_state_checkpoint(path, saved, limits=ARRAY_LIMITS)
+    loaded = axft.load_array_state_checkpoint(
         path,
         bundle,
         template=template,
@@ -207,25 +207,25 @@ def test_safe_adamw_round_trip_preserves_next_update(tmp_path, averaging, dtype)
 def test_strict_restore_rejects_changed_group_and_state_shape():
     plan, bundle = _bundle()
     checkpoint, template = _checkpoints(plan, bundle)
-    changed = rfft.adamw_from_plan(
+    changed = axft.adamw_from_plan(
         plan,
         total_steps=5,
         schedule="constant",
-        group_rules=(rfft.GroupRule(name="head-rate", role="head", lr_multiplier=3.0),),
+        group_rules=(axft.GroupRule(name="head-rate", role="head", lr_multiplier=3.0),),
     )
     assert changed.report.fingerprint == bundle.report.fingerprint
-    with pytest.raises(rfft.OptimizerStateRestoreError, match="effective group table"):
-        rfft.restore_state_checkpoint(
+    with pytest.raises(axft.OptimizerStateRestoreError, match="effective group table"):
+        axft.restore_state_checkpoint(
             changed, checkpoint, model_checkpoint_id="training-model-1"
         )
-    with pytest.raises(rfft.OptimizerStateRestoreError, match="state schema"):
-        rfft.restore_state_checkpoint(
+    with pytest.raises(axft.OptimizerStateRestoreError, match="state schema"):
+        axft.restore_state_checkpoint(
             bundle,
             replace(checkpoint, state=()),
             model_checkpoint_id="training-model-1",
         )
-    with pytest.raises(rfft.OptimizerStateRestoreError, match="template mismatch"):
-        rfft.restore_state_checkpoint(
+    with pytest.raises(axft.OptimizerStateRestoreError, match="template mismatch"):
+        axft.restore_state_checkpoint(
             bundle,
             replace(
                 checkpoint,
@@ -262,11 +262,11 @@ def test_safe_reader_rejects_wrong_identity_or_update_position(
 ):
     plan, bundle = _bundle()
     saved, template = _checkpoints(plan, bundle)
-    path = tmp_path / "optimizer.rfarr"
-    rfft.save_array_state_checkpoint(path, saved, limits=ARRAY_LIMITS)
+    path = tmp_path / "optimizer.axarr"
+    axft.save_array_state_checkpoint(path, saved, limits=ARRAY_LIMITS)
 
-    with pytest.raises(rfft.OptimizerStateRestoreError, match=cause):
-        rfft.load_array_state_checkpoint(
+    with pytest.raises(axft.OptimizerStateRestoreError, match=cause):
+        axft.load_array_state_checkpoint(
             path,
             bundle,
             template=template,
@@ -309,10 +309,10 @@ _LIMIT_CASES = [
 def test_writer_enforces_each_limit(tmp_path, field, value, cause):
     plan, bundle = _bundle()
     saved, _ = _checkpoints(plan, bundle)
-    path = tmp_path / "optimizer.rfarr"
+    path = tmp_path / "optimizer.axarr"
 
-    with pytest.raises(rfft.OptimizerStateRestoreError, match=f"write failed.*{cause}"):
-        rfft.save_array_state_checkpoint(
+    with pytest.raises(axft.OptimizerStateRestoreError, match=f"write failed.*{cause}"):
+        axft.save_array_state_checkpoint(
             path, saved, limits=replace(ARRAY_LIMITS, **{field: value})
         )
     assert not path.exists()
@@ -322,11 +322,11 @@ def test_writer_enforces_each_limit(tmp_path, field, value, cause):
 def test_reader_enforces_each_limit(tmp_path, field, value, cause):
     plan, bundle = _bundle()
     saved, template = _checkpoints(plan, bundle)
-    path = tmp_path / "optimizer.rfarr"
-    rfft.save_array_state_checkpoint(path, saved, limits=ARRAY_LIMITS)
+    path = tmp_path / "optimizer.axarr"
+    axft.save_array_state_checkpoint(path, saved, limits=ARRAY_LIMITS)
 
-    with pytest.raises(rfft.OptimizerStateRestoreError, match=f"read failed.*{cause}"):
-        rfft.load_array_state_checkpoint(
+    with pytest.raises(axft.OptimizerStateRestoreError, match=f"read failed.*{cause}"):
+        axft.load_array_state_checkpoint(
             path,
             bundle,
             template=template,
@@ -340,37 +340,37 @@ def test_step_state_array_checkpoint_resumes_the_next_step_exactly(tmp_path):
     plan = replace(
         plan, trainable=jax.tree.map(lambda x: x.astype(jnp.bfloat16), plan.trainable)
     )
-    bundle = rfft.compile_optimizer(
+    bundle = axft.compile_optimizer(
         plan,
-        optimizer=rfft.OptimizerConfig(base_lr=1e-2),
-        schedule=rfft.ScheduleConfig(kind="constant", total_steps=5),
-        precision=rfft.bf16_master_free_precision(),
+        optimizer=axft.OptimizerConfig(base_lr=1e-2),
+        schedule=axft.ScheduleConfig(kind="constant", total_steps=5),
+        precision=axft.bf16_master_free_precision(),
     )
 
     def loss(model, model_state, key):
         del model_state, key
         return jnp.sum(model["head"]["w"].astype(jnp.float32) ** 2), None
 
-    step = jax.jit(rfft.make_finetune_update_step(plan, loss, bundle))
-    initial = rfft.init_finetune_step_state(bundle, plan.trainable, rng_seed=9)
+    step = jax.jit(axft.make_finetune_update_step(plan, loss, bundle))
+    initial = axft.init_finetune_step_state(bundle, plan.trainable, rng_seed=9)
     params, state, _ = step(plan.trainable, initial)
-    path = tmp_path / "optimizer.rfarr"
-    saved = rfft.make_step_state_checkpoint(
+    path = tmp_path / "optimizer.axarr"
+    saved = axft.make_step_state_checkpoint(
         bundle, state, model_checkpoint_id="training-model-1"
     )
 
-    rfft.save_array_state_checkpoint(path, saved, limits=ARRAY_LIMITS)
-    loaded = rfft.load_array_state_checkpoint(
+    axft.save_array_state_checkpoint(path, saved, limits=ARRAY_LIMITS)
+    loaded = axft.load_array_state_checkpoint(
         path,
         bundle,
-        template=rfft.make_step_state_checkpoint(
+        template=axft.make_step_state_checkpoint(
             bundle, initial, model_checkpoint_id="training-model-1"
         ),
         model_checkpoint_id="training-model-1",
         applied_updates=1,
         limits=ARRAY_LIMITS,
     )
-    resumed = rfft.step_state_from_checkpoint(loaded)
+    resumed = axft.step_state_from_checkpoint(loaded)
 
     for actual, expected in zip(
         jax.tree.leaves(step(params, resumed)),
@@ -386,8 +386,8 @@ def test_step_state_array_checkpoint_resumes_the_next_step_exactly(tmp_path):
 def test_array_shards_are_plain_npy_byte_files(tmp_path):
     plan, bundle = _bundle()
     saved, _ = _checkpoints(plan, bundle)
-    path = tmp_path / "optimizer.rfarr"
-    rfft.save_array_state_checkpoint(path, saved, limits=ARRAY_LIMITS)
+    path = tmp_path / "optimizer.axarr"
+    axft.save_array_state_checkpoint(path, saved, limits=ARRAY_LIMITS)
     generation, index = _read_index(path)
     _, leaves = describe_tree(checkpoint_parts(saved))
 
@@ -415,19 +415,19 @@ def test_array_checkpoint_paths_reject_symlinks(tmp_path):
     linked.symlink_to(real, target_is_directory=True)
 
     with pytest.raises(
-        rfft.OptimizerStateRestoreError, match="write failed.*traverses a symlink"
+        axft.OptimizerStateRestoreError, match="write failed.*traverses a symlink"
     ):
-        rfft.save_array_state_checkpoint(
-            linked / "optimizer.rfarr", saved, limits=ARRAY_LIMITS
+        axft.save_array_state_checkpoint(
+            linked / "optimizer.axarr", saved, limits=ARRAY_LIMITS
         )
-    assert not (real / "optimizer.rfarr").exists()
+    assert not (real / "optimizer.axarr").exists()
 
-    rfft.save_array_state_checkpoint(
-        real / "optimizer.rfarr", saved, limits=ARRAY_LIMITS
+    axft.save_array_state_checkpoint(
+        real / "optimizer.axarr", saved, limits=ARRAY_LIMITS
     )
-    with pytest.raises(rfft.OptimizerStateRestoreError, match="traverses a symlink"):
-        rfft.load_array_state_checkpoint(
-            linked / "optimizer.rfarr",
+    with pytest.raises(axft.OptimizerStateRestoreError, match="traverses a symlink"):
+        axft.load_array_state_checkpoint(
+            linked / "optimizer.axarr",
             bundle,
             template=template,
             model_checkpoint_id="training-model-1",
@@ -435,15 +435,15 @@ def test_array_checkpoint_paths_reject_symlinks(tmp_path):
         )
 
     # A shard file must not be a symlink either, even to identical bytes.
-    generation, index = _read_index(real / "optimizer.rfarr")
+    generation, index = _read_index(real / "optimizer.axarr")
     shard = generation / "rank-00000" / _first_chunk(index)["file"]
     target = tmp_path / "shard-copy.npy"
     target.write_bytes(shard.read_bytes())
     shard.unlink()
     shard.symlink_to(target)
-    with pytest.raises(rfft.OptimizerStateRestoreError, match="read failed") as error:
-        rfft.load_array_state_checkpoint(
-            real / "optimizer.rfarr",
+    with pytest.raises(axft.OptimizerStateRestoreError, match="read failed") as error:
+        axft.load_array_state_checkpoint(
+            real / "optimizer.axarr",
             bundle,
             template=template,
             model_checkpoint_id="training-model-1",
@@ -454,20 +454,20 @@ def test_array_checkpoint_paths_reject_symlinks(tmp_path):
 
 def test_safe_round_trip_preserves_accumulation_and_precision_parts(tmp_path):
     plan = tiny_plan()
-    precision = rfft.PrecisionConfig(master_params="always", loss_scale="dynamic")
-    bundle = rfft.compile_optimizer(
+    precision = axft.PrecisionConfig(master_params="always", loss_scale="dynamic")
+    bundle = axft.compile_optimizer(
         plan,
-        optimizer=rfft.OptimizerConfig(weight_decay=0.0),
-        schedule=rfft.ScheduleConfig(kind="constant", total_steps=4),
-        gradient_policy=rfft.GradientPolicy(clip_global_norm=None),
+        optimizer=axft.OptimizerConfig(weight_decay=0.0),
+        schedule=axft.ScheduleConfig(kind="constant", total_steps=4),
+        gradient_policy=axft.GradientPolicy(clip_global_norm=None),
         precision=precision,
     )
-    master = rfft.make_master_params(plan.trainable, precision)
-    loss_scale = rfft.init_loss_scale_state(precision)
-    accumulation = rfft.init_accumulation_state(
-        plan.trainable, rfft.AccumulationConfig(steps=2)
+    master = axft.make_master_params(plan.trainable, precision)
+    loss_scale = axft.init_loss_scale_state(precision)
+    accumulation = axft.init_accumulation_state(
+        plan.trainable, axft.AccumulationConfig(steps=2)
     )
-    checkpoint = rfft.make_state_checkpoint(
+    checkpoint = axft.make_state_checkpoint(
         bundle,
         bundle.init(master),
         model_checkpoint_id="training-model-0",
@@ -476,7 +476,7 @@ def test_safe_round_trip_preserves_accumulation_and_precision_parts(tmp_path):
         accumulation=replace(accumulation, microsteps_in_window=jnp.asarray(1)),
         counters={"successful_update": 0},
     )
-    template = rfft.make_state_checkpoint(
+    template = axft.make_state_checkpoint(
         bundle,
         bundle.init(master),
         model_checkpoint_id="training-model-0",
@@ -485,9 +485,9 @@ def test_safe_round_trip_preserves_accumulation_and_precision_parts(tmp_path):
         accumulation=accumulation,
         counters={"successful_update": 0},
     )
-    path = tmp_path / "precision.rfarr"
-    rfft.save_array_state_checkpoint(path, checkpoint, limits=ARRAY_LIMITS)
-    loaded = rfft.load_array_state_checkpoint(
+    path = tmp_path / "precision.axarr"
+    axft.save_array_state_checkpoint(path, checkpoint, limits=ARRAY_LIMITS)
+    loaded = axft.load_array_state_checkpoint(
         path,
         bundle,
         template=template,
@@ -508,8 +508,8 @@ def test_strict_restore_rejects_missing_declared_component():
     plan, bundle = _bundle()
     checkpoint, _ = _checkpoints(plan, bundle)
 
-    with pytest.raises(rfft.OptimizerStateRestoreError, match="rng component presence"):
-        rfft.restore_state_checkpoint(
+    with pytest.raises(axft.OptimizerStateRestoreError, match="rng component presence"):
+        axft.restore_state_checkpoint(
             bundle,
             replace(checkpoint, rng=None),
             model_checkpoint_id="training-model-1",
@@ -532,8 +532,8 @@ def test_replicated_shards_are_written_once_and_restored_to_every_replica(
         {"w": jax.device_put(weight, NamedSharding(mesh, spec))}
     )
     saved = _placement_checkpoint(bundle, state, 1)
-    path = tmp_path / "replicated.rfarr"
-    rfft.save_array_state_checkpoint(path, saved, limits=ARRAY_LIMITS)
+    path = tmp_path / "replicated.axarr"
+    axft.save_array_state_checkpoint(path, saved, limits=ARRAY_LIMITS)
 
     generation, index = _read_index(path)
     (record,) = index["records"]
@@ -559,18 +559,18 @@ def test_replicated_shards_are_written_once_and_restored_to_every_replica(
     # A repeated shard index, as in per-replica layouts, is ambiguous.
     moment_chunks[0].append(dict(moment_chunks[0][0]))
     _publish_index(path, index)
-    with pytest.raises(rfft.OptimizerStateRestoreError, match="shard layout mismatch"):
+    with pytest.raises(axft.OptimizerStateRestoreError, match="shard layout mismatch"):
         _load_placement(path, bundle, template)
 
 
 def test_shape_only_templates_restore_without_template_arrays(tmp_path):
     plan, bundle = _bundle()
     saved, template = _checkpoints(plan, bundle)
-    path = tmp_path / "optimizer.rfarr"
-    rfft.save_array_state_checkpoint(path, saved, limits=ARRAY_LIMITS)
+    path = tmp_path / "optimizer.axarr"
+    axft.save_array_state_checkpoint(path, saved, limits=ARRAY_LIMITS)
 
     abstract = replace(template, state=_shape_only(template.state))
-    loaded = rfft.load_array_state_checkpoint(
+    loaded = axft.load_array_state_checkpoint(
         path,
         bundle,
         template=abstract,
@@ -580,8 +580,8 @@ def test_shape_only_templates_restore_without_template_arrays(tmp_path):
     )
     _assert_restored_onto(loaded.state, saved.state, template.state)
 
-    with pytest.raises(rfft.OptimizerStateRestoreError, match="must be concrete"):
-        rfft.load_array_state_checkpoint(
+    with pytest.raises(axft.OptimizerStateRestoreError, match="must be concrete"):
+        axft.load_array_state_checkpoint(
             path,
             bundle,
             template=replace(
@@ -591,9 +591,9 @@ def test_shape_only_templates_restore_without_template_arrays(tmp_path):
             model_checkpoint_id="training-model-1",
             limits=ARRAY_LIMITS,
         )
-    with pytest.raises(rfft.OptimizerStateRestoreError, match="shape-only arrays"):
-        rfft.save_array_state_checkpoint(
-            tmp_path / "abstract.rfarr", abstract, limits=ARRAY_LIMITS
+    with pytest.raises(axft.OptimizerStateRestoreError, match="shape-only arrays"):
+        axft.save_array_state_checkpoint(
+            tmp_path / "abstract.axarr", abstract, limits=ARRAY_LIMITS
         )
 
 
@@ -612,14 +612,14 @@ def test_trained_state_restores_onto_eager_init_and_shape_only_templates(tmp_pat
         }
     )
     saved = _placement_checkpoint(bundle, state, 1)
-    path = tmp_path / "trained.rfarr"
-    rfft.save_array_state_checkpoint(path, saved, limits=ARRAY_LIMITS)
+    path = tmp_path / "trained.axarr"
+    axft.save_array_state_checkpoint(path, saved, limits=ARRAY_LIMITS)
     init_state = bundle.init(plan.trainable)
 
     for template_state in (init_state, _shape_only(init_state)):
         restored = _load_placement(path, bundle, template_state)
         _assert_restored_onto(restored.state, state, template_state)
-    rfft.restore_state_checkpoint(
+    axft.restore_state_checkpoint(
         bundle,
         saved,
         model_checkpoint_id="placement-model-0",
@@ -647,8 +647,8 @@ def test_replicated_and_single_device_placements_are_interchangeable(tmp_path):
     for number, (saved, target) in enumerate(
         ((replicated, single_device), (single_device, replicated))
     ):
-        path = tmp_path / f"direction-{number}.rfarr"
-        rfft.save_array_state_checkpoint(
+        path = tmp_path / f"direction-{number}.axarr"
+        axft.save_array_state_checkpoint(
             path, _placement_checkpoint(bundle, saved, 1), limits=ARRAY_LIMITS
         )
         template = jax.tree.map(zeros_like_preserving_sharding, target)
@@ -665,8 +665,8 @@ def test_sharded_state_restores_onto_a_different_partition(tmp_path):
     _, bundle, state = _trained_placement_state(
         {"w": jax.device_put(weight, NamedSharding(rows, P("data", None)))}
     )
-    path = tmp_path / "sharded.rfarr"
-    rfft.save_array_state_checkpoint(
+    path = tmp_path / "sharded.axarr"
+    axft.save_array_state_checkpoint(
         path, _placement_checkpoint(bundle, state, 1), limits=ARRAY_LIMITS
     )
 
@@ -702,7 +702,7 @@ def test_sharded_state_restores_onto_a_different_partition(tmp_path):
         tamper(index["records"][0]["arrays"][moment]["chunks"])
         _publish_index(path, index)
         with pytest.raises(
-            rfft.OptimizerStateRestoreError, match="shard layout mismatch"
+            axft.OptimizerStateRestoreError, match="shard layout mismatch"
         ):
             _load_placement(path, bundle, state)
 
@@ -710,8 +710,8 @@ def test_sharded_state_restores_onto_a_different_partition(tmp_path):
 def test_failed_publication_keeps_last_complete_checkpoint(tmp_path, monkeypatch):
     plan, bundle = _bundle()
     saved, template = _checkpoints(plan, bundle)
-    path = tmp_path / "optimizer.rfarr"
-    rfft.save_array_state_checkpoint(path, saved, limits=ARRAY_LIMITS)
+    path = tmp_path / "optimizer.axarr"
+    axft.save_array_state_checkpoint(path, saved, limits=ARRAY_LIMITS)
     original_pointer = path.read_bytes()
 
     def fail_publish(*args, **kwargs):
@@ -719,10 +719,10 @@ def test_failed_publication_keeps_last_complete_checkpoint(tmp_path, monkeypatch
 
     with monkeypatch.context() as patch:
         patch.setattr(array_storage, "_atomic_json", fail_publish)
-        with pytest.raises(rfft.OptimizerStateRestoreError, match="publication failed"):
-            rfft.save_array_state_checkpoint(path, saved, limits=ARRAY_LIMITS)
+        with pytest.raises(axft.OptimizerStateRestoreError, match="publication failed"):
+            axft.save_array_state_checkpoint(path, saved, limits=ARRAY_LIMITS)
     assert path.read_bytes() == original_pointer
-    loaded = rfft.load_array_state_checkpoint(
+    loaded = axft.load_array_state_checkpoint(
         path,
         bundle,
         template=template,
@@ -768,6 +768,11 @@ def _newer_pointer_version(path):
     path.write_text(json.dumps({**pointer, "version": 2}))
 
 
+def _rollfast_pointer_format(path):
+    pointer = json.loads(path.read_text())
+    path.write_text(json.dumps({**pointer, "format": "rollfast.finetune.array_state"}))
+
+
 def _first_shard_as_directory(path):
     generation, index = _read_index(path)
     shard = generation / "rank-00000" / _first_chunk(index)["file"]
@@ -780,6 +785,9 @@ def _first_shard_as_directory(path):
     [
         pytest.param(
             _newer_pointer_version, "unsupported array checkpoint pointer", id="pointer"
+        ),
+        pytest.param(
+            _rollfast_pointer_format, "written by rollfast 1.x", id="rollfast-format"
         ),
         pytest.param(
             _edit_index_without_pointer, "index checksum mismatch", id="index-checksum"
@@ -849,12 +857,12 @@ def _first_shard_as_directory(path):
 def test_reader_rejects_damaged_or_inconsistent_checkpoints(tmp_path, tamper, cause):
     plan, bundle = _bundle()
     saved, template = _checkpoints(plan, bundle)
-    path = tmp_path / "optimizer.rfarr"
-    rfft.save_array_state_checkpoint(path, saved, limits=ARRAY_LIMITS)
+    path = tmp_path / "optimizer.axarr"
+    axft.save_array_state_checkpoint(path, saved, limits=ARRAY_LIMITS)
     tamper(path)
 
-    with pytest.raises(rfft.OptimizerStateRestoreError, match=cause):
-        rfft.load_array_state_checkpoint(
+    with pytest.raises(axft.OptimizerStateRestoreError, match=cause):
+        axft.load_array_state_checkpoint(
             path,
             bundle,
             template=template,
@@ -884,7 +892,7 @@ def test_distributed_shards_and_local_rng_round_trip(tmp_path):
                 "tests.finetune._array_storage_worker",
                 address,
                 str(rank),
-                str(tmp_path / "shared.rfarr"),
+                str(tmp_path / "shared.axarr"),
             ],
             env=environment,
             stdout=subprocess.PIPE,
@@ -906,7 +914,7 @@ def test_distributed_shards_and_local_rng_round_trip(tmp_path):
 
 
 def test_static_callable_checkpoint_survives_restart(tmp_path):
-    path = tmp_path / "optimizer.rfarr"
+    path = tmp_path / "optimizer.axarr"
     written = fingerprint_process("write", 1, tmp_path, path)
     files = {file: file.read_bytes() for file in tmp_path.rglob("*") if file.is_file()}
     other_directory = tmp_path / "reader"

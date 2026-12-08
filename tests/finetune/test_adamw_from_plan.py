@@ -7,9 +7,9 @@ import jax.numpy as jnp
 import optax
 import pytest
 
-import rollfast.finetune as rfft
-from rollfast import adamw, apply_updates
-from rollfast.finetune.transforms import (
+import auxinax.finetune as axft
+from auxinax import adamw, apply_updates
+from auxinax.finetune.transforms import (
     AlwaysSkipNonFiniteState,
     always_skip_nonfinite,
 )
@@ -41,16 +41,16 @@ def _one_leaf_plan():
 
 
 def _one_leaf_adamw_bundle(nonfinite="skip", max_consecutive_nonfinite=2):
-    return rfft.compile_optimizer(
+    return axft.compile_optimizer(
         _one_leaf_plan(),
-        optimizer=rfft.OptimizerConfig(
+        optimizer=axft.OptimizerConfig(
             base_lr=0.1,
             weight_decay=0.0,
             b1=0.0,
             b2=0.0,
         ),
-        schedule=rfft.ScheduleConfig(kind="constant", total_steps=8),
-        gradient_policy=rfft.GradientPolicy(
+        schedule=axft.ScheduleConfig(kind="constant", total_steps=8),
+        gradient_policy=axft.GradientPolicy(
             clip_global_norm=None,
             nonfinite=nonfinite,
             max_consecutive_nonfinite=max_consecutive_nonfinite,
@@ -236,19 +236,19 @@ def test_nonfinite_guard_does_not_branch_around_inner_transform():
 @pytest.mark.parametrize(
     "build_bundle",
     (
-        lambda plan: rfft.adamw_from_plan(
+        lambda plan: axft.adamw_from_plan(
             plan,
             total_steps=8,
             schedule="constant",
             clip_global_norm=None,
         ),
-        lambda plan: rfft.schedule_free_adam_from_plan(
+        lambda plan: axft.schedule_free_adam_from_plan(
             plan,
             total_steps=8,
             schedule="constant",
             clip_global_norm=None,
         ),
-        lambda plan: rfft.hybrid_aurora_adam_from_plan(
+        lambda plan: axft.hybrid_aurora_adam_from_plan(
             plan,
             total_steps=8,
             schedule="constant",
@@ -291,10 +291,10 @@ _BUILDER_FAMILIES = (
 
 def _build_family(family, plan, **kwargs):
     if family == "galore_adamw":
-        kwargs["galore"] = rfft.GaLoreConfig(rank=1, min_matrix_size=0)
+        kwargs["galore"] = axft.GaLoreConfig(rank=1, min_matrix_size=0)
     if family == "apollo_adamw":
-        kwargs["apollo"] = rfft.APOLLOConfig(rank=1)
-    return getattr(rfft, f"{family}_from_plan")(
+        kwargs["apollo"] = axft.APOLLOConfig(rank=1)
+    return getattr(axft, f"{family}_from_plan")(
         plan, total_steps=8, schedule="constant", **kwargs
     )
 
@@ -302,21 +302,21 @@ def _build_family(family, plan, **kwargs):
 @pytest.mark.parametrize("family", _BUILDER_FAMILIES)
 def test_builders_take_a_gradient_policy(family):
     plan = tiny_plan()
-    policy = rfft.GradientPolicy(clip_global_norm=0.5, nonfinite="none")
+    policy = axft.GradientPolicy(clip_global_norm=0.5, nonfinite="none")
 
     bundle = _build_family(family, plan, gradient_policy=policy)
     default = _build_family(family, plan)
 
     assert bundle.gradient_policy == policy
     assert not isinstance(bundle.init(plan.trainable), AlwaysSkipNonFiniteState)
-    assert default.gradient_policy == rfft.GradientPolicy()
+    assert default.gradient_policy == axft.GradientPolicy()
     assert isinstance(default.init(plan.trainable), AlwaysSkipNonFiniteState)
 
 
 @pytest.mark.parametrize("family", _BUILDER_FAMILIES)
 def test_builder_shorthands_must_match_an_explicit_gradient_policy(family):
     plan = tiny_plan()
-    policy = rfft.GradientPolicy(clip_global_norm=0.5)
+    policy = axft.GradientPolicy(clip_global_norm=0.5)
 
     matching = _build_family(family, plan, gradient_policy=policy, clip_global_norm=0.5)
     assert matching.gradient_policy == policy
@@ -329,7 +329,7 @@ def test_builder_shorthands_must_match_an_explicit_gradient_policy(family):
 def test_adamw_from_plan_steps_cosine_annealing_once_per_epoch():
     plan = _one_leaf_plan()
     # b1 = b2 = 0 make each AdamW update -lr * g / (|g| + eps) = -lr / (1 + eps).
-    bundle = rfft.adamw_from_plan(
+    bundle = axft.adamw_from_plan(
         plan,
         base_lr=1e-3,
         weight_decay=0.0,
@@ -337,7 +337,7 @@ def test_adamw_from_plan_steps_cosine_annealing_once_per_epoch():
         b2=0.0,
         eps=1e-8,
         clip_global_norm=None,
-        schedule=rfft.ScheduleConfig(
+        schedule=axft.ScheduleConfig(
             kind="cosine_annealing",
             total_steps=4,
             steps_per_interval=3,
@@ -365,12 +365,12 @@ def test_adamw_from_plan_applies_wsd_decay_shape_from_schedule_config():
     grads = jax.tree.map(jnp.ones_like, plan.trainable)
 
     def second_update(decay_shape):
-        bundle = rfft.adamw_from_plan(
+        bundle = axft.adamw_from_plan(
             plan,
             total_steps=5,
             weight_decay=0.0,
             clip_global_norm=None,
-            schedule=rfft.ScheduleConfig(
+            schedule=axft.ScheduleConfig(
                 kind="wsd",
                 total_steps=5,
                 warmup_steps=0,
@@ -391,7 +391,7 @@ def test_adamw_from_plan_applies_wsd_decay_shape_from_schedule_config():
 
 
 def test_adamw_from_plan_reports_effective_group_lrs():
-    bundle = rfft.adamw_from_plan(
+    bundle = axft.adamw_from_plan(
         tiny_plan(),
         total_steps=20,
         base_lr=1e-3,
@@ -410,7 +410,7 @@ def test_adamw_from_plan_reports_effective_group_lrs():
 
 def test_adamw_from_plan_updates_no_decay_leaf_only_from_gradient():
     plan = tiny_plan()
-    bundle = rfft.adamw_from_plan(
+    bundle = axft.adamw_from_plan(
         plan,
         total_steps=20,
         base_lr=1e-3,
@@ -433,7 +433,7 @@ def test_adamw_from_plan_updates_no_decay_leaf_only_from_gradient():
 
 def test_adamw_from_plan_has_no_array_state_for_frozen_absent_leaf():
     plan = tiny_plan()
-    bundle = rfft.adamw_from_plan(
+    bundle = axft.adamw_from_plan(
         plan,
         total_steps=20,
         schedule="constant",
@@ -450,7 +450,7 @@ def test_adamw_from_plan_has_no_array_state_for_frozen_absent_leaf():
 
 
 def test_lora_plus_ratio_is_visible_in_report():
-    bundle = rfft.adamw_from_plan(
+    bundle = axft.adamw_from_plan(
         tiny_lora_plan(),
         total_steps=20,
         base_lr=2e-4,
@@ -465,7 +465,7 @@ def test_lora_plus_ratio_is_visible_in_report():
 
 
 def test_report_exposes_verbose_rule_breakdown_and_unmatched_rule_warning():
-    bundle = rfft.adamw_from_plan(
+    bundle = axft.adamw_from_plan(
         tiny_plan(),
         total_steps=20,
         base_lr=1e-3,
@@ -473,12 +473,12 @@ def test_report_exposes_verbose_rule_breakdown_and_unmatched_rule_warning():
         schedule="constant",
         clip_global_norm=None,
         group_rules=(
-            rfft.GroupRule(
+            axft.GroupRule(
                 label="head_decay",
                 lr_multiplier=2.0,
                 name="head_rule",
             ),
-            rfft.GroupRule(label="missing_decay", name="missing_rule"),
+            axft.GroupRule(label="missing_decay", name="missing_rule"),
         ),
     )
     groups = {group.source_label: group for group in bundle.report.groups}
@@ -499,7 +499,7 @@ def test_report_exposes_verbose_rule_breakdown_and_unmatched_rule_warning():
 
 def test_lora_plus_ratio_controls_update_magnitude():
     plan = tiny_lora_plan()
-    bundle = rfft.adamw_from_plan(
+    bundle = axft.adamw_from_plan(
         plan,
         total_steps=20,
         base_lr=2e-4,
@@ -527,7 +527,7 @@ def test_lora_plus_ratio_controls_update_magnitude():
 
 def test_moment_dtype_controls_adam_state_precision():
     plan = tiny_plan()
-    bundle = rfft.adamw_from_plan(
+    bundle = axft.adamw_from_plan(
         plan,
         total_steps=20,
         schedule="constant",
@@ -558,12 +558,12 @@ def test_precision_warnings_report_fp16_without_loss_scale_or_master_params():
             )
         },
     )
-    bundle = rfft.compile_optimizer(
+    bundle = axft.compile_optimizer(
         plan,
-        optimizer=rfft.OptimizerConfig(weight_decay=0.0),
-        schedule=rfft.ScheduleConfig(kind="constant", total_steps=5),
-        gradient_policy=rfft.GradientPolicy(clip_global_norm=None),
-        precision=rfft.PrecisionConfig(
+        optimizer=axft.OptimizerConfig(weight_decay=0.0),
+        schedule=axft.ScheduleConfig(kind="constant", total_steps=5),
+        gradient_policy=axft.GradientPolicy(clip_global_norm=None),
+        precision=axft.PrecisionConfig(
             master_params="never",
             loss_scale="none",
         ),
@@ -578,7 +578,7 @@ def test_precision_warnings_report_fp16_without_loss_scale_or_master_params():
 
 def test_make_update_step_updates_trainable_tree():
     plan = tiny_plan()
-    bundle = rfft.adamw_from_plan(
+    bundle = axft.adamw_from_plan(
         plan,
         total_steps=20,
         schedule="constant",
@@ -591,7 +591,7 @@ def test_make_update_step_updates_trainable_tree():
             jnp.sum(leaf**2) for leaf in jax.tree.leaves(params) if leaf is not None
         )
 
-    step = rfft.make_update_step(loss_fn, bundle)
+    step = axft.make_update_step(loss_fn, bundle)
     updated, state, loss = step(plan.trainable, state)
 
     assert loss > 0.0
@@ -601,7 +601,7 @@ def test_make_update_step_updates_trainable_tree():
 
 def test_accumulation_wraps_optimizer_and_waits_for_full_microsteps():
     plan = tiny_plan()
-    bundle = rfft.adamw_from_plan(
+    bundle = axft.adamw_from_plan(
         plan,
         total_steps=20,
         schedule="constant",
@@ -631,7 +631,7 @@ def test_accumulation_wraps_optimizer_and_waits_for_full_microsteps():
 
 
 def test_bundle_manifest_is_serializable_shape_metadata():
-    bundle = rfft.adamw_from_plan(
+    bundle = axft.adamw_from_plan(
         tiny_plan(),
         total_steps=20,
         schedule="constant",
@@ -647,10 +647,10 @@ def test_bundle_manifest_is_serializable_shape_metadata():
 @pytest.mark.parametrize(
     "builder",
     (
-        rfft.adamw_from_plan,
-        rfft.adamw8_from_plan,
-        lambda plan, **kwargs: rfft.galore_adamw_from_plan(
-            plan, galore=rfft.GaLoreConfig(rank=1), **kwargs
+        axft.adamw_from_plan,
+        axft.adamw8_from_plan,
+        lambda plan, **kwargs: axft.galore_adamw_from_plan(
+            plan, galore=axft.GaLoreConfig(rank=1), **kwargs
         ),
     ),
 )
@@ -665,7 +665,7 @@ def test_adamw_builders_take_betas_and_eps(builder):
 
 def test_bundle_updates_can_be_applied_with_optax():
     plan = tiny_plan()
-    bundle = rfft.adamw_from_plan(
+    bundle = axft.adamw_from_plan(
         plan,
         total_steps=20,
         schedule="constant",
@@ -700,7 +700,7 @@ def test_callable_label_tree_is_treated_as_static_labels():
             )
         },
     )
-    bundle = rfft.adamw_from_plan(
+    bundle = axft.adamw_from_plan(
         plan,
         total_steps=10,
         schedule="constant",
@@ -714,7 +714,7 @@ def test_callable_label_tree_is_treated_as_static_labels():
 
 def test_empty_all_frozen_plan_compiles_to_empty_report():
     plan = TinyPlan(trainable={"w": None}, labels={"w": None}, group_specs={})
-    bundle = rfft.adamw_from_plan(
+    bundle = axft.adamw_from_plan(
         plan,
         total_steps=10,
         schedule="constant",
@@ -742,7 +742,7 @@ def test_plain_adamw_jit_update_preserves_complex_values():
             )
         },
     )
-    bundle = rfft.adamw_from_plan(
+    bundle = axft.adamw_from_plan(
         plan,
         total_steps=1,
         schedule="constant",

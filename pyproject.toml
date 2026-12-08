@@ -1,7 +1,7 @@
 [project]
-name = "rollfast"
+name = "auxinax"
 version = "1.7.1"
-description = "Renamed to auxinax. JAX optimization primitives for experimental optimizers and schedulers."
+description = "JAX optimization primitives for experimental optimizers and schedulers."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
@@ -19,7 +19,7 @@ keywords = [
     "preconditioning"
 ]
 classifiers = [
-    "Development Status :: 7 - Inactive",
+    "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Science/Research",
     "Intended Audience :: Developers",
     "Programming Language :: Python :: 3",
@@ -38,9 +38,9 @@ equinox = [
 ]
 
 [project.urls]
-Homepage = "https://gitlab.com/rhizome-labs/public/rollfast"
-Repository = "https://gitlab.com/rhizome-labs/public/rollfast"
-Issues = "https://gitlab.com/rhizome-labs/public/rollfast/-/issues"
+Homepage = "https://github.com/RhizomeResearch/auxinax"
+Repository = "https://github.com/RhizomeResearch/auxinax"
+Issues = "https://github.com/RhizomeResearch/auxinax/issues"
 
 [build-system]
 requires = ["uv_build>=0.9.7,<0.12.0"]
@@ -69,7 +69,7 @@ dev = [
 ignore = ["E731", "E741", "F722"]
 
 [tool.ty.src]
-include = ["src/rollfast"]
+include = ["src/auxinax"]
 
 [tool.pytest.ini_options]
 markers = [

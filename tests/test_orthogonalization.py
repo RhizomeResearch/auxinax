@@ -3,9 +3,9 @@ from typing import cast
 import jax.numpy as jnp
 import pytest
 
-import rollfast
-from rollfast.optim import muon as muon_module
-from rollfast.optim.orthogonalization import (
+import auxinax
+from auxinax.optim import muon as muon_module
+from auxinax.optim.orthogonalization import (
     MUON_NS_COEFFS,
     NsCoeffs,
     polar_express_coeffs,
@@ -48,6 +48,6 @@ def test_resolve_ns_coeffs_rejects_invalid_inputs():
 def test_muon_compatibility_exports_point_at_shared_implementation():
     assert muon_module.resolve_ns_coeffs is resolve_ns_coeffs
     assert muon_module.polar_express_coeffs is polar_express_coeffs
-    assert rollfast.resolve_ns_coeffs is resolve_ns_coeffs
-    assert rollfast.MUON_NS_COEFFS == MUON_NS_COEFFS
-    assert NsCoeffs is rollfast.NsCoeffs
+    assert auxinax.resolve_ns_coeffs is resolve_ns_coeffs
+    assert auxinax.MUON_NS_COEFFS == MUON_NS_COEFFS
+    assert NsCoeffs is auxinax.NsCoeffs

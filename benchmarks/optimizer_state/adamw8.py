@@ -7,8 +7,8 @@ import time
 import jax
 import jax.numpy as jnp
 
-import rollfast
-from rollfast.optim.adam8 import tree_state_nbytes
+import auxinax
+from auxinax.optim.adam8 import tree_state_nbytes
 
 
 def main() -> None:
@@ -18,8 +18,8 @@ def main() -> None:
         "bias": jnp.ones((1024,), dtype=jnp.float32),
     }
     grads = jax.tree.map(jnp.ones_like, params)
-    fp32 = rollfast.adamw(learning_rate=1e-3, weight_decay=0.01)
-    q8 = rollfast.adamw8(
+    fp32 = auxinax.adamw(learning_rate=1e-3, weight_decay=0.01)
+    q8 = auxinax.adamw8(
         learning_rate=1e-3,
         weight_decay=0.01,
         block_size=2048,

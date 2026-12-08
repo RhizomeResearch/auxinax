@@ -6,8 +6,8 @@ import jax
 import jax.numpy as jnp
 from _common import emit, metadata
 
-import rollfast
-from rollfast import apply_updates
+import auxinax
+from auxinax import apply_updates
 
 
 def _loss(params):
@@ -32,8 +32,8 @@ def _run(tx, params, *, steps: int):
 def main() -> None:
     steps = 25
     params = {"w": jnp.ones((8192,), dtype=jnp.float32)}
-    adamw = rollfast.adamw(learning_rate=1e-2, weight_decay=0.0)
-    adamw8 = rollfast.adamw8(
+    adamw = auxinax.adamw(learning_rate=1e-2, weight_decay=0.0)
+    adamw8 = auxinax.adamw8(
         learning_rate=1e-2,
         weight_decay=0.0,
         block_size=2048,

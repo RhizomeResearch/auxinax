@@ -1,16 +1,16 @@
 # Fine-Tuning Averaging
 
-Rollfast keeps EMA and SWA on the optimizer side. Equimo still owns the model tree and frozen/trainable partition;
-Rollfast maintains extra parameter views inside the optimizer state.
+Auxinax keeps EMA and SWA on the optimizer side. Equimo still owns the model tree and frozen/trainable partition;
+Auxinax maintains extra parameter views inside the optimizer state.
 
 ```python
-import rollfast.finetune as rfft
+import auxinax.finetune as axft
 
-optim = rfft.adamw_from_plan(
+optim = axft.adamw_from_plan(
     plan,
     total_steps=20_000,
-    ema=rfft.EMAConfig(enabled=True, decay=0.9999),
-    swa=rfft.SWAConfig(enabled=True, start_fraction=0.75),
+    ema=axft.EMAConfig(enabled=True, decay=0.9999),
+    swa=axft.SWAConfig(enabled=True, start_fraction=0.75),
 )
 ```
 
@@ -20,7 +20,7 @@ schedule holds each value for `steps_per_interval` updates. `start_step` and `fr
 Use named views when validating or checkpointing:
 
 ```python
-from rollfast import apply_updates
+from auxinax import apply_updates
 
 trainable = apply_updates(trainable, updates, stochastic=False)
 eval_ema = optim.eval_params(trainable, opt_state, view="ema")
@@ -35,14 +35,14 @@ Select a view explicitly when creating an evaluated model from a checkpoint. Use
 parameters, even when EMA or SWA is enabled:
 
 ```python
-checkpoint = rfft.make_state_checkpoint(
+checkpoint = axft.make_state_checkpoint(
     optim,
     opt_state,
     model_checkpoint_id=model_checkpoint_id,
     model_state=model_state,
     counters={"successful_update": applied_updates},
 )
-evaluated = rfft.bind_evaluation_view(
+evaluated = axft.bind_evaluation_view(
     optim,
     plan,
     trainable,
@@ -58,7 +58,7 @@ evaluated = rfft.bind_evaluation_view(
 `evaluated.model_state` for validation and export. The result also records the requested view, both checkpoint IDs,
 optimizer fingerprint, applied-update position and, for EMA/SWA, the number of recorded averages. Keep that result with
 the evaluated artifact so a different view has a distinct identity. The caller must load `plan` and `trainable` from
-`model_checkpoint_id`; Rollfast validates the optimizer checkpoint against that ID and checks stored counters when
+`model_checkpoint_id`; Auxinax validates the optimizer checkpoint against that ID and checks stored counters when
 available. A plan with mutable model state requires a model-state snapshot in the checkpoint.
 
 EMA and SWA views raise `ValueError` until their first average is recorded. A view unavailable in the compiled bundle
@@ -73,10 +73,10 @@ These wrappers reconstruct the updated training parameters using deterministic r
 EMA can be restricted to plan groups by tag:
 
 ```python
-optim = rfft.adamw_from_plan(
+optim = axft.adamw_from_plan(
     plan,
     total_steps=20_000,
-    ema=rfft.EMAConfig(
+    ema=axft.EMAConfig(
         enabled=True,
         decay=0.9999,
         include_tags=("head",),

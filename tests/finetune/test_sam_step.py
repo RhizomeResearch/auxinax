@@ -3,8 +3,8 @@ import jax.numpy as jnp
 import optax
 import pytest
 
-import rollfast.finetune as rfft
-from rollfast.optim.sam import add_perturbation, sam_perturbation
+import auxinax.finetune as axft
+from auxinax.optim.sam import add_perturbation, sam_perturbation
 
 from .helpers import tiny_plan
 
@@ -43,7 +43,7 @@ def _scaled_loss(model, batch):
 
 def test_make_sam_step_matches_manual_two_pass_update():
     plan = tiny_plan()
-    bundle = rfft.adamw_from_plan(
+    bundle = axft.adamw_from_plan(
         plan,
         total_steps=10,
         base_lr=1e-2,
@@ -51,7 +51,7 @@ def test_make_sam_step_matches_manual_two_pass_update():
         weight_decay=0.0,
         clip_global_norm=None,
     )
-    config = rfft.SAMConfig(rho=0.05)
+    config = axft.SAMConfig(rho=0.05)
     state = bundle.init(plan.trainable)
     value_and_grad = jax.value_and_grad(
         lambda trainable: _loss(plan.combine(trainable))
@@ -70,7 +70,7 @@ def test_make_sam_step_matches_manual_two_pass_update():
     updates, manual_state = bundle.update(second_grads, state, plan.trainable)
     manual_trainable = optax.apply_updates(plan.trainable, updates)
 
-    step = rfft.make_sam_step(
+    step = axft.make_sam_step(
         plan=plan,
         base_optimizer=bundle,
         config=config,
@@ -92,7 +92,7 @@ def test_make_sam_step_matches_manual_two_pass_update():
 
 def test_make_sam_step_accumulates_microbatches_exactly():
     plan = tiny_plan()
-    bundle = rfft.adamw_from_plan(
+    bundle = axft.adamw_from_plan(
         plan,
         total_steps=10,
         base_lr=1e-2,
@@ -100,7 +100,7 @@ def test_make_sam_step_accumulates_microbatches_exactly():
         weight_decay=0.0,
         clip_global_norm=None,
     )
-    config = rfft.SAMConfig(rho=0.05)
+    config = axft.SAMConfig(rho=0.05)
     state = bundle.init(plan.trainable)
     batch = {"target": jnp.array([0.1, 0.4, -0.2], dtype=jnp.float32)}
 
@@ -128,7 +128,7 @@ def test_make_sam_step_accumulates_microbatches_exactly():
     updates, manual_state = bundle.update(second_grads, state, plan.trainable)
     manual_trainable = optax.apply_updates(plan.trainable, updates)
 
-    step = rfft.make_sam_step(
+    step = axft.make_sam_step(
         plan=plan,
         base_optimizer=bundle,
         config=config,
@@ -146,7 +146,7 @@ def test_make_sam_step_accumulates_microbatches_exactly():
 
 def test_make_sam_step_is_jittable():
     plan = tiny_plan()
-    bundle = rfft.adamw_from_plan(
+    bundle = axft.adamw_from_plan(
         plan,
         total_steps=10,
         schedule="constant",
@@ -155,10 +155,10 @@ def test_make_sam_step_is_jittable():
     )
     state = bundle.init(plan.trainable)
     step = jax.jit(
-        rfft.make_sam_step(
+        axft.make_sam_step(
             plan=plan,
             base_optimizer=bundle,
-            config=rfft.SAMConfig(rho=0.05),
+            config=axft.SAMConfig(rho=0.05),
             loss_fn=_loss,
         )
     )
@@ -172,7 +172,7 @@ def test_make_sam_step_is_jittable():
 
 def test_make_sam_step_rejects_ambiguous_accumulation():
     plan = tiny_plan()
-    bundle = rfft.adamw_from_plan(
+    bundle = axft.adamw_from_plan(
         plan,
         total_steps=10,
         schedule="constant",
@@ -180,17 +180,17 @@ def test_make_sam_step_rejects_ambiguous_accumulation():
     )
 
     with pytest.raises(ValueError, match="accumulation_steps=1"):
-        rfft.make_sam_step(
+        axft.make_sam_step(
             plan=plan,
             base_optimizer=bundle,
-            config=rfft.SAMConfig(rho=0.05),
+            config=axft.SAMConfig(rho=0.05),
             loss_fn=_loss,
         )
 
 
 def test_sam_cost_report_states_two_pass_cost_and_storage():
     plan = tiny_plan()
-    report = rfft.sam_cost_report(plan, rfft.SAMConfig(rho=0.05))
+    report = axft.sam_cost_report(plan, axft.SAMConfig(rho=0.05))
 
     assert report["method"] == "SAM"
     assert report["forward_backward_evaluations"] == 2
@@ -199,9 +199,9 @@ def test_sam_cost_report_states_two_pass_cost_and_storage():
 
 def test_sam_cost_report_honors_bias_exclusion():
     plan = tiny_plan()
-    report = rfft.sam_cost_report(
+    report = axft.sam_cost_report(
         plan,
-        rfft.SAMConfig(rho=0.05, perturb_bias=False),
+        axft.SAMConfig(rho=0.05, perturb_bias=False),
     )
 
     assert report["perturbation_bytes"] == 10 * 4
@@ -214,15 +214,15 @@ def test_make_sam_step_accumulates_bf16_microbatches_in_float32():
         labels={"w": "head_decay"},
         group_specs={"head_decay": plan.group_specs["head_decay"]},
     )
-    bundle = rfft.adamw_from_plan(
+    bundle = axft.adamw_from_plan(
         plan,
         total_steps=10,
         schedule="constant",
         clip_global_norm=None,
-        precision=rfft.PrecisionConfig(master_params="never"),
+        precision=axft.PrecisionConfig(master_params="never"),
     )
     step = jax.jit(
-        rfft.make_sam_step(
+        axft.make_sam_step(
             plan=plan,
             base_optimizer=bundle,
             loss_fn=lambda model, value: model["w"] * value,

@@ -5,8 +5,8 @@ import jax
 import jax.numpy as jnp
 import pytest
 
-import rollfast.finetune as rfft
-from rollfast import apply_updates
+import auxinax.finetune as axft
+from auxinax import apply_updates
 
 from .helpers import ones_like_trainable, tiny_plan
 
@@ -30,13 +30,13 @@ class CombiningPlan:
 
 
 def _bundle(plan, *, averaging=False):
-    return rfft.adamw_from_plan(
+    return axft.adamw_from_plan(
         plan,
         total_steps=10,
         schedule="constant",
         clip_global_norm=None,
-        ema=rfft.EMAConfig(enabled=averaging, decay=0.5),
-        swa=rfft.SWAConfig(enabled=averaging, start_step=1),
+        ema=axft.EMAConfig(enabled=averaging, decay=0.5),
+        swa=axft.SWAConfig(enabled=averaging, start_step=1),
     )
 
 
@@ -51,14 +51,14 @@ def test_raw_view_binds_checkpoint_without_averaging():
         ones_like_trainable(plan.trainable), state, plan.trainable
     )
     params = apply_updates(plan.trainable, updates, stochastic=False)
-    checkpoint = rfft.make_state_checkpoint(
+    checkpoint = axft.make_state_checkpoint(
         bundle,
         state,
         model_checkpoint_id="model-1",
         counters={"successful_update": 1},
     )
 
-    result = rfft.bind_evaluation_view(
+    result = axft.bind_evaluation_view(
         bundle,
         plan,
         params,
@@ -93,7 +93,7 @@ def test_divergent_views_survive_checkpoint_round_trip_with_model_state():
         ema_params=jax.tree.map(lambda x: jnp.full_like(x, 2.0), params),
         swa_params=jax.tree.map(lambda x: jnp.full_like(x, 3.0), params),
     )
-    checkpoint = rfft.make_state_checkpoint(
+    checkpoint = axft.make_state_checkpoint(
         bundle,
         state,
         model_checkpoint_id="model-2",
@@ -103,7 +103,7 @@ def test_divergent_views_survive_checkpoint_round_trip_with_model_state():
     loaded = pickle.loads(pickle.dumps(checkpoint))
 
     results = {
-        view: rfft.bind_evaluation_view(
+        view: axft.bind_evaluation_view(
             bundle,
             plan,
             params,
@@ -163,7 +163,7 @@ def test_uninitialized_averaged_view_is_rejected(view):
 def test_view_binding_rejects_missing_or_mismatched_state():
     plan = CombiningPlan(tiny_plan())
     bundle = _bundle(plan, averaging=True)
-    checkpoint = rfft.make_state_checkpoint(
+    checkpoint = axft.make_state_checkpoint(
         bundle,
         bundle.init(plan.trainable),
         model_checkpoint_id="model-0",
@@ -177,32 +177,32 @@ def test_view_binding_rejects_missing_or_mismatched_state():
     }
 
     with pytest.raises(ValueError, match="unsupported evaluation view"):
-        rfft.bind_evaluation_view(
+        axft.bind_evaluation_view(
             bundle, plan, plan.trainable, checkpoint, **{**kwargs, "view": "other"}
         )
     with pytest.raises(ValueError, match="successful_update counter"):
-        rfft.bind_evaluation_view(
+        axft.bind_evaluation_view(
             bundle,
             plan,
             plan.trainable,
             checkpoint,
             **{**kwargs, "applied_updates": 1},
         )
-    checkpoint_without_counters = rfft.make_state_checkpoint(
+    checkpoint_without_counters = axft.make_state_checkpoint(
         bundle,
         checkpoint.state,
         model_checkpoint_id="model-0",
     )
     with pytest.raises(ValueError, match="averaging step"):
-        rfft.bind_evaluation_view(
+        axft.bind_evaluation_view(
             bundle,
             plan,
             plan.trainable,
             checkpoint_without_counters,
             **{**kwargs, "applied_updates": 1},
         )
-    with pytest.raises(rfft.OptimizerStateRestoreError, match="model checkpoint"):
-        rfft.bind_evaluation_view(
+    with pytest.raises(axft.OptimizerStateRestoreError, match="model checkpoint"):
+        axft.bind_evaluation_view(
             bundle,
             plan,
             plan.trainable,
@@ -210,21 +210,21 @@ def test_view_binding_rejects_missing_or_mismatched_state():
             **{**kwargs, "model_checkpoint_id": "wrong"},
         )
     with pytest.raises(ValueError, match="no recorded averages"):
-        rfft.bind_evaluation_view(
+        axft.bind_evaluation_view(
             bundle,
             plan,
             plan.trainable,
             checkpoint,
             **{**kwargs, "view": "ema"},
         )
-    checkpoint_without_averages = rfft.make_state_checkpoint(
+    checkpoint_without_averages = axft.make_state_checkpoint(
         bundle,
         _bundle(plan).init(plan.trainable),
         model_checkpoint_id="model-0",
         counters={"successful_update": 0},
     )
     with pytest.raises(ValueError, match="missing enabled averaging state"):
-        rfft.bind_evaluation_view(
+        axft.bind_evaluation_view(
             bundle, plan, plan.trainable, checkpoint_without_averages, **kwargs
         )
 
@@ -261,7 +261,7 @@ def test_view_binding_rejects_missing_or_mismatched_state():
 def test_view_binding_rejects_invalid_arguments(overrides, error, cause):
     plan = CombiningPlan(tiny_plan())
     bundle = _bundle(plan)
-    checkpoint = rfft.make_state_checkpoint(
+    checkpoint = axft.make_state_checkpoint(
         bundle,
         bundle.init(plan.trainable),
         model_checkpoint_id="model-0",
@@ -276,18 +276,18 @@ def test_view_binding_rejects_invalid_arguments(overrides, error, cause):
     }
 
     with pytest.raises(error, match=cause):
-        rfft.bind_evaluation_view(bundle, plan, plan.trainable, checkpoint, **arguments)
+        axft.bind_evaluation_view(bundle, plan, plan.trainable, checkpoint, **arguments)
 
 
 def test_view_binding_rejects_missing_model_state_snapshot():
     plan = CombiningPlan(replace(tiny_plan(), model_state={"norm": jnp.array(1.0)}))
     bundle = _bundle(plan)
-    checkpoint = rfft.make_state_checkpoint(
+    checkpoint = axft.make_state_checkpoint(
         bundle, bundle.init(plan.trainable), model_checkpoint_id="model-0"
     )
 
     with pytest.raises(ValueError, match="model-state snapshot"):
-        rfft.bind_evaluation_view(
+        axft.bind_evaluation_view(
             bundle,
             plan,
             plan.trainable,

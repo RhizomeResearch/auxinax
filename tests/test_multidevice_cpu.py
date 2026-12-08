@@ -11,10 +11,10 @@ import pytest
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
-import rollfast.finetune as rfft
-from rollfast import adamw, apply_updates
-from rollfast.finetune.transforms import always_skip_nonfinite, clip_by_global_norm
-from rollfast.optim.sam import global_l2_norm, sam_perturbation
+import auxinax.finetune as axft
+from auxinax import adamw, apply_updates
+from auxinax.finetune.transforms import always_skip_nonfinite, clip_by_global_norm
+from auxinax.optim.sam import global_l2_norm, sam_perturbation
 from tests.finetune.helpers import TinyGroup, TinyPlan
 
 pytestmark = pytest.mark.skipif(
@@ -139,7 +139,7 @@ def test_discarded_accumulation_preserves_sharding_and_recovers():
         labels={"w": "head"},
         group_specs={"head": TinyGroup("head", "head", None, 1.0, False)},
     )
-    bundle = rfft.adamw_from_plan(
+    bundle = axft.adamw_from_plan(
         plan,
         total_steps=8,
         schedule="constant",
@@ -165,8 +165,8 @@ def test_discarded_accumulation_preserves_sharding_and_recovers():
 @pytest.mark.parametrize("spec", [P("devices", None), P(None, "devices"), P()])
 @pytest.mark.parametrize("block_size", [8, 32])
 def test_quantized_zero_initialization_preserves_derived_sharding(spec, block_size):
-    from rollfast.optim.adam8 import _init_moment_leaf, quantize_blocks
-    from rollfast.utils import zeros_like_preserving_sharding
+    from auxinax.optim.adam8 import _init_moment_leaf, quantize_blocks
+    from auxinax.utils import zeros_like_preserving_sharding
 
     mesh = Mesh(np.asarray(jax.devices()), ("devices",))
     sharding = NamedSharding(mesh, spec)
@@ -207,19 +207,19 @@ def test_quantized_zero_initialization_preserves_derived_sharding(spec, block_si
 
 @pytest.mark.parametrize("declared_axis", [False, True])
 def test_rejected_master_steps_keep_collective_participation(declared_axis):
-    import rollfast.finetune as rfft
-    from rollfast.finetune.step import _commit_update, _unscale_gradients
+    import auxinax.finetune as axft
+    from auxinax.finetune.step import _commit_update, _unscale_gradients
     from tests.finetune.helpers import tiny_plan
 
     def update(grads, state, params=None):
         total = jax.lax.psum(grads["w"], "devices")
         return {"w": -0.1 * total}, state + 1
 
-    bundle = rfft.adamw_from_plan(tiny_plan(), total_steps=10)
+    bundle = axft.adamw_from_plan(tiny_plan(), total_steps=10)
     bundle = replace(
         bundle,
         tx=optax.GradientTransformation(lambda _: jnp.array(0), update),
-        gradient_policy=rfft.GradientPolicy(
+        gradient_policy=axft.GradientPolicy(
             axis_name="devices" if declared_axis else None, nonfinite="none"
         ),
     )
@@ -262,16 +262,16 @@ def test_accumulated_loss_bundle_window_is_skipped_on_every_partition():
         labels={"w": "head"},
         group_specs={"head": TinyGroup("head", "head", None, 1.0, False)},
     )
-    bundle = rfft.adamw_from_plan(
+    bundle = axft.adamw_from_plan(
         plan, total_steps=8, schedule="constant", clip_global_norm=None
     )
     bundle = replace(
         bundle, gradient_policy=replace(bundle.gradient_policy, axis_name="devices")
     )
-    accumulation = rfft.AccumulationConfig(steps=2)
+    accumulation = axft.AccumulationConfig(steps=2)
 
     def loss(params, value):
-        return rfft.LossBundle(
+        return axft.LossBundle(
             loss_sum=jnp.sum((params["w"] - value) ** 2),
             normalizer=jnp.asarray(1.0),
             metrics_sums={},
@@ -280,7 +280,7 @@ def test_accumulated_loss_bundle_window_is_skipped_on_every_partition():
         )
 
     step = jax.pmap(
-        rfft.make_accumulating_loss_bundle_update_step(
+        axft.make_accumulating_loss_bundle_update_step(
             loss, bundle, accumulation=accumulation
         ),
         axis_name="devices",
@@ -292,7 +292,7 @@ def test_accumulated_loss_bundle_window_is_skipped_on_every_partition():
 
     params = replicate(plan.trainable)
     state = replicate(bundle.init(plan.trainable))
-    window = replicate(rfft.init_accumulation_state(plan.trainable, accumulation))
+    window = replicate(axft.init_accumulation_state(plan.trainable, accumulation))
     # Only the first partition sees a nonfinite microbatch.
     values = jnp.zeros(count).at[0].set(jnp.nan)
     for microbatch in (values, jnp.zeros(count)):
@@ -313,12 +313,12 @@ def test_eager_bundle_init_places_parameter_state_like_parameters():
         labels={"w": "head"},
         group_specs={"head": TinyGroup("head", "head", None, 1.0, True)},
     )
-    bundle = rfft.adamw_from_plan(
+    bundle = axft.adamw_from_plan(
         plan,
         total_steps=4,
         schedule="constant",
         accumulation_steps=2,
-        ema=rfft.EMAConfig(enabled=True),
+        ema=axft.EMAConfig(enabled=True),
     )
 
     # Traced parameters carry no sharding inside jax.jit, so init runs eagerly.
@@ -335,7 +335,7 @@ def test_eager_bundle_init_places_parameter_state_like_parameters():
 
 @pytest.mark.parametrize(
     "precision",
-    [rfft.bf16_mixed_precision(), rfft.bf16_master_free_precision()],
+    [axft.bf16_mixed_precision(), axft.bf16_master_free_precision()],
     ids=["masters", "master_free_stochastic"],
 )
 def test_low_precision_finetune_step_preserves_parameter_sharding(precision):
@@ -348,19 +348,19 @@ def test_low_precision_finetune_step_preserves_parameter_sharding(precision):
         labels={"w": "head"},
         group_specs={"head": TinyGroup("head", "head", None, 1.0, False)},
     )
-    bundle = rfft.compile_optimizer(
+    bundle = axft.compile_optimizer(
         plan,
-        optimizer=rfft.OptimizerConfig(base_lr=1e-2, weight_decay=0.0),
-        schedule=rfft.ScheduleConfig(kind="constant", total_steps=4),
+        optimizer=axft.OptimizerConfig(base_lr=1e-2, weight_decay=0.0),
+        schedule=axft.ScheduleConfig(kind="constant", total_steps=4),
         precision=precision,
     )
-    state = rfft.init_finetune_step_state(bundle, params, rng_seed=0)
+    state = axft.init_finetune_step_state(bundle, params, rng_seed=0)
 
     def loss(model, model_state, key):
         del key
         return jnp.sum(model["w"].astype(jnp.float32) ** 2), model_state
 
-    step = jax.jit(rfft.make_finetune_update_step(plan, loss, bundle))
+    step = jax.jit(axft.make_finetune_update_step(plan, loss, bundle))
     updated, state, info = step(params, state)
 
     assert bool(info.update_applied)

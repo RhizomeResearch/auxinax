@@ -6,10 +6,10 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-import rollfast.finetune as rfft
-from rollfast.finetune.transforms import clip_by_global_norm
-from rollfast.optim.sam import global_l2_norm, sam_perturbation
-from rollfast.utils import resolve_partition_norm_axis_name
+import auxinax.finetune as axft
+from auxinax.finetune.transforms import clip_by_global_norm
+from auxinax.optim.sam import global_l2_norm, sam_perturbation
+from auxinax.utils import resolve_partition_norm_axis_name
 
 from .helpers import tiny_plan
 
@@ -122,13 +122,13 @@ def test_sam_perturbation_uses_partition_axes():
 
 def test_builder_derives_norm_axes_from_sharding_policy():
     plan = tiny_plan()
-    sharding = rfft.ShardingPolicy(
+    sharding = axft.ShardingPolicy(
         mesh_axes=("data", "model"),
         data_axes=("data",),
         parameter_axes=("model",),
     )
 
-    bundle = rfft.adamw_from_plan(
+    bundle = axft.adamw_from_plan(
         plan,
         total_steps=4,
         schedule="constant",

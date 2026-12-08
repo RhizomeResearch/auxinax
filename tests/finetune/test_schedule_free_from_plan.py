@@ -1,8 +1,8 @@
 import jax.numpy as jnp
 import pytest
 
-import rollfast.finetune as rfft
-from rollfast import apply_updates
+import auxinax.finetune as axft
+from auxinax import apply_updates
 
 from .helpers import (
     ones_like_trainable,
@@ -13,20 +13,20 @@ from .helpers import (
 
 
 def test_schedule_free_adam_from_plan_defaults_to_wsd():
-    bundle = rfft.schedule_free_adam_from_plan(tiny_plan(), total_steps=20)
+    bundle = axft.schedule_free_adam_from_plan(tiny_plan(), total_steps=20)
 
     assert bundle.schedule_config.kind == "wsd"
 
 
 def test_schedule_free_adam_from_plan_honors_explicit_warmup_cosine():
-    schedule = rfft.ScheduleConfig(
+    schedule = axft.ScheduleConfig(
         kind="warmup_cosine",
         total_steps=20,
         warmup_steps=2,
         end_lr_ratio=0.1,
     )
 
-    bundle = rfft.schedule_free_adam_from_plan(
+    bundle = axft.schedule_free_adam_from_plan(
         tiny_plan(),
         total_steps=20,
         schedule=schedule,
@@ -35,14 +35,14 @@ def test_schedule_free_adam_from_plan_honors_explicit_warmup_cosine():
 
     assert bundle.schedule_config == schedule
     preview_lr = max(group.effective_lr for group in bundle.report.groups)
-    assert bundle.report.schedule_preview == rfft.preview_schedule(
+    assert bundle.report.schedule_preview == axft.preview_schedule(
         schedule,
         peak_lr=preview_lr,
     )
 
 
 def test_schedule_free_adam_from_plan_reports_grouped_lrs():
-    bundle = rfft.schedule_free_adam_from_plan(
+    bundle = axft.schedule_free_adam_from_plan(
         tiny_plan(),
         total_steps=20,
         base_lr=1e-3,
@@ -67,21 +67,21 @@ def test_schedule_free_adam_from_plan_reports_grouped_lrs():
 
 def test_schedule_free_adamc_rejects_multiple_weight_decay_values():
     with pytest.raises(ValueError, match="Schedule-Free AdamC"):
-        rfft.schedule_free_adam_from_plan(
+        axft.schedule_free_adam_from_plan(
             tiny_plan(),
             total_steps=20,
             schedule="wsd",
             schedule_free_plus=True,
             group_rules=(
-                rfft.GroupRule(role="backbone", weight_decay_value=0.05),
-                rfft.GroupRule(role="head", weight_decay_value=0.01),
+                axft.GroupRule(role="backbone", weight_decay_value=0.05),
+                axft.GroupRule(role="head", weight_decay_value=0.01),
             ),
         )
 
 
 def test_schedule_free_adam_updates_and_returns_eval_params():
     plan = tiny_plan()
-    bundle = rfft.schedule_free_adam_from_plan(
+    bundle = axft.schedule_free_adam_from_plan(
         plan,
         total_steps=20,
         schedule="wsd",
@@ -109,7 +109,7 @@ def test_schedule_free_adam_updates_and_returns_eval_params():
 
 def test_schedule_free_eval_params_unwraps_accumulation_and_finite_guard_state():
     plan = tiny_plan()
-    bundle = rfft.schedule_free_adam_from_plan(
+    bundle = axft.schedule_free_adam_from_plan(
         plan,
         total_steps=20,
         schedule="wsd",
@@ -130,7 +130,7 @@ def test_schedule_free_eval_params_unwraps_accumulation_and_finite_guard_state()
 
 def test_schedule_free_no_decay_leaf_unchanged_under_zero_gradients():
     plan = tiny_plan()
-    bundle = rfft.schedule_free_adam_from_plan(
+    bundle = axft.schedule_free_adam_from_plan(
         plan,
         total_steps=20,
         schedule="wsd",
@@ -149,7 +149,7 @@ def test_schedule_free_no_decay_leaf_unchanged_under_zero_gradients():
 
 
 def test_schedule_free_lora_plus_ratio_is_visible_in_report():
-    bundle = rfft.schedule_free_adam_from_plan(
+    bundle = axft.schedule_free_adam_from_plan(
         tiny_lora_plan(),
         total_steps=20,
         base_lr=2e-4,
@@ -165,4 +165,4 @@ def test_schedule_free_lora_plus_ratio_is_visible_in_report():
 
 def test_schedule_free_requires_total_steps():
     with pytest.raises(TypeError, match="required keyword-only argument"):
-        rfft.schedule_free_adam_from_plan(tiny_plan())
+        axft.schedule_free_adam_from_plan(tiny_plan())

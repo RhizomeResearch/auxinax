@@ -1,9 +1,6 @@
-# rollfast: Advanced Optimization Primitives in JAX
+# auxinax: Advanced Optimization Primitives in JAX
 
-> **`rollfast` has been renamed to [`auxinax`](https://github.com/RhizomeResearch/auxinax).** Rollfast 1.7.1 is the last
-> release and prints a `FutureWarning` on import. Install `auxinax` and replace `import rollfast` with `import auxinax`.
-
-`rollfast` is an optimization library for JAX, designed to implement cutting-edge optimizers that go beyond standard
+`auxinax` is an optimization library for JAX, designed to implement cutting-edge optimizers that go beyond standard
 Euclidean gradient descent. It provides experimental algorithm implementations such as **Muon** (orthogonalized
 momentum), **PSGD** (Preconditioned Stochastic Gradient Descent), **PRISM** (Anisotropic Spectral Shaping), **Aurora**
 (leverage-aware rectangular matrix optimization), and **Pion** (spectrum-preserving orthogonal equivalence updates),
@@ -11,7 +8,7 @@ plus **RMNP** (row-momentum normalized preconditioning), **NorMuon**, **ContraMu
 adaptive scaling for Muon), **Hyperball** norm-preserving weight decay, **SODA**, and a robust **Schedule-Free**
 wrapper.
 
-Built on top of the [Optax](https://github.com/google-deepmind/optax) ecosystem, `rollfast` supports JAX PyTrees,
+Built on top of the [Optax](https://github.com/google-deepmind/optax) ecosystem, `auxinax` supports JAX PyTrees,
 JIT-compiled updates, mixed precision, and partition-aware reductions. Accelerator performance and sharding behavior are
 workload-dependent and should be verified on the target hardware.
 
@@ -126,7 +123,7 @@ magnitude with global RMS calibration and feature-wise trust-region damping.
 
 ### 9. NorMuon and ContraMuon
 
-`normuon` implements NorMuon's second-moment normalization in Rollfast's standard matrix/AdamW partitioning style.
+`normuon` implements NorMuon's second-moment normalization in Auxinax's standard matrix/AdamW partitioning style.
 
 - **NorMuon**: Applies Muon Newton-Schulz orthogonalization, then tracks a second moment along the configured matrix
   layout. By default this is row-wise after reshaping tensors to `(..., reduction, output)`, matching the reference
@@ -148,7 +145,7 @@ anchor term that decays as `1 / (k + 2)`.
 - **Mechanism**: Adds `(z0 - params) / (k + 2)` to the base optimizer update, where `z0` is the initialization. The base
   optimizer should include its learning-rate schedule and should not include weight decay.
 - **Wrappers**: `soda_adam`, `soda_prism`, `soda_kron`, `soda_muon`, and `soda_rmnp` are provided. `soda_muon` uses
-  Rollfast's local Muon as its base optimizer.
+  Auxinax's local Muon as its base optimizer.
 - **Reference**: *Optimistic Dual Averaging Unifies Modern Optimizers* (Pethick et al., 2026).
 
 ### 11. Schedule-Free Optimization
@@ -164,7 +161,7 @@ PRISM, Aurora, PSGD Kron, and Adam.
 
 ### 12. Magma (Momentum-Aligned Gradient Masking)
 
-While training large language models (LLMs) typically relies almost exclusively on dense adaptive optimizers, `rollfast`
+While training large language models (LLMs) typically relies almost exclusively on dense adaptive optimizers, `auxinax`
 implements a stochastic masking intervention that proves randomly masking parameter updates can be highly effective.
 
 - **Mechanism**: Random masking induces a curvature-dependent geometric regularization that smooths the optimization
@@ -178,18 +175,18 @@ ______________________________________________________________________
 ## Installation
 
 ```bash
-pip install rollfast
+pip install auxinax
 ```
 
 Equinox integration helpers such as `get_equinox_prism_spec` and `get_equinox_aurora_spec` require Equinox, which is
 optional:
 
 ```bash
-pip install "rollfast[equinox]"
+pip install "auxinax[equinox]"
 ```
 
-Rollfast 1.x follows a documented API and checkpoint compatibility policy. The word “experimental” describes the
-maturity of the research algorithms and reference profiles, not the stability of the supported Python API. See:
+Auxinax 1.x follows a documented API and checkpoint compatibility policy. The word “experimental” describes the maturity
+of the research algorithms and reference profiles, not the stability of the supported Python API. See:
 
 - [`docs/stability.md`](./docs/stability.md) for the v1 compatibility contract;
 - [`docs/migrating-to-1.0.md`](./docs/migrating-to-1.0.md) when upgrading from 0.x;
@@ -209,7 +206,7 @@ Runnable examples live under [`examples/`](./examples):
 | [`examples/finetuning/`](./examples/finetuning)                                  | Equimo plan-aware optimizers, EMA/SWA, SAM/ASAM, AdaLoRA, state migration, and memory diagnostics |
 | [`examples/finetuning/low_precision.py`](./examples/finetuning/low_precision.py) | BF16 precision modes, stochastic parameter rounding, and exact step-state resume, without Equimo  |
 
-`rollfast.finetune` compiles model-library fine-tuning plans into grouped Optax optimizers. It is designed for Equimo's
+`auxinax.finetune` compiles model-library fine-tuning plans into grouped Optax optimizers. It is designed for Equimo's
 `equimo.finetune.FineTunePlan`, but the core only requires a structural plan with five fields: `trainable`, `frozen`,
 `labels`, `group_specs`, and `identities`. The `frozen`, `labels`, and `identities` trees must align structurally with
 `trainable`, and each trainable identity must provide a stable `logical_id`. Plan-aware step helpers additionally
@@ -219,9 +216,9 @@ The development integration supports Equimo `>=2.4.0,<3.0.0`. Equimo 1.x does no
 API, and a future 3.x API must be verified before widening this interval.
 
 ```python
-import rollfast.finetune as rfft
+import auxinax.finetune as axft
 
-optim = rfft.adamw_from_plan(
+optim = axft.adamw_from_plan(
     plan,
     total_steps=20_000,
     base_lr=5e-4,
@@ -236,7 +233,7 @@ opt_state = optim.init(plan.trainable)
 
 Group rules can override the plan's learning-rate and weight-decay policy. They match normalized plan groups, not
 individual parameter leaves, so tag-based rules depend on the plan producer's `group_specs` metadata and label
-granularity. The plan-level `weight_decay` flag is boolean: when it is enabled, Rollfast uses the optimizer's global
+granularity. The plan-level `weight_decay` flag is boolean: when it is enabled, Auxinax uses the optimizer's global
 `weight_decay`; when disabled, the compiled group uses `0.0`. Rules can change the decay of groups the plan decays, but
 never enable decay on a group the plan marks as no-decay (biases, norms, layer scales, vectors, embeddings).
 
@@ -244,30 +241,30 @@ Use `head_backbone_adamw(...)` for a common discriminative fine-tuning setup whe
 LR/WD values and standard no-decay tags force zero decay:
 
 ```python
-recipe = rfft.head_backbone_adamw(
+recipe = axft.head_backbone_adamw(
     total_steps=20_000,
     backbone_lr=1e-5,
     head_lr=1e-3,
     backbone_weight_decay=0.05,
     head_weight_decay=0.01,
-    no_decay_tags=rfft.DEFAULT_NO_DECAY_TAGS,
+    no_decay_tags=axft.DEFAULT_NO_DECAY_TAGS,
 )
 
-optim = rfft.compile_optimizer(plan, recipe=recipe)
+optim = axft.compile_optimizer(plan, recipe=recipe)
 print(optim.report.policy_table())
 ```
 
 For direct builders, `discriminative_adamw_rules(...)` returns `(base_lr, weight_decay, group_rules)`:
 
 ```python
-base_lr, weight_decay, rules = rfft.discriminative_adamw_rules(
+base_lr, weight_decay, rules = axft.discriminative_adamw_rules(
     backbone_lr=1e-5,
     head_lr=1e-3,
     backbone_weight_decay=0.05,
     head_weight_decay=0.01,
 )
 
-optim = rfft.adamw_from_plan(
+optim = axft.adamw_from_plan(
     plan,
     total_steps=20_000,
     base_lr=base_lr,
@@ -291,7 +288,7 @@ When adding required rules to a recipe, pass `(*recipe.group_rules, *required_ru
 `group_rules` replaces the recipe's rules.
 
 `ScheduleConfig.warmup_cosine_from_epochs(...)` converts epoch-based training lengths to steps for the fine-tuning
-builders. Rollfast's warmup schedules preserve the existing behavior that step 0 starts at `peak_lr / warmup_steps` when
+builders. Auxinax's warmup schedules preserve the existing behavior that step 0 starts at `peak_lr / warmup_steps` when
 warmup is enabled. AdamW fine-tuning defaults keep `eps=1e-6`; pass `eps=1e-8` when mirroring Optax/PyTorch-style AdamW
 settings exactly. `optim.manifest()` records the resolved optimizer, schedule, clipping and precision configs and
 representative schedule values. The schedule counter starts at zero for the first applied optimizer update; the final
@@ -305,13 +302,13 @@ stepped once per epoch; `total_steps`, `warmup_steps`, `decay_steps`, and `t_max
 `t_max`. The warmup and floor defaults are shared by every kind, so matching PyTorch needs them set to zero:
 
 ```python
-optim = rfft.adamw_from_plan(
+optim = axft.adamw_from_plan(
     plan,
     base_lr=1e-3,
     weight_decay=5e-4,
     eps=1e-8,
     clip_global_norm=None,
-    schedule=rfft.ScheduleConfig(
+    schedule=axft.ScheduleConfig(
         kind="cosine_annealing",
         total_steps=epochs,  # PyTorch's T_max
         steps_per_interval=updates_per_epoch,
@@ -321,7 +318,7 @@ optim = rfft.adamw_from_plan(
 )
 ```
 
-Every `*_from_plan` builder takes `gradient_policy=rfft.GradientPolicy(...)`, as `compile_optimizer` does; for example,
+Every `*_from_plan` builder takes `gradient_policy=axft.GradientPolicy(...)`, as `compile_optimizer` does; for example,
 `nonfinite="none"` applies every update so that the caller can stop on a nonfinite loss. `clip_global_norm` and
 `axis_name` remain shorthands and must match an explicit policy.
 
@@ -343,7 +340,7 @@ Muon automatically partitions parameters: 2D leaves use the Muon matrix branch, 
 
 ```python
 import jax.numpy as jnp
-from rollfast import MatrixDimensionNumbers, muon
+from auxinax import MatrixDimensionNumbers, muon
 
 params = {
     "linear": {"w": jnp.zeros((128, 128)), "b": jnp.zeros((128,))},
@@ -382,7 +379,7 @@ PRISM automatically handles parameter partitioning. You simply provide the learn
 ```python
 import jax
 import jax.numpy as jnp
-from rollfast import prism, get_equinox_prism_spec
+from auxinax import prism, get_equinox_prism_spec
 
 # Define parameters
 params = {
@@ -406,7 +403,7 @@ opt_state = optimizer.init(params)
 ```
 
 **Equinox Integration:** `get_equinox_prism_spec` automatically constructs the dimension specification PyTree matching
-an Equinox model. Install the optional Equinox dependency with `pip install "rollfast[equinox]"` before using it.
+an Equinox model. Install the optional Equinox dependency with `pip install "auxinax[equinox]"` before using it.
 
 ```python
 import equinox as eqx
@@ -419,7 +416,7 @@ optimizer = prism(
 )
 ```
 
-You may also pass `get_equinox_prism_spec` itself as a callable dimension spec; Rollfast will call it with the
+You may also pass `get_equinox_prism_spec` itself as a callable dimension spec; Auxinax will call it with the
 parameter/model PyTree supplied to `init` and `update`.
 
 ### 3. Aurora
@@ -429,7 +426,7 @@ vectors and scalars fall back to AdamW.
 
 ```python
 import jax.numpy as jnp
-from rollfast import aurora
+from auxinax import aurora
 
 params = {
     "linear": {"w": jnp.zeros((256, 128)), "b": jnp.zeros((256,))},
@@ -453,7 +450,7 @@ For convolution kernels or other high-rank tensors, pass an explicit dimension s
 compatible specs for Aurora and requires the optional Equinox dependency.
 
 ```python
-from rollfast import aurora, get_equinox_aurora_spec
+from auxinax import aurora, get_equinox_aurora_spec
 
 model = ...  # Your Equinox model
 optimizer = aurora(
@@ -473,7 +470,7 @@ Hyperball wrappers use the same base optimizer arguments as their non-Hyperball 
 `weight_decay` as the Hyperball decay coefficient on selected leaves.
 
 ```python
-from rollfast.optim.hyperball import prism_hyperball
+from auxinax.optim.hyperball import prism_hyperball
 
 optimizer = prism_hyperball(
     learning_rate=1e-3,
@@ -485,10 +482,10 @@ optimizer = prism_hyperball(
 )
 ```
 
-Muon is available as a first-class Rollfast optimizer, with Hyperball support:
+Muon is available as a first-class Auxinax optimizer, with Hyperball support:
 
 ```python
-from rollfast import muon, muon_hyperball
+from auxinax import muon, muon_hyperball
 
 optimizer = muon(
     learning_rate=1e-3,
@@ -506,7 +503,7 @@ hyperball_optimizer = muon_hyperball(
 RMNP has a matching Hyperball wrapper:
 
 ```python
-from rollfast import rmnp_hyperball
+from auxinax import rmnp_hyperball
 
 optimizer = rmnp_hyperball(
     learning_rate=1e-3,
@@ -518,7 +515,7 @@ For direct Optax composition, use `apply_hyperball` as the final transform in th
 
 ```python
 import optax
-from rollfast.optim.hyperball import apply_hyperball
+from auxinax.optim.hyperball import apply_hyperball
 
 optimizer = optax.chain(
     optax.scale_by_adam(), apply_hyperball(learning_rate=1e-3, weight_decay=0.01)
@@ -535,7 +532,7 @@ current `params`, because Schedule-Free interpolates between the averaged iterat
 ```python
 import jax.numpy as jnp
 
-from rollfast import apply_updates, schedule_free_eval_params, schedule_free_prism
+from auxinax import apply_updates, schedule_free_eval_params, schedule_free_prism
 
 optimizer = schedule_free_prism(
     learning_rate=1.0,  # Peak LR for internal steps
@@ -563,7 +560,7 @@ eval_params = schedule_free_eval_params(opt_state, params)
 ### 6. Pion
 
 ```python
-from rollfast import pion
+from auxinax import pion
 
 optimizer = pion(
     learning_rate=1e-3,
@@ -578,7 +575,7 @@ optimizer = pion(
 ### 7. RMNP
 
 ```python
-from rollfast import rmnp
+from auxinax import rmnp
 
 optimizer = rmnp(
     learning_rate=1e-3,
@@ -594,7 +591,7 @@ For Equinox modules or convolution kernels, pass explicit dimension specs with `
 ### 8. TrasMuon
 
 ```python
-from rollfast import trasmuon
+from auxinax import trasmuon
 
 optimizer = trasmuon(
     learning_rate=1e-3,
@@ -613,12 +610,12 @@ For Equinox modules or convolution kernels, pass explicit dimension specs with `
 
 ### 9. NorMuon / ContraMuon
 
-`normuon` uses NorMuon's second-moment normalization recipe in Rollfast's `MatrixDimensionNumbers` layout. The default
+`normuon` uses NorMuon's second-moment normalization recipe in Auxinax's `MatrixDimensionNumbers` layout. The default
 `normalization_axis="row"` keeps one statistic per reduction row after reshaping to `(..., reduction, output)`, matching
 the reference implementation. Use `normalization_axis="auto"` for rows on tall matrices and columns on wide matrices.
 
 ```python
-from rollfast import contramuon, contranormuon, normuon
+from auxinax import contramuon, contranormuon, normuon
 
 optimizer = normuon(
     learning_rate=1e-3,
@@ -684,7 +681,7 @@ params, pass a matching PyTree of specs/`None` or a callable such as `get_equino
 ### 10. SODA
 
 ```python
-from rollfast import soda_adam, soda_kron, soda_muon, soda_prism, soda_rmnp
+from auxinax import soda_adam, soda_kron, soda_muon, soda_prism, soda_rmnp
 
 optimizer = soda_prism(
     learning_rate=1e-3,
@@ -723,7 +720,7 @@ term from the paper.
 The classic Kronecker-factored PSGD optimizer.
 
 ```python
-from rollfast import kron
+from auxinax import kron
 
 optimizer = kron(
     learning_rate=1e-3,
@@ -736,12 +733,12 @@ optimizer = kron(
 
 ### Advanced: Scanned Layers (Memory Efficiency)
 
-For deep architectures (e.g., Transformers) implemented via `jax.lax.scan`, `rollfast` supports explicit handling of
+For deep architectures (e.g., Transformers) implemented via `jax.lax.scan`, `auxinax` supports explicit handling of
 scanned layers to prevent unrolling computation graphs.
 
 ```python
 import jax
-from rollfast import kron
+from auxinax import kron
 
 # Boolean pytree mask where True indicates a scanned parameter
 scanned_layers_mask = ...
@@ -763,7 +760,7 @@ weight $\theta$, deterministic rounding (Round-to-Nearest-Even) collapses it to 
 Stochastic Rounding (SR) solves this by mapping the update's fractional part to a probability of rounding up, ensuring
 that even small updates contribute to the training trajectory on average.
 
-`rollfast` provides an SR implementation using an **integer-only bit manipulation pipeline** designed to remain fusible
+`auxinax` provides an SR implementation using an **integer-only bit manipulation pipeline** designed to remain fusible
 by XLA and avoid additional floating-point conversions.
 
 #### 1. Pure BF16 Training Step
@@ -775,7 +772,7 @@ To enable SR for your model parameters, use `apply_updates_prefix` (compatible w
 import jax
 import jax.numpy as jnp
 import equinox as eqx
-from rollfast import apply_updates_prefix
+from auxinax import apply_updates_prefix
 
 # Initial Model (usually in FP32)
 model = ...
@@ -810,8 +807,8 @@ For Equimo models, select the optimized leaves with `equimo.core.parameters.trai
 `weight_decay_mask=equimo.core.parameters.weight_decay_mask` to optimizers that decay weights (Equimo 2.8 or later).
 
 Plan-aware fine-tuning applies the same rounding through
-`PrecisionConfig(master_params="never", parameter_rounding="stochastic")`, or the `rfft.bf16_master_free_precision()`
-preset, with `rfft.make_finetune_update_step`. Its rounding keys come from a checkpointed RNG stream that advances only
+`PrecisionConfig(master_params="never", parameter_rounding="stochastic")`, or the `axft.bf16_master_free_precision()`
+preset, with `axft.make_finetune_update_step`. Its rounding keys come from a checkpointed RNG stream that advances only
 with applied updates, so a resumed run continues exactly. Float32 master parameters are the alternative: they keep small
 updates themselves, so their cast back to BF16 uses round-to-nearest. See
 [`docs/finetuning/precision.md`](./docs/finetuning/precision.md).
@@ -835,7 +832,7 @@ momentum buffer for `mu_dtype` to control; use `precond_dtype` for Kron precondi
 
 ```python
 import jax.numpy as jnp
-from rollfast import adamw
+from auxinax import adamw
 
 optimizer = adamw(
     learning_rate=1e-3,
@@ -987,7 +984,7 @@ accelerator gates, is in [`docs/release-checklist.md`](./docs/release-checklist.
 
 ## Citations
 
-If you use `rollfast` in your research, please cite the relevant papers for the algorithms you utilize.
+If you use `auxinax` in your research, please cite the relevant papers for the algorithms you utilize.
 
 **PRISM:**
 

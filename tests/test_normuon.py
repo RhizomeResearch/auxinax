@@ -4,9 +4,9 @@ import jax
 import jax.numpy as jnp
 import pytest
 
-from rollfast import apply_updates
-from rollfast.optim.dimension_numbers import MatrixDimensionNumbers
-from rollfast.optim.normuon import (
+from auxinax import apply_updates
+from auxinax.optim.dimension_numbers import MatrixDimensionNumbers
+from auxinax.optim.normuon import (
     ScaleByNorMuonState,
     contramuon,
     contranormuon,

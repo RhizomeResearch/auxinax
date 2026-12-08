@@ -1,6 +1,6 @@
 # Fine-Tuning Configuration Support
 
-Rollfast rejects fine-tuning configuration values that do not have runtime semantics. Unsupported values raise
+Auxinax rejects fine-tuning configuration values that do not have runtime semantics. Unsupported values raise
 `NotImplementedError` when their config object is constructed, including through `from_dict`. Serialized field names and
 schema version 1 remain unchanged.
 
@@ -14,7 +14,7 @@ schema version 1 remain unchanged.
 | `PrecisionConfig.cast_back`                    | `nearest`                                                                      | `stochastic`                         |
 | `PrecisionConfig.update_compute_dtype`         | `float32`                                                                      | Other dtypes                         |
 
-With `remainder="error"`, callers must finish training on a complete accumulation window. Rollfast does not currently
+With `remainder="error"`, callers must finish training on a complete accumulation window. Auxinax does not currently
 expose a finalization API for flushing or dropping a partial window, so the caller owns that lifecycle.
 `finite_policy="discard_window"` discards an accumulated window when it contains nonfinite values.
 
@@ -77,7 +77,7 @@ kind; set `warmup_fraction=0.0` and `end_lr_ratio=0.0` to match PyTorch's defaul
 other than the run. `after_end="clamp"` (the default) holds `end_lr` after `t_max`; `after_end="cycle"` keeps following
 the cosine back up, as PyTorch does. `t_max` and `after_end="cycle"` apply only to this kind.
 
-Rollfast evaluates PyTorch's closed form, which PyTorch's scheduler computes recursively, so values can differ from
+Auxinax evaluates PyTorch's closed form, which PyTorch's scheduler computes recursively, so values can differ from
 PyTorch's in the last float bits. The float32 evaluation uses the equivalent `sin(pi * (1 - i / t_max) / 2) ** 2` form,
 which keeps its relative accuracy in the last slots, where the factor is small.
 
@@ -90,7 +90,7 @@ and therefore also counts intervals. With a short last epoch (`drop_last=False`)
 yields per epoch, `ceil(examples / batch_size)`.
 
 The interval index divides whichever clock `step_counter` selects. Under `"attempt"`, a skipped or rejected attempt
-still moves toward the next interval; with accumulation, one count is one optimizer window. `rollfast.schedules` exposes
+still moves toward the next interval; with accumulation, one count is one optimizer window. `auxinax.schedules` exposes
 the same building blocks for optimizers used without a plan: `cosine_annealing_schedule(...)` and
 `interval_schedule(schedule, steps_per_interval)`.
 
@@ -117,8 +117,8 @@ unchanged. `counters.microstep` and `counters.attempted_update` advance and `cou
 `"attempt"` the skip also consumes its schedule slot. The skip step requires `accumulation.steps=1`.
 
 ```python
-update = jax.jit(rfft.make_finetune_update_step(plan, loss_fn, bundle))
-skip = jax.jit(rfft.make_skip_attempt_step(bundle))
+update = jax.jit(axft.make_finetune_update_step(plan, loss_fn, bundle))
+skip = jax.jit(axft.make_skip_attempt_step(bundle))
 
 for batch in batches:
     if has_targets(batch):

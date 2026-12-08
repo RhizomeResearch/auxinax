@@ -1,14 +1,14 @@
 # Fine-Tuning Compatibility and Migration
 
-Rollfast accepts a structural fine-tuning plan: `trainable`, `frozen`, `labels`, `group_specs`, and `identities`. The
+Auxinax accepts a structural fine-tuning plan: `trainable`, `frozen`, `labels`, `group_specs`, and `identities`. The
 trees must align, and trainable leaves need stable logical IDs. Compilation does not import Equimo; plan-aware update
 helpers additionally require `combine(trainable)`. Equimo is an optional integration dependency. The declared
 development range in `pyproject.toml` is an API range, not a claim that every release in it has been tested. Record the
-exact Python, Equimo, Equinox, JAX, jaxlib, Optax, and Rollfast versions used for each training run.
+exact Python, Equimo, Equinox, JAX, jaxlib, Optax, and Auxinax versions used for each training run.
 
 ## Moving to the current fine-tuning APIs
 
-Use `rollfast.finetune.adamw_from_plan` or `compile_optimizer` for grouped plans. `GroupRule(required=True)` rejects a
+Use `auxinax.finetune.adamw_from_plan` or `compile_optimizer` for grouped plans. `GroupRule(required=True)` rejects a
 missing required selector; inspect `plan.report.parameters` and `bundle.report.policy_table()` to confirm the selected
 logical IDs and effective learning rates and decay. The fine-tuning AdamW default is `eps=1e-6`. Schedule previews use
 the first applied update at index `0` and the final planned update at `total_steps - 1`.
@@ -22,7 +22,7 @@ windows. Record a batch without training targets with `make_skip_attempt_step` i
 
 ## Choosing a checkpoint reader
 
-The `rollfast.finetune` logical checkpoint uses schema version 1. `make_state_checkpoint` packages the optimizer state
+The `auxinax.finetune` logical checkpoint uses schema version 1. `make_state_checkpoint` packages the optimizer state
 and manifest; `restore_state_checkpoint` checks the schema, plan fingerprint, effective group table, optimizer settings,
 model identity, and declared state components. Recent checkpoints include a `state_schema` description. When restoring
 an older logical checkpoint without that description, supply a freshly built `template` to check its tree. The
@@ -35,7 +35,7 @@ does not read pickle files or arbitrary Equinox model checkpoints. See [state an
 for the complete save and restore example.
 
 An older training application may have stored `(model, optimizer_state, random_key)` directly with Equinox rather than
-using a Rollfast fine-tuning checkpoint. Its own reader, model template, configuration, and dependency lock define that
+using an Auxinax fine-tuning checkpoint. Its own reader, model template, configuration, and dependency lock define that
 format. Retain that pinned reader for historical resume or export. Do not pass its raw optimizer state to
 `restore_state_checkpoint` or treat a freshly initialized optimizer as a resumed run. New training runs can use the
 current fine-tuning checkpoint APIs without changing historical artifacts. If conversion is needed later, qualify it

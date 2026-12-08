@@ -6,7 +6,7 @@ import jax
 import jax.numpy as jnp
 import pytest
 
-import rollfast.finetune as rfft
+import auxinax.finetune as axft
 
 from .helpers import ARRAY_LIMITS, ones_like_trainable, tiny_lora_plan, tiny_plan
 
@@ -28,12 +28,12 @@ def _assert_tree_allclose(left, right):
 
 def test_state_checkpoint_round_trip_preserves_next_update():
     plan = tiny_plan()
-    bundle = rfft.adamw_from_plan(
+    bundle = axft.adamw_from_plan(
         plan,
         total_steps=10,
         schedule="constant",
         clip_global_norm=None,
-        ema=rfft.EMAConfig(enabled=True, decay=0.5),
+        ema=axft.EMAConfig(enabled=True, decay=0.5),
     )
     state = bundle.init(plan.trainable)
     grads = ones_like_trainable(plan.trainable)
@@ -45,13 +45,13 @@ def test_state_checkpoint_round_trip_preserves_next_update():
         is_leaf=lambda x: x is None,
     )
 
-    checkpoint = rfft.make_state_checkpoint(
+    checkpoint = axft.make_state_checkpoint(
         bundle,
         state,
         model_checkpoint_id="model-step-1",
         metadata={"epoch": 1},
     )
-    restored = rfft.restore_state_checkpoint(
+    restored = axft.restore_state_checkpoint(
         bundle,
         checkpoint,
         model_checkpoint_id="model-step-1",
@@ -65,20 +65,20 @@ def test_state_checkpoint_round_trip_preserves_next_update():
 
 def test_state_checkpoint_rejects_mismatched_plan_fingerprint():
     plan = tiny_plan()
-    bundle = rfft.adamw_from_plan(plan, total_steps=10, schedule="constant")
-    checkpoint = rfft.make_state_checkpoint(
+    bundle = axft.adamw_from_plan(plan, total_steps=10, schedule="constant")
+    checkpoint = axft.make_state_checkpoint(
         bundle,
         bundle.init(plan.trainable),
         model_checkpoint_id="model-step-1",
     )
-    other = rfft.adamw_from_plan(
+    other = axft.adamw_from_plan(
         tiny_lora_plan(),
         total_steps=10,
         schedule="constant",
     )
 
-    with pytest.raises(rfft.OptimizerStateRestoreError, match="fingerprint mismatch"):
-        rfft.restore_state_checkpoint(
+    with pytest.raises(axft.OptimizerStateRestoreError, match="fingerprint mismatch"):
+        axft.restore_state_checkpoint(
             other,
             checkpoint,
             model_checkpoint_id="model-step-1",
@@ -87,17 +87,17 @@ def test_state_checkpoint_rejects_mismatched_plan_fingerprint():
 
 def test_state_checkpoint_rejects_mismatched_model_checkpoint_id():
     plan = tiny_plan()
-    bundle = rfft.adamw_from_plan(plan, total_steps=10, schedule="constant")
-    checkpoint = rfft.make_state_checkpoint(
+    bundle = axft.adamw_from_plan(plan, total_steps=10, schedule="constant")
+    checkpoint = axft.make_state_checkpoint(
         bundle,
         bundle.init(plan.trainable),
         model_checkpoint_id="model-step-1",
     )
 
     with pytest.raises(
-        rfft.OptimizerStateRestoreError, match="model checkpoint mismatch"
+        axft.OptimizerStateRestoreError, match="model checkpoint mismatch"
     ):
-        rfft.restore_state_checkpoint(
+        axft.restore_state_checkpoint(
             bundle,
             checkpoint,
             model_checkpoint_id="model-step-2",
@@ -124,49 +124,49 @@ def test_state_checkpoint_rejects_state_defining_mismatch(case, field):
     schedule_free_kwargs = {"total_steps": 10, "schedule": "constant"}
 
     if case == "adamw_to_schedule_free":
-        saved = rfft.adamw_from_plan(plan, **adamw_kwargs)
-        target = rfft.schedule_free_adam_from_plan(plan, **schedule_free_kwargs)
+        saved = axft.adamw_from_plan(plan, **adamw_kwargs)
+        target = axft.schedule_free_adam_from_plan(plan, **schedule_free_kwargs)
     elif case == "schedule_free_to_adamw":
-        saved = rfft.schedule_free_adam_from_plan(plan, **schedule_free_kwargs)
-        target = rfft.adamw_from_plan(plan, **adamw_kwargs)
+        saved = axft.schedule_free_adam_from_plan(plan, **schedule_free_kwargs)
+        target = axft.adamw_from_plan(plan, **adamw_kwargs)
     elif case == "schedule_kind":
-        saved = rfft.adamw_from_plan(plan, **adamw_kwargs)
-        target = rfft.adamw_from_plan(plan, total_steps=10, schedule="linear")
+        saved = axft.adamw_from_plan(plan, **adamw_kwargs)
+        target = axft.adamw_from_plan(plan, total_steps=10, schedule="linear")
     elif case == "schedule_length":
-        saved = rfft.adamw_from_plan(plan, **adamw_kwargs)
-        target = rfft.adamw_from_plan(plan, total_steps=11, schedule="constant")
+        saved = axft.adamw_from_plan(plan, **adamw_kwargs)
+        target = axft.adamw_from_plan(plan, total_steps=11, schedule="constant")
     elif case == "accumulation":
-        saved = rfft.adamw_from_plan(plan, **adamw_kwargs)
-        target = rfft.adamw_from_plan(plan, **adamw_kwargs, accumulation_steps=2)
+        saved = axft.adamw_from_plan(plan, **adamw_kwargs)
+        target = axft.adamw_from_plan(plan, **adamw_kwargs, accumulation_steps=2)
     elif case == "moment_dtype":
-        saved = rfft.adamw_from_plan(plan, **adamw_kwargs)
-        target = rfft.adamw_from_plan(plan, **adamw_kwargs, moment_dtype=jnp.bfloat16)
+        saved = axft.adamw_from_plan(plan, **adamw_kwargs)
+        target = axft.adamw_from_plan(plan, **adamw_kwargs, moment_dtype=jnp.bfloat16)
     elif case == "ema":
-        saved = rfft.adamw_from_plan(plan, **adamw_kwargs)
-        target = rfft.adamw_from_plan(
-            plan, **adamw_kwargs, ema=rfft.EMAConfig(enabled=True)
+        saved = axft.adamw_from_plan(plan, **adamw_kwargs)
+        target = axft.adamw_from_plan(
+            plan, **adamw_kwargs, ema=axft.EMAConfig(enabled=True)
         )
     elif case == "swa":
-        saved = rfft.adamw_from_plan(plan, **adamw_kwargs)
-        target = rfft.adamw_from_plan(
-            plan, **adamw_kwargs, swa=rfft.SWAConfig(enabled=True, start_step=1)
+        saved = axft.adamw_from_plan(plan, **adamw_kwargs)
+        target = axft.adamw_from_plan(
+            plan, **adamw_kwargs, swa=axft.SWAConfig(enabled=True, start_step=1)
         )
     else:
-        saved = rfft.schedule_free_adam_from_plan(
+        saved = axft.schedule_free_adam_from_plan(
             plan, **schedule_free_kwargs, weighting_mode="practical"
         )
-        target = rfft.schedule_free_adam_from_plan(
+        target = axft.schedule_free_adam_from_plan(
             plan, **schedule_free_kwargs, weighting_mode="theoretical"
         )
 
-    checkpoint = rfft.make_state_checkpoint(
+    checkpoint = axft.make_state_checkpoint(
         saved,
         saved.init(plan.trainable),
         model_checkpoint_id="model-step-1",
     )
 
-    with pytest.raises(rfft.OptimizerStateRestoreError, match=field):
-        rfft.restore_state_checkpoint(
+    with pytest.raises(axft.OptimizerStateRestoreError, match=field):
+        axft.restore_state_checkpoint(
             target,
             checkpoint,
             model_checkpoint_id="model-step-1",
@@ -175,20 +175,20 @@ def test_state_checkpoint_rejects_state_defining_mismatch(case, field):
 
 def test_state_checkpoint_non_strict_allows_state_defining_mismatch():
     plan = tiny_plan()
-    saved = rfft.schedule_free_adam_from_plan(
+    saved = axft.schedule_free_adam_from_plan(
         plan,
         total_steps=10,
         schedule="constant",
     )
-    target = rfft.adamw_from_plan(plan, total_steps=10, schedule="constant")
+    target = axft.adamw_from_plan(plan, total_steps=10, schedule="constant")
     state = saved.init(plan.trainable)
-    checkpoint = rfft.make_state_checkpoint(
+    checkpoint = axft.make_state_checkpoint(
         saved,
         state,
         model_checkpoint_id="model-step-1",
     )
 
-    restored = rfft.restore_state_checkpoint(
+    restored = axft.restore_state_checkpoint(
         target,
         checkpoint,
         model_checkpoint_id="model-step-1",
@@ -200,15 +200,15 @@ def test_state_checkpoint_non_strict_allows_state_defining_mismatch():
 
 def test_state_checkpoint_non_strict_still_validates_schema():
     plan = tiny_plan()
-    bundle = rfft.adamw_from_plan(plan, total_steps=10, schedule="constant")
-    checkpoint = rfft.OptimizerStateCheckpoint(
+    bundle = axft.adamw_from_plan(plan, total_steps=10, schedule="constant")
+    checkpoint = axft.OptimizerStateCheckpoint(
         manifest={},
         state=bundle.init(plan.trainable),
         format="other",
     )
 
-    with pytest.raises(rfft.OptimizerStateRestoreError, match="unsupported.*format"):
-        rfft.restore_state_checkpoint(
+    with pytest.raises(axft.OptimizerStateRestoreError, match="unsupported.*format"):
+        axft.restore_state_checkpoint(
             bundle,
             checkpoint,
             model_checkpoint_id="model-step-1",
@@ -218,25 +218,25 @@ def test_state_checkpoint_non_strict_still_validates_schema():
 
 def test_state_checkpoint_rejects_missing_compatibility_field():
     plan = tiny_plan()
-    bundle = rfft.adamw_from_plan(plan, total_steps=10, schedule="constant")
-    checkpoint = rfft.make_state_checkpoint(
+    bundle = axft.adamw_from_plan(plan, total_steps=10, schedule="constant")
+    checkpoint = axft.make_state_checkpoint(
         bundle,
         bundle.init(plan.trainable),
         model_checkpoint_id="model-step-1",
     )
     incomplete_manifest = dict(checkpoint.manifest)
     del incomplete_manifest["gradient_policy"]
-    incomplete = rfft.OptimizerStateCheckpoint(
+    incomplete = axft.OptimizerStateCheckpoint(
         manifest=incomplete_manifest,
         state=checkpoint.state,
         metadata=checkpoint.metadata,
     )
 
     with pytest.raises(
-        rfft.OptimizerStateRestoreError,
+        axft.OptimizerStateRestoreError,
         match="missing compatibility field 'gradient_policy'",
     ):
-        rfft.restore_state_checkpoint(
+        axft.restore_state_checkpoint(
             bundle,
             incomplete,
             model_checkpoint_id="model-step-1",
@@ -245,8 +245,8 @@ def test_state_checkpoint_rejects_missing_compatibility_field():
 
 def test_state_checkpoint_normalizes_legacy_compatibility_aliases():
     plan = tiny_plan()
-    bundle = rfft.adamw_from_plan(plan, total_steps=10, schedule="constant")
-    checkpoint = rfft.make_state_checkpoint(
+    bundle = axft.adamw_from_plan(plan, total_steps=10, schedule="constant")
+    checkpoint = axft.make_state_checkpoint(
         bundle,
         bundle.init(plan.trainable),
         model_checkpoint_id="model-step-1",
@@ -262,13 +262,13 @@ def test_state_checkpoint_normalizes_legacy_compatibility_aliases():
         "quantization_metadata",
     ):
         del legacy_manifest[field]
-    legacy = rfft.OptimizerStateCheckpoint(
+    legacy = axft.OptimizerStateCheckpoint(
         manifest=legacy_manifest,
         state=checkpoint.state,
         metadata=checkpoint.metadata,
     )
 
-    restored = rfft.restore_state_checkpoint(
+    restored = axft.restore_state_checkpoint(
         bundle,
         legacy,
         model_checkpoint_id="model-step-1",
@@ -279,26 +279,26 @@ def test_state_checkpoint_normalizes_legacy_compatibility_aliases():
 
 def test_state_checkpoint_rejects_mismatched_sharding_policy():
     plan = tiny_plan()
-    bundle = rfft.adamw_from_plan(
+    bundle = axft.adamw_from_plan(
         plan,
         total_steps=10,
         schedule="constant",
-        sharding=rfft.ShardingPolicy(mesh_axes=("data",)),
+        sharding=axft.ShardingPolicy(mesh_axes=("data",)),
     )
-    checkpoint = rfft.make_state_checkpoint(
+    checkpoint = axft.make_state_checkpoint(
         bundle,
         bundle.init(plan.trainable),
         model_checkpoint_id="model-step-1",
     )
-    other = rfft.adamw_from_plan(
+    other = axft.adamw_from_plan(
         plan,
         total_steps=10,
         schedule="constant",
-        sharding=rfft.ShardingPolicy(mesh_axes=("data", "model")),
+        sharding=axft.ShardingPolicy(mesh_axes=("data", "model")),
     )
 
-    with pytest.raises(rfft.OptimizerStateRestoreError, match="sharding mismatch"):
-        rfft.restore_state_checkpoint(
+    with pytest.raises(axft.OptimizerStateRestoreError, match="sharding mismatch"):
+        axft.restore_state_checkpoint(
             other,
             checkpoint,
             model_checkpoint_id="model-step-1",
@@ -307,13 +307,13 @@ def test_state_checkpoint_rejects_mismatched_sharding_policy():
 
 def test_state_checkpoint_rejects_mismatched_logical_id_table_hash():
     plan = tiny_plan()
-    bundle = rfft.adamw_from_plan(plan, total_steps=10, schedule="constant")
-    checkpoint = rfft.make_state_checkpoint(
+    bundle = axft.adamw_from_plan(plan, total_steps=10, schedule="constant")
+    checkpoint = axft.make_state_checkpoint(
         bundle,
         bundle.init(plan.trainable),
         model_checkpoint_id="model-step-1",
     )
-    incompatible = rfft.OptimizerStateCheckpoint(
+    incompatible = axft.OptimizerStateCheckpoint(
         manifest={
             **checkpoint.manifest,
             "logical_id_table_hash": "other-logical-table",
@@ -323,9 +323,9 @@ def test_state_checkpoint_rejects_mismatched_logical_id_table_hash():
     )
 
     with pytest.raises(
-        rfft.OptimizerStateRestoreError, match="logical-ID table mismatch"
+        axft.OptimizerStateRestoreError, match="logical-ID table mismatch"
     ):
-        rfft.restore_state_checkpoint(
+        axft.restore_state_checkpoint(
             bundle,
             incompatible,
             model_checkpoint_id="model-step-1",
@@ -334,23 +334,23 @@ def test_state_checkpoint_rejects_mismatched_logical_id_table_hash():
 
 def test_state_checkpoint_rejects_mismatched_quantization_metadata():
     plan = tiny_plan()
-    bundle = rfft.adamw8_from_plan(
+    bundle = axft.adamw8_from_plan(
         plan,
         total_steps=10,
         schedule="constant",
-        state_quantization=rfft.StateQuantizationConfig(
+        state_quantization=axft.StateQuantizationConfig(
             enabled=True,
             block_size=16,
             min_size=1,
             stochastic_rounding=False,
         ),
     )
-    checkpoint = rfft.make_state_checkpoint(
+    checkpoint = axft.make_state_checkpoint(
         bundle,
         bundle.init(plan.trainable),
         model_checkpoint_id="model-step-1",
     )
-    incompatible = rfft.OptimizerStateCheckpoint(
+    incompatible = axft.OptimizerStateCheckpoint(
         manifest={
             **checkpoint.manifest,
             "quantization_metadata": {
@@ -363,9 +363,9 @@ def test_state_checkpoint_rejects_mismatched_quantization_metadata():
     )
 
     with pytest.raises(
-        rfft.OptimizerStateRestoreError, match="quantization metadata mismatch"
+        axft.OptimizerStateRestoreError, match="quantization metadata mismatch"
     ):
-        rfft.restore_state_checkpoint(
+        axft.restore_state_checkpoint(
             bundle,
             incompatible,
             model_checkpoint_id="model-step-1",
@@ -374,29 +374,29 @@ def test_state_checkpoint_rejects_mismatched_quantization_metadata():
 
 def test_state_checkpoint_includes_required_master_and_loss_scale_components():
     plan = tiny_plan()
-    precision = rfft.PrecisionConfig(
+    precision = axft.PrecisionConfig(
         master_params="always",
         loss_scale="dynamic",
     )
-    bundle = rfft.compile_optimizer(
+    bundle = axft.compile_optimizer(
         plan,
-        optimizer=rfft.OptimizerConfig(weight_decay=0.0),
-        schedule=rfft.ScheduleConfig(kind="constant", total_steps=10),
-        gradient_policy=rfft.GradientPolicy(clip_global_norm=None),
+        optimizer=axft.OptimizerConfig(weight_decay=0.0),
+        schedule=axft.ScheduleConfig(kind="constant", total_steps=10),
+        gradient_policy=axft.GradientPolicy(clip_global_norm=None),
         precision=precision,
     )
-    master = rfft.make_master_params(plan.trainable, precision)
-    loss_scale = rfft.init_loss_scale_state(precision)
+    master = axft.make_master_params(plan.trainable, precision)
+    loss_scale = axft.init_loss_scale_state(precision)
     state = bundle.init(master)
 
-    checkpoint = rfft.make_state_checkpoint(
+    checkpoint = axft.make_state_checkpoint(
         bundle,
         state,
         model_checkpoint_id="model-step-1",
         master_params=master,
         loss_scale=loss_scale,
     )
-    restored = rfft.restore_state_checkpoint(
+    restored = axft.restore_state_checkpoint(
         bundle,
         checkpoint,
         model_checkpoint_id="model-step-1",
@@ -411,29 +411,29 @@ def test_state_checkpoint_includes_required_master_and_loss_scale_components():
 
 def test_state_checkpoint_rejects_missing_required_master_or_loss_scale():
     plan = tiny_plan()
-    precision = rfft.PrecisionConfig(
+    precision = axft.PrecisionConfig(
         master_params="always",
         loss_scale="dynamic",
     )
-    bundle = rfft.compile_optimizer(
+    bundle = axft.compile_optimizer(
         plan,
-        optimizer=rfft.OptimizerConfig(weight_decay=0.0),
-        schedule=rfft.ScheduleConfig(kind="constant", total_steps=10),
-        gradient_policy=rfft.GradientPolicy(clip_global_norm=None),
+        optimizer=axft.OptimizerConfig(weight_decay=0.0),
+        schedule=axft.ScheduleConfig(kind="constant", total_steps=10),
+        gradient_policy=axft.GradientPolicy(clip_global_norm=None),
         precision=precision,
     )
-    master = rfft.make_master_params(plan.trainable, precision)
+    master = axft.make_master_params(plan.trainable, precision)
     state = bundle.init(master)
 
     with pytest.raises(ValueError, match="master_params"):
-        rfft.make_state_checkpoint(
+        axft.make_state_checkpoint(
             bundle,
             state,
             model_checkpoint_id="model-step-1",
-            loss_scale=rfft.init_loss_scale_state(precision),
+            loss_scale=axft.init_loss_scale_state(precision),
         )
     with pytest.raises(ValueError, match="loss_scale"):
-        rfft.make_state_checkpoint(
+        axft.make_state_checkpoint(
             bundle,
             state,
             model_checkpoint_id="model-step-1",
@@ -442,34 +442,34 @@ def test_state_checkpoint_rejects_missing_required_master_or_loss_scale():
 
 
 def test_state_checkpoint_requires_trust_before_opening_path(tmp_path):
-    path = tmp_path / "missing.rfopt"
+    path = tmp_path / "missing.axopt"
 
     with pytest.raises(
-        rfft.OptimizerStateRestoreError,
+        axft.OptimizerStateRestoreError,
         match="pickle checkpoints may execute code.*trusted",
     ):
-        rfft.load_state_checkpoint(path)
+        axft.load_state_checkpoint(path)
 
 
 def test_state_checkpoint_save_and_load(tmp_path):
     plan = tiny_plan()
-    bundle = rfft.schedule_free_adam_from_plan(
+    bundle = axft.schedule_free_adam_from_plan(
         plan,
         total_steps=10,
         schedule="wsd",
         clip_global_norm=None,
     )
     state = bundle.init(plan.trainable)
-    path = tmp_path / "optimizer.rfopt"
+    path = tmp_path / "optimizer.axopt"
 
-    checkpoint = rfft.save_state_checkpoint(
+    checkpoint = axft.save_state_checkpoint(
         path,
         bundle,
         state,
         model_checkpoint_id="model-step-1",
     )
-    loaded = rfft.load_state_checkpoint(path, trusted=True)
-    restored = rfft.load_state_checkpoint(
+    loaded = axft.load_state_checkpoint(path, trusted=True)
+    restored = axft.load_state_checkpoint(
         path,
         bundle,
         model_checkpoint_id="model-step-1",
@@ -483,14 +483,45 @@ def test_state_checkpoint_save_and_load(tmp_path):
 
 
 def test_state_checkpoint_rejects_wrong_object_after_trusted_load(tmp_path):
-    path = tmp_path / "wrong-object.rfopt"
-    path.write_bytes(pickle.dumps({"not": "a Rollfast checkpoint"}))
+    path = tmp_path / "wrong-object.axopt"
+    path.write_bytes(pickle.dumps({"not": "an Auxinax checkpoint"}))
 
     with pytest.raises(
-        rfft.OptimizerStateRestoreError,
-        match="does not contain a Rollfast checkpoint",
+        axft.OptimizerStateRestoreError,
+        match="does not contain an Auxinax checkpoint",
     ):
-        rfft.load_state_checkpoint(path, trusted=True)
+        axft.load_state_checkpoint(path, trusted=True)
+
+
+def test_state_checkpoint_rejects_rollfast_pickle_with_rename_hint(tmp_path):
+    path = tmp_path / "rollfast.axopt"
+    # A protocol-0 GLOBAL opcode naming the rollfast 1.x checkpoint class.
+    path.write_bytes(b"crollfast.finetune.serialization\nOptimizerStateCheckpoint\n.")
+
+    with pytest.raises(
+        axft.OptimizerStateRestoreError, match="written by rollfast 1.x"
+    ):
+        axft.load_state_checkpoint(path, trusted=True)
+
+
+def test_state_checkpoint_rejects_rollfast_format_with_rename_hint():
+    plan = tiny_plan()
+    bundle = axft.adamw_from_plan(plan, total_steps=10, schedule="constant")
+    checkpoint = replace(
+        axft.make_state_checkpoint(
+            bundle,
+            bundle.init(plan.trainable),
+            model_checkpoint_id="model-step-1",
+        ),
+        format="rollfast.finetune.optimizer_state",
+    )
+
+    with pytest.raises(
+        axft.OptimizerStateRestoreError, match="written by rollfast 1.x"
+    ):
+        axft.restore_state_checkpoint(
+            bundle, checkpoint, model_checkpoint_id="model-step-1"
+        )
 
 
 @pytest.mark.parametrize(
@@ -508,48 +539,48 @@ def test_state_checkpoint_keeps_trees_array_storage_cannot_describe(
     tmp_path, model_state, cause
 ):
     plan = tiny_plan()
-    bundle = rfft.adamw_from_plan(plan, total_steps=5, schedule="constant")
+    bundle = axft.adamw_from_plan(plan, total_steps=5, schedule="constant")
     state = bundle.init(plan.trainable)
-    path = tmp_path / "optimizer.rfopt"
+    path = tmp_path / "optimizer.axopt"
 
-    checkpoint = rfft.save_state_checkpoint(
+    checkpoint = axft.save_state_checkpoint(
         path,
         bundle,
         state,
         model_checkpoint_id="model-step-1",
         model_state=model_state,
     )
-    restored = rfft.load_state_checkpoint(
+    restored = axft.load_state_checkpoint(
         path, bundle, model_checkpoint_id="model-step-1", trusted=True
     )
 
     assert "state_schema" not in checkpoint.manifest
     assert jax.tree.structure(restored) == jax.tree.structure(state)
-    with pytest.raises(rfft.OptimizerStateRestoreError, match=f"write failed.*{cause}"):
-        rfft.save_array_state_checkpoint(
-            tmp_path / "optimizer.rfarr", checkpoint, limits=ARRAY_LIMITS
+    with pytest.raises(axft.OptimizerStateRestoreError, match=f"write failed.*{cause}"):
+        axft.save_array_state_checkpoint(
+            tmp_path / "optimizer.axarr", checkpoint, limits=ARRAY_LIMITS
         )
 
 
 def test_schedule_free_checkpoint_rejects_missing_schedule_free_state():
     plan = tiny_plan()
-    bundle = rfft.schedule_free_adam_from_plan(
+    bundle = axft.schedule_free_adam_from_plan(
         plan,
         total_steps=10,
         schedule="wsd",
         clip_global_norm=None,
     )
-    checkpoint = rfft.make_state_checkpoint(
+    checkpoint = axft.make_state_checkpoint(
         bundle,
         bundle.init(plan.trainable),
         model_checkpoint_id="model-step-1",
     )
-    missing_state = rfft.OptimizerStateCheckpoint(
+    missing_state = axft.OptimizerStateCheckpoint(
         manifest=checkpoint.manifest,
         state=(),
         metadata=checkpoint.metadata,
     )
-    missing_metadata = rfft.OptimizerStateCheckpoint(
+    missing_metadata = axft.OptimizerStateCheckpoint(
         manifest={
             **checkpoint.manifest,
             "components": {
@@ -562,17 +593,17 @@ def test_schedule_free_checkpoint_rejects_missing_schedule_free_state():
     )
 
     with pytest.raises(
-        rfft.OptimizerStateRestoreError, match="schedule-free optimizer state"
+        axft.OptimizerStateRestoreError, match="schedule-free optimizer state"
     ):
-        rfft.restore_state_checkpoint(
+        axft.restore_state_checkpoint(
             bundle,
             missing_state,
             model_checkpoint_id="model-step-1",
         )
     with pytest.raises(
-        rfft.OptimizerStateRestoreError, match="schedule-free state metadata"
+        axft.OptimizerStateRestoreError, match="schedule-free state metadata"
     ):
-        rfft.restore_state_checkpoint(
+        axft.restore_state_checkpoint(
             bundle,
             missing_metadata,
             model_checkpoint_id="model-step-1",
@@ -581,24 +612,24 @@ def test_schedule_free_checkpoint_rejects_missing_schedule_free_state():
 
 def test_state_manifest_contains_eval_views_and_averaging_configs():
     plan = tiny_plan()
-    sharding = rfft.ShardingPolicy(
+    sharding = axft.ShardingPolicy(
         mesh_axes=("data", "model"),
         parameter_axes=("model",),
         state_placement="replicate_small_follow_large",
     )
-    bundle = rfft.adamw_from_plan(
+    bundle = axft.adamw_from_plan(
         plan,
         total_steps=10,
         schedule="constant",
         sharding=sharding,
-        ema=rfft.EMAConfig(enabled=True, decay=0.5),
-        swa=rfft.SWAConfig(enabled=True, start_step=1),
+        ema=axft.EMAConfig(enabled=True, decay=0.5),
+        swa=axft.SWAConfig(enabled=True, start_step=1),
     )
-    manifest = rfft.state_manifest(bundle)
+    manifest = axft.state_manifest(bundle)
 
     assert manifest["fingerprint"] == bundle.report.fingerprint
     assert manifest["plan_fingerprint"] == bundle.report.fingerprint
-    assert manifest["rollfast_revision"]
+    assert manifest["auxinax_revision"]
     assert manifest["model_checkpoint_id"] is None
     assert manifest["base_model_value_hash"] is None
     assert manifest["optimizer_profiles"] == ("adamw",)
@@ -621,8 +652,8 @@ def test_state_manifest_contains_eval_views_and_averaging_configs():
 
 def test_state_checkpoint_manifest_records_runtime_counters():
     plan = tiny_plan()
-    bundle = rfft.adamw_from_plan(plan, total_steps=10, schedule="constant")
-    counters = rfft.StepCounters(
+    bundle = axft.adamw_from_plan(plan, total_steps=10, schedule="constant")
+    counters = axft.StepCounters(
         microstep=jnp.asarray(3, dtype=jnp.int32),
         attempted_update=jnp.asarray(3, dtype=jnp.int32),
         successful_update=jnp.asarray(2, dtype=jnp.int32),
@@ -632,7 +663,7 @@ def test_state_checkpoint_manifest_records_runtime_counters():
         loss_scale_growth_step=jnp.asarray(0, dtype=jnp.int32),
     )
 
-    checkpoint = rfft.make_state_checkpoint(
+    checkpoint = axft.make_state_checkpoint(
         bundle,
         bundle.init(plan.trainable),
         model_checkpoint_id="model-step-3",
@@ -647,8 +678,8 @@ def test_state_checkpoint_manifest_records_runtime_counters():
 @pytest.mark.parametrize("version", [None, 0, 2, True])
 def test_strict_restore_rejects_unversioned_or_unknown_fingerprints(version):
     plan = tiny_plan()
-    bundle = rfft.adamw_from_plan(plan, total_steps=4, schedule="constant")
-    checkpoint = rfft.make_state_checkpoint(
+    bundle = axft.adamw_from_plan(plan, total_steps=4, schedule="constant")
+    checkpoint = axft.make_state_checkpoint(
         bundle, bundle.init(plan.trainable), model_checkpoint_id="model"
     )
     manifest = dict(checkpoint.manifest)
@@ -656,8 +687,8 @@ def test_strict_restore_rejects_unversioned_or_unknown_fingerprints(version):
         del manifest["plan_fingerprint_version"]
     else:
         manifest["plan_fingerprint_version"] = version
-    with pytest.raises(rfft.OptimizerStateRestoreError, match="fingerprint version"):
-        rfft.restore_state_checkpoint(
+    with pytest.raises(axft.OptimizerStateRestoreError, match="fingerprint version"):
+        axft.restore_state_checkpoint(
             bundle, replace(checkpoint, manifest=manifest), model_checkpoint_id="model"
         )
 
@@ -668,11 +699,11 @@ def _low_precision_run(precision):
         plan,
         trainable=jax.tree.map(lambda x: x.astype(jnp.bfloat16), plan.trainable),
     )
-    bundle = rfft.compile_optimizer(
+    bundle = axft.compile_optimizer(
         plan,
-        optimizer=rfft.OptimizerConfig(base_lr=1e-2, weight_decay=0.0),
-        schedule=rfft.ScheduleConfig(kind="constant", total_steps=10),
-        gradient_policy=rfft.GradientPolicy(clip_global_norm=None),
+        optimizer=axft.OptimizerConfig(base_lr=1e-2, weight_decay=0.0),
+        schedule=axft.ScheduleConfig(kind="constant", total_steps=10),
+        gradient_policy=axft.GradientPolicy(clip_global_norm=None),
         precision=precision,
     )
 
@@ -682,11 +713,11 @@ def _low_precision_run(precision):
         return value, {"updates": model_state["updates"] + 1}
 
     step = jax.jit(
-        rfft.make_finetune_update_step(
+        axft.make_finetune_update_step(
             plan, loss, bundle, state_policy="microbatch_sequential"
         )
     )
-    state = rfft.init_finetune_step_state(
+    state = axft.init_finetune_step_state(
         bundle, plan.trainable, model_state={"updates": jnp.asarray(0)}, rng_seed=5
     )
     params, state, _ = step(plan.trainable, state)
@@ -696,22 +727,22 @@ def _low_precision_run(precision):
 @pytest.mark.parametrize(
     "precision",
     (
-        rfft.PrecisionConfig(loss_scale="dynamic", static_loss_scale=8.0),
-        rfft.bf16_master_free_precision(),
+        axft.PrecisionConfig(loss_scale="dynamic", static_loss_scale=8.0),
+        axft.bf16_master_free_precision(),
     ),
     ids=("masters_and_loss_scale", "master_free_stochastic"),
 )
 def test_step_state_checkpoint_resumes_the_next_step_exactly(precision):
     bundle, step, params, state = _low_precision_run(precision)
 
-    checkpoint = rfft.make_step_state_checkpoint(
+    checkpoint = axft.make_step_state_checkpoint(
         bundle, state, model_checkpoint_id="model-step-1"
     )
     loaded = pickle.loads(pickle.dumps(checkpoint))
-    rfft.restore_state_checkpoint(
+    axft.restore_state_checkpoint(
         bundle, loaded, model_checkpoint_id="model-step-1", applied_updates=1
     )
-    resumed = rfft.step_state_from_checkpoint(loaded)
+    resumed = axft.step_state_from_checkpoint(loaded)
 
     assert checkpoint.manifest["components"]["rng"] is True
     assert checkpoint.manifest["counters"]["successful_update"] == 1
@@ -725,42 +756,42 @@ def test_step_state_checkpoint_resumes_the_next_step_exactly(precision):
 
 
 def test_step_state_checkpoint_rejects_state_it_cannot_store_or_rebuild():
-    bundle, _, _, state = _low_precision_run(rfft.bf16_mixed_precision())
+    bundle, _, _, state = _low_precision_run(axft.bf16_mixed_precision())
 
     with pytest.raises(ValueError, match="ema_state"):
-        rfft.make_step_state_checkpoint(
+        axft.make_step_state_checkpoint(
             bundle,
             replace(state, ema_state={"w": jnp.ones(1)}),
             model_checkpoint_id="model-step-1",
         )
-    plain = rfft.make_state_checkpoint(
+    plain = axft.make_state_checkpoint(
         bundle,
         state.optimizer_state,
         model_checkpoint_id="model-step-1",
         master_params=state.master_params,
     )
-    with pytest.raises(rfft.OptimizerStateRestoreError, match="counters and RNG"):
-        rfft.step_state_from_checkpoint(plain)
+    with pytest.raises(axft.OptimizerStateRestoreError, match="counters and RNG"):
+        axft.step_state_from_checkpoint(plain)
 
 
 def test_low_precision_checkpoints_require_rounding_rng_and_warn_without_masters():
-    bundle, _, _, state = _low_precision_run(rfft.bf16_master_free_precision())
+    bundle, _, _, state = _low_precision_run(axft.bf16_master_free_precision())
     with pytest.raises(ValueError, match="stochastic"):
-        rfft.make_state_checkpoint(
+        axft.make_state_checkpoint(
             bundle, state.optimizer_state, model_checkpoint_id="model-step-1"
         )
 
-    bundle, _, _, state = _low_precision_run(rfft.bf16_mixed_precision())
+    bundle, _, _, state = _low_precision_run(axft.bf16_mixed_precision())
     with pytest.warns(UserWarning, match="checkpoint omits them"):
-        rfft.make_state_checkpoint(
+        axft.make_state_checkpoint(
             bundle, state.optimizer_state, model_checkpoint_id="model-step-1"
         )
 
 
 def test_restore_accepts_manifests_written_before_newer_precision_fields():
     plan = tiny_plan()
-    bundle = rfft.adamw_from_plan(plan, total_steps=10, schedule="constant")
-    checkpoint = rfft.make_state_checkpoint(
+    bundle = axft.adamw_from_plan(plan, total_steps=10, schedule="constant")
+    checkpoint = axft.make_state_checkpoint(
         bundle, bundle.init(plan.trainable), model_checkpoint_id="model-step-1"
     )
     precision = dict(checkpoint.manifest["precision_config"])
@@ -770,7 +801,7 @@ def test_restore_accepts_manifests_written_before_newer_precision_fields():
     del older_manifest["resolved_precision"]
     older = replace(checkpoint, manifest=older_manifest)
 
-    restored = rfft.restore_state_checkpoint(
+    restored = axft.restore_state_checkpoint(
         bundle, older, model_checkpoint_id="model-step-1"
     )
 
@@ -782,8 +813,8 @@ def test_restore_accepts_manifests_written_before_newer_precision_fields():
             "precision_config": {**precision, "max_loss_scale": 2.0**10},
         },
     )
-    with pytest.raises(rfft.OptimizerStateRestoreError, match="precision_config"):
-        rfft.restore_state_checkpoint(
+    with pytest.raises(axft.OptimizerStateRestoreError, match="precision_config"):
+        axft.restore_state_checkpoint(
             bundle, changed, model_checkpoint_id="model-step-1"
         )
 
@@ -807,12 +838,12 @@ def test_restore_accepts_manifests_written_before_newer_precision_fields():
 )
 def test_restore_accepts_manifests_written_before_newer_schedule_fields(added, changed):
     plan = tiny_plan()
-    bundle = rfft.adamw_from_plan(
+    bundle = axft.adamw_from_plan(
         plan,
         total_steps=10,
-        schedule=rfft.ScheduleConfig(kind="wsd", total_steps=10),
+        schedule=axft.ScheduleConfig(kind="wsd", total_steps=10),
     )
-    checkpoint = rfft.make_state_checkpoint(
+    checkpoint = axft.make_state_checkpoint(
         bundle, bundle.init(plan.trainable), model_checkpoint_id="model-step-1"
     )
     schedule = {
@@ -829,17 +860,17 @@ def test_restore_accepts_manifests_written_before_newer_schedule_fields(added, c
         },
     )
 
-    restored = rfft.restore_state_checkpoint(
+    restored = axft.restore_state_checkpoint(
         bundle, older, model_checkpoint_id="model-step-1"
     )
 
     assert restored is checkpoint.state
-    different = rfft.adamw_from_plan(
+    different = axft.adamw_from_plan(
         plan,
         total_steps=10,
-        schedule=rfft.ScheduleConfig(kind="wsd", total_steps=10, **changed),
+        schedule=axft.ScheduleConfig(kind="wsd", total_steps=10, **changed),
     )
-    with pytest.raises(rfft.OptimizerStateRestoreError, match="schedule_config"):
-        rfft.restore_state_checkpoint(
+    with pytest.raises(axft.OptimizerStateRestoreError, match="schedule_config"):
+        axft.restore_state_checkpoint(
             different, older, model_checkpoint_id="model-step-1"
         )

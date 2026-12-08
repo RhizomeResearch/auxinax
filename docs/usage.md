@@ -1,19 +1,19 @@
-# Rollfast Usage Guide
+# Auxinax Usage Guide
 
-This guide covers the non-fine-tuning surface of Rollfast: Optax-compatible optimizers, schedule wrappers, parameter
+This guide covers the non-fine-tuning surface of Auxinax: Optax-compatible optimizers, schedule wrappers, parameter
 PyTrees, and low-precision update helpers. Plan-aware fine-tuning utilities are documented separately under
 [`docs/finetuning`](./finetuning).
 
 ## Optimizer Shape
 
-Rollfast optimizers are Optax gradient transformations. They consume a parameter PyTree and return update PyTrees with
-the same structure. Apply those updates with `rollfast.apply_updates`, explicitly choosing `stochastic=False` for
+Auxinax optimizers are Optax gradient transformations. They consume a parameter PyTree and return update PyTrees with
+the same structure. Apply those updates with `auxinax.apply_updates`, explicitly choosing `stochastic=False` for
 deterministic rounding.
 
 ```python
 import jax
 import jax.numpy as jnp
-from rollfast import adamw, apply_updates
+from auxinax import adamw, apply_updates
 
 params = {"w": jnp.ones((4, 3)), "b": jnp.zeros((4,))}
 grads = jax.tree.map(lambda x: jnp.full_like(x, 0.1), params)
@@ -30,7 +30,7 @@ Structured optimizers such as PRISM, Aurora, PSGD/Kron, Pion, and RMNP route mat
 and scalar/vector leaves to a fallback Adam-style branch.
 
 ```python
-from rollfast import aurora, prism
+from auxinax import aurora, prism
 
 prism_tx = prism(learning_rate=1e-3, mode="bidirectional")
 aurora_tx = aurora(learning_rate=3e-4, polar_ns_iters=12)
@@ -40,7 +40,7 @@ For Equinox modules or convolution kernels, use the exported dimension-number he
 flattened as a matrix:
 
 ```python
-from rollfast import get_equinox_aurora_spec
+from auxinax import get_equinox_aurora_spec
 
 optimizer = aurora(
     learning_rate=3e-4,
@@ -54,7 +54,7 @@ Schedule-Free optimizers maintain training parameters and an averaged evaluation
 parameters, then call `schedule_free_eval_params` for validation or checkpointing.
 
 ```python
-from rollfast import apply_updates, schedule_free_adam, schedule_free_eval_params
+from auxinax import apply_updates, schedule_free_adam, schedule_free_eval_params
 
 optimizer = schedule_free_adam(learning_rate=1e-2, total_steps=20)
 state = optimizer.init(params)
@@ -73,7 +73,7 @@ checkpoints.
 
 ```python
 import jax.random as jr
-from rollfast import apply_updates
+from auxinax import apply_updates
 
 rounding_key = jr.PRNGKey(0)  # Initialize once, outside the training loop.
 rounding_key, step_key = jr.split(rounding_key)

@@ -6,9 +6,9 @@ import time
 
 import jax
 import jax.numpy as jnp
-from _common import benchmark_step, emit, metadata, rfft, tiny_plan, tree_l2_loss
+from _common import axft, benchmark_step, emit, metadata, tiny_plan, tree_l2_loss
 
-from rollfast import apply_updates
+from auxinax import apply_updates
 
 
 def _scaled_loss(model, batch):
@@ -16,7 +16,7 @@ def _scaled_loss(model, batch):
 
 
 def _loss_bundle(model):
-    return rfft.LossBundle(
+    return axft.LossBundle(
         loss_sum=tree_l2_loss(model),
         normalizer=jnp.asarray(1.0, dtype=jnp.float32),
         metrics_sums={},
@@ -30,13 +30,13 @@ def main() -> None:
     measured_steps = 5
     plan = tiny_plan()
 
-    adamw = rfft.adamw_from_plan(
+    adamw = axft.adamw_from_plan(
         plan,
         total_steps=100,
         schedule="constant",
         clip_global_norm=None,
     )
-    adamw_step = jax.jit(rfft.make_update_step(tree_l2_loss, adamw))
+    adamw_step = jax.jit(axft.make_update_step(tree_l2_loss, adamw))
     adamw_params, _adamw_state, adamw_loss, adamw_seconds = benchmark_step(
         adamw_step,
         adamw.init(plan.trainable),
@@ -45,16 +45,16 @@ def main() -> None:
         measured_steps=measured_steps,
     )
 
-    sam_base = rfft.adamw_from_plan(
+    sam_base = axft.adamw_from_plan(
         plan,
         total_steps=100,
         schedule="constant",
         clip_global_norm=None,
     )
-    sam_step_raw = rfft.make_sam_step(
+    sam_step_raw = axft.make_sam_step(
         plan=plan,
         base_optimizer=sam_base,
-        config=rfft.SAMConfig(rho=0.05),
+        config=axft.SAMConfig(rho=0.05),
         loss_fn=_scaled_loss,
         microbatch_axis=0,
     )
@@ -69,9 +69,9 @@ def main() -> None:
     )
 
     accumulation_factor = 4
-    accumulation = rfft.AccumulationConfig(steps=accumulation_factor)
+    accumulation = axft.AccumulationConfig(steps=accumulation_factor)
     accumulating_step = jax.jit(
-        rfft.make_accumulating_loss_bundle_update_step(
+        axft.make_accumulating_loss_bundle_update_step(
             _loss_bundle,
             adamw,
             accumulation=accumulation,
@@ -79,7 +79,7 @@ def main() -> None:
     )
     accumulation_params = plan.trainable
     accumulation_optimizer_state = adamw.init(accumulation_params)
-    accumulation_state = rfft.init_accumulation_state(
+    accumulation_state = axft.init_accumulation_state(
         accumulation_params,
         accumulation,
     )
@@ -111,7 +111,7 @@ def main() -> None:
     jax.block_until_ready(accumulation_params)
     accumulation_seconds = (time.perf_counter() - started) / measured_steps
 
-    compiled = rfft.adamw_from_plan(
+    compiled = axft.adamw_from_plan(
         plan,
         total_steps=100,
         schedule="constant",

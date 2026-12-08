@@ -7,9 +7,9 @@ import jax
 import jax.numpy as jnp
 import pytest
 
-import rollfast.finetune as rfft
-from rollfast import apply_updates
-from rollfast.integrations import equimo
+import auxinax.finetune as axft
+from auxinax import apply_updates
+from auxinax.integrations import equimo
 from tests.finetune.helpers import ARRAY_LIMITS, fingerprint_process, tiny_plan
 
 
@@ -18,7 +18,7 @@ def test_default_no_decay_tags_mirror_equimo():
     # equimo.core.parameters first ships in Equimo 2.8.
     parameters = pytest.importorskip("equimo.core.parameters")
 
-    assert rfft.DEFAULT_NO_DECAY_TAGS == parameters.DEFAULT_NO_DECAY_TAGS
+    assert axft.DEFAULT_NO_DECAY_TAGS == parameters.DEFAULT_NO_DECAY_TAGS
 
 
 @pytest.mark.integration
@@ -141,7 +141,7 @@ def test_safe_checkpoint_resumes_equimo_probe_plans(tmp_path, task, trainability
             backbone, in_features=3, out_features=3, key=key, feature_spec=spec
         )
     plan = eqft.prepare_finetune(model, trainable=eqft.TrainableSpec(mode=trainability))
-    bundle = rfft.adamw_from_plan(
+    bundle = axft.adamw_from_plan(
         plan, total_steps=4, schedule="constant", clip_global_norm=None
     )
     image = jnp.ones((4, 2), dtype=jnp.float32)
@@ -158,21 +158,21 @@ def test_safe_checkpoint_resumes_equimo_probe_plans(tmp_path, task, trainability
         (2,) if task == "classification" else (3, 2, 2)
     )
 
-    checkpoint = rfft.make_state_checkpoint(
+    checkpoint = axft.make_state_checkpoint(
         bundle,
         state,
         model_checkpoint_id="training-model-1",
         counters={"successful_update": 1},
     )
-    template = rfft.make_state_checkpoint(
+    template = axft.make_state_checkpoint(
         bundle,
         bundle.init(plan.trainable),
         model_checkpoint_id="training-model-1",
         counters={"successful_update": 0},
     )
-    path = tmp_path / "optimizer.rfarr"
-    rfft.save_array_state_checkpoint(path, checkpoint, limits=ARRAY_LIMITS)
-    restored = rfft.load_array_state_checkpoint(
+    path = tmp_path / "optimizer.axarr"
+    axft.save_array_state_checkpoint(path, checkpoint, limits=ARRAY_LIMITS)
+    restored = axft.load_array_state_checkpoint(
         path,
         bundle,
         template=template,

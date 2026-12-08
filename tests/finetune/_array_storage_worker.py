@@ -14,9 +14,9 @@ from jax.experimental import multihost_utils
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
-import rollfast.finetune as rfft
-from rollfast.finetune import array_storage
-from rollfast.utils import zeros_like_preserving_sharding
+import auxinax.finetune as axft
+from auxinax.finetune import array_storage
+from auxinax.utils import zeros_like_preserving_sharding
 
 from .helpers import ARRAY_LIMITS, TinyGroup, TinyPlan
 
@@ -64,28 +64,28 @@ def main(address: str, rank: int, path: Path) -> None:
                 )
             },
         )
-        bundle = rfft.adamw_from_plan(
+        bundle = axft.adamw_from_plan(
             plan, total_steps=4, schedule="constant", clip_global_norm=None
         )
         state = bundle.init(plan.trainable)
         # Nonzero moments make misplaced cross-process shards observable.
         _, state = bundle.update(plan.trainable, state, plan.trainable)
-        rng = rfft.init_rng_streams(jax.random.key(rank + 100))
-        saved = rfft.make_state_checkpoint(
+        rng = axft.init_rng_streams(jax.random.key(rank + 100))
+        saved = axft.make_state_checkpoint(
             bundle,
             state,
             model_checkpoint_id="distributed-model-0",
             counters={"successful_update": 1},
             rng=rng,
         )
-        template = rfft.make_state_checkpoint(
+        template = axft.make_state_checkpoint(
             bundle,
             jax.tree.map(zeros_like_preserving_sharding, state),
             model_checkpoint_id="distributed-model-0",
             counters={"successful_update": 0},
-            rng=rfft.init_rng_streams(jax.random.key(0)),
+            rng=axft.init_rng_streams(jax.random.key(0)),
         )
-        rfft.save_array_state_checkpoint(path, saved, limits=ARRAY_LIMITS)
+        axft.save_array_state_checkpoint(path, saved, limits=ARRAY_LIMITS)
         pointer_before_failure = path.read_bytes()
         generation = json.loads(pointer_before_failure)["generation"]
         index = json.loads(
@@ -107,13 +107,13 @@ def main(address: str, rank: int, path: Path) -> None:
             else saved
         )
         try:
-            rfft.save_array_state_checkpoint(path, invalid, limits=ARRAY_LIMITS)
-        except rfft.OptimizerStateRestoreError as error:
+            axft.save_array_state_checkpoint(path, invalid, limits=ARRAY_LIMITS)
+        except axft.OptimizerStateRestoreError as error:
             assert "participant" in str(error)
         else:
             raise AssertionError("a failed participant must abort publication")
         assert path.read_bytes() == pointer_before_failure
-        loaded = rfft.load_array_state_checkpoint(
+        loaded = axft.load_array_state_checkpoint(
             path,
             bundle,
             template=template,
@@ -127,7 +127,7 @@ def main(address: str, rank: int, path: Path) -> None:
         # Eager init keeps counters on one device per process; the stored
         # counters are replicated across processes, so every process slices them.
         init_state = bundle.init(plan.trainable)
-        restored = rfft.load_array_state_checkpoint(
+        restored = axft.load_array_state_checkpoint(
             path,
             bundle,
             template=replace(template, state=init_state),
@@ -139,10 +139,10 @@ def main(address: str, rank: int, path: Path) -> None:
 
         # Per-process values may fill a shared array only when every process
         # stored the same bytes: init counters agree, the accumulation does not.
-        per_process_path = path.with_name("per-process.rfarr")
-        rfft.save_array_state_checkpoint(
+        per_process_path = path.with_name("per-process.axarr")
+        axft.save_array_state_checkpoint(
             per_process_path,
-            rfft.make_state_checkpoint(
+            axft.make_state_checkpoint(
                 bundle,
                 init_state,
                 model_checkpoint_id="distributed-model-0",
@@ -153,7 +153,7 @@ def main(address: str, rank: int, path: Path) -> None:
             limits=ARRAY_LIMITS,
         )
         shared_template = replace(template, accumulation={"value": jnp.zeros((1,))})
-        restored = rfft.load_array_state_checkpoint(
+        restored = axft.load_array_state_checkpoint(
             per_process_path,
             bundle,
             template=shared_template,
@@ -166,14 +166,14 @@ def main(address: str, rank: int, path: Path) -> None:
             NamedSharding(mesh, P()), np.zeros((1,), dtype=np.float32)
         )
         try:
-            rfft.load_array_state_checkpoint(
+            axft.load_array_state_checkpoint(
                 per_process_path,
                 bundle,
                 template=replace(shared_template, accumulation={"value": shared_value}),
                 model_checkpoint_id="distributed-model-0",
                 limits=ARRAY_LIMITS,
             )
-        except rfft.OptimizerStateRestoreError as error:
+        except axft.OptimizerStateRestoreError as error:
             assert "per-process values differ" in str(error), error
         else:
             raise AssertionError("differing per-process values must be rejected")

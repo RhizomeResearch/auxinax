@@ -1,25 +1,25 @@
-import rollfast
-from rollfast import schedules
-from rollfast.optim.adam import scale_by_adam
-from rollfast.optim.psgd import (
+import auxinax
+from auxinax import schedules
+from auxinax.optim.adam import scale_by_adam
+from auxinax.optim.psgd import (
     GradClipMode,
     PreconditionerMode,
     precond_update_prob_schedule,
     scale_by_kron,
 )
-from rollfast.schedules.schedulefree import WeightingMode
+from auxinax.schedules.schedulefree import WeightingMode
 
 
 def test_root_exports_direct_adam_and_kron_transforms():
-    assert rollfast.scale_by_adam is scale_by_adam
-    assert rollfast.scale_by_kron is scale_by_kron
+    assert auxinax.scale_by_adam is scale_by_adam
+    assert auxinax.scale_by_kron is scale_by_kron
 
 
 def test_root_and_schedule_exports_public_config_helpers():
-    assert rollfast.PreconditionerMode is PreconditionerMode
-    assert rollfast.GradClipMode is GradClipMode
-    assert rollfast.precond_update_prob_schedule is precond_update_prob_schedule
-    assert rollfast.WeightingMode is WeightingMode
+    assert auxinax.PreconditionerMode is PreconditionerMode
+    assert auxinax.GradClipMode is GradClipMode
+    assert auxinax.precond_update_prob_schedule is precond_update_prob_schedule
+    assert auxinax.WeightingMode is WeightingMode
     assert schedules.PreconditionerMode is PreconditionerMode
     assert schedules.GradClipMode is GradClipMode
     assert schedules.precond_update_prob_schedule is precond_update_prob_schedule
