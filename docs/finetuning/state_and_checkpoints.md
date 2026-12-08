@@ -170,6 +170,10 @@ checkpoint produced with the new structural schema and does not load pickle file
 through a temporary file before replacing its destination, but its read path still executes pickle and requires
 `trusted=True`.
 
+Auxinax does not restore checkpoints written by Rollfast 1.x, the package's name before 2.0.0. Their format tags and
+recorded module paths name `rollfast`, and every loader raises `OptimizerStateRestoreError` saying the checkpoint was
+written by Rollfast 1.x. Finish or restore those runs with Rollfast 1.x.
+
 Equimo model/delta serialization remains separate. Save the Equimo model or fine-tuning bundle with Equimo, and save the
 Auxinax optimizer state alongside it with the same training step metadata.
 
@@ -214,7 +218,6 @@ A checkpoint whose precision policy keeps master parameters should store them: r
 weights loses the residual updates that only the masters held. `make_state_checkpoint` warns when they are omitted and
 raises for `master_params="always"`. With `parameter_rounding="stochastic"`, it requires the RNG streams.
 
-`RNGStreams`, `StepCounters`, and `FineTuneStepState` are registered PyTrees. `RNGStreams` and `StepCounters` keep the
-field-based array checkpoint schema used by earlier 1.x releases, so their checkpoints remain loadable. Manifests
-written before the `parameter_rounding`, `min_loss_scale`, and `max_loss_scale` precision fields existed compare as if
-they held the defaults.
+`RNGStreams`, `StepCounters`, and `FineTuneStepState` are registered PyTrees. The array checkpoint schema describes
+`RNGStreams` and `StepCounters` field by field. Manifests written before the `parameter_rounding`, `min_loss_scale`, and
+`max_loss_scale` precision fields existed compare as if they held the defaults.

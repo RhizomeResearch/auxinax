@@ -8,7 +8,7 @@ Repository-specific reference for `auxinax` (Python 3.12+ JAX/Optax optimizers, 
   package topology (`optim`, `schedules`, `finetune`, `integrations`), global invariants, and links to every
   per-directory `EGM.md`. Read the target directory's `EGM.md` (including its `## Verification` command) before
   modifying code in it.
-- **Public stability & release gates:** See [docs/stability.md](docs/stability.md) for the 1.x public surface,
+- **Public stability & release gates:** See [docs/stability.md](docs/stability.md) for the 2.x public surface,
   deprecation, and checkpoint schema policy, and [docs/release-checklist.md](docs/release-checklist.md) for release
   gates.
 - **Design specs (future `docs/designs/`):** No `docs/designs/` directory exists yet. Once design specs are added under

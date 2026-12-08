@@ -1,9 +1,30 @@
 # Changelog
 
-All notable changes to Rollfast are documented here. Rollfast follows [Semantic Versioning](https://semver.org/) for the
-supported public API defined in [`docs/stability.md`](./docs/stability.md).
+All notable changes to Auxinax, published as Rollfast until 1.7.1, are documented here. Auxinax follows
+[Semantic Versioning](https://semver.org/) for the supported public API defined in
+[`docs/stability.md`](./docs/stability.md).
 
 ## Unreleased
+
+## [2.0.0] - 2026-12-08
+
+Rollfast is now Auxinax: the PyPI distribution is `auxinax` and the import package is `auxinax`. The algorithms,
+defaults, and optimizer state structure are unchanged from Rollfast 1.7.1, but checkpoints are not portable. Detailed
+release notes are available in [`docs/releases/2.0.0.md`](./docs/releases/2.0.0.md), and
+[`docs/migrating-to-2.0.md`](./docs/migrating-to-2.0.md) covers the switch.
+
+### Changed
+
+- **Breaking:** the distribution and import package are renamed from `rollfast` to `auxinax`. Every public name keeps
+  its place under `auxinax`, `auxinax.optim`, `auxinax.schedules`, `auxinax.finetune`, and `auxinax.integrations`.
+- **Breaking:** checkpoint identifiers name `auxinax`: the pickle and array checkpoint formats
+  (`auxinax.finetune.optimizer_state`, `auxinax.finetune.array_state`), the module paths recorded in array checkpoint
+  schemas, and the symmetric int8 codebook ID. Loading a checkpoint written by Rollfast 1.x raises
+  `OptimizerStateRestoreError` saying so.
+- **Breaking:** manifests record the installed version as `auxinax_revision` instead of `rollfast_revision`, and
+  fine-tuning method profiles name `auxinax` (`implemented_profile="auxinax_muon"`,
+  `matrix_optimizer="auxinax.optim.muon"`, `projection_profile="auxinax_memory_min_auto"`, and the like).
+- Project links point to the public repository at https://github.com/RhizomeResearch/auxinax.
 
 ## [1.7.1] - 2026-12-08
 
@@ -295,3 +316,4 @@ The first stable API release. Detailed release notes are available in
 [1.6.0]: https://gitlab.com/rhizome-labs/public/rollfast/-/tags/v1.6.0
 [1.7.0]: https://gitlab.com/rhizome-labs/public/rollfast/-/tags/v1.7.0
 [1.7.1]: https://github.com/RhizomeResearch/auxinax/tree/v1.7.1
+[2.0.0]: https://github.com/RhizomeResearch/auxinax/tree/v2.0.0

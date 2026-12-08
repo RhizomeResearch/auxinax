@@ -1,5 +1,8 @@
 # auxinax: Advanced Optimization Primitives in JAX
 
+> `auxinax` was published as `rollfast` until 1.7.1. See [`docs/migrating-to-2.0.md`](./docs/migrating-to-2.0.md) to
+> switch an existing project.
+
 `auxinax` is an optimization library for JAX, designed to implement cutting-edge optimizers that go beyond standard
 Euclidean gradient descent. It provides experimental algorithm implementations such as **Muon** (orthogonalized
 momentum), **PSGD** (Preconditioned Stochastic Gradient Descent), **PRISM** (Anisotropic Spectral Shaping), **Aurora**
@@ -11,6 +14,9 @@ wrapper.
 Built on top of the [Optax](https://github.com/google-deepmind/optax) ecosystem, `auxinax` supports JAX PyTrees,
 JIT-compiled updates, mixed precision, and partition-aware reductions. Accelerator performance and sharding behavior are
 workload-dependent and should be verified on the target hardware.
+
+The name comes from auxin, the plant hormone that sets up concentration gradients across tissues and so decides where,
+and in which direction, a plant grows. Likewise, `auxinax` shapes gradients to decide how parameters move.
 
 ## Algorithms
 
@@ -185,12 +191,12 @@ optional:
 pip install "auxinax[equinox]"
 ```
 
-Auxinax 1.x follows a documented API and checkpoint compatibility policy. The word “experimental” describes the maturity
+Auxinax 2.x follows a documented API and checkpoint compatibility policy. The word “experimental” describes the maturity
 of the research algorithms and reference profiles, not the stability of the supported Python API. See:
 
-- [`docs/stability.md`](./docs/stability.md) for the v1 compatibility contract;
-- [`docs/migrating-to-1.0.md`](./docs/migrating-to-1.0.md) when upgrading from 0.x;
-- [`docs/releases/1.7.0.md`](./docs/releases/1.7.0.md) and [`CHANGELOG.md`](./CHANGELOG.md) for release notes.
+- [`docs/stability.md`](./docs/stability.md) for the 2.x compatibility contract;
+- [`docs/migrating-to-2.0.md`](./docs/migrating-to-2.0.md) when upgrading from Rollfast 1.x;
+- [`docs/releases/2.0.0.md`](./docs/releases/2.0.0.md) and [`CHANGELOG.md`](./CHANGELOG.md) for release notes.
 
 ## Examples and Fine-Tuning
 
