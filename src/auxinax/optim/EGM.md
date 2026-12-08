@@ -12,8 +12,9 @@ optimizers.
 
 - Exported Submodule Namespaces (`[__init__.py:__all__]`):
 
-  - `adam`, `adam8`, `apollo`, `aurora`, `dimension_numbers`, `galore`, `hyperball`, `magma`, `muon`, `normuon`,
-    `orthogonalization`, `pion`, `prism`, `psgd`, `rmnp`, `sam`, `shampoo`, `soap`, `cautious`, `soda`, `trasmuon`.
+  - `adafactor`, `dion`, `adam`, `adam8`, `apollo`, `aurora`, `dimension_numbers`, `galore`, `hyperball`, `magma`,
+    `muon`, `normuon`, `orthogonalization`, `pion`, `prism`, `psgd`, `rmnp`, `sam`, `shampoo`, `soap`, `cautious`,
+    `soda`, `trasmuon`.
 
 - Dimension Routing & Orthogonalization (`[dimension_numbers.py]`, `[orthogonalization.py]`):
 
@@ -25,6 +26,9 @@ optimizers.
 
 - First-Order, Quantized & Subspace-Projected Optimizers (`[adam.py]`, `[adam8.py]`, `[galore.py]`, `[apollo.py]`):
 
+  - `adafactor` places FP32 row and column factors on their surviving parameter axes.
+  - `dion` tracks a residual and a right basis. `dion2` and `dion3` share selected-slice feedback and support explicit
+    local quotas. Dion3 also tracks selected neuron variances.
   - `ScaleByAdamState`, `scale_by_adam`, `adamw` (`[adam.py]`).
   - `DYNAMIC_SIGNED_CODEBOOK_ID`, `DYNAMIC_UNSIGNED_CODEBOOK_ID`, `SYMMETRIC_INT8_CODEBOOK_ID`, `BlockLayout`,
     `CodebookQuantizer`, `QuantizedBlocks`, `ScaleByAdam8State`, `quantize_blocks`, `dequantize_blocks`,
@@ -59,7 +63,8 @@ optimizers.
     `kron_hyperball`, `prism_hyperball`, `aurora_hyperball`, `riemannian_aurora_hyperball`
     (`hyperball_riemannian_aurora`) (`[hyperball.py]`).
   - `SodaState`, `soda`, `soda_adam`, `soda_prism`, `soda_kron`, `soda_muon`, `soda_rmnp` (`[soda.py:__all__]`).
-  - `global_l2_norm`, `sam_perturbation`, `add_perturbation` (`[sam.py:__all__]`).
+  - `global_l2_norm`, `sam_perturbation`, `add_perturbation` (`[sam.py:__all__]`). ASAM uses an inclusion mask and an
+    optional adaptive scaling mask. Absent gradient leaves preserve the corresponding parameters during perturbation.
   - `validate_magma_args`, `apply_magma_internal` (`[magma.py]`).
 
 - `soap` and `shampoo` maintain FP32 per-mode statistics. SOAP refreshes its projected Adam basis by QR. Shampoo batches

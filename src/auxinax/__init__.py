@@ -1,3 +1,4 @@
+from .optim.adafactor import adafactor
 from .optim.adam import adamw as adamw
 from .optim.adam import scale_by_adam as scale_by_adam
 from .optim.adam8 import adamw8 as adamw8
@@ -22,6 +23,7 @@ from .optim.aurora import (
 from .optim.cautious import cautious_preconditioner as cautious_preconditioner
 from .optim.dimension_numbers import MatrixDimensionNumbers as MatrixDimensionNumbers
 from .optim.dimension_numbers import WeightDimNumOrFn as WeightDimNumOrFn
+from .optim.dion import dion, dion2, dion3
 from .optim.hyperball import (
     adamw_hyperball as adamw_hyperball,
 )
@@ -166,6 +168,7 @@ __all__ = [
     "WeightDimNumOrFn",
     "WeightingMode",
     "__version__",
+    "adafactor",
     "adamw",
     "adamw8",
     "adamw_hyperball",
@@ -178,6 +181,9 @@ __all__ = [
     "contramuon",
     "contranormuon",
     "cosine_annealing_schedule",
+    "dion",
+    "dion2",
+    "dion3",
     "get_equinox_aurora_spec",
     "get_equinox_prism_spec",
     "global_l2_norm",

@@ -11,8 +11,12 @@ import jax.numpy as jnp
 from .adapter_optim import LoRAFAConfig, LoRAProConfig
 from .config import (
     AccumulationConfig,
+    AdafactorConfig,
     APOLLOConfig,
     AuroraConfig,
+    Dion2Config,
+    Dion3Config,
+    DionConfig,
     EMAConfig,
     GaLoreConfig,
     GradientPolicy,
@@ -34,6 +38,10 @@ from .config import (
 FineTuneMethod = (
     GaLoreConfig
     | APOLLOConfig
+    | AdafactorConfig
+    | DionConfig
+    | Dion2Config
+    | Dion3Config
     | SOAPConfig
     | ShampooConfig
     | LoRAFAConfig

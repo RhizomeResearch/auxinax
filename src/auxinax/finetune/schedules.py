@@ -7,6 +7,7 @@ from typing import Any, cast
 import jax.numpy as jnp
 import optax
 
+from auxinax.optim.adafactor import _relative_step_size
 from auxinax.schedules.cosine_annealing import cosine_annealing_schedule
 from auxinax.schedules.interval import interval_schedule
 from auxinax.schedules.wsd import wsd_schedule
@@ -38,6 +39,8 @@ def _interval_indexed_schedule(
 ) -> optax.Schedule:
     if config.kind == "constant":
         return _constant_schedule(peak_lr)
+    if config.kind == "adafactor_relative":
+        return lambda count: _relative_step_size(count, peak_lr)
     if config.total_steps is None:
         raise ValueError(f"{config.kind!r} schedule requires total_steps.")
     if config.kind in {"warmup_cosine", "linear", "polynomial"}:

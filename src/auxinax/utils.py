@@ -217,6 +217,18 @@ def _apply_weight_decay_tree(
     )
 
 
+def _add_decayed_weights(rate: float) -> optax.GradientTransformation:
+    """Apply a fixed decay in the update dtype even when weights are FP16."""
+    _validate_nonnegative_static_scalar("weight_decay", rate)
+
+    def decay(updates, params):
+        if params is None:
+            raise ValueError("Weight decay requires params.")
+        return _apply_weight_decay_tree(updates, params, rate)
+
+    return optax.stateless(decay)
+
+
 def _run_if(pred: jax.Array, fn: Callable[[Any], Any], operand: Any) -> Any:
     """Return ``fn(operand)`` when ``pred`` holds and ``operand`` otherwise.
 

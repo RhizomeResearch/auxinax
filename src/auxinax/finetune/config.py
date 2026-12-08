@@ -30,6 +30,7 @@ SCHEMA_VERSION = 1
 
 ScheduleKind = Literal[
     "constant",
+    "adafactor_relative",
     "warmup_cosine",
     "cosine_annealing",
     "wsd",
@@ -53,6 +54,10 @@ OptimizerName = Literal[
     "adamw8",
     "apollo_adamw",
     "galore_adamw",
+    "adafactor",
+    "dion",
+    "dion2",
+    "dion3",
     "soap",
     "shampoo",
     "lora_fa",
@@ -123,6 +128,7 @@ class ScheduleConfig:
     def __post_init__(self) -> None:
         supported_kinds = (
             "constant",
+            "adafactor_relative",
             "warmup_cosine",
             "cosine_annealing",
             "wsd",
@@ -412,7 +418,12 @@ class GradientPolicy:
 
 @dataclass(frozen=True)
 class AccumulationConfig:
-    """Microbatch accumulation settings."""
+    """Microbatch accumulation settings.
+
+    A positive flora_rank enables a fresh one-sided FP32 Gaussian sketch per
+    window for eligible matrices. flora_min_dim sets the shortest eligible
+    axis. flora_seed makes projected updates reproducible across checkpoints.
+    """
 
     steps: int = 1
     normalization: Normalization = "examples"
@@ -421,7 +432,28 @@ class AccumulationConfig:
     reduce_after_accumulation: bool = True
     finite_policy: Literal["discard_window", "error"] = "discard_window"
 
+    flora_rank: int | None = None
+    flora_min_dim: int = 128
+    flora_seed: int = 0
+
     def __post_init__(self) -> None:
+        if self.flora_rank is not None:
+            if (
+                type(self.flora_rank) is not int
+                or self.flora_rank < 1
+                or self.steps < 2
+            ):
+                raise ValueError(
+                    "Flora requires a positive integer rank and at least two accumulation steps."
+                )
+            if (
+                type(self.flora_min_dim) is not int
+                or self.flora_min_dim < 1
+                or _canonical_dtype(self.accumulate_dtype) != jnp.float32
+            ):
+                raise ValueError(
+                    "Flora requires a positive minimum dimension and FP32 accumulation."
+                )
         if self.steps <= 0:
             raise ValueError("steps must be positive.")
         if self.remainder != "error":
@@ -450,12 +482,24 @@ class AccumulationConfig:
             "accumulate_dtype": _dtype_name(self.accumulate_dtype),
             "reduce_after_accumulation": self.reduce_after_accumulation,
             "finite_policy": self.finite_policy,
+            **(
+                {
+                    "flora_rank": self.flora_rank,
+                    "flora_min_dim": self.flora_min_dim,
+                    "flora_seed": self.flora_seed,
+                }
+                if self.flora_rank is not None
+                else {}
+            ),
         }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> AccumulationConfig:
         return cls(
             steps=data.get("steps", 1),
+            flora_rank=data.get("flora_rank"),
+            flora_min_dim=data.get("flora_min_dim", 128),
+            flora_seed=data.get("flora_seed", 0),
             normalization=data.get("normalization", "examples"),
             remainder=data.get("remainder", "error"),
             accumulate_dtype=_dtype_from_name(data.get("accumulate_dtype", "float32")),
@@ -1339,6 +1383,52 @@ class ScheduleFreeConfig:
 
 
 @dataclass(frozen=True)
+class AdafactorConfig:
+    """Factored second moments and update clipping using the Optax convention."""
+
+    factored: bool = True
+    min_dim_size_to_factor: int = 128
+    decay_rate: float = 0.8
+    clipping_threshold: float | None = 1.0
+    multiply_by_parameter_scale: bool = True
+    parameter_scale_floor: float = 1e-3
+    momentum: float | None = None
+    eps: float = 1e-30
+
+
+@dataclass(frozen=True)
+class DionConfig:
+    """Low-rank power iteration with FP32 error feedback."""
+
+    rank_fraction: float = 0.25
+    mu: float = 0.95
+    power_iters: int = 1
+    rank_multiple_of: int = 1
+
+
+@dataclass(frozen=True)
+class Dion2Config:
+    """L1-selected submatrix orthogonalization along a logical weight axis."""
+
+    selection_axis: Literal["rows", "columns", "shorter"] = "shorter"
+    selection_shards: int = 1
+    fraction: float = 0.25
+    ef_decay: float = 0.95
+    adjust_lr: Literal["spectral_norm", "rms_norm"] | None = "spectral_norm"
+
+
+@dataclass(frozen=True)
+class Dion3Config:
+    """L1-selected row orthogonalization with neuronwise variance."""
+
+    selection_shards: int = 1
+    fraction: float = 0.25
+    mu: float = 0.95
+    muon_beta2: float = 0.95
+    adjust_lr: Literal["spectral_norm", "rms_norm"] | None = "spectral_norm"
+
+
+@dataclass(frozen=True)
 class SOAPConfig:
     precondition_frequency: int = 10
     max_precond_dim: int = 10000
@@ -1861,11 +1951,15 @@ __all__ = (
     "AccumulationConfig",
     "AccumulationState",
     "AdaLoRAControllerConfig",
+    "AdafactorConfig",
     "AlgorithmSemantics",
     "AuxLossRule",
     "AveragingSourceView",
     "CompiledGroup",
     "CompiledPolicyTrees",
+    "Dion2Config",
+    "Dion3Config",
+    "DionConfig",
     "EMAConfig",
     "FineTuneStepState",
     "GaLoreConfig",

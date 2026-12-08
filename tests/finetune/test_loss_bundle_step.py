@@ -379,7 +379,8 @@ def test_stateful_loss_bundle_accumulation_discards_nonfinite_window():
 
 
 @pytest.mark.parametrize("use_jit", (False, True))
-def test_accumulated_overflow_reports_discard_and_recovers(use_jit):
+@pytest.mark.parametrize(("large", "normalizer"), ((3e38, 1.0), (1e20, 1e-20)))
+def test_accumulated_overflow_reports_discard_and_recovers(use_jit, large, normalizer):
     plan = _single_weight_plan()
     optimizer = axft.adamw_from_plan(
         plan,
@@ -390,10 +391,10 @@ def test_accumulated_overflow_reports_discard_and_recovers(use_jit):
     )
     accumulation = axft.AccumulationConfig(steps=2)
 
-    def loss(params, factor):
+    def loss(params, factor, n):
         return axft.LossBundle(
             loss_sum=params["w"] * factor,
-            normalizer=jnp.asarray(1.0),
+            normalizer=n,
             metrics_sums={},
             metric_normalizers={},
             new_model_state=None,
@@ -410,7 +411,11 @@ def test_accumulated_overflow_reports_discard_and_recovers(use_jit):
     original = params["w"]
     for _ in range(2):
         params, state, accumulator, info = step(
-            params, state, accumulator, jnp.asarray(3e38, dtype=jnp.float32)
+            params,
+            state,
+            accumulator,
+            jnp.asarray(large, dtype=jnp.float32),
+            jnp.asarray(normalizer),
         )
     assert not bool(info.update_applied)
     assert not bool(info.all_finite)
@@ -420,7 +425,7 @@ def test_accumulated_overflow_reports_discard_and_recovers(use_jit):
 
     for _ in range(2):
         params, state, accumulator, info = step(
-            params, state, accumulator, jnp.asarray(1.0)
+            params, state, accumulator, jnp.asarray(1.0), jnp.asarray(1.0)
         )
     assert bool(info.update_applied)
     assert bool(info.all_finite)

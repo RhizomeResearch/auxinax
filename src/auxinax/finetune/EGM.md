@@ -19,17 +19,20 @@ optimizer state migration, diagnostics, host offloading, and single-file or mult
   - `SCHEMA_VERSION`, `OptimizerConfig`, `OptimizerProfile`, `ScheduleConfig`, `SchedulePoint`, `GradientPolicy`,
     `AccumulationConfig`, `PrecisionConfig`, `PrecisionReport`, `StateQuantizationConfig`, `GroupRule`, `PlanGroup`,
     `CompiledGroup`, `EMAConfig`, `SWAConfig`, `SAMConfig`, `ASAMConfig`, `AdaLoRAControllerConfig`, `GaLoreConfig`,
-    `APOLLOConfig`, `MuonConfig`, `LoRAPlusConfig`, `ShardingPolicy`, `StateOffloadPolicy`, `LossBundle`, `AuxLossRule`,
-    `NormalizedLeaf`, `CompiledPolicyTrees`, `AlgorithmSemantics`, `OptimizerReport`, `OptimizerBundle`,
-    `AccumulationState`, `LossScaleState`, `StepCounters`, `RNGStreams`, `FineTuneStepState`, `AveragingSourceView`
-    (`[config.py:__all__]`, `[__init__.py:__all__]`), plus module `Literal` type aliases `ScheduleKind`, `StepCounter`,
-    `NonFinitePolicy`, `Normalization`, `SAMNorm`, `ParameterRounding`, `PrecisionMode`, `OptimizerName`, and
-    `ProfileFidelity` (`[config.py]`).
+    `AdafactorConfig`, `DionConfig`, `Dion2Config`, `Dion3Config`, `APOLLOConfig`, `MuonConfig`, `LoRAPlusConfig`,
+    `ShardingPolicy`, `StateOffloadPolicy`, `LossBundle`, `AuxLossRule`, `NormalizedLeaf`, `CompiledPolicyTrees`,
+    `AlgorithmSemantics`, `OptimizerReport`, `OptimizerBundle`, `AccumulationState`, `LossScaleState`, `StepCounters`,
+    `RNGStreams`, `FineTuneStepState`, `AveragingSourceView` (`[config.py:__all__]`, `[__init__.py:__all__]`), plus
+    module `Literal` type aliases `ScheduleKind`, `StepCounter`, `NonFinitePolicy`, `Normalization`, `SAMNorm`,
+    `ParameterRounding`, `PrecisionMode`, `OptimizerName`, and `ProfileFidelity` (`[config.py]`).
   - `DEFAULT_NO_DECAY_TAGS`, `FineTuneOptimizerRecipe`, `no_decay_rules`, `discriminative_adamw_rules`,
     `head_backbone_adamw`, `full_ft_adamw`, `partial_ft_adamw`, `linear_probe_adamw`, `lora_adamw`, `adapters_adamw`,
     `prompts_adamw`, `bitfit_adamw`, `bf16_mixed_precision`, `bf16_master_free_precision`, `fp16_mixed_precision`
     (`[recipes.py:__all__]`).
   - `build_schedule`, `preview_schedule` (`[schedules.py:__all__]`).
+
+- `[flora.py]` stores one projection key per accumulation window and a one-sided FP32 sketch per eligible matrix. Both
+  the compiled optimizer and the weighted loss-bundle step reconstruct on the update boundary.
 
 - Optimizer Compilation, Transforms & Step Builders (`[builders.py]`, `[transforms.py]`, `[step.py]`,
   `[update_status.py]`):

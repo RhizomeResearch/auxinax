@@ -10,10 +10,12 @@ import jax
 import jax.numpy as jnp
 import optax
 
+from auxinax.optim.adafactor import adafactor
 from auxinax.optim.adam import adamw, scale_by_adam
 from auxinax.optim.adam8 import adamw8
 from auxinax.optim.apollo import apollo_adamw, apollo_state_nbytes
 from auxinax.optim.aurora import aurora
+from auxinax.optim.dion import dion, dion2, dion3
 from auxinax.optim.galore import galore_adamw, projected_state_nbytes
 from auxinax.optim.muon import muon as auxinax_muon
 from auxinax.optim.prism import prism
@@ -33,10 +35,14 @@ from .adapter_optim import LoRAFAConfig, LoRAProConfig, adapter_transform
 from .averaging import _build_averaging
 from .config import (
     AccumulationConfig,
+    AdafactorConfig,
     APOLLOConfig,
     AuroraConfig,
     AveragingSourceView,
     CompiledGroup,
+    Dion2Config,
+    Dion3Config,
+    DionConfig,
     EMAConfig,
     GaLoreConfig,
     GradientPolicy,
@@ -59,6 +65,7 @@ from .config import (
     StateQuantizationConfig,
     SWAConfig,
 )
+from .flora import flora_multisteps
 from .groups import compile_groups, lora_plus_rules, unmatched_rule_warnings
 from .recipes import FineTuneMethod, FineTuneOptimizerRecipe
 from .schedules import build_schedule, preview_schedule
@@ -210,6 +217,10 @@ def _validate_builder_precision(
 
 
 _METHOD_FAMILIES: dict[type, OptimizerName] = {
+    AdafactorConfig: "adafactor",
+    DionConfig: "dion",
+    Dion2Config: "dion2",
+    Dion3Config: "dion3",
     SOAPConfig: "soap",
     ShampooConfig: "shampoo",
     LoRAFAConfig: "lora_fa",
@@ -247,6 +258,12 @@ def _resolve_method(method: FineTuneMethod | None, optimizer: OptimizerConfig | 
     if isinstance(method, SOAPConfig):
         optimizer = OptimizerConfig(
             name=family, base_lr=0.003, b1=0.95, b2=0.95, eps=1e-8, weight_decay=0.01
+        )
+    elif isinstance(method, AdafactorConfig):
+        optimizer = OptimizerConfig(name=family, base_lr=0.01, weight_decay=0)
+    elif isinstance(method, (DionConfig, Dion2Config, Dion3Config)):
+        optimizer = OptimizerConfig(
+            name=family, base_lr=0.01, b2=0.95, eps=1e-8, weight_decay=0.01
         )
     elif isinstance(method, APOLLOConfig):
         optimizer = OptimizerConfig(
@@ -318,7 +335,11 @@ def compile_optimizer(
     method, optimizer = _resolve_method(method, optimizer)
     if method is not None:
         if schedule is None:
-            schedule = ScheduleConfig(kind="constant")
+            schedule = ScheduleConfig(
+                kind="adafactor_relative"
+                if isinstance(method, AdafactorConfig)
+                else "constant"
+            )
         if gradient_policy is None:
             gradient_policy = GradientPolicy(clip_global_norm=None)
     optimizer = OptimizerConfig() if optimizer is None else optimizer
@@ -489,7 +510,19 @@ def compile_optimizer(
             g.source_label: policy if g.optimizer == "apollo_adamw" else g.optimizer
             for g in compiled_groups
         }
-    elif isinstance(method, (SOAPConfig, ShampooConfig, LoRAProConfig, LoRAFAConfig)):
+    elif isinstance(
+        method,
+        (
+            AdafactorConfig,
+            DionConfig,
+            Dion2Config,
+            Dion3Config,
+            SOAPConfig,
+            ShampooConfig,
+            LoRAProConfig,
+            LoRAFAConfig,
+        ),
+    ):
         _require_optimizer_schedule_clock(schedule, optimizer.name)
         if jnp.dtype(precision.moment_dtype) != jnp.float32:
             raise ValueError(f"{optimizer.name} requires FP32 moment storage.")
@@ -509,7 +542,7 @@ def compile_optimizer(
             )
         else:
             transforms = {}
-            for group in compiled_groups:
+            for index, group in enumerate(compiled_groups):
                 lr = build_schedule(schedule, peak_lr=group.effective_lr)
                 if isinstance(method, SOAPConfig):
                     tx_group = soap(
@@ -519,6 +552,27 @@ def compile_optimizer(
                         eps=optimizer.eps,
                         weight_decay=group.weight_decay_value,
                         **asdict(method),
+                    )
+                elif isinstance(method, AdafactorConfig):
+                    tx_group = adafactor(
+                        lr, weight_decay=group.weight_decay_value, **asdict(method)
+                    )
+                elif isinstance(method, (DionConfig, Dion2Config, Dion3Config)):
+                    options = asdict(method)
+                    if isinstance(method, DionConfig):
+                        options["key"] = jax.random.fold_in(_fresh_prng_key(key), index)
+                    factory = {
+                        DionConfig: dion,
+                        Dion2Config: dion2,
+                        Dion3Config: dion3,
+                    }[type(method)]
+                    tx_group = factory(
+                        lr,
+                        weight_decay=group.weight_decay_value,
+                        eps=optimizer.eps,
+                        adam_b1=optimizer.b1,
+                        adam_b2=optimizer.b2,
+                        **options,
                     )
                 else:
                     tx_group = shampoo(
@@ -697,6 +751,8 @@ def _with_guard_and_accumulation(
     tx = _apply_gradient_policy(tx, gradient_policy)
     if schedule.step_counter == "attempt" and gradient_policy.nonfinite == "skip":
         tx = _consume_rejected_attempts(cast(optax.GradientTransformationExtraArgs, tx))
+    if accumulation.flora_rank is not None:
+        return flora_multisteps(tx, accumulation)
     if accumulation.steps > 1:
         return cast(
             optax.GradientTransformation,

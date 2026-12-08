@@ -9,6 +9,7 @@ import jax.numpy as jnp
 
 from auxinax.utils import (
     AxisName,
+    _is_aux_leaf,
     _squared_magnitude_f32,
     resolve_partition_norm_axis_name,
 )
@@ -48,6 +49,7 @@ def sam_perturbation(
     eta: float = 0.0,
     eps: float = 1e-12,
     mask: Any | None = None,
+    adaptive_mask: Any | None = None,
     axis_name: AxisName | None = None,
     partition_axis_names: AxisName | None = None,
     replicated_axis_names: AxisName | None = None,
@@ -57,7 +59,7 @@ def sam_perturbation(
     ASAM uses the common diagonal normalization derived from the constraint
     ``||T_w^{-1} epsilon|| <= rho``: with ``T_w = abs(w) + eta``, the returned
     perturbation is proportional to ``T_w ** 2 * grad`` and normalized by
-    ``||T_w * grad||``.
+    ``||T_w * grad||``. An included leaf with a false adaptive_mask uses T=1.
     """
 
     if rho <= 0.0:
@@ -69,28 +71,34 @@ def sam_perturbation(
     if adaptive and params is None:
         raise ValueError("adaptive SAM requires params.")
 
-    mask = (
-        jax.tree.map(
-            lambda g: None if g is None else True,
+    if adaptive_mask is not None and not adaptive:
+        raise ValueError("adaptive_mask requires adaptive SAM.")
+    included = jax.tree.map(lambda _: True, grads) if mask is None else mask
+    if adaptive:
+        selected = included if adaptive_mask is None else adaptive_mask
+        factors = jax.tree.map(
+            lambda g, p, use: (
+                g
+                if _is_aux_leaf(g)
+                else jnp.where(use, jnp.abs(p).astype(jnp.float32) + eta, 1.0)
+            ),
             grads,
-            is_leaf=lambda x: x is None,
+            params,
+            selected,
+            is_leaf=_is_aux_leaf,
         )
-        if mask is None
-        else mask
-    )
-
+    else:
+        factors = jax.tree.map(lambda _: 1.0, grads)
     direction = jax.tree.map(
-        lambda g, p, m: _direction_leaf(
-            g,
-            p,
-            m,
-            adaptive=adaptive,
-            eta=eta,
+        lambda g, factor, use: (
+            g
+            if _is_aux_leaf(g)
+            else jnp.where(use, g.astype(jnp.result_type(g, jnp.float32)) * factor, 0)
         ),
         grads,
-        grads if params is None else params,
-        mask,
-        is_leaf=lambda x: x is None,
+        factors,
+        included,
+        is_leaf=_is_aux_leaf,
     )
     direction_norm = global_l2_norm(
         direction,
@@ -100,18 +108,13 @@ def sam_perturbation(
     )
     scale = rho / (direction_norm + eps)
     perturbation = jax.tree.map(
-        lambda d, p, m: _perturb_leaf(
-            d,
-            p,
-            m,
-            scale,
-            adaptive=adaptive,
-            eta=eta,
+        lambda d, factor, use: (
+            d if _is_aux_leaf(d) else jnp.where(use, d * factor * scale, 0)
         ),
         direction,
-        direction if params is None else params,
-        mask,
-        is_leaf=lambda x: x is None,
+        factors,
+        included,
+        is_leaf=_is_aux_leaf,
     )
     return perturbation, global_l2_norm(
         perturbation,
@@ -125,51 +128,11 @@ def add_perturbation(params: Any, perturbation: Any) -> Any:
     """Return ``params + perturbation`` while preserving absent leaves."""
 
     return jax.tree.map(
-        lambda p, e: None if p is None else p + e,
-        params,
+        lambda e, p: p if _is_aux_leaf(e) or _is_aux_leaf(p) else p + e,
         perturbation,
-        is_leaf=lambda x: x is None,
+        params,
+        is_leaf=_is_aux_leaf,
     )
-
-
-def _direction_leaf(
-    grad: Any,
-    param: Any,
-    mask: bool | None,
-    *,
-    adaptive: bool,
-    eta: float,
-) -> Any:
-    if grad is None:
-        return None
-    if not bool(mask):
-        return jnp.zeros_like(grad)
-    grad = grad.astype(
-        jnp.complex64
-        if jnp.issubdtype(grad.dtype, jnp.complexfloating)
-        else jnp.float32
-    )
-    if not adaptive:
-        return grad
-    return (jnp.abs(param).astype(jnp.float32) + eta) * grad
-
-
-def _perturb_leaf(
-    direction: Any,
-    param: Any,
-    mask: bool | None,
-    scale: jax.Array,
-    *,
-    adaptive: bool,
-    eta: float,
-) -> Any:
-    if direction is None:
-        return None
-    if not bool(mask):
-        return jnp.zeros_like(direction)
-    if not adaptive:
-        return direction * scale
-    return (jnp.abs(param).astype(jnp.float32) + eta) * direction * scale
 
 
 __all__ = ("add_perturbation", "global_l2_norm", "sam_perturbation")

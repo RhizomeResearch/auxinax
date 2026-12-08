@@ -64,6 +64,8 @@ uv run mdformat --check --wrap 120 ./*.md benchmarks docs examples src tests
   arrays. JIT can move those counters. Array checkpoint restore must preserve that behavior. Use the logical sharding
   index map for typed RNG keys, whose shard indices can include a physical key-word axis. Verify the next compiled
   update when changing restoration logic.
+- **CUDA qualification with callbacks:** Set `JAX_PLATFORMS=cuda,cpu` and assert that the default devices are GPUs. The
+  host-side observer in the loss-bundle boundary test requires a CPU backend even when every training step runs on CUDA.
 - **Local `Meristax` integration testing:** Integration tests default to the `meristax` release in `uv.lock`; test
   against a local checkout without mutating the lock via
   `devenv shell -- uv run --with-editable ../Equimo pytest tests/test_meristax_integration.py tests/integrations`.

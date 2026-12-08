@@ -1,10 +1,10 @@
 # Choosing a research optimizer
 
 Use `compile_optimizer(plan, method=...)` for a structural fine-tuning plan. The method object selects the algorithm and
-its numerical settings. With only a method supplied, the compiler uses a constant learning rate, FP32 moments and no
-global gradient clipping. An explicit `OptimizerConfig` supplies the common hyperparameters as a complete set. Inspect
-`bundle.report.group_table()` for the effective learning rates and decay and `bundle.manifest()` for the configuration
-that travels with the optimizer state.
+its numerical settings. With only a method supplied, the compiler uses FP32 moments and disables global gradient
+clipping. The learning rate is constant except for Adafactor's relative-step schedule. An explicit `OptimizerConfig`
+supplies the common hyperparameters as a complete set. Inspect `bundle.report.group_table()` for the effective learning
+rates and decay and `bundle.manifest()` for the configuration that travels with the optimizer state.
 
 ```python
 import auxinax.finetune as ft
@@ -43,6 +43,57 @@ the scalable default using the state estimator for your own shapes.
 Both Shampoo profiles floor inverse-root eigenvalues at the FP32 resolution of each block. This matters for
 rank-deficient gradients, where roundoff in a nominally zero eigenvalue can amplify an update by orders of magnitude.
 Below that resolution, a smaller `matrix_epsilon` cannot recover the missing precision.
+
+### Adafactor and the Dion family
+
+`auxinax.adafactor(learning_rate)` factors the two largest axes when both have at least 128 entries. For an eligible
+matrix with shape `(m, n)`, its second moment takes `m + n` FP32 values. Smaller leaves use dense statistics. `momentum`
+adds a dense first moment. Both entry points default to the paper's relative step size `min(0.01, 1/sqrt(t))` starting
+at `t=1`, update RMS clipping at 1, parameter RMS scaling with a floor of 0.001 and zero decay. Supply an explicit LR to
+the direct constructor or a `ScheduleConfig` to the plan to change the schedule. Set `factored=False` for dense
+statistics. When enabled, `weight_decay` is the fraction of the parameter subtracted each update, independent of LR.
+Four-step FP32 tests cover Optax's factored and dense paths, a changing LR, momentum and decay.
+[Adafactor paper](https://proceedings.mlr.press/v80/shazeer18a.html) and
+[Optax Adafactor](https://github.com/google-deepmind/optax/blob/v0.2.8/optax/_src/alias.py).
+
+| Method           | Matrix update and state                                                                                                     | Controls                                                                                                                                                                                       |
+| ---------------- | --------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Dion             | Power iteration on a dense error-feedback buffer plus a skinny right basis. Householder QR orthogonalizes the left factor.  | `rank_fraction` defaults to 0.25. `rank_multiple_of` rounds the rank up and `power_iters` sets the number of passes. The Microsoft reference class also supports full rank and defaults to it. |
+| Dion2            | Orthogonalize the largest L1 slices of accumulated momentum. Damp those slices and retain the other slices for later steps. | `fraction` defaults to 0.25. `ef_decay` controls feedback and `selection_axis` accepts `"shorter"`, `"rows"` and `"columns"`.                                                                  |
+| Dion3 (NorDion2) | Select output rows and use NorMuon normalization on those rows. This adds one FP32 variance value per row.                  | `mu` damps selected momentum. `muon_beta2` controls variance. `fraction` has the same meaning as in Dion2.                                                                                     |
+
+Use `ft.DionConfig`, `ft.Dion2Config`, `ft.Dion3Config` or `ft.AdafactorConfig` with `compile_optimizer`. Dion2 and
+Dion3 treat leading dimensions as independent matrices and use five FP32 Polar Express iterations. Vectors and scalars
+use AdamW. Original Dion also sends tensors with more than two axes to AdamW. The default spectral LR adjustment
+multiplies a matrix's direction by `sqrt(rows / columns)`. Direct constructors accept an Optax schedule.
+[Dion paper](https://arxiv.org/abs/2504.05295), [Dion3 paper](https://arxiv.org/abs/2608.11612) and
+[Microsoft implementation](https://github.com/microsoft/dion/tree/7692479288f928a3d61d1cc58137b4dbe4f71000).
+
+For globally sharded parameters, initialize on their mesh and pass global gradients to the ordinary jitted update. Dion2
+and Dion3 use exact global top-k by default. To reproduce the reference's local row-selection quotas on a four-way row
+partition, use `Dion2Config(selection_axis="rows", selection_shards=4)` or `Dion3Config(selection_shards=4)`. Changing
+that partition count can change which rows receive updates. For a mapped data-parallel step with local gradients and
+replicated weights, the direct `dion` constructor takes `replica_axis_name`. It averages skinny factors when their
+combined payload is smaller than the full gradient. Supply unreduced gradients when using this option. Dion2 and Dion3
+average the gradient over a supplied replica axis before selection. Fixed-input tall and wide traces cover all three
+methods. The authors' BF16 polar arithmetic has a separate direction comparison alongside the same equations run in
+FP32. [Trace settings](../../tests/reference/README.md) and
+[two-GPU measurements](../../benchmarks/finetuning/README.md).
+
+### Flora accumulation
+
+`AccumulationConfig(steps=4, flora_rank=8)` accumulates a one-sided Gaussian sketch of each eligible matrix and
+regenerates its projection at the update boundary. Rank eight stores `8 * max(rows, columns)` FP32 elements per eligible
+matrix. The default minimum dimension is 128. Vectors, complex leaves, matrices too small to save space and matrices
+with aspect ratio above 16 keep dense buffers. `flora_min_dim` and `flora_seed` control eligibility and the projection
+sequence. The saved window key reproduces the projection on resume. A successful or discarded window starts a fresh
+projection.
+
+Use the compiled bundle for equal-weight microbatches. For unequal token, pixel or example counts, compile the inner
+optimizer with one step and pass the Flora config to `make_accumulating_loss_bundle_update_step`. It sums gradient
+numerators and divides by the window's actual normalizer. Reconstruction is approximate. Test the rank against both task
+loss and the compiled step's peak memory. [Flora paper](https://arxiv.org/abs/2402.03293) and
+[authors' Optax accumulator](https://github.com/BorealisAI/flora-opt/blob/f329bbc1b6dd08f0d677d369f77ef8cfcae4fcef/flora_opt/optimizers/optax/__init__.py).
 
 ### Cautious updates
 
@@ -111,12 +162,23 @@ trained. [Algorithm guide](../../README.md#algorithms),
 
 ### SAM and ASAM
 
-Auxinax's SAM ascent perturbation matches the reference with weights and biases. For ASAM, Auxinax applies the diagonal
-scale `abs(param) + eta` to every included leaf. The reference applies it to parameters whose name contains `weight` and
-uses an unscaled SAM direction for biases. A weights-only FP32 comparison agreed within 1e-8. Excluding a bias with
-Auxinax's perturbation mask removes its direction entirely, which changes the normalization across the remaining leaves.
-[ASAM paper](https://proceedings.mlr.press/v139/kwon21b.html) and
+For ASAM, the inclusion mask determines which leaves contribute to the perturbation. The independent `adaptive_mask`
+selects which included leaves use `abs(param) + eta` in the ascent norm and direction. An included leaf with a false
+adaptive mask uses a scale of one. To reproduce the authors' mixed weight/bias rule, include both with
+`ASAMConfig(enabled=True, perturb_bias=True)` and pass a PyTree that is true for weights and false for biases to the SAM
+step builder. Include normalization parameters explicitly when appropriate for the model. Omitting `adaptive_mask`
+scales all included leaves. [ASAM paper](https://proceedings.mlr.press/v139/kwon21b.html) and
 [reference ascent step, archived source](https://github.com/shi27feng/ASAM/blob/f156a680171db16d551c0d85cba2514fa3bff6a2/asam.py).
+
+### DoRA with Meristax
+
+The zero-dropout DoRA replay uses a real Meristax PEFT plan, nonzero A and B factors, and a trainable magnitude. It
+compares predictions, gradients of all three trainables, a decayed AdamW step and folded weights against NVLabs.
+`norm_gradient="full"` differentiates the row norm. `"detached"` reproduces the authors' `dora_simple` switch. Both
+dense and factored norms are exercised with FP32 and BF16 weights. The oracle uses FP32. For nonzero training dropout,
+NVLabs also masks the base-weight correction term, while this Meristax implementation applies dropout to the low-rank
+projection. The replay uses the common zero-dropout definition. [DoRA paper](https://arxiv.org/abs/2402.09353) and
+[NVlabs reference layer](https://github.com/NVlabs/DoRA/blob/7e2f10abbe8efe212c8fca1d983ae1d04ef13a18/commonsense_reasoning/peft/src/peft/tuners/dora.py).
 
 ### Magma
 

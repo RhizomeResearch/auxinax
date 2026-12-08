@@ -574,3 +574,61 @@ def test_galore_gather_policy_uses_actual_matrix_placement():
         axft.compile_optimizer(plan, method=replace(method, allow_gathered_svd=False))
     bundle = axft.compile_optimizer(plan, method=method)
     assert bundle.method_config["basis_refresh_communication_bytes"] == p.size * 4
+
+
+@pytest.mark.parametrize("method", ("adafactor", "dion", "dion2", "dion3"))
+@pytest.mark.parametrize("dtype", (jnp.bfloat16, jnp.float16))
+def test_low_precision_matrix_updates_follow_parameter_mesh(method, dtype):
+    import auxinax as ax
+
+    mesh = Mesh(np.array(jax.devices()), ("model",))
+    rows = NamedSharding(mesh, P("model", None))
+    weights = jax.random.normal(jax.random.PRNGKey(5), (16, 8)).astype(dtype)
+    kwargs = {"min_dim_size_to_factor": 4} if method == "adafactor" else {}
+    tx = getattr(ax, method)(0.01, **kwargs)
+    p = jax.device_put(weights, rows)
+    state, oracle = tx.init(p), tx.init(weights)
+    update = jax.jit(tx.update)
+    for grad in (jnp.zeros_like(weights), weights, -weights * 0.33):
+        delta, state = update(jax.device_put(grad, rows), state, p)
+        expected, oracle = update(grad, oracle, weights)
+        np.testing.assert_allclose(
+            delta.astype(jnp.float32),
+            expected.astype(jnp.float32),
+            rtol=2e-4,
+            atol=1e-5,
+        )
+        assert delta.sharding.is_equivalent_to(rows, 2)
+        assert jnp.all(jnp.isfinite(delta))
+        p = ax.apply_updates(p, delta, stochastic=False)
+        weights = ax.apply_updates(weights, expected, stochastic=False)
+    if method == "adafactor":
+        assert state[0].v_col.sharding.is_equivalent_to(
+            NamedSharding(mesh, P("model")), 1
+        )
+        assert state[0].v_row.sharding.is_fully_replicated
+    for v in jax.tree.leaves(state):
+        if jnp.issubdtype(v.dtype, jnp.inexact):
+            assert v.dtype == jnp.float32
+
+
+@pytest.mark.parametrize("rank_fraction", (0.125, 1.0))
+def test_dion_averaging_matches_dense_reference_over_distinct_replicas(rank_fraction):
+    import auxinax as ax
+
+    replicas = jax.local_device_count()
+    p = jax.random.normal(jax.random.PRNGKey(0), (12, 16))
+    tx = ax.dion(0.03, rank_fraction=rank_fraction)
+    mapped = ax.dion(0.03, rank_fraction=rank_fraction, replica_axis_name="data")
+    weights = jnp.broadcast_to(p, (replicas, *p.shape))
+    states, state = jax.pmap(mapped.init)(weights), tx.init(p)
+    update = jax.pmap(mapped.update, axis_name="data")
+    for seed in range(3):
+        grads = jax.random.normal(jax.random.PRNGKey(seed + 8), weights.shape)
+        deltas, states = update(grads, states, weights)
+        delta, state = jax.jit(tx.update)(grads.mean(axis=0), state, p)
+        np.testing.assert_allclose(
+            deltas, jnp.broadcast_to(delta, deltas.shape), rtol=3e-4, atol=1e-5
+        )
+        weights = ax.apply_updates(weights, deltas, stochastic=False)
+        p = ax.apply_updates(p, delta, stochastic=False)

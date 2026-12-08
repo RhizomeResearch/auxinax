@@ -21,10 +21,12 @@ and in which direction, a plant grows. Likewise, `auxinax` shapes gradients to d
 ## Research optimizers and fine-tuning
 
 Auxinax 3.0 adds SOAP, scalable and original Shampoo, paired LoRA-FA and LoRA-Pro optimizers, and per-weight AdaLoRA
-rank allocation. Use typed method configurations to select a profile and inspect the compiled parameter groups before
-training. The research guide lists the tested equations, pinned upstream code, precision and memory costs, and where the
-implementations differ. [Choosing a research optimizer](./docs/finetuning/research_profiles.md). Existing runs have a
-separate [2.x checkpoint migration guide](./docs/finetuning/compatibility.md#resuming-a-2x-run).
+rank allocation. Adafactor and Dion, Dion2 and Dion3 are available as Optax transformations and as plan methods. Flora
+reduces the persistent microbatch accumulator for eligible matrices. Use typed method configurations to select a profile
+and inspect the compiled parameter groups before training. The research guide lists the tested equations, pinned
+upstream code, precision and memory costs, and where the implementations differ.
+[Choosing a research optimizer](./docs/finetuning/research_profiles.md). Existing runs have a separate
+[2.x checkpoint migration guide](./docs/finetuning/compatibility.md#resuming-a-2x-run).
 
 ## Algorithms
 

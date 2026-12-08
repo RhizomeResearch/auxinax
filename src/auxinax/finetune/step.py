@@ -20,6 +20,7 @@ from auxinax.utils import (
     zeros_like_preserving_sharding,
 )
 
+from . import flora
 from ._precision import master_leaf_dtype, uses_master_params
 from ._protocols import CombinableFineTunePlanProtocol, FineTunePlanProtocol
 from .builders import _advance_schedule_clocks
@@ -197,7 +198,9 @@ def init_accumulation_state(
 
     zero = jnp.asarray(0, dtype=jnp.int32)
     return AccumulationState(
-        grad_numerator=_zeros_like_accumulator(
+        grad_numerator=flora.init_buffer(trainable, accumulation)
+        if accumulation.flora_rank is not None
+        else _zeros_like_accumulator(
             trainable,
             accumulation.accumulate_dtype,
         ),
@@ -899,16 +902,13 @@ def make_accumulating_loss_bundle_update_step(
             accumulation_state,
             bundle,
             safe_grads,
+            accumulation=accumulation,
             all_finite=all_finite,
             accumulate_dtype=accumulation.accumulate_dtype,
             model_state_aggregator=model_state_aggregator,
         )
         accumulated_bundle = _loss_bundle_from_accumulation(next_accumulation)
         boundary = next_accumulation.microsteps_in_window >= accumulation.steps
-        averaged_grads = _tree_divide(
-            next_accumulation.grad_numerator,
-            next_accumulation.normalizer,
-        )
         window_finite = jnp.logical_and(
             next_accumulation.all_finite,
             _tree_all_finite(
@@ -916,7 +916,6 @@ def make_accumulating_loss_bundle_update_step(
                     next_accumulation.grad_numerator,
                     next_accumulation.loss_sum,
                     next_accumulation.normalizer,
-                    averaged_grads,
                 )
             ),
         )
@@ -927,22 +926,31 @@ def make_accumulating_loss_bundle_update_step(
         attempt_update = jnp.logical_and(boundary, window_finite)
 
         def apply_accumulated_update(operand):
-            current_trainable, current_opt_state = operand
-            updates, next_opt_state = optimizer.update(
-                averaged_grads,
-                current_opt_state,
-                current_trainable,
-            )
-            return (
-                apply_updates(current_trainable, updates, stochastic=False),
-                next_opt_state,
-            )
+            current_trainable, current_opt_state, _ = operand
+            numerator = next_accumulation.grad_numerator
+            if accumulation.flora_rank is not None:
+                numerator = flora.reconstruct(
+                    numerator, current_trainable, accumulation
+                )
+            averaged_grads = _tree_divide(numerator, next_accumulation.normalizer)
+            finite = _agree_across_axes(_tree_all_finite(averaged_grads), optimizer)
 
-        # Skip the optimizer on mid-window microsteps without a lax.cond, which
-        # stalls H100 GPUs (driver 595) when XLA captures it into a CUDA graph.
+            def apply_finite(pair):
+                weights, state = pair
+                updates, state = optimizer.update(averaged_grads, state, weights)
+                return apply_updates(weights, updates, stochastic=False), state
+
+            weights, state = _run_if(
+                finite, apply_finite, (current_trainable, current_opt_state)
+            )
+            return weights, state, finite
+
+        # Reconstruct sketches and run the optimizer only at finite boundaries.
         previous_opt_state = opt_state
-        trainable, opt_state = _run_if(
-            attempt_update, apply_accumulated_update, (trainable, opt_state)
+        trainable, opt_state, attempt_update = _run_if(
+            attempt_update,
+            apply_accumulated_update,
+            (trainable, opt_state, jnp.asarray(False)),
         )
         update_applied = jnp.logical_and(
             attempt_update,
@@ -955,6 +963,11 @@ def make_accumulating_loss_bundle_update_step(
                 opt_state, jnp.logical_and(boundary, jnp.logical_not(attempt_update))
             )
         reset_accumulation = init_accumulation_state(trainable, accumulation)
+        if accumulation.flora_rank is not None:
+            reset_accumulation = replace(
+                reset_accumulation,
+                grad_numerator=flora.next_window(next_accumulation.grad_numerator),
+            )
         accumulation_state = _select_accumulation_state(
             boundary,
             reset_accumulation,
@@ -1002,6 +1015,7 @@ def make_sam_step(
     plan: CombinableFineTunePlanProtocol,
     base_optimizer: OptimizerBundle,
     config: SAMConfig | ASAMConfig | None = None,
+    adaptive_mask: Any | None = None,
     loss_fn: Callable[..., Any],
     has_aux: bool = False,
     microbatch_axis: int | None = None,
@@ -1063,6 +1077,7 @@ def make_sam_step(
             eta=eta,
             eps=config.eps,
             mask=mask,
+            adaptive_mask=adaptive_mask,
             axis_name=config.axis_name,
             partition_axis_names=config.partition_axis_names,
             replicated_axis_names=config.replicated_axis_names,
@@ -1113,6 +1128,7 @@ def make_stateful_sam_step(
     plan: CombinableFineTunePlanProtocol,
     base_optimizer: OptimizerBundle,
     config: SAMConfig | ASAMConfig | None = None,
+    adaptive_mask: Any | None = None,
     loss_fn: Callable[..., tuple[Any, Any | None]],
     state_policy: Literal[
         "frozen",
@@ -1140,6 +1156,7 @@ def make_stateful_sam_step(
         plan=plan,
         base_optimizer=base_optimizer,
         config=config,
+        adaptive_mask=adaptive_mask,
         loss_fn=loss_fn,
         state_policy=state_policy,
         has_aux=has_aux,
@@ -1161,6 +1178,7 @@ def make_finetune_sam_step(
     plan: CombinableFineTunePlanProtocol,
     base_optimizer: OptimizerBundle,
     config: SAMConfig | ASAMConfig | None = None,
+    adaptive_mask: Any | None = None,
     loss_fn: Callable[..., tuple[Any, Any | None]],
     state_policy: Literal[
         "frozen",
@@ -1184,6 +1202,7 @@ def make_finetune_sam_step(
         plan=plan,
         base_optimizer=base_optimizer,
         config=config,
+        adaptive_mask=adaptive_mask,
         loss_fn=loss_fn,
         state_policy=state_policy,
         has_aux=has_aux,
@@ -1233,6 +1252,7 @@ def _make_sam_core(
     plan: CombinableFineTunePlanProtocol,
     base_optimizer: OptimizerBundle,
     config: SAMConfig | ASAMConfig | None,
+    adaptive_mask: Any | None = None,
     loss_fn: Callable[..., tuple[Any, Any | None]],
     state_policy: str,
     has_aux: bool,
@@ -1318,6 +1338,7 @@ def _make_sam_core(
             eta=eta,
             eps=config.eps,
             mask=mask,
+            adaptive_mask=adaptive_mask,
             axis_name=config.axis_name,
             partition_axis_names=config.partition_axis_names,
             replicated_axis_names=config.replicated_axis_names,
@@ -1564,12 +1585,15 @@ def _accumulate_loss_bundle_state(
     grads: Any,
     *,
     all_finite: Any,
+    accumulation: AccumulationConfig,
     accumulate_dtype: Any,
     model_state_aggregator: ModelStateAggregator | None = None,
 ) -> AccumulationState:
     bundle = _promote_loss_bundle(bundle, accumulate_dtype)
     return AccumulationState(
-        grad_numerator=_tree_add(state.grad_numerator, grads),
+        grad_numerator=flora.accumulate(state.grad_numerator, grads, accumulation)
+        if accumulation.flora_rank is not None
+        else _tree_add(state.grad_numerator, grads),
         loss_sum=state.loss_sum + bundle.loss_sum,
         normalizer=state.normalizer + bundle.normalizer,
         metric_sums=_add_mappings(state.metric_sums, bundle.metrics_sums),

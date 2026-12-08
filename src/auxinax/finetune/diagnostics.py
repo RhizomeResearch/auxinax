@@ -244,13 +244,21 @@ def estimate_optimizer_state_memory(
         normalized.trainable, bundle.precision_config
     )
     leaves = []
-    traced = bundle.optimizer_config.name in (
-        "soap",
-        "shampoo",
-        "galore_adamw",
-        "apollo_adamw",
-        "lora_fa",
-        "lora_pro",
+    traced = (
+        bundle.accumulation_config.flora_rank is not None
+        or bundle.optimizer_config.name
+        in (
+            "adafactor",
+            "dion",
+            "dion2",
+            "dion3",
+            "soap",
+            "shampoo",
+            "galore_adamw",
+            "apollo_adamw",
+            "lora_fa",
+            "lora_pro",
+        )
     )
     if traced:
         abstract_state = jax.eval_shape(bundle.init, normalized.trainable)
@@ -259,7 +267,7 @@ def estimate_optimizer_state_memory(
             for path, leaf in _path_leaves(abstract_state)
             if (summary := _summarize_leaf(path, leaf)) is not None
         )
-    if bundle.optimizer_config.name == "adamw8":
+    if not traced and bundle.optimizer_config.name == "adamw8":
         leaves.extend(
             _estimate_adamw8_moment_leaves(
                 normalized.trainable,
@@ -270,7 +278,7 @@ def estimate_optimizer_state_memory(
     for path, leaf, label in plan_leaves:
         if not traced and bundle.optimizer_config.name != "adamw8":
             leaves.extend(_estimate_moment_leaves(path, leaf, label, bundle))
-        if bundle.optimizer_config.name == "kron_adam":
+        if not traced and bundle.optimizer_config.name == "kron_adam":
             leaves.extend(
                 _estimate_kron_leaves(
                     path,
@@ -693,6 +701,7 @@ def _category_from_tokens(tokens: tuple[str, ...]) -> str:
         "attr:statistics",
         "attr:roots",
         "attr:bases",
+        "attr:basis",
         "attr:basis_left",
         "attr:basis_right",
         "attr:projection",
@@ -702,10 +711,21 @@ def _category_from_tokens(tokens: tuple[str, ...]) -> str:
         return "preconditioner"
     if "attr:Ls_lipschitz" in tokens:
         return "preconditioner_aux"
-    if {"attr:mu", "attr:momentum", "attr:graft_momentum"}.intersection(tokens):
+    if {"attr:mu", "attr:ema", "attr:momentum", "attr:graft_momentum"}.intersection(
+        tokens
+    ):
         return "first_moment"
-    if {"attr:nu", "attr:diagonal"}.intersection(tokens):
+    if {
+        "attr:nu",
+        "attr:variance",
+        "attr:diagonal",
+        "attr:v_row",
+        "attr:v_col",
+        "attr:v",
+    }.intersection(tokens):
         return "second_moment"
+    if "attr:acc_grads" in tokens and "attr:key" not in tokens:
+        return "accumulation"
     if _is_counter_path(tokens):
         return "counter"
     if tokens and tokens[-1] == "attr:key":

@@ -18,3 +18,23 @@ captures used version 2.10.0 on CPU with FP32 inputs. Scalable Shampoo used JAX 
 
 The replay tests document SVD sign alignment and tolerances for the upstream LoRA-Pro BF16 operand.
 [Papers, implementation links and profile settings](../../docs/finetuning/research_profiles.md).
+
+## Dion, Flora and DoRA
+
+- The Dion fixture uses the saved weights, gradients and right basis with Microsoft's `dion_update` in QR mode, one
+  power iteration, LR 0.03, feedback 0.95 and decay 0.01. Dion2 and Dion3 use `dion2_pre_orthogonalize`, `polar_express`
+  and `dion2_post_orthogonalize` with fraction 0.5. Dion3 normalizes the selected rows with
+  `_normuon_normalization_core` and beta 0.95. The `*_bf16_weights` fields record the original BF16 polar path. For an
+  equation-level FP32 comparison, the other captures change the two explicit BF16 conversions (selected slices and polar
+  input) to FP32. Every FP32 step checks weights and error feedback. The original BF16 deltas also serve as an
+  independent direction check after subtracting decay.
+- The Flora fixture uses the authors' `compressed_acc(steps=3, tau=2, min_dim_size_to_factor=2)` with its automatic side
+  choice. Set the tall matrix's left projection key and the wide matrix's right projection key to the two subkeys of the
+  saved seed, in that order. Run `accumulate_update` with zero-based microsteps, then `accumulate_build`. Use JAX's tree
+  utilities in place of its removed top-level tree aliases. Replay the saved Gaussian draws alongside the gradients. JAX
+  versions differ slightly in the FP32 normal transform for the same key. The checkpoint and window tests exercise
+  sampling with the installed JAX version.
+- The DoRA fixture uses the NVlabs `Linear` layer with rank two, alpha three, zero dropout, bias, and both `dora_simple`
+  settings. Differentiate the inner product of predictions and the saved cotangent, apply PyTorch AdamW to A, B and
+  magnitude at LR 0.03 and decay 0.01, then call `train(False)` to fold the weights. Replay with
+  `uv run pytest tests/integrations/test_dora_reference.py`.

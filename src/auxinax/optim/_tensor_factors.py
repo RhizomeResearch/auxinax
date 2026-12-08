@@ -1,5 +1,6 @@
 """Axis-wise linear algebra for tensor preconditioners."""
 
+from functools import partial
 from numbers import Integral
 
 import jax
@@ -12,6 +13,20 @@ from auxinax.utils import _is_aux_leaf
 def validate_dimension(name, value, minimum=1):
     if isinstance(value, bool) or not isinstance(value, Integral) or value < minimum:
         raise ValueError(f"{name} must be an integer >= {minimum}.")
+
+
+def normal_sketches(key, shapes):
+    """Draw independent FP32 sketches, batching Threefry by projection shape."""
+    keys = jax.random.split(key, len(shapes))
+    groups = {}
+    for i, shape in enumerate(shapes):
+        groups.setdefault(shape, []).append(i)
+    sketches = {}
+    for shape, indices in groups.items():
+        draw = partial(jax.random.normal, shape=shape, dtype=jnp.float32)
+        batch = jax.vmap(draw)(keys[jnp.asarray(indices)])
+        sketches.update(zip(indices, batch, strict=True))
+    return [sketches[i] for i in range(len(shapes))]
 
 
 def merged_shape(shape, limit):

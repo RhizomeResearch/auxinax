@@ -509,3 +509,182 @@ def test_research_state_memory_estimate_and_first_donated_update(name):
     grads = jax.tree.map(jnp.ones_like, plan.trainable)
     _, state = jax.jit(bundle.update, donate_argnums=(1,))(grads, state, plan.trainable)
     assert all(np.isfinite(v).all() for v in jax.tree.leaves(state))
+
+
+@pytest.mark.parametrize("shape", ("6x4", "4x6"))
+@pytest.mark.parametrize("method", ("dion", "dion2", "dion3"))
+def test_dion_replays_microsoft_parameter_and_feedback_trace(method, shape):
+    case = _trace("dion")[shape]
+    p = jnp.asarray(case["weight"])
+    options = (
+        {"rank_fraction": 0.5, "key": jax.random.PRNGKey(17)}
+        if method == "dion"
+        else {"fraction": 0.5}
+    )
+    tx = getattr(ax, method)(0.03, weight_decay=0.01, **options)
+    state = tx.init(p)
+    update = jax.jit(tx.update)
+    upstream_weight = np.array(case["weight"])
+    for i, (grad, expected) in enumerate(zip(case["grads"], case[method], strict=True)):
+        delta, state = update(jnp.asarray(grad), state, p)
+        if method != "dion":
+            # The unmodified PyTorch path rounds each polar iterate to BF16.
+            next_weight = np.array(case[method + "_bf16_weights"][i])
+            bf16 = (next_weight - (1 - 0.03 * 0.01) * upstream_weight).ravel()
+            fp32 = np.asarray(delta + (0.03 * 0.01) * p).ravel()
+            cosine = np.dot(fp32, bf16) / (np.linalg.norm(fp32) * np.linalg.norm(bf16))
+            assert cosine > 0.98
+            upstream_weight = next_weight
+        p = ax.apply_updates(p, delta, stochastic=False)
+        np.testing.assert_allclose(p, expected["weight"], rtol=2e-6, atol=2e-6)
+        momentum = state[0].inner_states["matrix"].inner_state.momentum
+        np.testing.assert_allclose(momentum, expected["momentum"], rtol=2e-6, atol=2e-6)
+
+
+@pytest.mark.parametrize("shape", ((5,), (3, 5), (4, 4, 2), (3, 2, 5)))
+def test_adafactor_matches_optax_with_momentum_decay_and_schedule(shape):
+    p = jax.random.normal(jax.random.PRNGKey(7), shape)
+    kwargs = {"min_dim_size_to_factor": 3, "momentum": 0.8, "weight_decay_rate": 0.001}
+    lr = optax.linear_schedule(0.1, 0.01, 4)
+    reference = optax.adafactor(lr, **kwargs)
+    tx = ax.adafactor(lr, min_dim_size_to_factor=3, momentum=0.8, weight_decay=0.001)
+    state, oracle = tx.init(p), reference.init(p)
+    for i in range(4):
+        g = jax.random.normal(jax.random.PRNGKey(i), shape)
+        u, state = jax.jit(tx.update)(g, state, p)
+        expected, oracle = reference.update(g, oracle, p)
+        np.testing.assert_allclose(u, expected, rtol=3e-6, atol=1e-7)
+        p = ax.apply_updates(p, u, stochastic=False)
+
+
+def test_asam_unit_scale_for_bias_keeps_it_in_global_norm():
+    from auxinax.optim.sam import sam_perturbation
+
+    p = {"weight": jnp.array([2.0, -3.0]), "bias": jnp.array([5.0]), "frozen": None}
+    g = {"weight": jnp.array([0.3, -0.5]), "bias": jnp.array([0.7]), "frozen": None}
+    perturb, _ = sam_perturbation(
+        g,
+        params=p,
+        adaptive=True,
+        eta=0.1,
+        rho=0.5,
+        adaptive_mask={"weight": True, "bias": False, "frozen": None},
+    )
+    scale = 0.5 / np.linalg.norm([2.1 * 0.3, -3.1 * 0.5, 0.7])
+    np.testing.assert_allclose(
+        perturb["weight"], scale * np.array([2.1**2 * 0.3, -(3.1**2) * 0.5]), rtol=1e-6
+    )
+    np.testing.assert_allclose(perturb["bias"], [0.7 * scale], rtol=1e-6)
+    assert perturb["frozen"] is None
+
+
+@pytest.mark.parametrize(
+    "method,axis", (("dion2", "rows"), ("dion2", "columns"), ("dion3", "rows"))
+)
+def test_dion_local_selection_honors_each_shard_and_short_last_shard(method, axis):
+    # Three logical shards have sizes 3, 3 and 1. Each selects up to two.
+    scales = jnp.array([1.0, 3.0, 2.0, 4.0, 7.0, 8.0, 0.1])
+    g = jax.random.normal(jax.random.PRNGKey(9), (7, 5))
+    g = g / jnp.sum(abs(g), axis=1, keepdims=True) * scales[:, None]
+    g = g.T if axis == "columns" else g
+    options = {"selection_axis": axis} if method == "dion2" else {}
+    tx = getattr(ax, method)(
+        1.0, fraction=0.5, selection_shards=3, weight_decay=0.0, **options
+    )
+    delta, state = jax.jit(tx.update)(g, tx.init(g), g)
+    feedback = state[0].inner_states["matrix"].inner_state.momentum
+    selected = np.array([False, True, True, False, True, True, True])
+    np.testing.assert_array_equal(
+        jnp.any(delta != 0, axis=0 if axis == "columns" else 1), selected
+    )
+    expected = jnp.where(selected[:, None], 0.95, 1.0) * (
+        g.T if axis == "columns" else g
+    )
+    np.testing.assert_allclose(
+        feedback, expected.T if axis == "columns" else expected, rtol=2e-6
+    )
+
+
+@pytest.mark.parametrize(
+    "method",
+    (
+        ft.AdafactorConfig(momentum=0.9),
+        ft.DionConfig(),
+        ft.Dion2Config(),
+        ft.Dion3Config(),
+    ),
+)
+def test_plan_compiles_memory_efficient_method_and_reports_measured_state(method):
+    p = {"matrix": jnp.ones((8, 4), jnp.bfloat16), "bias": jnp.ones(8, jnp.bfloat16)}
+    plan = TinyPlan(
+        p,
+        {"matrix": "g", "bias": "g"},
+        {"g": TinyGroup("g", "weight", None, 1.0, False)},
+    )
+    bundle = ft.compile_optimizer(
+        plan, method=method, schedule=ft.ScheduleConfig(kind="constant", total_steps=5)
+    )
+    state = bundle.init(p)
+    estimate = ft.estimate_optimizer_state_memory(plan, bundle)
+    assert (
+        estimate.total_bytes
+        == ft.optimizer_state_memory_summary(bundle, state).total_bytes
+    )
+    if isinstance(method, ft.AdafactorConfig):
+        assert estimate.by_category["first_moment"] == (8 * 4 + 8) * 4
+    if isinstance(method, ft.Dion3Config):
+        # One variance per matrix row and a dense Adam second moment for the bias.
+        assert estimate.by_category["second_moment"] == (8 + 8) * 4
+    updates, _ = jax.jit(bundle.update)(p, state, p)
+    assert all(jnp.all(jnp.isfinite(leaf)) for leaf in jax.tree.leaves(updates))
+
+
+@pytest.mark.parametrize("method", ("adafactor", "dion", "dion2", "dion3"))
+def test_decay_retains_updates_below_fp16_storage_range(method):
+    p = jnp.full((4, 4), 0.125, dtype=jnp.float16)
+    tx = getattr(ax, method)(1.0, weight_decay=1e-8)
+    delta, _ = tx.update(jnp.zeros_like(p), tx.init(p), p)
+    np.testing.assert_allclose(delta.astype(jnp.float32), -1.25e-9, rtol=1e-6, atol=0)
+
+
+def test_flora_replays_authors_compressed_accumulator(monkeypatch):
+    from auxinax.finetune import flora
+
+    trace = _trace("flora")
+    draws = [jnp.asarray(trace["normal_draws"][name]) for name in ("tall", "wide")]
+
+    def captured_draws(_, shapes):
+        assert shapes == [draw.shape for draw in draws]
+        return draws
+
+    monkeypatch.setattr(flora, "normal_sketches", captured_draws)
+    config = ft.AccumulationConfig(
+        steps=3, flora_min_dim=2, flora_rank=2, flora_seed=trace["seed"]
+    )
+    tx = flora.flora_multisteps(optax.identity(), config)
+    steps = [{k: jnp.array(v) for k, v in g.items()} for g in trace["grads"]]
+    state = tx.init(steps[0])
+    for grad in steps:
+        restored, state = jax.jit(tx.update)(grad, state)
+    for name, value in restored.items():
+        np.testing.assert_allclose(value, trace["mean"][name], rtol=2e-6, atol=2e-6)
+
+
+def test_adafactor_paper_relative_steps_and_parameter_scale_floor():
+    p = jnp.zeros((3, 5))
+    tx = ax.adafactor(factored=False, parameter_scale_floor=0.02)
+    state = tx.init(p)
+    u, _ = tx.update(jnp.ones_like(p), state, p)
+    np.testing.assert_allclose(u, -0.02 * 0.01, atol=1e-9)
+    assert state[0].v.shape == p.shape
+    plan = TinyPlan(
+        {"w": p}, {"w": "g"}, {"g": TinyGroup("g", "weight", None, 1.0, False)}
+    )
+    bundle = ft.compile_optimizer(plan, method=ft.AdafactorConfig())
+    assert bundle.schedule_config.kind == "adafactor_relative"
+    values = ft.preview_schedule(
+        bundle.schedule_config, peak_lr=0.01, steps=(0, 9999, 39999)
+    )
+    np.testing.assert_allclose(
+        [v.value for v in values], [0.01, 0.01, 0.005], rtol=1e-6
+    )

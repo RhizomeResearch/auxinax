@@ -63,6 +63,14 @@ def _optimizers() -> dict[str, Callable[[], Any]]:
     sf = {"learning_rate": LR, "total_steps": TOTAL_STEPS}
     return {
         "adamw": lambda: r.adamw(LR),
+        "adafactor": lambda: r.adafactor(LR),
+        "dion": lambda: r.dion(LR),
+        "dion2": lambda: r.dion2(LR),
+        "dion3": lambda: r.dion3(LR),
+        "dion2_local": lambda: r.dion2(
+            LR, selection_axis="rows", selection_shards=jax.device_count()
+        ),
+        "dion3_local": lambda: r.dion3(LR, selection_shards=jax.device_count()),
         "soap": lambda: r.soap(LR, precondition_frequency=REFRESH_FREQUENCY),
         "shampoo": lambda: r.shampoo(LR, precondition_frequency=REFRESH_FREQUENCY),
         "adamw8": lambda: r.adamw8(LR),
@@ -160,6 +168,14 @@ def _bundles(plan: Any) -> dict[str, Callable[[], Any]]:
         ),
         "adamw_accum4": lambda: axft.adamw_from_plan(
             plan, accumulation_steps=4, **common
+        ),
+        "adamw_flora4": lambda: axft.compile_optimizer(
+            plan,
+            optimizer=axft.OptimizerConfig(base_lr=LR),
+            schedule=axft.ScheduleConfig(kind="wsd", total_steps=TOTAL_STEPS),
+            accumulation=axft.AccumulationConfig(
+                steps=4, flora_rank=8, flora_min_dim=16
+            ),
         ),
         "apollo_adamw": lambda: axft.apollo_adamw_from_plan(
             plan,
@@ -268,6 +284,12 @@ def _cases(suite: str) -> list[tuple[str, Callable[..., Any]]]:
     if suite == "multi":
         multi_optim = (
             "adamw",
+            "adafactor",
+            "dion",
+            "dion2",
+            "dion3",
+            "dion2_local",
+            "dion3_local",
             "soap",
             "shampoo",
             "muon",
@@ -275,7 +297,13 @@ def _cases(suite: str) -> list[tuple[str, Callable[..., Any]]]:
             "aurora",
             "schedule_free_adam",
         )
-        multi_finetune = ("adamw", "adamw_accum4", "muon_adam", "kron_adam")
+        multi_finetune = (
+            "adamw",
+            "adamw_accum4",
+            "adamw_flora4",
+            "muon_adam",
+            "kron_adam",
+        )
         return [
             *((name, _optim_case) for name in multi_optim),
             *((name, _finetune_case) for name in multi_finetune),

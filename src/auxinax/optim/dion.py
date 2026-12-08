@@ -1,0 +1,351 @@
+"""Low-rank and selected-submatrix Dion updates on logical matrix axes."""
+
+import math
+from typing import Literal, NamedTuple
+
+import jax
+import jax.numpy as jnp
+import optax
+
+from auxinax.utils import _add_decayed_weights, _fresh_prng_key
+
+from ._tensor_factors import factor_sharding, normal_sketches, validate_dimension
+from .adam import scale_by_adam
+from .orthogonalization import _base_newton_schulz_iteration
+
+# Microsoft's five-step Polar Express with its matching 1.02 spectral safety factor.
+_POLAR = (
+    (8.156554524902461, -22.48329292557795, 15.878769915207462),
+    (4.042929935166739, -2.808917465908714, 0.5000178451051316),
+    (3.8916678022926607, -2.772484153217685, 0.5060648178503393),
+    (3.285753657755655, -2.3681294933425376, 0.46449024233003106),
+    (2.3465413258596377, -1.7097828382687081, 0.42323551169305323),
+)
+
+
+class _LowRankState(NamedTuple):
+    momentum: jax.Array
+    basis: jax.Array
+
+
+class _SelectedState(NamedTuple):
+    momentum: jax.Array
+    variance: jax.Array | None
+
+
+@jax.default_matmul_precision("highest")
+def _polar(x, eps):
+    tall = x.shape[0] > x.shape[1]
+    x = x.T if tall else x
+    x = x / (1.02 * jnp.linalg.norm(x) + eps)
+    for coeffs in _POLAR:
+        x = _base_newton_schulz_iteration(x, jnp.asarray(coeffs, dtype=x.dtype))
+    return x.T if tall else x
+
+
+def _average(x, axis):
+    return x if axis is None else jax.lax.pmean(x, axis)
+
+
+@jax.default_matmul_precision("highest")
+def _low_rank(momentum, grad, basis, mu, eps, power_iters, replica_axis):
+    rows, cols = grad.shape
+    compressed = (rows + cols) * basis.shape[-1] * power_iters < rows * cols
+    residual = momentum + (grad if compressed else _average(grad, replica_axis))
+    axis = replica_axis if compressed else None
+    matrix = residual.T if rows < cols else residual
+    right = basis
+    for _ in range(power_iters):
+        left = jnp.linalg.qr(_average(matrix @ right, axis), mode="reduced")[0]
+        right = _average(matrix.T @ left, axis)
+    # An empty step must retain a nonzero seed for subsequent power iterations.
+    zero = jnp.all(right == 0)
+    left = jnp.where(zero, 0, left)
+    right = jnp.where(zero, basis, right)
+    feedback = left @ right.T
+    next_basis = right / (jnp.linalg.norm(right, axis=0, keepdims=True) + eps)
+    direction = left @ next_basis.T
+    if rows < cols:
+        direction, feedback = direction.T, feedback.T
+    return direction, _LowRankState(residual - (1 - mu) * feedback, next_basis)
+
+
+def _top_slices(matrix, fraction, shards):
+    """Select a uniform quota from each contiguous shard of the selected axis."""
+    size = matrix.shape[0]
+    chunk = math.ceil(size / shards)
+    k = math.ceil(chunk * fraction)
+    if k == chunk:
+        return jnp.arange(size)
+    scores = jnp.sum(jnp.abs(matrix), axis=1)
+    if shards == 1:
+        return jax.lax.top_k(scores, k)[1]
+    scores = jnp.pad(scores, (0, shards * chunk - size), constant_values=-jnp.inf)
+    local = jax.lax.top_k(scores.reshape(shards, chunk), k)[1]
+    return (local + chunk * jnp.arange(shards)[:, None]).reshape(-1)
+
+
+def _selected(
+    momentum, grad, variance, fraction, mu, beta2, eps, selection_axis, shards
+):
+    transpose = selection_axis == "columns" or (
+        selection_axis == "shorter" and grad.shape[0] > grad.shape[1]
+    )
+    matrix = momentum + grad
+    if transpose:
+        matrix = matrix.T
+    indices = _top_slices(matrix, fraction, shards)
+    # A short last shard can contribute fewer real slices than its quota.
+    selected = matrix.at[indices].get(mode="fill", fill_value=0)
+    update = _polar(selected, eps)
+    if variance is not None:
+        v = beta2 * variance.at[indices].get(mode="fill", fill_value=0) + (
+            1 - beta2
+        ) * jnp.mean(jnp.square(update), axis=1)
+        scaled = update / (jnp.sqrt(v)[:, None] + 1e-8)
+        update = scaled * (
+            jnp.linalg.norm(update) / jnp.maximum(jnp.linalg.norm(scaled), 1e-8)
+        )
+        variance = variance.at[indices].set(v)
+    matrix = matrix.at[indices].set(mu * selected)
+    direction = jnp.zeros_like(matrix).at[indices].set(update)
+    if transpose:
+        direction, matrix = direction.T, matrix.T
+    return direction, _SelectedState(matrix, variance)
+
+
+def _dion(
+    learning_rate,
+    *,
+    variant,
+    fraction,
+    mu,
+    beta2=0.0,
+    power_iters=1,
+    rank_multiple_of=1,
+    eps,
+    weight_decay,
+    key=None,
+    replica_axis_name,
+    adjust_lr="spectral_norm",
+    selection_axis="shorter",
+    selection_shards=1,
+    adam_b1,
+    adam_b2,
+):
+    if not 0 < fraction <= 1 or not 0 <= mu <= 1 or not 0 <= beta2 < 1:
+        raise ValueError(
+            "fraction must be in (0, 1], mu in [0, 1], and beta2 in [0, 1)."
+        )
+    if not 0 < eps < math.inf or adjust_lr not in ("spectral_norm", "rms_norm", None):
+        raise ValueError("Expected finite positive eps and a supported adjust_lr.")
+    if selection_axis not in ("rows", "columns", "shorter"):
+        raise ValueError("selection_axis must be rows, columns or shorter.")
+    if not (0 <= adam_b1 < 1 and 0 <= adam_b2 < 1):
+        raise ValueError("Adam fallback betas must be in [0, 1).")
+    validate_dimension("selection_shards", selection_shards)
+    validate_dimension("power_iters", power_iters)
+    validate_dimension("rank_multiple_of", rank_multiple_of)
+
+    def init(params):
+        leaves, tree = jax.tree.flatten(params)
+        bases = []
+        if variant == 1:
+            shapes = []
+            for p in leaves:
+                dim = min(p.shape)
+                rank = min(
+                    dim, rank_multiple_of * math.ceil(fraction * dim / rank_multiple_of)
+                )
+                shapes.append((dim, rank))
+            bases = normal_sketches(_fresh_prng_key(key), shapes)
+        states = []
+        for i, p in enumerate(leaves):
+            if jnp.issubdtype(p.dtype, jnp.complexfloating) or min(p.shape[-2:]) == 0:
+                raise ValueError("Dion requires nonempty real matrices.")
+            momentum = jnp.zeros_like(p, dtype=jnp.float32)
+            if variant == 1:
+                basis = jax.device_put(
+                    bases[i],
+                    factor_sharding(p, 0 if p.shape[0] < p.shape[1] else 1, None),
+                )
+                states.append(_LowRankState(momentum, basis))
+                continue
+            variance = None
+            if variant == 3:
+                variance = jnp.zeros(
+                    p.shape[:-1],
+                    jnp.float32,
+                    device=factor_sharding(p, *range(p.ndim - 1)),
+                )
+            states.append(_SelectedState(momentum, variance))
+        return tree.unflatten(states)
+
+    def update(updates, state, params=None):
+        leaves, tree = jax.tree.flatten(updates)
+        out, states = [], []
+        for g, (m, a) in zip(leaves, tree.flatten_up_to(state), strict=True):
+            grad = g.astype(jnp.float32)
+            if variant == 1:
+                u, new = _low_rank(m, grad, a, mu, eps, power_iters, replica_axis_name)
+            else:
+
+                def step(m, g, v):
+                    return _selected(
+                        m,
+                        g,
+                        v,
+                        fraction,
+                        mu,
+                        beta2,
+                        eps,
+                        selection_axis,
+                        selection_shards,
+                    )
+
+                for _ in grad.shape[:-2]:
+                    step = jax.vmap(step, in_axes=(0, 0, None if a is None else 0))
+                u, new = step(m, _average(grad, replica_axis_name), a)
+            rows, cols = g.shape[-2:]
+            scale = (
+                math.sqrt(rows / cols)
+                if adjust_lr == "spectral_norm"
+                else (
+                    0.2 * math.sqrt(max(rows, cols)) if adjust_lr == "rms_norm" else 1.0
+                )
+            )
+            out.append(u * scale)
+            states.append(new)
+        return tree.unflatten(out), tree.unflatten(states)
+
+    def labels(p):
+        return jax.tree.map(
+            lambda x: (
+                "matrix" if (x.ndim == 2 or (variant != 1 and x.ndim > 2)) else "adam"
+            ),
+            p,
+        )
+
+    adam = scale_by_adam(b1=adam_b1, b2=adam_b2, eps=eps, mu_dtype=jnp.float32)
+    if replica_axis_name is not None:
+        adam = optax.chain(
+            optax.stateless(lambda g, p: jax.lax.pmean(g, replica_axis_name)), adam
+        )
+    directions = optax.partition(
+        {"matrix": optax.GradientTransformation(init, update), "adam": adam}, labels
+    )
+    transforms = [directions]
+    if weight_decay:
+        transforms.append(_add_decayed_weights(weight_decay))
+    return optax.chain(*transforms, optax.scale_by_learning_rate(learning_rate))
+
+
+def dion(
+    learning_rate: optax.ScalarOrSchedule = 0.01,
+    *,
+    rank_fraction: float = 0.25,
+    mu: float = 0.95,
+    power_iters: int = 1,
+    rank_multiple_of: int = 1,
+    eps: float = 1e-8,
+    weight_decay: float = 0.01,
+    key: jax.Array | None = None,
+    replica_axis_name: str | tuple[str, ...] | None = None,
+    adam_b1: float = 0.9,
+    adam_b2: float = 0.95,
+) -> optax.GradientTransformation:
+    """Apply Dion with FP32 error feedback and reduced Householder QR.
+
+    The shorter matrix axis determines the rank. Each power iteration averages
+    two thin factors over a bound data replica axis when that costs less than
+    averaging the gradient. Pass local gradients on that axis, or leave it
+    unset for ordinary global JAX arrays. Other leaves use AdamW.
+    """
+    return _dion(
+        learning_rate,
+        variant=1,
+        fraction=rank_fraction,
+        mu=mu,
+        power_iters=power_iters,
+        rank_multiple_of=rank_multiple_of,
+        eps=eps,
+        weight_decay=weight_decay,
+        key=key,
+        replica_axis_name=replica_axis_name,
+        adam_b1=adam_b1,
+        adam_b2=adam_b2,
+    )
+
+
+def dion2(
+    learning_rate: optax.ScalarOrSchedule = 0.01,
+    *,
+    fraction: float = 0.25,
+    ef_decay: float = 0.95,
+    selection_axis: Literal["rows", "columns", "shorter"] = "shorter",
+    selection_shards: int = 1,
+    eps: float = 1e-8,
+    weight_decay: float = 0.01,
+    adjust_lr: Literal["spectral_norm", "rms_norm"] | None = "spectral_norm",
+    replica_axis_name: str | tuple[str, ...] | None = None,
+    adam_b1: float = 0.9,
+    adam_b2: float = 0.95,
+) -> optax.GradientTransformation:
+    """Apply FP32 Polar Express to the largest L1 slices on the shorter axis.
+
+    Leading dimensions batch independent matrices. Each selected slice retains
+    an ef_decay fraction of its accumulated gradient. Set selection_axis to the
+    sharded axis and selection_shards to its partition count for shard-local
+    selection. A single selection shard gives exact global top-k. Vectors use AdamW.
+    """
+    return _dion(
+        learning_rate,
+        variant=2,
+        fraction=fraction,
+        mu=ef_decay,
+        selection_axis=selection_axis,
+        selection_shards=selection_shards,
+        eps=eps,
+        weight_decay=weight_decay,
+        replica_axis_name=replica_axis_name,
+        adjust_lr=adjust_lr,
+        adam_b1=adam_b1,
+        adam_b2=adam_b2,
+    )
+
+
+def dion3(
+    learning_rate: optax.ScalarOrSchedule = 0.01,
+    *,
+    fraction: float = 0.25,
+    mu: float = 0.95,
+    muon_beta2: float = 0.95,
+    selection_shards: int = 1,
+    eps: float = 1e-8,
+    weight_decay: float = 0.01,
+    adjust_lr: Literal["spectral_norm", "rms_norm"] | None = "spectral_norm",
+    replica_axis_name: str | tuple[str, ...] | None = None,
+    adam_b1: float = 0.9,
+    adam_b2: float = 0.95,
+) -> optax.GradientTransformation:
+    """Apply Dion3 (NorDion2) with global L1 row selection.
+
+    mu damps the selected momentum rows. muon_beta2 controls their per-neuron
+    variance. The update preserves its Frobenius norm after normalization.
+    Set selection_shards to the number of row partitions for shard-local top-k.
+    """
+    return _dion(
+        learning_rate,
+        variant=3,
+        fraction=fraction,
+        mu=mu,
+        beta2=muon_beta2,
+        selection_axis="rows",
+        selection_shards=selection_shards,
+        eps=eps,
+        weight_decay=weight_decay,
+        replica_axis_name=replica_axis_name,
+        adjust_lr=adjust_lr,
+        adam_b1=adam_b1,
+        adam_b2=adam_b2,
+    )

@@ -50,3 +50,57 @@ process contribute to the high-water mark. Use a device profiler for allocation 
 factors and FP32 master parameters. Each adapter row reports `compiled_optimizer_update_bytes` for the FP32 optimizer
 call with donated state, excluding the forward and backward passes. `convergence.py` reports the loss after the final
 update on small deterministic quadratics, including a shared rectangular input for SOAP and Shampoo.
+
+## Two L40S GPUs
+
+Run each replicated matrix case in its own process to keep allocator high-water marks independent:
+
+```bash
+for method in muon dion dion2 dion3 adafactor; do
+    JAX_PLATFORMS=cuda,cpu XLA_PYTHON_CLIENT_PREALLOCATE=false uv run python \
+        benchmarks/finetuning/replicated_matrix.py "$method"
+done
+```
+
+On two PCIe-connected L40S GPUs with JAX 0.11.1 and Optax 0.2.8, the default workload regressed one replicated
+512-by-512 FP32 matrix against distinct targets on the two devices. All five runs used 64 steps, LR 0.03 and no decay.
+Dion rank and Dion2/3 selection fraction were 1/8. Adafactor disabled parameter RMS scaling because the initial weights
+were zero. The target was 80% of initial mean squared error. The synchronized clock includes reading the loss, excludes
+compilation and follows three warmup steps on a separate copy of the initial state.
+
+| Method    | Median step (ms) | Steps to target | Time to target (ms) | Final/initial loss | Persistent optimizer KiB per replica | XLA temporary KiB | Biggest device allocator peak MiB |
+| --------- | ---------------: | --------------: | ------------------: | -----------------: | -----------------------------------: | ----------------: | --------------------------------: |
+| muon      |             0.98 |               5 |                 5.7 |              0.067 |                               1024.0 |            3072.8 |                             132.0 |
+| dion      |             0.93 |              19 |                18.6 |              0.450 |                               1152.0 |            4096.5 |                             134.0 |
+| dion2     |             0.85 |              29 |                25.7 |              0.578 |                               1024.0 |             290.8 |                             103.3 |
+| dion3     |             0.85 |              29 |                26.2 |              0.581 |                               1026.0 |             291.0 |                             103.3 |
+| adafactor |             0.78 |               1 |                 1.3 |              0.121 |                                  4.0 |            1027.0 |                              98.0 |
+
+Original Dion issued two FP32 all-reduces of shape (512, 64). Each other case issued one of shape (512, 512). That gives
+256 KiB and 1,024 KiB of logical reduction operands per replica, respectively. Physical link traffic depends on the
+collective algorithm. The script emits the collective shapes from optimized HLO. This quadratic uses one common LR and
+has no validation dataset. Model-training comparisons require their own hyperparameter tuning and loss target.
+
+The model-sharded benchmark uses eight 2,048-by-2,048 FP32 weights, row-sharded across the two GPUs, and a batch of 256
+split over examples. The total training-state column counts global logical bytes. Temporary buffers and the combined
+estimate come from XLA's device executable, with donated aliases counted once. Timings are steady-state pipelined calls
+and accumulation uses four calls per optimizer update.
+
+| Method         | Training state (MiB) | XLA temporary (MiB) | Combined XLA estimate (MiB) | ms/call |
+| -------------- | -------------------: | ------------------: | --------------------------: | ------: |
+| `dion`         |                160.1 |               120.0 |                       282.2 |   25.79 |
+| `dion2`        |                128.1 |               112.1 |                       242.3 |   11.75 |
+| `dion2_local`  |                128.1 |               112.1 |                       242.2 |   11.77 |
+| `dion3`        |                128.2 |               120.1 |                       250.4 |   11.99 |
+| `dion3_local`  |                128.2 |               120.1 |                       250.3 |   11.97 |
+| `adamw_accum4` |                384.2 |               132.0 |                       390.3 |    7.59 |
+| `adamw_flora4` |                256.7 |               208.4 |                       402.9 |    7.87 |
+
+Here rank-eight Flora saved about 127.5 MiB of persistent state. Its reconstruction increased the complete step's
+compiled memory requirement. For these weights and this batch, dense accumulation had the lower combined estimate.
+
+```bash
+JAX_PLATFORMS=cuda,cpu XLA_PYTHON_CLIENT_PREALLOCATE=false uv run python \
+    benchmarks/finetuning/update_paths.py --size small --suites multi \
+    --only dion,dion2,dion2_local,dion3,dion3_local,adamw_accum4,adamw_flora4 --output matrix.jsonl
+```

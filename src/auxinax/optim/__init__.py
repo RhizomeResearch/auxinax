@@ -1,11 +1,13 @@
 """Optimizer submodules exposed by Auxinax."""
 
+from . import adafactor as adafactor
 from . import adam as adam
 from . import adam8 as adam8
 from . import apollo as apollo
 from . import aurora as aurora
 from . import cautious as cautious
 from . import dimension_numbers as dimension_numbers
+from . import dion as dion
 from . import galore as galore
 from . import hyperball as hyperball
 from . import magma as magma
@@ -23,12 +25,14 @@ from . import soda as soda
 from . import trasmuon as trasmuon
 
 __all__ = [
+    "adafactor",
     "adam",
     "adam8",
     "apollo",
     "aurora",
     "cautious",
     "dimension_numbers",
+    "dion",
     "galore",
     "hyperball",
     "magma",
