@@ -4,6 +4,7 @@ from typing import Any, NamedTuple
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 
 import auxinax.finetune as axft
 from auxinax.optim.adam8 import quantize_blocks
@@ -154,6 +155,38 @@ def test_state_memory_estimate_predicts_kron_preconditioner_factors_before_init(
     assert "finite guards" in estimate.warnings[0]
     assert estimate.total_bytes < measured.total_bytes
     assert estimate.to_dict()["preconditioner_bytes"] == measured.preconditioner_bytes
+
+
+@pytest.mark.parametrize(
+    ("build", "estimator_counts_whole_state"),
+    (
+        (axft.muon_adam_from_plan, True),
+        (axft.hybrid_aurora_adam_from_plan, True),
+        (axft.hybrid_prism_adam_from_plan, True),
+        (axft.schedule_free_adam_from_plan, True),
+        # The Kron estimator keeps its preconditioner_dtype argument and
+        # excludes wrapper state, which the kron test above covers.
+        (axft.hybrid_kron_adam_from_plan, False),
+    ),
+    ids=("muon", "aurora", "prism", "schedule_free", "kron"),
+)
+def test_state_estimates_match_state_that_is_not_two_moments_per_parameter(
+    build, estimator_counts_whole_state
+):
+    plan = tiny_plan()
+    bundle = build(plan, total_steps=10)
+    state_bytes = sum(
+        leaf.size * leaf.dtype.itemsize
+        for leaf in jax.tree.leaves(bundle.init(plan.trainable))
+    )
+    adam_style_bytes = 14 * 4 * 2
+
+    assert state_bytes != adam_style_bytes
+    assert bundle.report.estimated_state_bytes == state_bytes
+    if estimator_counts_whole_state:
+        estimate = axft.estimate_optimizer_state_memory(plan, bundle)
+        assert estimate.total_bytes == state_bytes
+        assert estimate.warnings == ()
 
 
 def test_state_memory_estimate_honors_kron_preconditioner_dtype():

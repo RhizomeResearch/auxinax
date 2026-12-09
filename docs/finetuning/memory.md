@@ -64,17 +64,19 @@ static estimates exclude wrapper counters, finite guards, RNG keys, schedule-fre
 
 There are two estimates, and they answer different questions:
 
-- `optim.report.estimated_state_bytes` is one integer in the compile report. It assumes two moments per trainable
-  parameter in the configured moment dtype. Only 8-bit AdamW and the traced families listed below replace it with a
-  figure of their own.
+- `optim.report.estimated_state_bytes` is one integer in the compile report. For AdamW it is two moments per trainable
+  parameter in the configured moment dtype, and for 8-bit AdamW the two quantized moments. For every other family it is
+  the size of the state the bundle would initialize.
 - `axft.estimate_optimizer_state_memory(plan, optim)` returns an `OptimizerStateMemoryEstimate` with a breakdown by
   category, by plan group and by placement, and one row per state leaf. It raises `ValueError` when `plan` is not the
   plan the bundle was compiled from.
 
-For SOAP, Shampoo, Adafactor, Dion, GaLore, APOLLO, NorMuon, the paired adapter methods, and any bundle with Flora or
-convolution routes, the estimate traces the bundle's real initializer with `jax.eval_shape`, so it counts every leaf,
-counters included, without allocating. For the other families it is a per-leaf model, and its `warnings` field says what
-the model leaves out. Read `warnings` every time: it is where the estimate states its own limits.
+For AdamW, 8-bit AdamW and Kron the estimate is a per-leaf model, and its `warnings` field says what the model leaves
+out. For every other family, and for any bundle with Flora or convolution routes, the estimate traces the bundle's real
+initializer with `jax.eval_shape`, so it counts every leaf, counters included, without allocating. That matters where
+the state is not two moments per parameter: Muon, Aurora and PRISM keep no second moment for their matrix leaves, and
+Schedule-Free keeps one more copy of the parameters. Read `warnings` every time: it is where the estimate states its own
+limits.
 
 ## Measure an initialized state
 
@@ -131,7 +133,7 @@ for name, bundle in bundles.items():
 AdamW                  256800  256800  256830
 AdamW, BF16 moments    128400  128400  128430
 AdamW, 8-bit moments   110112  110112  110270
-Kron                   256800  181533  181667
+Kron                   181667  181533  181667
 GaLore, rank 4         144160  144210  144210
 ```
 
@@ -140,9 +142,9 @@ parameters. Three things to read from it:
 
 - The measurement exceeds a static estimate by the counters, guards and keys the warning lists. A traced estimate
   (GaLore here) matches the measurement.
-- For Kron the report's integer still assumes two moments, and the estimate says so in `warnings`. The estimate counts
-  one moment plus the factors: `preconditioner_bytes` is 52,900 and `preconditioner_aux_bytes` 233, and
-  `preconditioner_factors` lists each factor with its shape and storage kind.
+- For Kron the report's integer is the size of the traced state, and the estimate is the per-leaf model: one moment plus
+  the factors. `preconditioner_bytes` is 52,900 and `preconditioner_aux_bytes` 233, and `preconditioner_factors` lists
+  each factor with its shape and storage kind.
 - The ranking on this toy model does not transfer. Factor and projection sizes depend on each layer's shape, so run the
   comparison on your own plan.
 
@@ -152,10 +154,9 @@ Two keywords adjust the estimate. `preconditioner_dtype=jnp.bfloat16` prices the
 leave the keyword off, `warnings` says that masters are excluded. For a measured state, pass `master_params=` to the
 summary.
 
-The static model also leaves out what wrappers add: an EMA or SWA average ([averaging](averaging.md)) and the
-Schedule-Free iterate each store one more copy of the trainable parameters, and gradient accumulation stores one
-gradient-sized buffer. For the Muon-family methods (Muon, Aurora, PRISM) the per-leaf model can differ from the
-allocated state in either direction. Where the estimate and the measurement disagree, the measurement is the fact.
+The per-leaf model also leaves out what wrappers add: an EMA or SWA average ([averaging](averaging.md)) stores one more
+copy of the trainable parameters, and gradient accumulation stores one gradient-sized buffer. A traced estimate counts
+them. Where the estimate and the measurement disagree, the measurement is the fact.
 
 `axft.estimate_optimizer_state(groups, precision=None, state_quantization=None)` computes the Adam-style figure from
 compiled groups alone; `estimate_optimizer_state(optim.report.groups)` returns 256,800 here. With an enabled
@@ -299,8 +300,9 @@ sharding rather than to the default device.
   both calls.
 - **`with_state_offload` is a record, not a switch.** It adds the policy to the bundle's manifest; you still call the
   two functions yourself.
-- **The report's integer is an Adam-style figure.** For preconditioned and spectral methods, compare
-  `estimate_optimizer_state_memory` and the measured summary instead of `report.estimated_state_bytes`.
+- **The report's integer is one number.** For AdamW and 8-bit AdamW it counts the moments only. Use
+  `estimate_optimizer_state_memory` for the breakdown by category, group and placement, and the measured summary for
+  what is allocated.
 - **None of these reports sees activations.** Peak memory during an update also includes compiler temporaries, which the
   benchmark linked above reports.
 

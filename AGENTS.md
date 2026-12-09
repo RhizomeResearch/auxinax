@@ -74,6 +74,10 @@ uv run pytest tests/test_docs_snippets.py -q                                # ru
   `auxinax.utils._unzip_leaf_tuple_tree(..., like=<mapped tree>, is_leaf=<same predicate>)`. Model containers can be
   tuples of any length, so a result tuple cannot be recognized by its length. Test new matrix paths on a tuple of leaves
   whose length equals the number of returned values.
+- **State size estimates:** A plan family whose state is not two moments per parameter needs a traced estimate: list it
+  in `_TRACED_STATE_FAMILIES` and in the traced report estimate of `compile_optimizer`
+  (`src/auxinax/finetune/builders.py`). Check a new family by comparing `bundle.report.estimated_state_bytes` and
+  `estimate_optimizer_state_memory` with the bytes of an initialized state.
 - **Coordinate-dependent state:** Qualify stage transfers with the next update on at least two same-shaped parameters
   with distinct gradients. A shape check alone cannot detect swapped moments or a moment paired with the wrong basis.
 - **Convolution layouts:** Group counts and packed channel axes come from the layer or an explicit layout. For new

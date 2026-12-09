@@ -53,6 +53,11 @@ All notable changes to Auxinax, published as Rollfast until 1.7.1, are documente
   `1 / decay_steps` of the peak, as in the schedule analysed for Schedule-Free, instead of zero. The last update of a
   run was zero. [Prebuilt optimizers](docs/schedules.md#prebuilt-optimizers).
 
+- Size the state of Muon, Aurora, PRISM and Schedule-Free plans from their initializer, in both
+  `estimate_optimizer_state_memory` and the compile report, which also covers Kron. They assumed two moments per
+  parameter: on a small ViT that overstated Muon's state by 63% and omitted Schedule-Free's averaged sequence.
+  [Optimizer memory](docs/finetuning/memory.md#estimate-before-training).
+
 - Reorganize the documentation around workflows: a landing-page README, a documentation index, guides for each optimizer
   family, and fine-tuning guides that start from a Meristax plan and switch method with one argument. The test suite now
   runs every Python example in the README and guides and checks relative links. [Documentation index](docs/index.md).

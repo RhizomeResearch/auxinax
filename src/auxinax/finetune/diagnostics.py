@@ -317,14 +317,6 @@ def estimate_optimizer_state_memory(
             "the precision policy keeps master parameters, which this estimate "
             "excludes; pass include_master_params=True to count them."
         )
-    if (
-        bundle.optimizer_config.name in {"aurora_adam", "prism_adam", "kron_adam"}
-        and bundle.report.estimated_state_bytes != moment_bytes
-    ):
-        warnings.append(
-            "bundle.report.estimated_state_bytes uses the legacy Adam-style "
-            "moment estimate; this estimate uses optimizer-family moment state."
-        )
 
     return OptimizerStateMemoryEstimate(
         schema_version=SCHEMA_VERSION,
@@ -547,7 +539,7 @@ def _estimate_moment_leaves(
     leaf_bytes = int(leaf.size * dtype.itemsize)
     optimizer = bundle.optimizer_config.name
 
-    if optimizer in {"aurora_adam", "prism_adam", "kron_adam"}:
+    if optimizer == "kron_adam":
         if bundle.optimizer_config.b1 <= 0:
             return ()
         return (

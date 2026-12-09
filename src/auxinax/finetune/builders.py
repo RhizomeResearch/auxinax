@@ -244,8 +244,20 @@ _RESEARCH_FAMILIES: dict[type, OptimizerName] = {
     LoRAProConfig: "lora_pro",
 }
 
+# Families whose state is not two moments per parameter: matrix leaves keep no
+# second moment, and Schedule-Free adds an averaged sequence. Their estimates
+# come from the shapes of the initialized state.
 _TRACED_STATE_FAMILIES = frozenset(
-    (*_RESEARCH_FAMILIES.values(), "galore_adamw", "apollo_adamw", "normuon_adam")
+    (
+        *_RESEARCH_FAMILIES.values(),
+        "galore_adamw",
+        "apollo_adamw",
+        "muon_adam",
+        "normuon_adam",
+        "aurora_adam",
+        "prism_adam",
+        "schedule_free_adam",
+    )
 )
 
 _METHOD_FAMILIES: dict[type, OptimizerName] = {
@@ -758,12 +770,24 @@ def compile_optimizer(
         labels=normalized.labels,
         groups=compiled_groups,
     )
-    if convolution_spec is not None or isinstance(method, NorMuonConfig):
+    if convolution_spec is not None or isinstance(
+        method,
+        (
+            MuonConfig,
+            NorMuonConfig,
+            AuroraConfig,
+            PrismConfig,
+            KronConfig,
+            ScheduleFreeConfig,
+        ),
+    ):
         state_estimate = sum(
             x.size * x.dtype.itemsize
             for x in jax.tree.leaves(jax.eval_shape(tx.init, normalized.trainable))
         )
-        if state_policies is None:
+        if state_policies is None and (
+            convolution_spec is not None or isinstance(method, NorMuonConfig)
+        ):
             state_policies = {g.source_label: g.optimizer for g in compiled_groups}
     report = _make_report(
         normalized.fingerprint,
@@ -784,9 +808,9 @@ def compile_optimizer(
         stochastic_bf16_moments=not isinstance(method, (GaLoreConfig, APOLLOConfig)),
     )
     if state_estimate is not None:
-        report = replace(
-            report, estimated_state_bytes=state_estimate, state_policies=state_policies
-        )
+        report = replace(report, estimated_state_bytes=state_estimate)
+    if state_policies is not None:
+        report = replace(report, state_policies=state_policies)
     if lora_plus is not None:
         method_config["lora_plus"] = asdict(lora_plus)
     return OptimizerBundle(

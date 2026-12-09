@@ -101,11 +101,13 @@ single-file or multi-host array checkpoints.
 - `AdaLoRATriplet` and `AdaLoRAFactorState` support per-weight importance and cadence on applied updates.
   `adalora_orthogonality_loss` computes the mean Frobenius penalty. Composite checkpoints include optional rank state.
 
-- `estimate_optimizer_state_memory` uses abstract initialization for the Dion family, Adafactor, SOAP, Shampoo, NorMuon,
-  projected and paired-adapter methods, and for bundles with Flora or explicit convolution routes. AdamW8 estimates use
-  the same group and size eligibility rules as the optimizer (`[state_estimation.py]`). Measured reports count shard
-  bytes on each addressable device, including replicas. Diagnostics and migration share state traversal and path
-  encoding in `[_state_tree.py]`.
+- `estimate_optimizer_state_memory` uses abstract initialization for every family in
+  `[builders.py:_TRACED_STATE_FAMILIES]` (the Dion family, Adafactor, SOAP, Shampoo, Muon, NorMuon, Aurora, PRISM,
+  Schedule-Free, projected and paired-adapter methods) and for bundles with Flora or explicit convolution routes. AdamW,
+  AdamW8 and Kron use per-leaf models; AdamW8 estimates use the same group and size eligibility rules as the optimizer
+  (`[state_estimation.py]`). `OptimizerReport.estimated_state_bytes` is the traced state size for every family except
+  AdamW and AdamW8, whose figure counts the two moments. Measured reports count shard bytes on each addressable device,
+  including replicas. Diagnostics and migration share state traversal and path encoding in `[_state_tree.py]`.
 
 ## Invariants
 
