@@ -198,40 +198,6 @@ def precond_update_prob_schedule(
     return _schedule
 
 
-def _norm_lower_bound(A: jax.Array) -> jax.Array:
-    """Returns a cheap, deterministic lower bound for the spectral norm of A.
-
-    Uses 1.5-step Power Iteration initialized with the heaviest row/column.
-    Optimized to O(N) memory usage (avoids O(N^2) intermediate matrices).
-    """
-    max_abs = jnp.max(jnp.abs(A)) + jnp.finfo(A.dtype).tiny
-    A_normed = A / max_abs
-    A_conj = A_normed.conj()
-
-    # Compute squared norms without full matrix multiply
-    aa_sum0 = jnp.sum(numerics.abs_sq(A_normed), axis=0)  # Col norms
-    aa_sum1 = jnp.sum(numerics.abs_sq(A_normed), axis=1)  # Row norms
-
-    i = jnp.argmax(aa_sum0)
-    j = jnp.argmax(aa_sum1)
-
-    # Start from the heaviest column or row. Both matrix-vector paths are cheap,
-    # so compute both and select; a lax.cond here can stall CUDA graphs on H100
-    # GPUs (driver 595).
-    x_col = jax.lax.dynamic_index_in_dim(A_normed, i, 1, keepdims=False)
-    x_col = x_col.conj() @ A_normed
-    x_col = x_col / (jnp.linalg.norm(x_col) + jnp.finfo(x_col.dtype).tiny)
-    col_bound = max_abs * jnp.linalg.norm(x_col @ A_conj.T)
-
-    x_row = jax.lax.dynamic_index_in_dim(A_normed, j, 0, keepdims=False)
-    x_row = A_normed @ x_row.conj()
-    x_row = x_row / (jnp.linalg.norm(x_row) + jnp.finfo(x_row.dtype).tiny)
-    row_bound = max_abs * jnp.linalg.norm(A_conj.T @ x_row)
-
-    bound = jnp.where(aa_sum0[i] > aa_sum1[j], col_bound, row_bound)
-    return jnp.where(max_abs > jnp.finfo(A.dtype).tiny, bound, max_abs)
-
-
 def _norm_lower_bound_spd(
     A: jax.Array,
     key: jax.Array | None = None,

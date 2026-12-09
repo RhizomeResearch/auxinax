@@ -107,11 +107,10 @@ momentum-masked (`magma`) optimizers.
   contractions and restore the gradient and state layouts at the boundary.
 
 - CUDA-graph-safe control flow (`[galore.py:_refresh_projected_leaves]`, `[apollo.py:_refresh_projections]`,
-  `[pion.py:_alternate_sides]`, `[psgd.py:_norm_lower_bound]`, `[psgd.py:scale_by_kron]`,
-  `[aurora.py:_solve_row_norm_multipliers]`): Update paths avoid top-level `jax.lax.cond`, using `jnp.where` for cheap
-  elementwise selections (`_norm_lower_bound`), shared `_run_if` zero-or-one-trip `while_loop` gates for periodic
-  refreshes (`galore`, `apollo`), alternating sides (`pion`), and probabilistic preconditioner updates
-  (`scale_by_kron`), and keeping `lax.cond` inside unrolled-false `fori_loop` bodies (`aurora`).
+  `[pion.py:_alternate_sides]`, `[psgd.py:scale_by_kron]`, `[aurora.py:_solve_row_norm_multipliers]`): Update paths
+  avoid top-level `jax.lax.cond`, using `jnp.where` for cheap elementwise selections, shared `_run_if` zero-or-one-trip
+  `while_loop` gates for periodic refreshes (`galore`, `apollo`), alternating sides (`pion`), and probabilistic
+  preconditioner updates (`scale_by_kron`), and keeping `lax.cond` inside unrolled-false `fori_loop` bodies (`aurora`).
 
 - Working precision and low-precision state (`[_matrix_runtime.py]`, `[adam.py:scale_by_adam]`,
   `[adam8.py:quantize_blocks]`, `[adam8.py:scale_by_adam8]`, `[psgd.py:scale_by_kron]`,
