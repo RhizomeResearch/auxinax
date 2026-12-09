@@ -23,7 +23,7 @@ from auxinax.utils import (
 
 from ._projected_adam import corrected_step_size, decay_after_step
 from ._projected_adam import moments as adam_moments
-from ._tensor_factors import factor_sharding
+from ._tensor_factors import auto_partition_matrix_update, factor_sharding
 
 Projection = Literal["std", "auto", "left", "right", "two_sided"]
 StateOnRefresh = Literal["reuse_coordinates", "reset", "transport"]
@@ -149,6 +149,7 @@ def galore_adamw(
         )
         return ScaleByGaLoreState(count=jnp.zeros([], jnp.int32), leaves=leaves)
 
+    @auto_partition_matrix_update
     @jax.default_matmul_precision("highest")
     def update_fn(updates, state, params=None):
         _reject_complex_tree(updates, "GaLore")

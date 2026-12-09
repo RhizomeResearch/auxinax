@@ -128,3 +128,23 @@ initialization and compilation. Projection keys still use the parameter's flatte
 With eight 2048 by 2048 matrices, rank 256 and donated optimizer state, a separate pair of runs measured 7.14 s and 6.17
 s to compile the update, respectively. Refresh time went from 1.139 ms to 1.104 ms. Both executables used 33,594,960
 temporary bytes and reached 622,894,848 bytes of peak allocator usage.
+
+## Compiled Adafactor initialization on eight H100s
+
+On JAX 0.11.1 and Optax 0.2.8, a 65,536-by-128 BF16 classifier weight was partitioned over its class axis on eight H100
+80 GB GPUs (driver 580.196.07). NumPy seed 42 produced the weights, 64 fixed BF16 input vectors and their class labels.
+Each compiled step differentiated mean cross-entropy, applied Adafactor at learning rate 0.01, and donated weights and
+optimizer state. Initialization ran under `jax.jit` on an explicit mesh. Baseline and updated code each ran twice in
+fresh processes in A/B/B/A order, with GPU preallocation and persistent compilation caching disabled. Each process
+synchronized six warm-up steps and 40 measured steps.
+
+| Measurement                             |            Before | With explicit factor placement |
+| --------------------------------------- | ----------------: | -----------------------------: |
+| Initial class-axis statistic per GPU    |           256 KiB |                         32 KiB |
+| Class-axis statistic after warm-up      |    32 KiB per GPU |                 32 KiB per GPU |
+| Median training step                    |    0.587–0.593 ms |                 0.537–0.561 ms |
+| XLA temporary bytes per steady step     |         3,150,384 |                      3,150,384 |
+| Largest peak allocator usage on one GPU | 142,606,336 bytes |              142,606,336 bytes |
+
+The earlier implementation repartitioned the statistic on the first update. The new initializer allocates each shard
+directly. Both runs ended at loss 9.84874. The measured peak includes initialization, compilation and training.

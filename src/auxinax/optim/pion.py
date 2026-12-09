@@ -30,7 +30,7 @@ import jax.numpy as jnp
 import optax
 from optax._src import utils
 
-from auxinax.optim._tensor_factors import factor_sharding
+from auxinax.optim._tensor_factors import auto_partition_matrix_update, factor_sharding
 from auxinax.optim.adam import adamw
 from auxinax.optim.dimension_numbers import (
     MatrixDimensionNumbers,
@@ -276,6 +276,7 @@ def scale_by_pion(
             key=state_key,
         )
 
+    @auto_partition_matrix_update
     def update_fn(updates, state, params=None):
         if params is None:
             raise ValueError("`params` must be provided to `scale_by_pion`.")

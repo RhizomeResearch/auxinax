@@ -17,6 +17,7 @@ from auxinax.utils import (
 
 from ._projected_adam import corrected_step_size, decay_after_step, moments
 from ._tensor_factors import (
+    auto_partition_matrix_update,
     axis_gram,
     axis_product,
     factor_sharding,
@@ -134,6 +135,7 @@ def soap(
 
         return tuple(rotate_state(s) if isinstance(s, SOAPLeaf) else s for s in states)
 
+    @auto_partition_matrix_update
     def update(updates, state, params=None):
         grads = updates
         if weight_decay and params is None:

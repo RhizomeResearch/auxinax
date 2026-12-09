@@ -8,6 +8,9 @@ All notable changes to Auxinax, published as Rollfast until 1.7.1, are documente
 
 ### 3.0.0
 
+- Require JAX 0.11.1 or later. Compiled matrix optimizer initialization partitions factored state on explicit mesh axes.
+  Array checkpoints accept shape-only restore templates for typed PRNG keys.
+
 - Add FP32 Adafactor and the Dion, Dion2 and Dion3 optimizer families. Support compressed Dion replica averaging,
   selectable shard-local top-k and memory estimates from initialized state shapes.
 

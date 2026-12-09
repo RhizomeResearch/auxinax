@@ -643,7 +643,9 @@ def test_shape_only_templates_restore_without_template_arrays(tmp_path):
     path = tmp_path / "optimizer.axarr"
     axft.save_array_state_checkpoint(path, saved, limits=ARRAY_LIMITS)
 
-    abstract = replace(template, state=_shape_only(template.state))
+    abstract = replace(
+        template, state=_shape_only(template.state), rng=_shape_only(template.rng)
+    )
     loaded = axft.load_array_state_checkpoint(
         path,
         bundle,
@@ -654,17 +656,10 @@ def test_shape_only_templates_restore_without_template_arrays(tmp_path):
     )
     _assert_restored_onto(loaded.state, saved.state, template.state)
 
-    with pytest.raises(axft.OptimizerStateRestoreError, match="must be concrete"):
-        axft.load_array_state_checkpoint(
-            path,
-            bundle,
-            template=replace(
-                abstract,
-                rng=replace(template.rng, forward=_shape_only(template.rng.forward)),
-            ),
-            model_checkpoint_id="training-model-1",
-            limits=ARRAY_LIMITS,
-        )
+    assert loaded.rng.forward.dtype == saved.rng.forward.dtype
+    np.testing.assert_array_equal(
+        jax.random.key_data(loaded.rng.forward), jax.random.key_data(saved.rng.forward)
+    )
     with pytest.raises(axft.OptimizerStateRestoreError, match="shape-only arrays"):
         axft.save_array_state_checkpoint(
             tmp_path / "abstract.axarr", abstract, limits=ARRAY_LIMITS
@@ -672,7 +667,8 @@ def test_shape_only_templates_restore_without_template_arrays(tmp_path):
 
 
 @requires_four_devices
-def test_sharded_typed_key_batches_restore_with_their_logical_shape(tmp_path):
+@pytest.mark.parametrize("abstract", [False, True])
+def test_sharded_typed_key_batches_restore_with_their_logical_shape(tmp_path, abstract):
     plan, bundle = _bundle()
     state = bundle.init(plan.trainable)
     keys = jax.random.split(jax.random.key(17, impl="rbg"), 8)
@@ -688,10 +684,13 @@ def test_sharded_typed_key_batches_restore_with_their_logical_shape(tmp_path):
 
     path = tmp_path / "keys.axarr"
     axft.save_array_state_checkpoint(path, checkpoint(P("model")), limits=ARRAY_LIMITS)
+    template = checkpoint(P())
+    if abstract:
+        template = replace(template, rng=_shape_only(template.rng))
     restored = axft.load_array_state_checkpoint(
         path,
         bundle,
-        template=checkpoint(P()),
+        template=template,
         model_checkpoint_id="rng",
         limits=ARRAY_LIMITS,
     ).rng

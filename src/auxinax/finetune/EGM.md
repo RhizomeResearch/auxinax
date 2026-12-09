@@ -138,7 +138,8 @@ optimizer state migration, diagnostics, host offloading, and single-file or mult
   `O_NOFOLLOW` + `S_ISREG`, enforces `ArrayCheckpointLimits` and SHA-256 checksums before NPY header parsing, requires
   gapless shard grids, and enforces cross-process generation agreement. Restoring to a concrete uncommitted
   single-device template keeps the leaf movable for the next sharded JIT call. Array checkpoints index typed PRNG keys
-  by logical key coordinates. The trailing key-word dimension belongs to each shard's payload.
+  by logical key coordinates. The trailing key-word dimension belongs to each shard's payload. Both concrete and
+  shape-only templates supply the typed key dtype for reconstruction.
 
 - Pre-2.0 checkpoint rejection (`[serialization.py:_is_legacy_name]`, `[serialization.py:load_state_checkpoint]`,
   `[serialization.py:_validate_checkpoint_schema]`, `[array_storage.py:_prepare_array_load]`): Format tags and recorded

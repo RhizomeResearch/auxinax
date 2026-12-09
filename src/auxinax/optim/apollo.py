@@ -22,7 +22,11 @@ from auxinax.utils import (
 )
 
 from ._projected_adam import corrected_step_size, decay_after_step, moments
-from ._tensor_factors import factor_sharding, normal_sketches_from_keys
+from ._tensor_factors import (
+    auto_partition_matrix_update,
+    factor_sharding,
+    normal_sketches_from_keys,
+)
 
 Scaling = Literal["channel", "tensor"]
 Orientation = Literal["left", "right", "full"]
@@ -152,6 +156,7 @@ def apollo_adamw(
         )
         return ScaleByAPOLLOState(count=jnp.zeros([], jnp.int32), leaves=leaves)
 
+    @auto_partition_matrix_update
     @jax.default_matmul_precision("highest")
     def update_fn(updates, state, params=None):
         _reject_complex_tree(updates, "APOLLO")

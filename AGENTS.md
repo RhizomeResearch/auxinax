@@ -49,25 +49,29 @@ uv run pytest tests/path/to/test_file.py -q                                 # fo
 uv run pytest                                                               # full suite
 XLA_FLAGS=--xla_force_host_platform_device_count=4 uv run pytest \
     tests/test_multidevice_cpu.py tests/finetune/test_array_storage.py      # 4-device sharding & checkpoint suite
-uv run --no-dev python -c "import auxinax"                                 # minimal base-dependency import check
+uv run --no-project --isolated --with-editable . python -c "import auxinax" # minimal base-dependency import check
 uv run ruff check . && uv run ruff format --check . && uv run ty check      # lint, format, type check
 uv run mdformat --check --wrap 120 ./*.md benchmarks docs examples src tests
 ```
 
 - **Gitignored `uv.lock` & dual-version CI matrix:** `uv.lock` is gitignored, so CI resolves newest allowed dependencies
-  while local runs use the local lock, and `.gitlab-ci.yml` (`test-minimum`) also tests minimum `jax==0.6.2` and
-  `optax==0.2.8`. Code and `ty` annotations must work across both bounds; to reproduce CI's fresh resolution, install
-  `--group pyproject.toml:dev` into an external venv and run `ty check --python <venv>/bin/python`.
+  while local runs use the local lock, and `.gitlab-ci.yml` (`test-minimum`) tests `jax==0.11.1` and `optax==0.2.8` with
+  Meristax and four CPU devices. Code and `ty` annotations must work across both bounds. To reproduce CI's fresh
+  resolution, install `--group pyproject.toml:dev` into an external venv and run `ty check --python <venv>/bin/python`.
 - **Reference parity:** CPU traces in `tests/reference/` contain upstream inputs, outputs and source revisions. Compare
-  projected methods in the same coordinates. SVD signs and Gaussian draws can differ across backends.
+  projected methods in the same coordinates. SVD signs and Gaussian draws can differ across backends. For mixed
+  precision with deterministic rounding, compare FP32 masters across meshes and check each visible weight against its
+  rounded master. Two close masters can fall on opposite sides of a BF16 rounding midpoint.
 - **Coordinate-dependent state:** Qualify stage transfers with the next update on at least two same-shaped parameters
   with distinct gradients. A shape check alone cannot detect swapped moments or a moment paired with the wrong basis.
 - **Sharded resume:** Eager optimizer initialization can produce uncommitted single-device counters alongside mesh
   arrays. JIT can move those counters. Array checkpoint restore must preserve that behavior. Use the logical sharding
   index map for typed RNG keys, whose shard indices can include a physical key-word axis. Verify the next compiled
   update when changing restoration logic.
+- **Compiled factor placement:** Test `jax.jit(tx.init)` inside `jax.set_mesh(mesh)` with explicit axes. Assert factor
+  layouts immediately after initialization. The first update can repartition an accidentally replicated buffer.
 - **CUDA qualification with callbacks:** Set `JAX_PLATFORMS=cuda,cpu` and assert that the default devices are GPUs. The
   host-side observer in the loss-bundle boundary test requires a CPU backend even when every training step runs on CUDA.
-- **Local `Meristax` integration testing:** Integration tests default to the `meristax` release in `uv.lock`; test
-  against a local checkout without mutating the lock via
-  `devenv shell -- uv run --with-editable ../Equimo pytest tests/test_meristax_integration.py tests/integrations`.
+- **Local `Meristax` integration testing:** Integration tests default to the `meristax` release in `uv.lock`; test an
+  unreleased checkout by installing `uv pip install --python <venv>/bin/python -e . -e ../Equimo --group dev` into a
+  separate virtual environment. Run its `python -m pytest tests/test_meristax_integration.py tests/integrations`.

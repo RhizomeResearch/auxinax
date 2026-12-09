@@ -26,7 +26,9 @@ optimizers.
 
 - First-Order, Quantized & Subspace-Projected Optimizers (`[adam.py]`, `[adam8.py]`, `[galore.py]`, `[apollo.py]`):
 
-  - `adafactor` places FP32 row and column factors on their surviving parameter axes.
+  - `adafactor` places FP32 row and column factors on their surviving parameter axes. Matrix initializers derive factor
+    placement from concrete arrays or traced types inside `jax.set_mesh` with explicit axes. Matrix updates use
+    automatic partitioning for intermediate contractions and restore the gradient and state layouts at their boundary.
   - `dion` tracks a residual and a right basis. `dion2` and `dion3` share selected-slice feedback and support explicit
     local quotas. Dion3 also tracks selected neuron variances.
   - `ScaleByAdamState`, `scale_by_adam`, `adamw` (`[adam.py]`).

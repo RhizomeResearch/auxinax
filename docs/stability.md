@@ -42,9 +42,9 @@ require workload-specific validation.
 
 ## Supported Runtime
 
-The supported runtime range is declared in `pyproject.toml`. CI exercises both the minimum supported JAX/Optax versions
-and the current resolver on Python 3.12. Optional Equinox and Meristax integration is tested separately from the minimal
-base import.
+Auxinax 3.0 requires Python 3.12+, JAX 0.11.1+ and Optax `>=0.2.8,<0.3.0`. CI runs the optimizer and Meristax
+integration suites on both the minimum JAX/Optax pair and the current resolver. A separate import check installs only
+the base dependencies.
 
 Collective behavior is tested with multiple CPU devices. GPU-specific kernels, performance, memory use, and production
 sharding must be validated on the target accelerator; they are not implied by a green CPU test suite.

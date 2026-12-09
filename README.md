@@ -187,6 +187,8 @@ ______________________________________________________________________
 
 ## Installation
 
+Auxinax 3.0 requires Python 3.12+, JAX 0.11.1+ and Optax `>=0.2.8,<0.3.0`.
+
 ```bash
 pip install auxinax
 ```
@@ -198,10 +200,9 @@ optional:
 pip install "auxinax[equinox]"
 ```
 
-Auxinax 2.x follows a documented API and checkpoint compatibility policy. The word “experimental” describes the maturity
-of the research algorithms and reference profiles, not the stability of the supported Python API. See:
+The stability policy describes the supported Python API, checkpoint compatibility and the maturity of research profiles.
 
-- [`docs/stability.md`](./docs/stability.md) for the 2.x compatibility contract;
+- [`docs/stability.md`](./docs/stability.md) for the 3.x compatibility contract;
 - [`docs/migrating-to-2.0.md`](./docs/migrating-to-2.0.md) when upgrading from Rollfast 1.x;
 - [`docs/releases/2.0.0.md`](./docs/releases/2.0.0.md) and [`CHANGELOG.md`](./CHANGELOG.md) for release notes.
 

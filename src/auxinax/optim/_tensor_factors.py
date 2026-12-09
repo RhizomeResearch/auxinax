@@ -1,6 +1,6 @@
 """Axis-wise linear algebra for tensor preconditioners."""
 
-from functools import partial
+from functools import partial, wraps
 from numbers import Integral
 
 import jax
@@ -61,9 +61,38 @@ def flatten_parameters(tree):
     return jax.tree.flatten(tree, is_leaf=_is_aux_leaf)
 
 
+def _parameter_sharding(param):
+    sharding = getattr(param, "sharding", None)
+    if sharding is not None:
+        return sharding
+    # Tracers expose explicit partition axes in their type. Allocation inside
+    # jit also needs an active mesh to supply the devices for constant factors.
+    if jax.sharding.get_abstract_mesh().explicit_axes:
+        return jax.typeof(param).sharding
+    return None
+
+
+def auto_partition_matrix_update(update):
+    """Let XLA partition intermediate matrix operations on explicit mesh axes."""
+
+    @wraps(update)
+    def wrapped(updates, state, params=None):
+        axes = jax.sharding.get_abstract_mesh().explicit_axes
+        if not axes:
+            return update(updates, state, params)
+        # QR, top-k and blocked reshapes may need different layouts internally.
+        # Restore the caller's gradient and persistent state layouts on return.
+        outputs = jax.tree.map(lambda x: jax.typeof(x).sharding.spec, (updates, state))
+        return jax.sharding.auto_axes(update, axes=axes, out_sharding=outputs)(
+            updates, state, params
+        )
+
+    return wrapped
+
+
 def factor_sharding(param, *source_axes):
     """Keep the parameter axes a factor indexes, replicating rank and contracted axes."""
-    sharding = getattr(param, "sharding", None)
+    sharding = _parameter_sharding(param)
     if isinstance(sharding, NamedSharding):
         spec = tuple(
             sharding.spec[i] if i is not None and i < len(sharding.spec) else None
@@ -75,15 +104,15 @@ def factor_sharding(param, *source_axes):
 
 def outer_sharding(left, left_axis, right, right_axis):
     """Place a matrix on its row and column source axes without using a mesh axis twice."""
-    rows = getattr(left, "sharding", None)
+    rows = _parameter_sharding(left)
+    cols = _parameter_sharding(right)
     if not isinstance(rows, NamedSharding):
         return (
             factor_sharding(right, None, right_axis)
-            if isinstance(getattr(right, "sharding", None), NamedSharding)
+            if isinstance(cols, NamedSharding)
             else factor_sharding(left, left_axis, None)
         )
     row = rows.spec[left_axis] if left_axis < len(rows.spec) else None
-    cols = getattr(right, "sharding", None)
     column = None
     if isinstance(cols, NamedSharding):
         if cols.mesh != rows.mesh:
@@ -98,7 +127,7 @@ def outer_sharding(left, left_axis, right, right_axis):
 
 def block_sharding(param, block_count):
     """Partition independent blocks across the parameter mesh when the batch divides it."""
-    sharding = getattr(param, "sharding", None)
+    sharding = _parameter_sharding(param)
     if not isinstance(sharding, NamedSharding):
         return factor_sharding(param)
     axes = tuple(

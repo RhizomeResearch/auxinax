@@ -90,10 +90,13 @@ file supplies only metadata and numeric array bytes. See
 [`examples/finetuning/array_checkpoint.py`](../../examples/finetuning/array_checkpoint.py) for a runnable example.
 
 Each restored array takes the placement of its template leaf, which may differ from the saved layout. `optim.init` keeps
-parameter sharding when called eagerly. Inside `jax.jit`, traced parameters carry no sharding, so compiled
-initialization needs explicit `out_shardings`; plain Optax initializers behave the same way. To avoid allocating a
-template state, use `jax.ShapeDtypeStruct` leaves with the target sharding, for example from the training step's state
-shardings. Typed PRNG keys must remain concrete arrays.
+parameter sharding when called eagerly. On an explicit mesh, call `jax.jit(optim.init)(trainable)` inside
+`with jax.set_mesh(mesh):`. Adafactor partitions each statistic along the parameter axes it indexes. Matrix
+preconditioners, projected moments and Flora buffers derive their layouts the same way. On automatic mesh axes the
+compiler chooses intermediate layouts. Supply `out_shardings` when you need a specific output layout there.
+
+Use `jax.ShapeDtypeStruct` leaves to restore without allocating a template state. The target dtype identifies the PRNG
+algorithm for typed keys, including when moving a saved key batch to a different partition.
 
 ```python
 abstract_state = jax.tree.map(

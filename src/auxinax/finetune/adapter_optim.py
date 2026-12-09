@@ -14,7 +14,7 @@ from auxinax.optim._projected_adam import (
     decay_after_step,
     moments,
 )
-from auxinax.optim._tensor_factors import outer_sharding
+from auxinax.optim._tensor_factors import auto_partition_matrix_update, outer_sharding
 from auxinax.utils import _safe_increment
 
 
@@ -181,7 +181,14 @@ def adapter_transform(plan, config, optimizer, groups, schedule):
         corrections = []
         for frozen_factor in frozen_a:
             a = frozen_factor.astype(jnp.float32)
-            corrections.append(_inverse_gram(jnp.linalg.eigh(a @ a.T), config.ridge))
+            # The small rank-by-rank correction is shared by all factor shards.
+            replicated = (
+                jax.sharding.PartitionSpec()
+                if jax.sharding.get_abstract_mesh().explicit_axes
+                else None
+            )
+            gram = jnp.matmul(a, a.T, out_sharding=replicated)
+            corrections.append(_inverse_gram(jnp.linalg.eigh(gram), config.ridge))
         if not fa:
             for ia, ib, _ in pairs:
                 buffers[ib] = jnp.zeros(
@@ -196,6 +203,7 @@ def adapter_transform(plan, config, optimizer, groups, schedule):
             tuple(corrections),
         )
 
+    @auto_partition_matrix_update
     @jax.default_matmul_precision("highest")
     def update(updates, state, params=None):
         grads = updates

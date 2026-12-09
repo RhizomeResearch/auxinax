@@ -9,7 +9,12 @@ import optax
 
 from auxinax.utils import _add_decayed_weights, _fresh_prng_key
 
-from ._tensor_factors import factor_sharding, normal_sketches, validate_dimension
+from ._tensor_factors import (
+    auto_partition_matrix_update,
+    factor_sharding,
+    normal_sketches,
+    validate_dimension,
+)
 from .adam import scale_by_adam
 from .orthogonalization import _base_newton_schulz_iteration
 
@@ -181,6 +186,7 @@ def _dion(
             states.append(_SelectedState(momentum, variance))
         return tree.unflatten(states)
 
+    @auto_partition_matrix_update
     def update(updates, state, params=None):
         leaves, tree = jax.tree.flatten(updates)
         out, states = [], []

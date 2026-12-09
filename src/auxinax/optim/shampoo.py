@@ -17,6 +17,7 @@ from auxinax.utils import (
 )
 
 from ._tensor_factors import (
+    auto_partition_matrix_update,
     axis_gram,
     axis_product,
     block_sharding,
@@ -221,6 +222,7 @@ def shampoo(
             for block in statistics
         )
 
+    @auto_partition_matrix_update
     def update(updates, state, params=None):
         grads = updates
         if weight_decay and params is None:

@@ -231,7 +231,7 @@ def load_array_state_checkpoint(
     Each restored array takes its template leaf's placement, assembled from the
     stored shards that overlap each piece, so the template may use another mesh
     or partition. Template leaves may be ``jax.ShapeDtypeStruct`` values with a
-    sharding, so no template state is allocated; typed PRNG keys stay concrete.
+    sharding, including typed PRNG keys, so no template state is allocated.
     """
     error: Exception | None = None
     prepared: _PreparedLoad | None = None
@@ -357,10 +357,6 @@ def _prepare_array_load(
     placements = []
     prepared_pieces = []
     for number, target in enumerate(expected_arrays):
-        if isinstance(target, jax.ShapeDtypeStruct) and _is_key_array(target):
-            raise OptimizerStateRestoreError(
-                "typed PRNG key template leaves must be concrete arrays."
-            )
         placement = _target_placement(target)
         placements.append(placement)
         prepared_pieces.append(
@@ -674,7 +670,7 @@ def _load_piece(
 def _place_piece(data: np.ndarray, target: Any, device: Any | None) -> Any:
     placed = jax.device_put(data, device)
     if _is_key_array(target):
-        return jax.random.wrap_key_data(placed, impl=jax.random.key_impl(target))
+        return jax.random.wrap_key_data(placed, dtype=target.dtype)
     return placed
 
 
