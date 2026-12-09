@@ -372,6 +372,16 @@ class OptimizerProfile:
 class GradientPolicy:
     """Gradient preprocessing and finite-value behavior.
 
+    ``nonfinite="skip"`` wraps the optimizer in a guard: a nonfinite gradient
+    or update yields zero updates and leaves the optimizer state unchanged.
+    ``nonfinite="none"`` compiles no guard, so ``bundle.update`` and the steps
+    that add no finite check of their own (``make_update_step``,
+    ``make_plan_update_step``, ``make_master_update_step``) write a nonfinite
+    update into the parameters; stopping on a nonfinite loss is then up to the
+    training loop. The loss-scaled steps and ``make_finetune_update_step``
+    reject nonfinite gradients themselves under either setting.
+    ``nonfinite="raise"`` is rejected at compile time.
+
     ``max_consecutive_nonfinite`` is a diagnostic threshold. Under ``"skip"``,
     every nonfinite update is rejected regardless of the threshold.
     """
