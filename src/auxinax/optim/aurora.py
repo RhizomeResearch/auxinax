@@ -50,24 +50,6 @@ from auxinax.utils import (
     _is_aux_leaf,
 )
 
-try:
-    import equinox as eqx
-
-    _AURORA_EQUINOX_AVAILABLE = True
-    _AURORA_LINEAR_TYPES = (eqx.nn.Linear,)
-    _AURORA_CONV_TYPES = (
-        eqx.nn.Conv1d,
-        eqx.nn.Conv2d,
-        eqx.nn.Conv3d,
-        eqx.nn.ConvTranspose1d,
-        eqx.nn.ConvTranspose2d,
-        eqx.nn.ConvTranspose3d,
-    )
-except ImportError:
-    _AURORA_EQUINOX_AVAILABLE = False
-    _AURORA_LINEAR_TYPES = ()
-    _AURORA_CONV_TYPES = ()
-
 AuroraDimensionNumbers = MatrixDimensionNumbers
 AuroraWeightDimNumOrFn = WeightDimNumOrFn
 
@@ -98,22 +80,7 @@ def get_equinox_aurora_spec(
         A PyTree matching `model`, with `AuroraDimensionNumbers` on selected
         weight leaves and `None` elsewhere.
     """
-    if not _AURORA_EQUINOX_AVAILABLE:
-        raise ImportError(
-            "The function `get_equinox_aurora_spec` requires the `equinox` "
-            'library. Please install it via `pip install "auxinax[equinox]"`.'
-        )
-    import equinox as eqx
-
-    return _make_equinox_matrix_spec(
-        model,
-        eqx_module=eqx,
-        linear_types=_AURORA_LINEAR_TYPES,
-        conv_types=_AURORA_CONV_TYPES,
-        dimension_numbers_type=AuroraDimensionNumbers,
-        skip_depthwise_conv=skip_depthwise_conv,
-        strict_conv_in_channels=False,
-    )
+    return _make_equinox_matrix_spec(model, skip_depthwise_conv=skip_depthwise_conv)
 
 
 class ScaleByAuroraState(NamedTuple):

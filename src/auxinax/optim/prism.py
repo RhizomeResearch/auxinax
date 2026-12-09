@@ -50,24 +50,6 @@ from auxinax.utils import (
     _has_nonzero_or_scheduled,
 )
 
-try:
-    import equinox as eqx
-
-    _EQUINOX_AVAILABLE = True
-    _LINEAR_TYPES = (eqx.nn.Linear,)
-    _CONV_TYPES = (
-        eqx.nn.Conv1d,
-        eqx.nn.Conv2d,
-        eqx.nn.Conv3d,
-        eqx.nn.ConvTranspose1d,
-        eqx.nn.ConvTranspose2d,
-        eqx.nn.ConvTranspose3d,
-    )
-except ImportError:
-    _EQUINOX_AVAILABLE = False
-    _LINEAR_TYPES = ()
-    _CONV_TYPES = ()
-
 _DEFAULT_NS_COEFFS = MUON_NS_COEFFS
 _INV_FOURTH_ROOT_COEFFS = (
     (3.85003, -10.8539, 8.61893),
@@ -99,22 +81,7 @@ def get_equinox_prism_spec(
         skip_depthwise_conv: If True (default), depthwise convolutions are handled
             by Adam instead of PRISM. Set to False to apply PRISM to all convolutions.
     """
-    if not _EQUINOX_AVAILABLE:
-        raise ImportError(
-            "The function `get_equinox_prism_spec` requires the `equinox` library. "
-            'Please install it via `pip install "auxinax[equinox]"`.'
-        )
-    import equinox as eqx
-
-    return _make_equinox_matrix_spec(
-        model,
-        eqx_module=eqx,
-        linear_types=_LINEAR_TYPES,
-        conv_types=_CONV_TYPES,
-        dimension_numbers_type=PrismDimensionNumbers,
-        skip_depthwise_conv=skip_depthwise_conv,
-        strict_conv_in_channels=True,
-    )
+    return _make_equinox_matrix_spec(model, skip_depthwise_conv=skip_depthwise_conv)
 
 
 def _quintic_newton_schulz(

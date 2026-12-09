@@ -51,8 +51,8 @@ while organizing plan-based fine-tuning and third-party adapters into dedicated 
 ## Invariants
 
 - Base dependencies (`[__init__.py:__all__]`). JAX and Optax are the two direct runtime requirements. The root imports
-  `.optim`, `.schedules` and `.utils`. Fine-tuning and integrations have separate entry points. Aurora and PRISM probe
-  for Equinox during import and load it when installed. [Optimizer import behavior](./optim/EGM.md#side-effects)
+  `.optim`, `.schedules` and `.utils`. Equinox loads when a caller requests an Equinox layer spec. Fine-tuning and
+  Meristax integrations have separate entry points.
 - Explicit stochastic-rounding PRNG ownership (`[utils.py:apply_updates]`, `[utils.py:apply_updates_prefix]`,
   `[utils.py:_stochastic_round_bf16]`): `apply_updates` and `apply_updates_prefix` raise `ValueError` when
   `stochastic=True` and `key is None`, skip `jax.random.split` when `stochastic=False`, accumulate `bfloat16` parameter

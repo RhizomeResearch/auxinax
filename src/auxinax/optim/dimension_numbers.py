@@ -271,53 +271,53 @@ def _make_matrix_partition_fns(
     )
 
 
-def _make_equinox_matrix_spec(
-    model: Any,
-    *,
-    eqx_module: Any,
-    linear_types: tuple[type[Any], ...],
-    conv_types: tuple[type[Any], ...],
-    dimension_numbers_type: type[MatrixDimensionNumbers],
-    skip_depthwise_conv: bool,
-    strict_conv_in_channels: bool,
-) -> DimNumsTree:
+def _make_equinox_matrix_spec(model: Any, *, skip_depthwise_conv: bool) -> DimNumsTree:
     """Build PRISM/Aurora dimension specs for Equinox Linear/Conv modules."""
+    try:
+        import equinox as eqx
+    except ModuleNotFoundError as exc:
+        if exc.name != "equinox":
+            raise
+        raise ImportError(
+            'Install the optional Equinox dependency with `pip install "auxinax[equinox]"`.'
+        ) from exc
 
-    def _is_depthwise_conv(layer: Any) -> bool:
-        groups = getattr(layer, "groups", 1)
-        if strict_conv_in_channels:
-            return groups > 1 and groups == layer.in_channels
-        in_channels = getattr(layer, "in_channels", None)
-        return groups > 1 and in_channels is not None and groups == in_channels
+    conv_types = (
+        eqx.nn.Conv1d,
+        eqx.nn.Conv2d,
+        eqx.nn.Conv3d,
+        eqx.nn.ConvTranspose1d,
+        eqx.nn.ConvTranspose2d,
+        eqx.nn.ConvTranspose3d,
+    )
+    layer_types = (eqx.nn.Linear, *conv_types)
 
     def _layer_to_spec(layer: Any):
-        target_spec = None
-
-        if isinstance(layer, linear_types):
-            target_spec = dimension_numbers_type(reduction_axis=1, output_axis=0)
+        if isinstance(layer, eqx.nn.Linear):
+            target_spec = MatrixDimensionNumbers(reduction_axis=1, output_axis=0)
         elif isinstance(layer, conv_types) and not (
-            skip_depthwise_conv and _is_depthwise_conv(layer)
+            skip_depthwise_conv
+            and layer.groups > 1
+            and layer.groups == layer.in_channels
         ):
-            ndim = layer.weight.ndim
-            target_spec = dimension_numbers_type(
-                reduction_axis=tuple(range(1, ndim)),
+            target_spec = MatrixDimensionNumbers(
+                reduction_axis=tuple(range(1, layer.weight.ndim)),
                 output_axis=0,
             )
-
-        if target_spec is None:
+        else:
             return jax.tree.map(lambda _: None, layer)
 
-        specs = eqx_module.tree_at(lambda l: l.weight, layer, target_spec)
+        specs = eqx.tree_at(lambda l: l.weight, layer, target_spec)
         return jax.tree.map(
-            lambda x: x if isinstance(x, dimension_numbers_type) else None,
+            lambda x: x if isinstance(x, MatrixDimensionNumbers) else None,
             specs,
-            is_leaf=lambda x: isinstance(x, dimension_numbers_type),
+            is_leaf=lambda x: isinstance(x, MatrixDimensionNumbers),
         )
 
     return jax.tree.map(
         _layer_to_spec,
         model,
-        is_leaf=lambda x: isinstance(x, linear_types + conv_types),
+        is_leaf=lambda x: isinstance(x, layer_types),
     )
 
 

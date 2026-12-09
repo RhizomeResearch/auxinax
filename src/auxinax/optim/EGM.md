@@ -139,8 +139,8 @@ momentum-masked (`magma`) optimizers.
   internal WSD schedules and force `weight_decay=0.0` and `use_magma=False`.
 
 - Optional Equinox specs & PSGD tensor rank (`[aurora.py:get_equinox_aurora_spec]`, `[prism.py:get_equinox_prism_spec]`,
-  `[psgd.py:_init_Q_exprs]`): `get_equinox_aurora_spec` and `get_equinox_prism_spec` raise `ImportError` if optional
-  `equinox` is not installed; PSGD Kron requires tensor `ndim <= 13` (`ValueError`).
+  `[psgd.py:_init_Q_exprs]`): The Aurora and PRISM spec helpers import Equinox on demand and raise `ImportError` with
+  installation instructions if the package is missing. PSGD Kron requires tensor `ndim <= 13` (`ValueError`).
 
 - SOAP, Shampoo, GaLore and APOLLO emit FP32 deltas for BF16 and FP16 gradients, including the dense fallback leaves.
   Callers can apply these to masters before rounding the visible weights. APOLLO batches equal-shaped Threefry draws
@@ -153,8 +153,7 @@ momentum-masked (`magma`) optimizers.
   `[psgd.py:_DEFAULT_SCALE_BY_KRON_SCHEDULE]`, `[psgd.py:_DEFAULT_KRON_SCHEDULE]`,
   `[hyperball.py:_DEFAULT_KRON_HYPERBALL_SCHEDULE]`, `[soda.py:_DEFAULT_SODA_KRON_SCHEDULE]`): Importing `auxinax.optim`
   imports the submodules in `__all__`, creates default probability schedule closures and registers the three state types
-  in JAX's PyTree registry. Aurora and PRISM attempt to import Equinox while defining their layer types. The package can
-  load without Equinox. Adam8 codebooks and small-kernel DFT matrices are cached on demand
+  in JAX's PyTree registry. Adam8 codebooks and small-kernel DFT matrices are cached on demand
   (`[adam8.py:_dynamic_codebook_values]`, `[adam8.py:_zero_code_for_quantizer]`, `[convolution.py:_small_dft]`).
 
 - Distributed SPMD collectives (`[_matrix_runtime.py:_tree_global_norm]`, `[magma.py:apply_magma_internal]`,

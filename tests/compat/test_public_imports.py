@@ -1,4 +1,6 @@
 import json
+import subprocess
+import sys
 from pathlib import Path
 from typing import Literal, get_args, get_origin
 
@@ -9,6 +11,15 @@ import auxinax.finetune as axft
 from auxinax import integrations, optim, schedules
 
 V3_PUBLIC_API = json.loads(Path(__file__).with_name("public_api_v3.json").read_text())
+
+
+def test_base_import_leaves_optional_modules_unloaded():
+    loaded = subprocess.check_output(
+        [sys.executable, "-c", "import auxinax, sys\nprint(*sys.modules, sep='\\n')"],
+        text=True,
+    ).splitlines()
+    optional = {"equinox", "meristax", "auxinax.finetune", "auxinax.integrations"}
+    assert not optional.intersection(loaded)
 
 
 def test_public_typing_aliases_preserve_runtime_introspection():
