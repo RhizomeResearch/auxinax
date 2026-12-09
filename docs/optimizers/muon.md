@@ -101,14 +101,21 @@ for name, optimizer in variants.items():
 In the table, "row" means a slice along the leaf's first axis and "column" a slice along its second, for the default 2D
 layout.
 
-| Optimizer          | What changes relative to Muon                                                                                                                                                                     | Extra state per matrix (FP32)                          |
-| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
-| `ax.muon`          | Reference point.                                                                                                                                                                                  | None beyond the momentum.                              |
-| `ax.normuon`       | Divides the orthogonalized update by the square root of an EMA (`beta2`) of its mean square per row, then restores the update's Frobenius norm.                                                   | One value per row.                                     |
-| `ax.contramuon`    | Subtracts `contra_coeff / 2` times the momentum divided by its largest singular value (estimated with `contra_power_iters` power iterations), then restores the update's Frobenius norm.          | None used. The state carries an unused per-row buffer. |
-| `ax.contranormuon` | The ContraMuon correction followed by the NorMuon normalization.                                                                                                                                  | One value per row.                                     |
-| `ax.trasmuon`      | Plain EMA momentum (no lookahead). After orthogonalization: per-row second-moment normalization, rescaling to unit RMS, and damping of columns whose momentum energy exceeds a running reference. | One value per row, two per column, one per matrix.     |
-| `ax.rmnp`          | No Newton-Schulz: each row of the momentum is divided by its L2 norm, so the cost is linear in the parameter count. Shape factor `sqrt(max(1, a / b))`. Heavy-ball momentum by default.           | None beyond the momentum.                              |
+| Optimizer          | What changes relative to Muon                                                                                                                                                                     | Extra state per matrix (FP32)                      |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------- |
+| `ax.muon`          | Reference point.                                                                                                                                                                                  | None beyond the momentum.                          |
+| `ax.normuon`       | Divides the orthogonalized update by the square root of an EMA (`beta2`) of its mean square per row, then restores the update's Frobenius norm.                                                   | One value per row.                                 |
+| `ax.contramuon`    | Subtracts `contra_coeff / 2` times the momentum divided by its largest singular value (estimated with `contra_power_iters` power iterations), then restores the update's Frobenius norm.          | None beyond the momentum.                          |
+| `ax.contranormuon` | The ContraMuon correction followed by the NorMuon normalization.                                                                                                                                  | One value per row.                                 |
+| `ax.trasmuon`      | Plain EMA momentum (no lookahead). After orthogonalization: per-row second-moment normalization, rescaling to unit RMS, and damping of columns whose momentum energy exceeds a running reference. | One value per row, two per column, one per matrix. |
+| `ax.rmnp`          | No Newton-Schulz: each row of the momentum is divided by its L2 norm, so the cost is linear in the parameter count. Shape factor `sqrt(max(1, a / b))`. Heavy-ball momentum by default.           | None beyond the momentum.                          |
+
+ContraMuon follows the update of its reference run: `muon - contra_coeff / 2 * momentum / sigma_max`, rescaled to the
+Frobenius norm of the Muon update. The author's note writes the same direction as
+`(1 + c) * muon - c * momentum / sigma_max` with `c = contra_coeff / (2 - contra_coeff)` and no rescaling. That run
+applies the correction before a NorMuon normalization along the longer side of each matrix, which corresponds to
+`ax.contranormuon(..., normalization_axis="auto")`. Auxinax starts the power iteration from the column of largest norm
+instead of the all-ones vector, which lies in the null space of any momentum whose rows sum to zero.
 
 All of them store one momentum per leaf, controlled by `mu_dtype`; the extra statistics stay FP32. `ax.muon` and
 `ax.rmnp` bias-correct an EMA momentum; the NorMuon and Contra variants do so only with `bias_correction=True`, and

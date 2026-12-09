@@ -2,6 +2,7 @@ from typing import Any, cast
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 
 from auxinax import apply_updates
@@ -277,6 +278,58 @@ def test_contramuon_preserves_pre_contra_update_norm():
         rtol=1e-5,
         atol=1e-5,
     )
+
+
+def test_contramuon_matches_the_reference_update():
+    # modded-nanogpt PR 275: subtract contra / 2 times the momentum over its
+    # largest singular value from the polar factor, then restore the polar
+    # factor's Frobenius norm.
+    left, _ = np.linalg.qr(np.arange(12.0).reshape(4, 3) ** 2 + np.eye(4, 3))
+    right, _ = np.linalg.qr(
+        np.array([[2.0, 1.0, 0.0], [0.0, 1.0, 3.0], [1.0, 0.0, 1.0]])
+    )
+    grad = (left * np.array([4.0, 2.0, 1.0])) @ right.T
+    polar = left @ right.T
+    expected = polar - 0.4 / 2 * grad / 4.0
+    expected *= np.linalg.norm(polar) / np.linalg.norm(expected)
+
+    tx = scale_by_normuon(
+        beta1=0.0,
+        beta2=None,
+        nesterov=False,
+        ns_iters=12,
+        ns_coeffs=(2.0, -1.5, 0.5),
+        contra_coeff=0.4,
+        contra_power_iters=30,
+    )
+    params = {"w": jnp.ones((4, 3), dtype=jnp.float32)}
+    grads = {"w": jnp.asarray(grad, dtype=jnp.float32)}
+    updates, _ = tx.update(grads, tx.init(params), params)
+    updates = cast(dict[str, jax.Array], updates)
+
+    np.testing.assert_allclose(updates["w"], expected, atol=1e-4)
+
+
+@pytest.mark.parametrize("contra_coeff", [0.0, 0.4], ids=["muon", "contramuon"])
+def test_scale_by_normuon_without_beta2_keeps_no_second_moment(contra_coeff):
+    params = {
+        "w": jnp.ones((4, 2), dtype=jnp.float32),
+        "pair": (jnp.ones((2, 2), dtype=jnp.float32), jnp.ones((2, 3))),
+    }
+    grads = jax.tree.map(
+        lambda p: jnp.arange(p.size, dtype=jnp.float32).reshape(p.shape) + 1.0, params
+    )
+    tx = scale_by_normuon(
+        beta1=0.0, beta2=None, nesterov=False, ns_iters=2, contra_coeff=contra_coeff
+    )
+    state = cast(ScaleByNorMuonState, tx.init(params))
+    assert state.nu is None
+
+    updates, state = jax.jit(tx.update)(grads, state, params)
+
+    assert cast(ScaleByNorMuonState, state).nu is None
+    assert jax.tree.structure(updates) == jax.tree.structure(params)
+    assert all(bool(jnp.all(jnp.isfinite(u))) for u in jax.tree.leaves(updates))
 
 
 def test_normuon_partitions_vectors_to_adam():

@@ -41,6 +41,10 @@ Detailed release notes are available in [`docs/releases/3.0.0.md`](./docs/releas
 - Stabilize Shampoo inverse roots for rank-deficient gradients, apply LoRA-Pro's coupled update when starting from
   trained adapters, and preserve movable JAX counters when restoring a checkpoint to a device mesh.
 
+- `ax.contramuon` and `ax.scale_by_normuon(beta2=None)` no longer allocate a second-moment buffer:
+  `ScaleByNorMuonState.nu` is `None` when the normalization is off. Optimizer state saved with the buffer does not
+  restore into the new structure.
+
 - Fix NorMuon, ContraNorMuon, TrasMuon and Pion on parameter trees containing a tuple whose length equals the number of
   values the optimizer computes per leaf: two for NorMuon and ContraNorMuon, five for TrasMuon, four or five for Pion.
   NorMuon and ContraNorMuon could return a neighboring leaf's statistics as an update, and `NorMuonConfig` failed on

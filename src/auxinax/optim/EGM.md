@@ -62,7 +62,8 @@ momentum-masked (`magma`) optimizers.
     (`scale_by_shape`), `muon`, plus re-exported `orthogonalize_via_newton_schulz`, `polar_express_coeffs`, and
     `resolve_ns_coeffs` (`[muon.py:__all__]`).
   - `NorMuonNormalizationAxis`, `NorMuonRescale`, `ScaleByNorMuonState`, `scale_by_normuon`, `scale_by_normuon_shape`,
-    `normuon`, `contramuon`, `contranormuon` (`[normuon.py:__all__]`).
+    `normuon`, `contramuon`, `contranormuon` (`[normuon.py:__all__]`). `ScaleByNorMuonState.nu` is `None` when
+    `beta2=None`.
   - `ScaleByTrasMuonState`, `scale_by_trasmuon`, `trasmuon` (`[trasmuon.py:__all__]`).
   - `ScaleByPionState`, `scale_by_pion`, `pion` (`[pion.py]`).
   - `PrismDimensionNumbers`, `ScaleByPrismState`, `get_equinox_prism_spec`, `scale_by_prism`, `prism` (`[prism.py]`).

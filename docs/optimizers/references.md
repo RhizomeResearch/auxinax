@@ -73,6 +73,16 @@ Muon with a per-row second-moment normalization.
 
 - [NorMuon reference implementation](https://github.com/zichongli5/NorMuon/tree/c6989a8354730695d9f5a9faa6c55eeb24865209).
 
+### ContraMuon
+
+Muon minus a multiple of the momentum divided by its largest singular value.
+
+- [Contra-Muon and Soft-Muon](https://github.com/nilin/contra-muon/tree/355e20caaed6678e549c089a1263e36b668c3adc)
+  (Nilin, 2026).
+- Reference implementation: the `muon_update` of the
+  [modded-nanogpt record script](https://github.com/KellerJordan/modded-nanogpt/pull/275), merged as
+  `9d2e315e4c5cbcaace45fd86ba803f32c1440bbc`.
+
 ### TrasMuon
 
 Muon with global RMS calibration and trust-region damping.

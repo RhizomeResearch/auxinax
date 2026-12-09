@@ -7,6 +7,7 @@ norm after normalization, matching the reference implementation.
 """
 
 from collections.abc import Callable
+from functools import partial
 from numbers import Real
 from typing import Any, Literal, NamedTuple, cast
 
@@ -56,11 +57,15 @@ NorMuonRescale = Literal["preserve_update_norm", "fixed_rms", "none"]
 
 
 class ScaleByNorMuonState(NamedTuple):
-    """State for Muon variants with optional NorMuon second moment."""
+    """State for Muon variants with optional NorMuon second moment.
+
+    ``nu`` is ``None`` when ``beta2=None``: plain Muon and ContraMuon keep no
+    second moment.
+    """
 
     count: jax.Array
     mu: optax.Updates
-    nu: optax.Updates
+    nu: optax.Updates | None
     key: jax.Array | None
 
 
@@ -306,7 +311,9 @@ def scale_by_normuon(
         return ScaleByNorMuonState(
             count=jnp.zeros([], jnp.int32),
             mu=_zeros_like_tree(params, canonical_mu_dtype),
-            nu=jax.tree.map(
+            nu=None
+            if beta2 is None
+            else jax.tree.map(
                 lambda p, d: _zeros_for_nu(p, d, jnp.float32, normalization_axis),
                 params,
                 dim_nums,
@@ -344,31 +351,39 @@ def scale_by_normuon(
         direction = runtime.direction
 
         resolved_ns_coeffs = resolve_ns_coeffs(ns_coeffs, ns_iters)
-        result = jax.tree.map(
-            lambda u, d, v: _normuon_leaf_update(
-                u,
-                d,
-                v,
-                beta2=beta2,
-                eps=eps,
-                ns_iters=ns_iters,
-                ns_coeffs=resolved_ns_coeffs,
-                preconditioning=preconditioning,
-                contra_coeff=contra_coeff,
-                contra_enabled=contra_enabled,
-                contra_power_iters=contra_power_iters,
-                normalization_axis=normalization_axis,
-                normalization_rescale=normalization_rescale,
-                normalization_rms=normalization_rms,
-            ),
-            direction,
-            dim_nums,
-            state.nu,
-            is_leaf=_is_dimension_numbers_leaf,
+        leaf_update = partial(
+            _normuon_leaf_update,
+            beta2=beta2,
+            eps=eps,
+            ns_iters=ns_iters,
+            ns_coeffs=resolved_ns_coeffs,
+            preconditioning=preconditioning,
+            contra_coeff=contra_coeff,
+            contra_enabled=contra_enabled,
+            contra_power_iters=contra_power_iters,
+            normalization_axis=normalization_axis,
+            normalization_rescale=normalization_rescale,
+            normalization_rms=normalization_rms,
         )
-        new_updates, nu = _unzip_leaf_tuple_tree(
-            result, 2, like=direction, is_leaf=_is_dimension_numbers_leaf
-        )
+        if state.nu is None:
+            new_updates = jax.tree.map(
+                lambda u, d: leaf_update(u, d, None)[0],
+                direction,
+                dim_nums,
+                is_leaf=_is_dimension_numbers_leaf,
+            )
+            nu = None
+        else:
+            result = jax.tree.map(
+                leaf_update,
+                direction,
+                dim_nums,
+                state.nu,
+                is_leaf=_is_dimension_numbers_leaf,
+            )
+            new_updates, nu = _unzip_leaf_tuple_tree(
+                result, 2, like=direction, is_leaf=_is_dimension_numbers_leaf
+            )
 
         return new_updates, ScaleByNorMuonState(
             count=count_inc,
