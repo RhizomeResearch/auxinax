@@ -61,7 +61,7 @@ one screen, then pick a topic:
   deviations of each research method.
 - [Compatibility and migration](finetuning/compatibility.md): moving to the current fine-tuning APIs and resuming 2.x
   runs. Earlier renames: [Rollfast 1.x to Auxinax 2.0](migrating-to-2.0.md), [Rollfast 0.x to 1.0](migrating-to-1.0.md).
-- [Changelog](../CHANGELOG.md) and per-release notes under [`releases/`](releases/2.0.0.md).
+- [Changelog](../CHANGELOG.md) and per-release notes under [`releases/`](releases/3.0.0.md).
 
 ## Maintainer notes
 

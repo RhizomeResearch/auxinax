@@ -1,5 +1,8 @@
 # Test suite simplification audit
 
+> Historical record of one test refactor. Test counts, file names, dependency floors and commands are those of
+> 2026-09-05 and are not updated; [`AGENTS.md`](../../AGENTS.md) lists the current commands.
+
 Date: 2026-09-05. Scope: the complete repository test suite.
 
 The audit started after the production refactor, with 692 passing tests and two expected device-dependent skips.

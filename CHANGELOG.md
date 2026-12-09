@@ -8,6 +8,8 @@ All notable changes to Auxinax, published as Rollfast until 1.7.1, are documente
 
 ### 3.0.0
 
+Detailed release notes are available in [`docs/releases/3.0.0.md`](./docs/releases/3.0.0.md).
+
 - Add opt-in convolution layouts for Fourier Muon-C, NorMuon and original PRISM, groupwise matrix optimizers, Equinox
   routing and fine-tuning checkpoint manifests.
 

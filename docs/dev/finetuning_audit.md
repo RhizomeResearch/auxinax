@@ -1,6 +1,11 @@
 # Fine-Tuning Optimization Audit
 
-Status: compatibility baseline with grouped AdamW, Schedule-Free Adam, and structured hybrid wrappers for
+> Historical record. This page describes the first fine-tuning layer and its simplification audit of 2026-09-05, with
+> the dependency floors, test counts and feature list of that time. It is kept as evidence for that work and is not
+> updated: the [documentation index](../index.md) and the [stability policy](../stability.md) describe the current
+> package.
+
+Status at the time: compatibility baseline with grouped AdamW, Schedule-Free Adam, and structured hybrid wrappers for
 `auxinax.finetune`.
 
 ## Public Surface Kept
@@ -102,6 +107,9 @@ Two existing behavior gaps were reproduced in both versions with JAX 0.10.2 and 
 - A Schedule-Free plan compiled with `key=jax.random.key(0)` fails on its first update: the finite guard calls `astype`
   on a typed PRNG key and raises `NotImplementedError`. Legacy `jax.random.PRNGKey(0)` works. The preservation
   comparisons use legacy keys for these compiler paths.
+
+Both gaps have since been fixed. A rejected accumulation window no longer advances the EMA or SWA count
+([averaging](../finetuning/averaging.md)), and Schedule-Free plans accept typed keys.
 
 Final validation on Python 3.12 / CPU:
 
