@@ -71,6 +71,11 @@ Detailed release notes are available in [`docs/releases/3.0.0.md`](./docs/releas
   `auxinax.finetune`: nothing produced or read them. Remove the `enabled` field of `SAMConfig` and `ASAMConfig`, which
   the SAM steps never read; a step built from either config always perturbs.
 
+- Remove the `ema_state`, `swa_state`, `projection_state` and `schedule_free_state` fields of `FineTuneStepState` and
+  the matching `init_finetune_step_state` arguments: no step read them and no checkpoint stored them. Remove the unread
+  `quantization` and `controller` streams of `RNGStreams`. `init_rng_streams` now splits a seed three ways, so the same
+  seed yields different streams, and 2.x checkpoints that store `RNGStreams` fail the schema check.
+
 - Remove `auxinax.finetune.adalora_orthogonality_loss`. Losses belong to the model library: use
   `meristax.finetune.adalora_orthogonality_loss(model)`, which sums squared Frobenius norms where the removed function
   averaged unsquared ones.

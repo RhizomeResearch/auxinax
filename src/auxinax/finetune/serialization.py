@@ -197,14 +197,6 @@ def make_state_checkpoint(
     )
 
 
-_UNSTORED_STEP_STATE_FIELDS = (
-    "ema_state",
-    "swa_state",
-    "projection_state",
-    "schedule_free_state",
-)
-
-
 def make_step_state_checkpoint(
     bundle: OptimizerBundle,
     step_state: FineTuneStepState,
@@ -221,16 +213,6 @@ def make_step_state_checkpoint(
     state with ``step_state_from_checkpoint``.
     """
 
-    unstored = [
-        name
-        for name in _UNSTORED_STEP_STATE_FIELDS
-        if getattr(step_state, name) is not None
-    ]
-    if unstored:
-        raise ValueError(
-            "optimizer checkpoints do not store FineTuneStepState fields "
-            f"{', '.join(unstored)}; checkpoint them separately."
-        )
     return make_state_checkpoint(
         bundle,
         step_state.optimizer_state,
@@ -269,11 +251,7 @@ def step_state_from_checkpoint(
         master_params=checkpoint.master_params,
         accumulation=checkpoint.accumulation,
         loss_scale=checkpoint.loss_scale,
-        ema_state=None,
-        swa_state=None,
         adalora_state=checkpoint.adalora_state,
-        projection_state=None,
-        schedule_free_state=None,
         counters=checkpoint.counters,
         rng=checkpoint.rng,
     )

@@ -755,15 +755,9 @@ def test_step_state_checkpoint_resumes_the_next_step_exactly(precision):
         assert jnp.array_equal(left, right)
 
 
-def test_step_state_checkpoint_rejects_state_it_cannot_store_or_rebuild():
+def test_step_state_from_checkpoint_rejects_a_plain_optimizer_checkpoint():
     bundle, _, _, state = _low_precision_run(axft.bf16_mixed_precision())
 
-    with pytest.raises(ValueError, match="ema_state"):
-        axft.make_step_state_checkpoint(
-            bundle,
-            replace(state, ema_state={"w": jnp.ones(1)}),
-            model_checkpoint_id="model-step-1",
-        )
     plain = axft.make_state_checkpoint(
         bundle,
         state.optimizer_state,

@@ -392,9 +392,7 @@ optional components: pass `model_state=` when the run has one, and include the s
 these components preserves the stochastic-rounding stream used by `parameter_rounding="stochastic"`
 ([precision policies](precision.md)).
 
-Averaging and projection state held inside the optimizer travels with it. The step state's application-owned
-`ema_state`, `swa_state`, `projection_state` and `schedule_free_state` fields are not part of the checkpoint:
-`make_step_state_checkpoint` raises `ValueError` when one of them is set, so store them separately and clear them first.
+Averaging, projection and Schedule-Free state is held inside the optimizer state and travels with it.
 `step_state_from_checkpoint` raises `OptimizerStateRestoreError` for a checkpoint that was not made from a step state.
 
 `RNGStreams`, `StepCounters`, and `FineTuneStepState` are registered PyTrees. The array checkpoint schema describes

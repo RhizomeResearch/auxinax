@@ -1258,8 +1258,6 @@ class RNGStreams:
     forward: Any
     sam: Any
     stochastic_rounding: Any
-    quantization: Any
-    controller: Any
 
 
 @jax.tree_util.register_dataclass
@@ -1277,11 +1275,7 @@ class FineTuneStepState:
     master_params: Any | None
     accumulation: AccumulationState
     loss_scale: Any | None
-    ema_state: Any | None
-    swa_state: Any | None
     adalora_state: Any | None
-    projection_state: Any | None
-    schedule_free_state: Any | None
     counters: StepCounters
     rng: RNGStreams
 

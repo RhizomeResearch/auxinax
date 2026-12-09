@@ -232,13 +232,7 @@ def assert_tree_allclose(left, right):
 
 
 def assert_rng_equal(left, right):
-    for name in (
-        "forward",
-        "sam",
-        "stochastic_rounding",
-        "quantization",
-        "controller",
-    ):
+    for name in ("forward", "sam", "stochastic_rounding"):
         np.testing.assert_allclose(getattr(left, name), getattr(right, name))
 
 

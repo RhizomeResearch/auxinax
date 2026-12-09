@@ -152,8 +152,7 @@ single-file or multi-host array checkpoints.
   `[serialization.py:make_step_state_checkpoint]`, `[serialization.py:_compatibility_view]`,
   `[_checkpoint_tree.py:_FIELD_SCHEMA_DATACLASSES]`, `[array_storage.py:_prepare_array_load]`,
   `[array_storage.py:_reject_symlinked_parents]`, `[array_storage.py:_open_checkpoint_file]`): `load_state_checkpoint`
-  refuses to unpickle unless `trusted=True` (`OptimizerStateRestoreError`); `make_step_state_checkpoint` rejects
-  non-`None` `ema_state`, `swa_state`, `projection_state`, or `schedule_free_state` (`ValueError`) and stores optional
+  refuses to unpickle unless `trusted=True` (`OptimizerStateRestoreError`); `make_step_state_checkpoint` stores optional
   `adalora_state`; `RNGStreams` and `StepCounters` retain `"dataclass"` schema kind in `_FIELD_SCHEMA_DATACLASSES`;
   strict manifest restore backfills `_PRECISION_FIELDS_ADDED_IN_1_3` and `_SCHEDULE_FIELDS_ADDED_AFTER_1_4`; array
   checkpoint I/O rejects symlinked parent directories (`_reject_symlinked_parents`) and opens checkpoint files with

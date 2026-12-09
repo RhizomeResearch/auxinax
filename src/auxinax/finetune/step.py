@@ -160,16 +160,11 @@ def init_rng_streams(seed: int | Any) -> RNGStreams:
     """Derive named PRNG streams from a root seed/key."""
 
     root = jax.random.PRNGKey(seed) if isinstance(seed, int) else seed
-    forward, sam, stochastic_rounding, quantization, controller = jax.random.split(
-        root,
-        5,
-    )
+    forward, sam, stochastic_rounding = jax.random.split(root, 3)
     return RNGStreams(
         forward=forward,
         sam=sam,
         stochastic_rounding=stochastic_rounding,
-        quantization=quantization,
-        controller=controller,
     )
 
 
@@ -230,11 +225,7 @@ def init_finetune_step_state(
     rng: RNGStreams | None = None,
     rng_seed: int | Any = 0,
     counters: StepCounters | None = None,
-    ema_state: Any | None = None,
-    swa_state: Any | None = None,
     adalora_state: Any | None = None,
-    projection_state: Any | None = None,
-    schedule_free_state: Any | None = None,
 ) -> FineTuneStepState:
     """Initialize the canonical composite fine-tuning step state.
 
@@ -265,11 +256,7 @@ def init_finetune_step_state(
         master_params=master_params,
         accumulation=accumulation,
         loss_scale=loss_scale,
-        ema_state=ema_state,
-        swa_state=swa_state,
         adalora_state=adalora_state,
-        projection_state=projection_state,
-        schedule_free_state=schedule_free_state,
         counters=init_step_counters() if counters is None else counters,
         rng=init_rng_streams(rng_seed) if rng is None else rng,
     )
@@ -2453,8 +2440,6 @@ def _commit_rng(
         forward=pick(committed, "forward"),
         sam=pick(committed, "sam"),
         stochastic_rounding=pick(update_applied, "stochastic_rounding"),
-        quantization=pick(committed, "quantization"),
-        controller=pick(committed, "controller"),
     )
 
 

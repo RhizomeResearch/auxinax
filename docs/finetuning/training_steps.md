@@ -215,16 +215,16 @@ the default. [`make_finetune_sam_step`](sam.md) is the SAM counterpart and uses 
 state. Every field can also be passed in, which is how a restored run resumes
 ([composite step state](state_and_checkpoints.md#composite-step-state)).
 
-| `FineTuneStepState` field                                                            | Content                                                                                               | Default from `init_finetune_step_state`                           |
-| ------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
-| `optimizer_state`                                                                    | The bundle's Optax state                                                                              | `bundle.init` on the masters when they exist, else on `trainable` |
-| `model_state`                                                                        | Mutable model state such as BatchNorm statistics                                                      | `None`                                                            |
-| `master_params`                                                                      | Float32 masters; `None` when the policy keeps none                                                    | `axft.make_master_params(trainable, bundle.precision_config)`     |
-| `accumulation`                                                                       | An `axft.AccumulationState` that tracks the window position only; the optimizer state holds gradients | Empty window                                                      |
-| `loss_scale`                                                                         | `axft.LossScaleState(loss_scale, growth_tracker)`, or `None` without loss scaling                     | `axft.init_loss_scale_state(bundle.precision_config)`             |
-| `counters`                                                                           | `axft.StepCounters`                                                                                   | `axft.init_step_counters()`, all zero                             |
-| `rng`                                                                                | `axft.RNGStreams`                                                                                     | `axft.init_rng_streams(rng_seed)`                                 |
-| `ema_state`, `swa_state`, `adalora_state`, `projection_state`, `schedule_free_state` | Slots for application-owned state; the step carries them unchanged                                    | `None`                                                            |
+| `FineTuneStepState` field | Content                                                                                               | Default from `init_finetune_step_state`                           |
+| ------------------------- | ----------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
+| `optimizer_state`         | The bundle's Optax state                                                                              | `bundle.init` on the masters when they exist, else on `trainable` |
+| `model_state`             | Mutable model state such as BatchNorm statistics                                                      | `None`                                                            |
+| `master_params`           | Float32 masters; `None` when the policy keeps none                                                    | `axft.make_master_params(trainable, bundle.precision_config)`     |
+| `accumulation`            | An `axft.AccumulationState` that tracks the window position only; the optimizer state holds gradients | Empty window                                                      |
+| `loss_scale`              | `axft.LossScaleState(loss_scale, growth_tracker)`, or `None` without loss scaling                     | `axft.init_loss_scale_state(bundle.precision_config)`             |
+| `counters`                | `axft.StepCounters`                                                                                   | `axft.init_step_counters()`, all zero                             |
+| `rng`                     | `axft.RNGStreams`                                                                                     | `axft.init_rng_streams(rng_seed)`                                 |
+| `adalora_state`           | The AdaLoRA controller's rank state, carried unchanged by the step                                    | `None`                                                            |
 
 When the policy keeps masters, pass `master_params` built from the original float32 weights; otherwise the masters are
 upcast from the already rounded `trainable`. Supplied masters are rejected when the policy keeps none.
@@ -238,10 +238,10 @@ upcast from the already rounded `trainable`. Supplied masters are rejected when 
 | `rank_step`, `average_step` | Applied updates                                                                         |
 | `loss_scale_growth_step`    | Committed calls under dynamic loss scaling, otherwise 0                                 |
 
-`axft.init_rng_streams(seed)` splits an integer seed or a key into the five named streams of `axft.RNGStreams`:
-`forward` (the loss's `forward_key`), `sam` (SAM steps), `stochastic_rounding` (master-free BF16 updates),
-`quantization` and `controller`. The update step draws from the first and third only. `forward` advances on committed
-calls and `stochastic_rounding` on applied updates, so a rejected attempt replays the same keys.
+`axft.init_rng_streams(seed)` splits an integer seed or a key into the three named streams of `axft.RNGStreams`:
+`forward` (the loss's `forward_key`), `sam` (SAM steps) and `stochastic_rounding` (master-free BF16 updates). The update
+step draws from the first and third only. `forward` advances on committed calls and `stochastic_rounding` on applied
+updates, so a rejected attempt replays the same keys.
 
 | `StatefulStepInfo` field | Meaning                                                                                  |
 | ------------------------ | ---------------------------------------------------------------------------------------- |
