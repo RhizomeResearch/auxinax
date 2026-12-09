@@ -81,7 +81,9 @@ def scale_by_adam(
             survives at a given step. A value of 1.0 effectively bypasses stochastic
             dropping (though Magma EMA damping still applies). The paper uses 0.5.
         magma_tau: Temperature parameter for the alignment sigmoid. Default is 2.0.
-        axis_name: Axis name for distributed (SPMD) global norm reduction.
+        axis_name: Named axis that shards the parameters under `vmap` or
+            `shard_map`. Read only when `use_magma=True`: Magma reduces its
+            alignment statistics over the axis and draws one mask for all shards.
         key: Initial PRNG seed for Magma's Bernoulli sampling.
 
     Returns:
@@ -309,8 +311,10 @@ def adamw(
         eps_root: A small constant applied to denominator inside the square root (as
             in RMSProp), to avoid dividing by zero when rescaling. This is needed for
             instance when computing (meta-)gradients through Adam.
-        mu_dtype: Optional `dtype` to be used for the first order accumulator; if
-            `None` then the `dtype` is inferred from `params` and `updates`.
+        mu_dtype: Storage dtype of both moments. `None` stores float32 whatever
+            the dtype of `params`. The moments are computed in float32 and, for
+            `jnp.bfloat16`, rounded stochastically when stored. A complex
+            `mu_dtype` applies to the first moment; the second stays float32.
         weight_decay: Strength of the weight decay regularization. Note that this
             weight decay is multiplied with the learning rate. This is consistent
             with other frameworks such as PyTorch, but different from
@@ -332,7 +336,9 @@ def adamw(
             survives at a given step. A value of 1.0 effectively bypasses stochastic
             dropping (though Magma EMA damping still applies). The paper uses 0.5.
         magma_tau: Temperature parameter for the alignment sigmoid. Default is 2.0.
-        axis_name: Axis name for distributed (SPMD) global norm reduction.
+        axis_name: Named axis that shards the parameters under `vmap` or
+            `shard_map`. Read only when `use_magma=True`: Magma reduces its
+            alignment statistics over the axis and draws one mask for all shards.
         key: Initial PRNG seed for Magma's Bernoulli sampling.
 
     Returns:
@@ -371,8 +377,7 @@ def adamw(
         arXiv preprint arXiv:2602.15322.
 
     .. seealso::
-        See the related functions :func:`optax.adam`, :func:`optax.nadamw`, as well
-        as the example :doc:`../_collections/examples/nanolm` for a use case.
+        The related functions :func:`optax.adam` and :func:`optax.nadamw`.
     """
 
     components = [
