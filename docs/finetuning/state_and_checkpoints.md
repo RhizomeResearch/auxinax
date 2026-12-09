@@ -524,12 +524,11 @@ you compiled yourself. It matches parameter state by logical ID, optimizer famil
 projection or preconditioner together with its associated moments. With `strict=True` it raises `ValueError` for shared
 parameters or state leaves whose shape or dtype changed, and for a counter in the state that it cannot classify.
 
-| `state_policy`                 | Effect                                                                               |
-| ------------------------------ | ------------------------------------------------------------------------------------ |
-| `"preserve_shared"` (default)  | Keep state for parameters present in both plans, even when their group label changed |
-| `"preserve_exact_group"`       | Keep it only when the parameter also keeps the same group label                      |
-| `"preserve_by_path_and_shape"` | Currently the same matching as `"preserve_shared"`                                   |
-| `"reset_all"`                  | Initialize everything; shared parameters are listed in `reset_param_leaves`          |
+| `state_policy`                | Effect                                                                               |
+| ----------------------------- | ------------------------------------------------------------------------------------ |
+| `"preserve_shared"` (default) | Keep state for parameters present in both plans, even when their group label changed |
+| `"preserve_exact_group"`      | Keep it only when the parameter also keeps the same group label                      |
+| `"reset_all"`                 | Initialize everything; shared parameters are listed in `reset_param_leaves`          |
 
 | `counter_policy`                              | Optimizer and schedule counts | Finite-guard, accumulation and averaging clocks |
 | --------------------------------------------- | ----------------------------- | ----------------------------------------------- |

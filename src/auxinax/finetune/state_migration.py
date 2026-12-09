@@ -18,7 +18,6 @@ from .config import SCHEMA_VERSION, OptimizerBundle
 StatePolicy = Literal[
     "reset_all",
     "preserve_shared",
-    "preserve_by_path_and_shape",
     "preserve_exact_group",
 ]
 CounterPolicy = Literal[
@@ -779,7 +778,6 @@ def _validate_policy(state_policy: str, counter_policy: str) -> None:
     if state_policy not in {
         "reset_all",
         "preserve_shared",
-        "preserve_by_path_and_shape",
         "preserve_exact_group",
     }:
         raise ValueError(f"unknown state_policy: {state_policy!r}.")

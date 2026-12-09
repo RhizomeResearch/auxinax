@@ -315,7 +315,7 @@ def test_transfer_optimizer_state_reports_group_conversion():
         old_state=old_state,
         new_plan=new_plan,
         new_bundle=new_bundle,
-        state_policy="preserve_by_path_and_shape",
+        state_policy="preserve_shared",
         counter_policy="restart_schedule",
     )
 
@@ -597,7 +597,7 @@ def test_reconfigure_preserves_kron_preconditioners_across_group_relabel():
         old_state=old_state,
         new_plan=new_plan,
         new_bundle=new_bundle,
-        state_policy="preserve_by_path_and_shape",
+        state_policy="preserve_shared",
         counter_policy="restart_schedule",
     )
 

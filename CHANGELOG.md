@@ -80,6 +80,9 @@ Detailed release notes are available in [`docs/releases/3.0.0.md`](./docs/releas
   `quantization` and `controller` streams of `RNGStreams`. `init_rng_streams` now splits a seed three ways, so the same
   seed yields different streams, and 2.x checkpoints that store `RNGStreams` fail the schema check.
 
+- Remove `state_policy="preserve_by_path_and_shape"` from `transfer_optimizer_state` and `reconfigure_optimizer`. It
+  matched state exactly as `"preserve_shared"` does.
+
 - Remove `auxinax.finetune.adalora_orthogonality_loss`. Losses belong to the model library: use
   `meristax.finetune.adalora_orthogonality_loss(model)`, which sums squared Frobenius norms where the removed function
   averaged unsquared ones.
