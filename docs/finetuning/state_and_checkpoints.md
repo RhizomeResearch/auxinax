@@ -186,6 +186,26 @@ checkpoint to `bind_evaluation_view` with an explicit view and both artifact IDs
 view metadata can then travel together to validation or export. See [Fine-Tuning Averaging](averaging.md) for an
 example.
 
+## Weighted accumulation windows
+
+Pass the `AccumulationState` returned by `make_accumulating_loss_bundle_update_step` as `accumulation=` when saving
+between microbatches. Initialize the restore template with the same `AccumulationConfig`. The external window has its
+own step count, normalizer policy, accumulation dtype and optional Flora settings. Strict restore checks those settings
+even though the inner optimizer uses one accumulation step. An older window without recorded settings can resume from an
+empty boundary using a freshly initialized template. A pending legacy window needs a checkpoint from before the window
+began.
+
+## Changing training stages
+
+`reconfigure_optimizer` matches parameter state by logical ID, optimizer family and buffer role. It transfers a
+projection or preconditioner together with its associated moments. A changed group label is eligible under
+`preserve_shared`. Use `preserve_exact_group` to require the same label. The migration report lists which buffers the
+new stage inherited and which it initialized. Its `reset_param_leaves` identifies shared parameters whose optimizer
+state was reinitialized. Choose `counter_policy="continue_global_step"` to resume compatible optimizer and schedule
+counts. When source groups merge, their counts must agree to transfer the grouped state. The report's `clock_behavior`
+records whether each kind of clock was preserved, reset or mixed across groups. For clocks absent from the target it
+shows the selected policy.
+
 ## Composite step state
 
 `make_step_state_checkpoint` packages a `FineTuneStepState` from `make_finetune_update_step` or

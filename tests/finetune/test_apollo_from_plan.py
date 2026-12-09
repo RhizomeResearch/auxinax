@@ -377,5 +377,5 @@ def test_apollo_updates_bf16_gradients_like_their_float32_values():
         {"w": grads["w"].astype(jnp.float32)}, state, plan.trainable
     )
 
-    assert low["w"].dtype == jnp.bfloat16
-    assert jnp.array_equal(low["w"], wide["w"].astype(jnp.bfloat16))
+    assert low["w"].dtype == jnp.float32
+    assert jnp.array_equal(low["w"], wide["w"])

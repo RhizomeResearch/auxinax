@@ -387,7 +387,11 @@ class GradientPolicy:
             raise ValueError("clip_global_norm must be positive when provided.")
         if self.max_consecutive_nonfinite <= 0:
             raise ValueError("max_consecutive_nonfinite must be positive.")
-        resolve_partition_norm_axis_name(
+        self.resolve_partition_axes()  # Validate the partition and replica axes at construction.
+
+    def resolve_partition_axes(self) -> AxisName | None:
+        """Axes across which a global norm or finite decision needs agreement."""
+        return resolve_partition_norm_axis_name(
             axis_name=self.axis_name,
             partition_axis_names=self.partition_axis_names,
             replicated_axis_names=self.replicated_axis_names,
@@ -1286,6 +1290,7 @@ class AccumulationState:
     all_finite: Any
     pending_model_state: Any | None
     pending_model_state_valid: Any
+    config: AccumulationConfig | None = field(default=None, metadata={"static": True})
 
 
 class LossScaleState(NamedTuple):

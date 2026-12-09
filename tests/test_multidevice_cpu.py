@@ -632,3 +632,38 @@ def test_dion_averaging_matches_dense_reference_over_distinct_replicas(rank_frac
         )
         weights = ax.apply_updates(weights, deltas, stochastic=False)
         p = ax.apply_updates(p, delta, stochastic=False)
+
+
+@pytest.mark.skipif(jax.local_device_count() < 4, reason="requires a 2-by-2 mesh")
+def test_bundle_finite_guard_agrees_only_across_partition_axes():
+    plan = TinyPlan(
+        {"w": jnp.ones(2)},
+        {"w": "head"},
+        {"head": TinyGroup("head", "head", None, 1.0, False)},
+    )
+    bundle = axft.compile_optimizer(
+        plan,
+        schedule=axft.ScheduleConfig(kind="constant"),
+        gradient_policy=axft.GradientPolicy(
+            clip_global_norm=None,
+            partition_axis_names="model",
+            replicated_axis_names="data",
+        ),
+    )
+    mesh = Mesh(np.array(jax.devices()[:4]).reshape(2, 2), ("data", "model"))
+
+    @partial(
+        jax.shard_map,
+        mesh=mesh,
+        in_specs=P("data", "model"),
+        out_specs=P("data", "model"),
+        check_vma=False,
+    )
+    def step(local):
+        grad = {"w": local.ravel()}
+        delta, state = bundle.update(grad, bundle.init(grad), grad)
+        return state.last_finite.reshape(1, 1), delta["w"].reshape(1, 1)
+
+    finite, delta = step(jnp.ones((2, 2)).at[1, 1].set(jnp.nan))
+    np.testing.assert_array_equal(finite, [[True, True], [False, False]])
+    np.testing.assert_array_equal(delta[1], [0.0, 0.0])

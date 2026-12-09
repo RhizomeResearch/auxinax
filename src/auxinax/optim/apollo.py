@@ -22,7 +22,7 @@ from auxinax.utils import (
 )
 
 from ._projected_adam import corrected_step_size, decay_after_step, moments
-from ._tensor_factors import factor_sharding
+from ._tensor_factors import factor_sharding, normal_sketches_from_keys
 
 Scaling = Literal["channel", "tensor"]
 Orientation = Literal["left", "right", "full"]
@@ -135,15 +135,20 @@ def apollo_adamw(
 
     def init_fn(params):
         _reject_complex_tree(params, "APOLLO")
-        leaves = _tree_map_with_index(
-            lambda index, param: _init_leaf_state(
-                index,
-                param,
-                rank=resolved_rank,
-                projection_seed=projection_seed,
-                mu_dtype=mu_dtype,
-            ),
-            params,
+        flat, tree = jax.tree.flatten(params, is_leaf=_is_aux_leaf)
+        shapes = {
+            i: (min(resolved_rank, min(p.shape)), min(p.shape))
+            for i, p in enumerate(flat)
+            if _eligible(p)
+        }
+        projections = dict(
+            zip(shapes, _draw_projections(projection_seed, 0, shapes), strict=True)
+        )
+        leaves = tree.unflatten(
+            [
+                _init_leaf_state(i, p, projections.get(i), mu_dtype=mu_dtype)
+                for i, p in enumerate(flat)
+            ]
         )
         return ScaleByAPOLLOState(count=jnp.zeros([], jnp.int32), leaves=leaves)
 
@@ -249,9 +254,8 @@ def apollo_state_nbytes(
 def _init_leaf_state(
     leaf_index: int,
     param: Any,
+    projection,
     *,
-    rank: int,
-    projection_seed: int,
     mu_dtype,
 ) -> Any:
     if _is_aux_leaf(param):
@@ -272,16 +276,8 @@ def _init_leaf_state(
 
     rows, cols = param.shape
     orientation = _resolve_orientation(rows, cols)
-    projected_dim = rows if orientation == "left" else cols
     channel_dim = cols if orientation == "left" else rows
-    resolved_rank = min(rank, projected_dim)
-    projection = _make_projection(
-        projection_seed=projection_seed,
-        leaf_index=leaf_index,
-        step=jnp.array(0, dtype=jnp.int32),
-        shape=(resolved_rank, projected_dim),
-        dtype=jnp.float32,
-    )
+    resolved_rank = projection.shape[0]
     axis = 0 if orientation == "left" else 1
     projection = jax.device_put(projection, factor_sharding(param, None, axis))
     zeros = jnp.zeros(
@@ -352,7 +348,7 @@ def _update_leaf(
             norm_growth_limiter=norm_growth_limiter,
         )
     update = decay_after_step(-step_size * update, param, learning_rate, weight_decay)
-    update = update.astype(grad.dtype)
+    update = update.astype(jnp.result_type(grad, jnp.float32))
     return _LeafUpdateResult(
         update,
         APOLLOLeafState(
@@ -389,16 +385,8 @@ def _refresh_projections(
         return leaves
 
     def redraw(_):
-        return [
-            _make_projection(
-                projection_seed=projection_seed,
-                leaf_index=flat[index].leaf_index,
-                step=count,
-                shape=flat[index].projection.shape,
-                dtype=flat[index].projection.dtype,
-            )
-            for index in projected
-        ]
+        shapes = {flat[i].leaf_index: flat[i].projection.shape for i in projected}
+        return _draw_projections(projection_seed, count, shapes)
 
     # One skip for all leaves: each _run_if is a while loop that splits the
     # update's CUDA graph, which costs ~20 us per loop on A100 GPUs.
@@ -412,18 +400,26 @@ def _refresh_projections(
     return jax.tree.unflatten(treedef, flat)
 
 
-def _make_projection(
-    *,
-    projection_seed: int,
-    leaf_index: int,
-    step,
-    shape: tuple[int, int],
-    dtype,
-) -> jax.Array:
-    key = jax.random.PRNGKey(projection_seed)
-    key = jax.random.fold_in(key, leaf_index)
-    key = jax.random.fold_in(key, step)
-    return jax.random.normal(key, shape=shape, dtype=dtype) / math.sqrt(shape[0])
+def _draw_projections(seed, step, shapes):
+    if not shapes:
+        return []
+    root = jax.random.PRNGKey(seed)
+
+    def key(index):
+        return jax.random.fold_in(jax.random.fold_in(root, index), step)
+
+    # RBG's vmap sampler uses the first key for every draw in the batch.
+    if str(jax.random.key_impl(root)) in ("rbg", "unsafe_rbg"):
+        draws = [
+            jax.random.normal(key(i), shape, jnp.float32) for i, shape in shapes.items()
+        ]
+    else:
+        keys = jax.vmap(key)(jnp.asarray(list(shapes), dtype=jnp.uint32))
+        draws = normal_sketches_from_keys(keys, shapes.values())
+    return [
+        draw / math.sqrt(shape[0])
+        for draw, shape in zip(draws, shapes.values(), strict=True)
+    ]
 
 
 def _project(
@@ -496,12 +492,6 @@ def _eligible(param: Any) -> bool:
 
 def _resolve_orientation(rows: int, cols: int) -> Literal["left", "right"]:
     return "right" if rows >= cols else "left"
-
-
-def _tree_map_with_index(fn, tree):
-    leaves, treedef = jax.tree.flatten(tree, is_leaf=_is_aux_leaf)
-    mapped = [fn(index, leaf) for index, leaf in enumerate(leaves)]
-    return jax.tree.unflatten(treedef, mapped)
 
 
 def _is_state_or_passthrough(value: Any) -> bool:

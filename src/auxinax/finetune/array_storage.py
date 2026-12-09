@@ -22,6 +22,8 @@ import jax
 import numpy as np
 from jax.experimental import multihost_utils
 
+from auxinax.utils import _is_single_device_sharding
+
 from ._checkpoint_tree import (
     checkpoint_parts,
     describe_tree,
@@ -37,6 +39,7 @@ from .serialization import (
     _is_legacy_name,
     _sync_directory,
     _validate_checkpoint_schema,
+    _validate_state_checkpoint,
     _validate_update_equations,
     restore_state_checkpoint,
 )
@@ -341,7 +344,7 @@ def _prepare_array_load(
         raise OptimizerStateRestoreError(
             f"checkpoint state schema mismatch: {exc}"
         ) from exc
-    restore_state_checkpoint(
+    _validate_state_checkpoint(
         bundle,
         replace(template, manifest=index["manifest"], metadata=index["metadata"]),
         model_checkpoint_id=model_checkpoint_id,
@@ -572,7 +575,7 @@ def _assemble_array(
     if (
         isinstance(target, jax.Array)
         and not target.committed
-        and isinstance(sharding, jax.sharding.SingleDeviceSharding)
+        and _is_single_device_sharding(sharding)
     ):
         # Eager init leaves counters and keys movable. Committing them to the
         # default device would prevent JIT from using them with sharded weights.

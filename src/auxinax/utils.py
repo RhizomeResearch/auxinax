@@ -262,6 +262,13 @@ def add_tiny(x):
 AxisName = str | tuple[str, ...]
 
 
+def _is_single_device_sharding(sharding: Any) -> bool:
+    """Recognize plain device placement across supported JAX versions."""
+    if hasattr(jax.sharding, "is_single_device_sharding"):
+        return jax.sharding.is_single_device_sharding(sharding)
+    return isinstance(sharding, jax.sharding.SingleDeviceSharding)
+
+
 def with_reference_sharding(value: Any, reference: Any) -> Any:
     """Constrain ``value`` to the same JAX sharding as ``reference`` when possible."""
 

@@ -16,6 +16,7 @@ from auxinax.optim.adam8 import (
 
 from ._precision import master_leaf_dtype, uses_master_params
 from ._state_tree import _format_tokens, _is_masked_node, _path_leaves, _path_tokens
+from .builders import _TRACED_STATE_FAMILIES
 from .config import (
     SCHEMA_VERSION,
     OptimizerBundle,
@@ -246,19 +247,7 @@ def estimate_optimizer_state_memory(
     leaves = []
     traced = (
         bundle.accumulation_config.flora_rank is not None
-        or bundle.optimizer_config.name
-        in (
-            "adafactor",
-            "dion",
-            "dion2",
-            "dion3",
-            "soap",
-            "shampoo",
-            "galore_adamw",
-            "apollo_adamw",
-            "lora_fa",
-            "lora_pro",
-        )
+        or bundle.optimizer_config.name in _TRACED_STATE_FAMILIES
     )
     if traced:
         abstract_state = jax.eval_shape(bundle.init, normalized.trainable)

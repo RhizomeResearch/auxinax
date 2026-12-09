@@ -98,6 +98,7 @@ optimizer state migration, diagnostics, host offloading, and single-file or mult
   `_validate_complex_plan_compatibility` rejects complex trainable leaves in `adamw8`, `galore_adamw`, `apollo_adamw`,
   and `schedule_free_adam`, whereas `adamw` and hybrid builders (`aurora_adam`, `prism_adam`, `kron_adam`, `muon_adam`)
   accept complex leaves (routing complex leaves to Adam fallback in matrix/Adam hybrids or handling them in `kron`).
+
 - Schedule clocks, fail-closed config variants, and evaluation views (`[config.py:ScheduleConfig]`,
   `[builders.py:_SCHEDULE_CLOCK_STATES]`, `[builders.py:_require_optimizer_schedule_clock]`,
   `[builders.py:_apply_gradient_policy]`, `[averaging.py:_require_initialized]`): `ScheduleConfig.total_steps` counts
@@ -111,6 +112,7 @@ optimizer state migration, diagnostics, host offloading, and single-file or mult
   `APOLLOConfig`/`MuonConfig`). `wrap_with_averaging` requires `params is not None` on `update`, and resolving `"ema"`
   or `"swa"` views via `eval_params` requires host execution outside `jax.jit` (`TypeError` on tracers) with `count > 0`
   (`ValueError`).
+
 - Precision, accumulation, and CUDA-graph-safe step commits (`[_precision.py:validate_precision]`,
   `[transforms.py:always_skip_nonfinite]`, `[step.py:_check_accumulation_guard]`, `[step.py:_commit_optimizer_result]`,
   `[step.py:_make_sam_core]`): `PrecisionConfig.accumulation_dtype` must equal `AccumulationConfig.accumulate_dtype`;
@@ -123,6 +125,7 @@ optimizer state migration, diagnostics, host offloading, and single-file or mult
   `accumulation.steps > 1` config). Step commits, `always_skip_nonfinite`, and EMA/SWA updates select via `jnp.where`
   without `jax.lax.cond`, and declared collective axes require unanimous finiteness/acceptance agreement
   (`[step.py:_agree_across_axes]`).
+
 - Checkpoint trust boundaries and schema compatibility (`[serialization.py:load_state_checkpoint]`,
   `[serialization.py:make_step_state_checkpoint]`, `[serialization.py:_compatibility_view]`,
   `[_checkpoint_tree.py:_FIELD_SCHEMA_DATACLASSES]`, `[array_storage.py:_prepare_array_load]`,
@@ -136,20 +139,31 @@ optimizer state migration, diagnostics, host offloading, and single-file or mult
   gapless shard grids, and enforces cross-process generation agreement. Restoring to a concrete uncommitted
   single-device template keeps the leaf movable for the next sharded JIT call. Array checkpoints index typed PRNG keys
   by logical key coordinates. The trailing key-word dimension belongs to each shard's payload.
+
 - Pre-2.0 checkpoint rejection (`[serialization.py:_is_legacy_name]`, `[serialization.py:load_state_checkpoint]`,
   `[serialization.py:_validate_checkpoint_schema]`, `[array_storage.py:_prepare_array_load]`): Format tags and recorded
   module paths name `auxinax`; `rollfast.*` names from the package's pre-2.0 releases are recognized only to raise
   `OptimizerStateRestoreError(_LEGACY_CHECKPOINT_ERROR)`, never restored.
+
+- Standalone weighted windows carry their config as static PyTree metadata. Strict array restore checks the separately
+  recorded `external_accumulation_config` against the template and checks legacy pending counts after reading the
+  arrays.
+
+- Staged transfers resolve indexed and parameter-shaped storage via logical IDs. Projected moments and their coordinates
+  transfer together. Clock reports distinguish groups that restart from groups that keep their counts. The finite guard
+  shares the step helpers' parameter-partition agreement rule.
 
 ## Side Effects
 
 - Import-time PyTree registration (`[config.py:LossBundle]`, `[config.py:AccumulationState]`,
   `[config.py:StepCounters]`, `[config.py:RNGStreams]`, `[config.py:FineTuneStepState]`): Registers frozen dataclasses
   in JAX's global PyTree node registry at import time.
+
 - Filesystem checkpoint I/O (`[serialization.py:save_state_checkpoint]`, `[serialization.py:load_state_checkpoint]`,
   `[array_storage.py:save_array_state_checkpoint]`, `[array_storage.py:load_array_state_checkpoint]`): Writes/fsyncs
   atomic pickle files or multi-rank `.{name}.generations/{generation}/rank-*/*.npy` shard directories and JSON
   manifests, and reads checkpoint files from disk.
+
 - Device-host transfers, collectives & warnings (`[offload.py:offload_optimizer_state]`,
   `[offload.py:restore_offloaded_optimizer_state]`, `[evaluation.py:bind_evaluation_view]`,
   `[averaging.py:_require_initialized]`, `[update_status.py:validate_accumulation_complete]`,

@@ -400,5 +400,5 @@ def test_galore_updates_bf16_gradients_like_their_float32_values():
     for actual, expected in zip(
         jax.tree.leaves(low), jax.tree.leaves(wide), strict=True
     ):
-        assert actual.dtype == jnp.bfloat16
-        assert jnp.array_equal(actual, expected.astype(jnp.bfloat16))
+        assert actual.dtype == jnp.float32
+        assert jnp.array_equal(actual, expected)

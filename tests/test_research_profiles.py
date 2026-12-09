@@ -1,6 +1,8 @@
 """Small independent numerical oracles for the public research profiles."""
 
+import gc
 import json
+import weakref
 from dataclasses import replace
 from pathlib import Path
 
@@ -197,6 +199,41 @@ def test_paired_updates_match_upstream_cpu_trace(name, corrected):
             )
 
 
+@pytest.mark.parametrize("name", ["lora_pro", "lora_fa"])
+def test_adapter_optimizer_releases_unrelated_frozen_weights_and_keeps_small_deltas(
+    name,
+):
+    pair = ft.AdapterPair("a", "b", 1.0)
+    fa = name == "lora_fa"
+    plan = adapter_plan(jnp.eye(2), jnp.zeros((2, 2)), freeze_a=fa)
+    backbone = jnp.ones((8, 8))
+    ref = weakref.ref(backbone)
+    plan = replace(
+        plan,
+        trainable={**plan.trainable, "base": None},
+        frozen={**plan.frozen, "base": backbone},
+        labels={**plan.labels, "base": None},
+        identities={**plan.identities, "base": None},
+    )
+    bundle = ft.compile_optimizer(
+        plan,
+        method=ft.LoRAFAConfig((pair,)) if fa else ft.LoRAProConfig((pair,)),
+        optimizer=ft.OptimizerConfig(base_lr=1e-9, weight_decay=0.0),
+    )
+    p = plan.trainable
+    del plan, backbone
+    gc.collect()
+    assert ref() is None
+    state = bundle.init(p)
+    grad = jax.tree.map(lambda x: jnp.ones_like(x, dtype=jnp.float16), p)
+    step = jax.jit(bundle.update)
+    low, _ = step(grad, state, p)
+    wide, _ = step(jax.tree.map(lambda g: g.astype(jnp.float32), grad), state, p)
+    assert low["b"].dtype == jnp.float32
+    assert 0 < jnp.max(jnp.abs(low["b"])) < 2**-25
+    np.testing.assert_array_equal(low["b"], wide["b"])
+
+
 def test_lora_pro_warm_start_reproduces_dense_adam_on_a_full_output_basis():
     a = jnp.array([[0.25, -0.5, 1.0], [1.0, 0.5, 0.25]])
     b = jnp.array([[2.0, 0.25], [-0.5, 1.0]])
@@ -294,7 +331,7 @@ def test_tensor_preconditioners_preserve_masked_and_scalar_leaves(factory):
     for _ in range(2):
         updates, state = jax.jit(tx.update)(p, state, p)
     assert jax.tree.structure(updates) == jax.tree.structure(p)
-    assert updates["scalar"].dtype == jnp.bfloat16
+    assert updates["scalar"].dtype == jnp.float32
     assert float(updates["scalar"]) < 0
 
 
@@ -639,11 +676,28 @@ def test_plan_compiles_memory_efficient_method_and_reports_measured_state(method
     assert all(jnp.all(jnp.isfinite(leaf)) for leaf in jax.tree.leaves(updates))
 
 
-@pytest.mark.parametrize("method", ("adafactor", "dion", "dion2", "dion3"))
-def test_decay_retains_updates_below_fp16_storage_range(method):
+@pytest.mark.parametrize(
+    "factory,options",
+    [
+        (ax.adafactor, {}),
+        (ax.dion, {}),
+        (ax.dion2, {}),
+        (ax.dion3, {}),
+        (ax.soap, {}),
+        (ax.shampoo, {"momentum": 0.0, "nesterov": False}),
+        (apollo_adamw, {}),
+        (galore_adamw, {"rank": 1}),
+    ],
+)
+def test_decay_retains_updates_below_fp16_storage_range(factory, options):
     p = jnp.full((4, 4), 0.125, dtype=jnp.float16)
-    tx = getattr(ax, method)(1.0, weight_decay=1e-8)
-    delta, _ = tx.update(jnp.zeros_like(p), tx.init(p), p)
+    tx = factory(1.0, weight_decay=1e-8, **options)
+    state = tx.init(p)
+    # SOAP initializes its coordinate system on the first observation.
+    if factory is ax.soap:
+        _, state = tx.update(p, state, p)
+    delta, _ = tx.update(jnp.zeros_like(p), state, p)
+    assert delta.dtype == jnp.float32
     np.testing.assert_allclose(delta.astype(jnp.float32), -1.25e-9, rtol=1e-6, atol=0)
 
 
@@ -688,3 +742,38 @@ def test_adafactor_paper_relative_steps_and_parameter_scale_floor():
     np.testing.assert_allclose(
         [v.value for v in values], [0.01, 0.01, 0.005], rtol=1e-6
     )
+
+
+@pytest.mark.parametrize("final_steps,mask_steps", [(0, ()), (2, (4, 5))])
+def test_adalora_terminal_budget_follows_allocation_cadence(
+    final_steps, mask_steps, monkeypatch
+):
+    controller = ft.make_adalora_controller(
+        {"layer": 4},
+        total_steps=5,
+        config=ft.AdaLoRAControllerConfig(
+            target_budget=1, t_init=0, t_final=final_steps, allocation_interval=10
+        ),
+    )
+    factors = {
+        "layer": ft.AdaLoRATriplet(
+            jnp.ones((2, 4)), jnp.arange(1.0, 5.0), jnp.ones((4, 2))
+        )
+    }
+    state = controller.init(factors)
+    sort = jnp.sort
+    sorts = []
+
+    def observed_sort(*args, **kwargs):
+        jax.debug.callback(lambda: sorts.append(True))
+        return sort(*args, **kwargs)
+
+    monkeypatch.setattr(jnp, "sort", observed_sort)
+    update = jax.jit(controller.update)
+    for step in range(1, 6):
+        state = update(state, factors, factors)
+        assert bool(state.mask_due) == (step in mask_steps)
+    assert int(state.current_budget) == 1
+    assert int(state.current_support.sum()) == (1 if mask_steps else 4)
+    jax.effects_barrier()
+    assert len(sorts) == int(bool(mask_steps))

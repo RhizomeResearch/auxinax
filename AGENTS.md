@@ -60,6 +60,8 @@ uv run mdformat --check --wrap 120 ./*.md benchmarks docs examples src tests
   `--group pyproject.toml:dev` into an external venv and run `ty check --python <venv>/bin/python`.
 - **Reference parity:** CPU traces in `tests/reference/` contain upstream inputs, outputs and source revisions. Compare
   projected methods in the same coordinates. SVD signs and Gaussian draws can differ across backends.
+- **Coordinate-dependent state:** Qualify stage transfers with the next update on at least two same-shaped parameters
+  with distinct gradients. A shape check alone cannot detect swapped moments or a moment paired with the wrong basis.
 - **Sharded resume:** Eager optimizer initialization can produce uncommitted single-device counters alongside mesh
   arrays. JIT can move those counters. Array checkpoint restore must preserve that behavior. Use the logical sharding
   index map for typed RNG keys, whose shard indices can include a physical key-word axis. Verify the next compiled

@@ -779,7 +779,7 @@ def test_sharded_state_restores_onto_a_different_partition(tmp_path):
     for sharding in (
         NamedSharding(rows, P(None, "data")),
         NamedSharding(grid, P("data", "model")),
-        jax.sharding.SingleDeviceSharding(jax.devices()[3]),
+        jax.device_put(0, jax.devices()[3]).sharding,
     ):
         template = jax.tree.map(
             lambda leaf, sharding=sharding: jax.ShapeDtypeStruct(

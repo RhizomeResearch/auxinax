@@ -163,7 +163,9 @@ def soap(
             if caution:
                 direction = _cautious_direction(g, direction)
             delta = decay_after_step(-step_size * direction, p, lr, weight_decay)
-            updates.append(jnp.where(first, 0.0, delta).astype(g.dtype))
+            updates.append(
+                jnp.where(first, 0.0, delta).astype(jnp.result_type(g, jnp.float32))
+            )
             stats = tuple(
                 None
                 if gram is None

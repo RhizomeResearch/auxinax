@@ -34,12 +34,23 @@ class AlwaysSkipNonFiniteState(NamedTuple):
     threshold_reached: jax.Array
 
 
+def _all_partitions_finite(flag, axis_name):
+    if axis_name is None:
+        return flag
+    return jax.lax.pmin(flag.astype(jnp.int32), axis_name).astype(jnp.bool_)
+
+
 def always_skip_nonfinite(
     inner: optax.GradientTransformation,
     *,
     alert_threshold: int,
+    partition_axis_names: AxisName | None = None,
 ) -> optax.GradientTransformationExtraArgs:
-    """Reject every nonfinite update without advancing the inner transform."""
+    """Reject nonfinite updates without advancing the inner transform.
+
+    A nonfinite value on a named parameter partition rejects the update on
+    every participant in that partition group.
+    """
 
     if alert_threshold <= 0:
         raise ValueError("alert_threshold must be positive.")
@@ -59,6 +70,8 @@ def always_skip_nonfinite(
         for leaf in jax.tree.leaves(updates, is_leaf=lambda x: x is None):
             if leaf is not None:
                 finite = jnp.logical_and(finite, jnp.all(jnp.isfinite(leaf)))
+
+        finite = _all_partitions_finite(finite, partition_axis_names)
 
         # Select per leaf instead of branching. A lax.cond that XLA captures
         # into a CUDA graph costs ~390 ms per update on H100 GPUs (driver

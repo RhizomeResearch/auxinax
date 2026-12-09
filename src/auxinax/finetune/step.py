@@ -16,7 +16,6 @@ from auxinax.utils import (
     _run_if,
     apply_updates,
     astype_preserving_sharding,
-    resolve_partition_norm_axis_name,
     zeros_like_preserving_sharding,
 )
 
@@ -38,6 +37,7 @@ from .config import (
     StepCounter,
     StepCounters,
 )
+from .transforms import _all_partitions_finite
 from .update_status import UpdateStatus, _pending_microsteps, _update_status
 
 
@@ -198,6 +198,7 @@ def init_accumulation_state(
 
     zero = jnp.asarray(0, dtype=jnp.int32)
     return AccumulationState(
+        config=accumulation,
         grad_numerator=flora.init_buffer(trainable, accumulation)
         if accumulation.flora_rank is not None
         else _zeros_like_accumulator(
@@ -892,6 +893,9 @@ def make_accumulating_loss_bundle_update_step(
     value_and_grad = jax.value_and_grad(_loss_bundle_sum, has_aux=True)
 
     def step(trainable, opt_state, accumulation_state, *args, **kwargs):
+        config = accumulation_state.config
+        if config is None or config.to_dict() != accumulation.to_dict():
+            raise ValueError("External accumulation config does not match the step.")
         (_, bundle), grads = value_and_grad(trainable, loss_fn, args, kwargs)
         if not isinstance(bundle, LossBundle):
             raise TypeError("loss_fn must return a LossBundle.")
@@ -1590,7 +1594,8 @@ def _accumulate_loss_bundle_state(
     model_state_aggregator: ModelStateAggregator | None = None,
 ) -> AccumulationState:
     bundle = _promote_loss_bundle(bundle, accumulate_dtype)
-    return AccumulationState(
+    return replace(
+        state,
         grad_numerator=flora.accumulate(state.grad_numerator, grads, accumulation)
         if accumulation.flora_rank is not None
         else _tree_add(state.grad_numerator, grads),
@@ -1657,7 +1662,8 @@ def _select_accumulation_state(
     true_state: AccumulationState,
     false_state: AccumulationState,
 ) -> AccumulationState:
-    return AccumulationState(
+    return replace(
+        false_state,
         grad_numerator=_select_tree(
             condition,
             true_state.grad_numerator,
@@ -2104,18 +2110,9 @@ def _agree_across_axes(flag: Any, optimizer: OptimizerBundle) -> Any:
     bound by ``shard_map``, ``pmap``, or ``vmap`` whenever they are declared.
     """
 
-    policy = optimizer.gradient_policy
-    axis_name = resolve_partition_norm_axis_name(
-        axis_name=policy.axis_name,
-        partition_axis_names=policy.partition_axis_names,
-        replicated_axis_names=policy.replicated_axis_names,
+    return _all_partitions_finite(
+        flag, optimizer.gradient_policy.resolve_partition_axes()
     )
-    if axis_name is None:
-        return flag
-    failures = jax.lax.psum(
-        jnp.asarray(jnp.logical_not(flag), dtype=jnp.int32), axis_name=axis_name
-    )
-    return failures == 0
 
 
 def _apply_parameter_updates(

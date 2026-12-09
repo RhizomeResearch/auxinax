@@ -31,6 +31,11 @@ warning because small updates are lost; it suits short runs whose updates stay w
 `master_params="auto"` creates masters when any trainable leaf is BF16 or FP16. A master leaf never has less precision
 than its model leaf, and complex leaves keep complex masters.
 
+SOAP, Shampoo, GaLore, APOLLO, LoRA-FA and LoRA-Pro return FP32 parameter deltas for BF16 and FP16 gradients. A
+learning-rate-scaled update can be smaller than the smallest representable FP16 value. Pass the delta directly to the
+master update or to `auxinax.apply_updates` so parameter rounding happens once. An FP32 delta uses four bytes per
+element if the training step materializes it separately.
+
 ## Steps that honor the policy
 
 Use the composite steps, which carry masters, loss scale, RNG streams, and counters in one `FineTuneStepState` PyTree
@@ -100,9 +105,12 @@ gradients do not stall: a BF16 running sum of ones stops growing at 256.
 
 ## Distributed training
 
-When the gradient policy declares collective axes, every parameter partition reaches the same accept or reject decision,
-so one shard's overflow rejects the step on all shards. Stochastic rounding folds the partition axis index into its key:
-parameter shards draw independent noise, and replicas share it so replicated parameters stay identical.
+The finite-update guard agrees over the same parameter partitions as global-norm clipping, even when clipping is
+disabled. A nonfinite shard rejects the update for its whole parameter partition group. Independent replicas can make
+separate decisions when their local gradients have not been synchronized.
+
+Stochastic rounding folds the parameter partition index into the RNG key. Parameter shards draw independent noise, and
+replicas share the draw so replicated parameters stay identical.
 
 ## Checkpoints
 

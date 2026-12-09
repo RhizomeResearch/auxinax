@@ -347,7 +347,7 @@ def _update_leaf(
         update = update * scale
     step_size = corrected_step_size(learning_rate, count_inc, b1, b2)
     update = decay_after_step(-step_size * update, param, learning_rate, weight_decay)
-    update = update.astype(grad.dtype)
+    update = update.astype(jnp.result_type(grad, jnp.float32))
     return _LeafUpdateResult(
         update,
         GaLoreLeafState(

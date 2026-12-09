@@ -340,7 +340,12 @@ class AdaLoRAController:
             threshold = ordered[jnp.maximum(total - budget - 1, 0)]
             return valid & ((budget == total) | (scores > threshold))
 
-        support = _run_if(allocate, mask, state.current_support)
+        # Importance freezes before the terminal budget. Cache the first mask
+        # computed from both, then reapply it on each subsequent allocation.
+        first_frozen_mask = final + int(final % self.allocation_interval != 0)
+        support = _run_if(
+            allocate & (step <= first_frozen_mask), mask, state.current_support
+        )
         return AdaLoRAFactorState(
             sensitivity,
             uncertainty,

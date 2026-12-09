@@ -5,9 +5,9 @@ from numbers import Integral
 
 import jax
 import jax.numpy as jnp
-from jax.sharding import NamedSharding, PartitionSpec, SingleDeviceSharding
+from jax.sharding import NamedSharding, PartitionSpec
 
-from auxinax.utils import _is_aux_leaf
+from auxinax.utils import _is_aux_leaf, _is_single_device_sharding
 
 
 def validate_dimension(name, value, minimum=1):
@@ -17,7 +17,11 @@ def validate_dimension(name, value, minimum=1):
 
 def normal_sketches(key, shapes):
     """Draw independent FP32 sketches, batching Threefry by projection shape."""
-    keys = jax.random.split(key, len(shapes))
+    return normal_sketches_from_keys(jax.random.split(key, len(shapes)), shapes)
+
+
+def normal_sketches_from_keys(keys, shapes):
+    """Group equal-size projections into a single batched draw."""
     groups = {}
     for i, shape in enumerate(shapes):
         groups.setdefault(shape, []).append(i)
@@ -66,7 +70,7 @@ def factor_sharding(param, *source_axes):
             for i in source_axes
         )
         return NamedSharding(sharding.mesh, PartitionSpec(*spec))
-    return sharding if isinstance(sharding, SingleDeviceSharding) else None
+    return sharding if _is_single_device_sharding(sharding) else None
 
 
 def outer_sharding(left, left_axis, right, right_axis):

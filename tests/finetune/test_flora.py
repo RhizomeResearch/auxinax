@@ -96,3 +96,67 @@ def test_flora_window_reconstructs_projected_sum_after_checkpoint(
             ref = ax.apply_updates(ref, update, stochastic=False)
             window_key = jax.random.split(window_key)[0]
         np.testing.assert_allclose(p["w"], ref["w"], rtol=3e-6, atol=2e-6)
+
+
+@pytest.mark.parametrize("rank", [None, 1])
+def test_external_window_configuration_is_checked_on_step_and_restore(rank, tmp_path):
+    from dataclasses import replace
+
+    p = {"w": jnp.ones((4, 4))}
+    plan = TinyPlan(p, {"w": "g"}, {"g": TinyGroup("g", "weight", None, 1.0, False)})
+    bundle = ft.compile_optimizer(plan, total_steps=8)
+    two = ft.AccumulationConfig(steps=2, flora_rank=rank, flora_min_dim=2)
+    four = replace(two, steps=4)
+
+    def loss(p):
+        return ft.LossBundle(p["w"].sum(), jnp.asarray(1.0), {}, {}, None)
+
+    state = bundle.init(p)
+    empty = ft.init_accumulation_state(p, two)
+    step = jax.jit(
+        ft.make_accumulating_loss_bundle_update_step(loss, bundle, accumulation=two)
+    )
+    with pytest.raises(ValueError, match="accumulation config"):
+        step(p, state, ft.init_accumulation_state(p, four))
+    _, _, pending, _ = step(p, state, empty)
+
+    def checkpoint(window):
+        return ft.make_state_checkpoint(
+            bundle, state, model_checkpoint_id="m", accumulation=window
+        )
+
+    ckpt = checkpoint(pending)
+    path = tmp_path / "window"
+    ft.save_array_state_checkpoint(path, ckpt, limits=ARRAY_LIMITS)
+    with pytest.raises(ft.OptimizerStateRestoreError, match="accumulation config"):
+        ft.load_array_state_checkpoint(
+            path,
+            bundle,
+            template=checkpoint(ft.init_accumulation_state(p, four)),
+            model_checkpoint_id="m",
+            limits=ARRAY_LIMITS,
+        )
+
+    def load(template_window):
+        return ft.load_array_state_checkpoint(
+            path,
+            bundle,
+            template=checkpoint(template_window),
+            model_checkpoint_id="m",
+            limits=ARRAY_LIMITS,
+        )
+
+    for window in (empty, pending):
+        legacy = checkpoint(replace(window, config=None))
+        ft.save_array_state_checkpoint(path, legacy, limits=ARRAY_LIMITS)
+        if window is empty:
+            # The placeholder's count cannot tell the reader whether a stored window is empty.
+            restored = load(pending)
+            assert int(restored.accumulation.microsteps_in_window) == 0
+            assert restored.accumulation.config == two
+            step(p, state, restored.accumulation)
+        else:
+            with pytest.raises(
+                ft.OptimizerStateRestoreError, match="missing its config"
+            ):
+                load(empty)

@@ -1,6 +1,7 @@
 """Equivalence and executed-work regressions for optimizer fast paths."""
 
 import importlib
+import math
 from dataclasses import replace
 
 import jax
@@ -259,14 +260,14 @@ def test_galore_transport_matches_reconstructed_first_moment(projection):
 def test_apollo_projection_refresh_retains_seed_and_cadence(monkeypatch):
     module = importlib.import_module("auxinax.optim.apollo")
     state = module.apollo_adamw(0.01, rank=2).init(jnp.ones((6, 4))).leaves
-    original = module._make_projection
+    original = module._draw_projections
     calls = []
 
-    def observed(**kwargs):
+    def observed(*args):
         jax.debug.callback(lambda: calls.append(True))
-        return original(**kwargs)
+        return original(*args)
 
-    monkeypatch.setattr(module, "_make_projection", observed)
+    monkeypatch.setattr(module, "_draw_projections", observed)
     refresh = jax.jit(
         lambda s, count: (
             module._refresh_projections(
@@ -276,13 +277,11 @@ def test_apollo_projection_refresh_retains_seed_and_cadence(monkeypatch):
     )
 
     def reference(count):
-        return original(
-            projection_seed=0,
-            leaf_index=state.leaf_index,
-            step=count,
-            shape=state.projection.shape,
-            dtype=state.projection.dtype,
-        )
+        key = jax.random.fold_in(jax.random.PRNGKey(0), state.leaf_index)
+        key = jax.random.fold_in(key, count)
+        return jax.random.normal(
+            key, state.projection.shape, state.projection.dtype
+        ) / math.sqrt(float(state.projection.shape[0]))
 
     initial = reference(0)
     _assert_exact(state.projection, initial)
@@ -426,3 +425,48 @@ def test_adam8_preserves_parent_and_stochastic_leaf_keys(monkeypatch, stochastic
     ):
         assert actual.dtype == expected.dtype
         np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-7)
+
+
+@pytest.mark.parametrize("impl", ["threefry2x32", "rbg", "unsafe_rbg"])
+def test_apollo_batches_shapes_without_changing_leaf_streams(impl):
+    tx = apollo_adamw(0.01, rank=2, projection_seed=17, projection_refresh_interval=1)
+    params = (jnp.ones((3, 5)), None, jnp.ones(3), jnp.ones((5, 3)), jnp.ones((6, 4)))
+    with jax.default_prng_impl(impl):
+        state = tx.init(params)
+        for count in (0, 1):
+            if count:
+                _, state = jax.jit(tx.update)(
+                    params, state._replace(count=jnp.asarray(count)), params
+                )
+            for i in (0, 3, 4):
+                shape = (2, min(params[i].shape))
+
+                def reference(step, i=i, shape=shape):
+                    key = jax.random.fold_in(jax.random.PRNGKey(17), i)
+                    return jax.random.normal(
+                        jax.random.fold_in(key, step), shape, dtype=jnp.float32
+                    ) / math.sqrt(2.0)
+
+                expected = jax.jit(reference)(count) if count else reference(count)
+                np.testing.assert_allclose(
+                    state.leaves[i].projection, expected, rtol=2e-6, atol=1e-7
+                )
+
+
+def test_apollo_traces_one_gaussian_draw_per_projection_shape(monkeypatch):
+    shapes = []
+    normal = jax.random.normal
+
+    def counted(key, shape, dtype):
+        shapes.append(shape)
+        return normal(key, shape, dtype)
+
+    monkeypatch.setattr(jax.random, "normal", counted)
+    params = (jnp.ones((3, 5)), jnp.ones((5, 3)), jnp.ones((6, 4)))
+    tx = apollo_adamw(0.01, rank=2)
+    with jax.default_prng_impl("threefry2x32"):
+        state = tx.init(params)
+        assert sorted(shapes) == [(2, 3), (2, 4)]
+        shapes.clear()
+        jax.make_jaxpr(tx.update)(params, state, params)
+        assert sorted(shapes) == [(2, 3), (2, 4)]

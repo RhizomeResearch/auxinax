@@ -25,6 +25,7 @@ from .config import (
     _PRECISION_FIELDS_ADDED_IN_1_3,
     _SCHEDULE_FIELDS_ADDED_AFTER_1_4,
     SCHEMA_VERSION,
+    AccumulationState,
     FineTuneStepState,
     OptimizerBundle,
     RNGStreams,
@@ -152,6 +153,12 @@ def make_state_checkpoint(
     checkpoint = OptimizerStateCheckpoint(
         manifest={
             **state_manifest(bundle),
+            **(
+                {"external_accumulation_config": accumulation.config.to_dict()}
+                if isinstance(accumulation, AccumulationState)
+                and accumulation.config is not None
+                else {}
+            ),
             "model_checkpoint_id": model_checkpoint_id,
             "base_model_value_hash": base_model_value_hash,
             "counters": _counters_to_dict(counters),
@@ -284,6 +291,43 @@ def restore_state_checkpoint(
 ) -> Any:
     """Validate and return the state PyTree from ``checkpoint``."""
 
+    _validate_state_checkpoint(
+        bundle,
+        checkpoint,
+        model_checkpoint_id=model_checkpoint_id,
+        strict=strict,
+        template=template,
+        base_model_value_hash=base_model_value_hash,
+        applied_updates=applied_updates,
+    )
+    window = checkpoint.accumulation
+    if (
+        strict
+        and checkpoint.manifest.get("external_accumulation_config") is None
+        and isinstance(window, AccumulationState)
+        and window.grad_numerator is not None
+        and (
+            isinstance(window.microsteps_in_window, jax.ShapeDtypeStruct)
+            or int(jax.device_get(window.microsteps_in_window)) != 0
+        )
+    ):
+        raise OptimizerStateRestoreError(
+            "External accumulation window is missing its config and cannot be verified empty."
+        )
+    return checkpoint.state
+
+
+def _validate_state_checkpoint(
+    bundle: OptimizerBundle,
+    checkpoint: OptimizerStateCheckpoint,
+    *,
+    model_checkpoint_id: str,
+    strict: bool = True,
+    template: OptimizerStateCheckpoint | None = None,
+    base_model_value_hash: str | None = None,
+    applied_updates: int | None = None,
+) -> None:
+    """Check metadata and structure before an array reader loads any values."""
     if not model_checkpoint_id:
         raise ValueError(
             "model_checkpoint_id is required for optimizer checkpoint restore."
@@ -311,6 +355,7 @@ def restore_state_checkpoint(
                 f"expected {model_checkpoint_id!r}, got {checkpoint_model_id!r}."
             )
         _validate_manifest_compatibility(bundle, checkpoint.manifest)
+        _validate_external_window(checkpoint, template)
         group_table = checkpoint.manifest.get(
             "group_table", checkpoint.manifest.get("groups")
         )
@@ -373,7 +418,17 @@ def restore_state_checkpoint(
             raise OptimizerStateRestoreError(
                 f"checkpoint template mismatch: {exc}"
             ) from exc
-    return checkpoint.state
+
+
+def _validate_external_window(checkpoint, template):
+    saved = checkpoint.manifest.get("external_accumulation_config")
+    for record in (checkpoint, template):
+        if record is None:
+            continue
+        window = record.accumulation
+        config = window.config if isinstance(window, AccumulationState) else None
+        if saved is not None and (config is None or saved != config.to_dict()):
+            raise OptimizerStateRestoreError("external accumulation config mismatch.")
 
 
 def save_state_checkpoint(

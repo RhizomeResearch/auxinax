@@ -127,6 +127,12 @@ optimizer = optax.chain(
 | AdaLoRA            | Initialize the controller with named `AdaLoRATriplet(P, singular, Q)` values. Pass the post-update factors and the gradients used for that update. Apply `rank_pattern` to the singular values when `mask_due` is true. Ties at the cutoff can leave fewer active ranks than the requested budget. | An eight-step author trace covers unequal ranks, cubic decay, masking and final allocation. An independent test checks the per-weight EMAs and skipped updates. The compact precomputed-score API remains available for custom policies. [Paper](https://arxiv.org/abs/2303.10512), [authors' allocator](https://github.com/QingruZhang/AdaLoRA/tree/d10f5ebee16c478fa2f41a44a237b38e8c9b0338) and [Meristax training example](../../examples/finetuning/meristax_adalora.py). |
 | Schedule-Free Adam | `ScheduleFreeConfig()` selects the constant-LR AdamW profile with learning rate 0.0025, outer momentum 0.9 and no inner first momentum. Use `bundle.eval_params(params, state)` for evaluation. Weighting, LR schedule and Schedule-Free+ are configurable.                                        | Six training and evaluation iterates match the authors' optimizer with nonzero decay. Schedule-Free+ has separate implementation tests. [Paper](https://arxiv.org/abs/2405.15682) and [authors' code](https://github.com/facebookresearch/schedule_free/tree/70785b53e778d0e872c0bbb75ff4ee54ee10c291).                                                                                                                                                                        |
 
+Factor-level AdaLoRA uses successful updates as its clock. Importance stops changing at `total_steps - t_final`. The
+allocator applies its mask on the configured interval and on every successful update after that boundary. The terminal
+budget and the number of active ranks can therefore differ. For example, with five updates, interval ten and
+`t_final=0`, training ends before any mask is due. Set a positive final window or align the last update with the
+interval to apply the terminal allocation within training.
+
 Structural plans identify factors with `ft.AdapterPair(a=..., b=..., scale=...)`. The logical IDs must resolve uniquely.
 A has shape (rank, input), B has shape (output, rank), and scale is the multiplier in the forward pass. LoRA-Pro
 supports a weights-only warm start. When B already contains trained weights, the first update uses the coupled

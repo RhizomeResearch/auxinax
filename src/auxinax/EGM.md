@@ -66,6 +66,8 @@ while organizing plan-based fine-tuning and third-party adapters into dedicated 
   `reference.sharding` via `jax.lax.with_sharding_constraint`; `dist_reduce` accepts only `op in ("mean", "max", "sum")`
   (`ValueError`); `resolve_partition_norm_axis_name` rejects overlapping `partition_axis_names` and
   `replicated_axis_names` (`ValueError`) and strips replicated axes from global norm reductions.
+  `_is_single_device_sharding` distinguishes plain device placement from a one-device named mesh across supported JAX
+  versions.
 - CUDA-graph-safe conditional skip & Optax counter typing (`[utils.py:_run_if]`, `[utils.py:_safe_increment]`):
   `_run_if` gates expensive conditional work with a 0-or-1-trip `jax.lax.while_loop` (requiring identical input/output
   PyTree structure and dtypes) instead of `jax.lax.cond`; `_safe_increment` wraps `optax.safe_increment` with

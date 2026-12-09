@@ -91,12 +91,14 @@ optimizers.
   partitioned wrappers (`scale_by_*_shape` leaves `ndim != 2` untouched without filtering complex rank-2 inputs).
   `adamw8`, `apollo_adamw`, `galore_adamw`, `apply_hyperball`, and `soda` reject complex PyTrees outright
   (`ValueError`).
+
 - CUDA-graph-safe control flow (`[galore.py:_refresh_projected_leaves]`, `[apollo.py:_refresh_projections]`,
   `[pion.py:_alternate_sides]`, `[psgd.py:_norm_lower_bound]`, `[psgd.py:scale_by_kron]`,
   `[aurora.py:_solve_row_norm_multipliers]`): Update paths avoid top-level `jax.lax.cond`, using `jnp.where` for cheap
   elementwise selections (`_norm_lower_bound`), shared `_run_if` zero-or-one-trip `while_loop` gates for periodic
   refreshes (`galore`, `apollo`), alternating sides (`pion`), and probabilistic preconditioner updates
   (`scale_by_kron`), and keeping `lax.cond` inside unrolled-false `fori_loop` bodies (`aurora`).
+
 - Working precision and low-precision state (`[_matrix_runtime.py]`, `[adam.py:scale_by_adam]`,
   `[adam8.py:quantize_blocks]`, `[adam8.py:scale_by_adam8]`, `[psgd.py:scale_by_kron]`,
   `[orthogonalization.py:quintic_newton_schulz]`, `[aurora.py:_simple_quintic_polar]`): Reductions, norms, moment
@@ -109,6 +111,7 @@ optimizers.
   deterministically via `.astype(mu_dtype)`); direct `quantize_blocks(..., stochastic_rounding=True)` requires a
   non-`None` `key` (`[adam8.py:_round_scaled]`, `[adam8.py:_quantize_to_codebook]`), whereas `scale_by_adam8` and
   `adamw8` seed `key=None` automatically via `_fresh_prng_key`.
+
 - Weight-decay, `params`, and terminal-wrapper ownership (`[adam.py:adamw]`, `[muon.py:scale_by_muon]`,
   `[muon.py:_build_unscaled_muon_branch]`, `[prism.py:_build_unscaled_prism_branch]`,
   `[aurora.py:_build_unscaled_aurora_branch]`, `[psgd.py:kron]`, `[pion.py:scale_by_pion]`, `[pion.py:pion]`,
@@ -123,9 +126,14 @@ optimizers.
   deltas; `pion` omits weight decay on the Pion branch; `*_hyperball` wrappers disable inner branch weight decay so
   `apply_hyperball` owns sphere-projected decay; `soda_*` wrappers take `(learning_rate, total_steps, ...)` to build
   internal WSD schedules and force `weight_decay=0.0` and `use_magma=False`.
+
 - Optional Equinox specs & PSGD tensor rank (`[aurora.py:get_equinox_aurora_spec]`, `[prism.py:get_equinox_prism_spec]`,
   `[psgd.py:_init_Q_exprs]`): `get_equinox_aurora_spec` and `get_equinox_prism_spec` raise `ImportError` if optional
   `equinox` is not installed; PSGD Kron requires tensor `ndim <= 13` (`ValueError`).
+
+- SOAP, Shampoo, GaLore and APOLLO emit FP32 deltas for BF16 and FP16 gradients, including the dense fallback leaves.
+  Callers can apply these to masters before rounding the visible weights. APOLLO batches equal-shaped Threefry draws
+  with the original per-leaf, per-refresh folded keys and uses scalar draws for RBG.
 
 ## Side Effects
 
@@ -137,11 +145,13 @@ optimizers.
   `precond_update_prob_schedule()` closures, and registers `QuantizedBlocks`, `APOLLOLeafState`, and `GaLoreLeafState`
   in JAX's global PyTree node registry; `adam8` populates `@lru_cache` tables on first call to
   `[adam8.py:_dynamic_codebook_values]` and `[adam8.py:_zero_code_for_quantizer]`.
+
 - Distributed SPMD collectives (`[_matrix_runtime.py:_tree_global_norm]`, `[magma.py:apply_magma_internal]`,
   `[psgd.py:scale_by_kron]`, `[hyperball.py:_leaf_l2_norm]`, `[sam.py:global_l2_norm]`): Emits cross-device reductions
   (`dist_reduce` / `jax.lax.psum` / `jax.lax.pmean` / `jax.lax.pmax` / `jax.lax.pmin`) across `axis_name` or
   partition/replicated axes when configured. Magma reduces cosine statistics across shards of a block and shares replica
   zero's entire typed key for a single Bernoulli draw.
+
 - Console logging (`[psgd.py:scale_by_kron]`, `[psgd.py:kron]`): Prints learning-rate guidance and
   preconditioner/momentum byte summaries to `stdout` on `jax.process_index() == 0` when `verbose=True`.
 

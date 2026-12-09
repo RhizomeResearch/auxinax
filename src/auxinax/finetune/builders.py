@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Hashable, Iterable, Mapping
+from collections.abc import Callable, Hashable, Iterable, Mapping
 from dataclasses import asdict, replace
 from typing import Any, NamedTuple, cast
 
@@ -216,15 +216,28 @@ def _validate_builder_precision(
         )
 
 
-_METHOD_FAMILIES: dict[type, OptimizerName] = {
-    AdafactorConfig: "adafactor",
-    DionConfig: "dion",
-    Dion2Config: "dion2",
-    Dion3Config: "dion3",
-    SOAPConfig: "soap",
-    ShampooConfig: "shampoo",
+_RESEARCH_GROUPS: dict[
+    type, tuple[OptimizerName, Callable[..., optax.GradientTransformation]]
+] = {
+    AdafactorConfig: ("adafactor", adafactor),
+    DionConfig: ("dion", dion),
+    Dion2Config: ("dion2", dion2),
+    Dion3Config: ("dion3", dion3),
+    SOAPConfig: ("soap", soap),
+    ShampooConfig: ("shampoo", shampoo),
+}
+_RESEARCH_FAMILIES: dict[type, OptimizerName] = {
+    **{cls: family for cls, (family, _) in _RESEARCH_GROUPS.items()},
     LoRAFAConfig: "lora_fa",
     LoRAProConfig: "lora_pro",
+}
+
+_TRACED_STATE_FAMILIES = frozenset(
+    (*_RESEARCH_FAMILIES.values(), "galore_adamw", "apollo_adamw")
+)
+
+_METHOD_FAMILIES: dict[type, OptimizerName] = {
+    **_RESEARCH_FAMILIES,
     GaLoreConfig: "galore_adamw",
     APOLLOConfig: "apollo_adamw",
     MuonConfig: "muon_adam",
@@ -233,6 +246,42 @@ _METHOD_FAMILIES: dict[type, OptimizerName] = {
     KronConfig: "kron_adam",
     ScheduleFreeConfig: "schedule_free_adam",
 }
+
+
+def _build_research_transform(
+    plan, method, optimizer, groups, schedule, precision, key
+):
+    _require_optimizer_schedule_clock(schedule, optimizer.name)
+    if jnp.dtype(precision.moment_dtype) != jnp.float32:
+        raise ValueError(f"{optimizer.name} requires FP32 moment storage.")
+    if optimizer.use_magma or optimizer.nesterov or optimizer.eps_root:
+        raise ValueError(
+            f"{optimizer.name} does not accept generic Magma, Nesterov or eps_root overrides."
+        )
+    if any(g.optimizer != optimizer.name for g in groups):
+        raise ValueError(f"{optimizer.name} requires consistent optimizer groups.")
+    if isinstance(method, (LoRAFAConfig, LoRAProConfig)):
+        return adapter_transform(
+            plan, method, optimizer, groups, build_schedule(schedule, peak_lr=1.0)
+        )
+
+    _, factory = _RESEARCH_GROUPS[type(method)]
+    options = asdict(method)
+    if isinstance(method, SOAPConfig):
+        options.update(b1=optimizer.b1, b2=optimizer.b2, eps=optimizer.eps)
+    if isinstance(method, (DionConfig, Dion2Config, Dion3Config)):
+        options.update(adam_b1=optimizer.b1, adam_b2=optimizer.b2, eps=optimizer.eps)
+    root_key = _fresh_prng_key(key) if isinstance(method, DionConfig) else None
+    transforms = {}
+    for index, group in enumerate(groups):
+        if root_key is not None:
+            options["key"] = jax.random.fold_in(root_key, index)
+        transforms[group.source_label] = factory(
+            build_schedule(schedule, peak_lr=group.effective_lr),
+            weight_decay=group.weight_decay_value,
+            **options,
+        )
+    return _multi_transform(transforms, plan.labels)
 
 
 def _resolve_method(method: FineTuneMethod | None, optimizer: OptimizerConfig | None):
@@ -510,76 +559,10 @@ def compile_optimizer(
             g.source_label: policy if g.optimizer == "apollo_adamw" else g.optimizer
             for g in compiled_groups
         }
-    elif isinstance(
-        method,
-        (
-            AdafactorConfig,
-            DionConfig,
-            Dion2Config,
-            Dion3Config,
-            SOAPConfig,
-            ShampooConfig,
-            LoRAProConfig,
-            LoRAFAConfig,
-        ),
-    ):
-        _require_optimizer_schedule_clock(schedule, optimizer.name)
-        if jnp.dtype(precision.moment_dtype) != jnp.float32:
-            raise ValueError(f"{optimizer.name} requires FP32 moment storage.")
-        if optimizer.use_magma or optimizer.nesterov or optimizer.eps_root:
-            raise ValueError(
-                f"{optimizer.name} does not accept generic Magma, Nesterov or eps_root overrides."
-            )
-        if any(g.optimizer != optimizer.name for g in compiled_groups):
-            raise ValueError(f"{optimizer.name} requires consistent optimizer groups.")
-        if isinstance(method, (LoRAFAConfig, LoRAProConfig)):
-            base_tx = adapter_transform(
-                normalized,
-                method,
-                optimizer,
-                compiled_groups,
-                build_schedule(schedule, peak_lr=1.0),
-            )
-        else:
-            transforms = {}
-            for index, group in enumerate(compiled_groups):
-                lr = build_schedule(schedule, peak_lr=group.effective_lr)
-                if isinstance(method, SOAPConfig):
-                    tx_group = soap(
-                        lr,
-                        b1=optimizer.b1,
-                        b2=optimizer.b2,
-                        eps=optimizer.eps,
-                        weight_decay=group.weight_decay_value,
-                        **asdict(method),
-                    )
-                elif isinstance(method, AdafactorConfig):
-                    tx_group = adafactor(
-                        lr, weight_decay=group.weight_decay_value, **asdict(method)
-                    )
-                elif isinstance(method, (DionConfig, Dion2Config, Dion3Config)):
-                    options = asdict(method)
-                    if isinstance(method, DionConfig):
-                        options["key"] = jax.random.fold_in(_fresh_prng_key(key), index)
-                    factory = {
-                        DionConfig: dion,
-                        Dion2Config: dion2,
-                        Dion3Config: dion3,
-                    }[type(method)]
-                    tx_group = factory(
-                        lr,
-                        weight_decay=group.weight_decay_value,
-                        eps=optimizer.eps,
-                        adam_b1=optimizer.b1,
-                        adam_b2=optimizer.b2,
-                        **options,
-                    )
-                else:
-                    tx_group = shampoo(
-                        lr, weight_decay=group.weight_decay_value, **asdict(method)
-                    )
-                transforms[group.source_label] = tx_group
-            base_tx = _multi_transform(transforms, normalized.labels)
+    elif type(method) in _RESEARCH_FAMILIES:
+        base_tx = _build_research_transform(
+            normalized, method, optimizer, compiled_groups, schedule, precision, key
+        )
         method_config = {
             "method": optimizer.name,
             **asdict(method),
@@ -718,6 +701,7 @@ def _apply_gradient_policy(
         return always_skip_nonfinite(
             tx,
             alert_threshold=gradient_policy.max_consecutive_nonfinite,
+            partition_axis_names=gradient_policy.resolve_partition_axes(),
         )
     if gradient_policy.nonfinite == "raise":
         raise ValueError(

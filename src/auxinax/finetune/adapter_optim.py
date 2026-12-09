@@ -160,6 +160,13 @@ def adapter_transform(plan, config, optimizer, groups, schedule):
             raise ValueError("An adapter factor cannot belong to multiple pairs.")
         used.update((ia, ib))
         pairs.append((ia, ib, pair.scale))
+    # Raw LoRA-FA needs its frozen A at initialization. Capturing the whole
+    # frozen tree would keep every backbone parameter alive with the optimizer.
+    frozen_a = (
+        tuple(frozen[ia] for ia, _, _ in pairs)
+        if fa and config.gradient_input == "raw"
+        else ()
+    )
     group_map = {g.source_label: g for g in groups}
 
     @jax.default_matmul_precision("highest")
@@ -172,13 +179,11 @@ def adapter_transform(plan, config, optimizer, groups, schedule):
             for i, p in enumerate(values)
         ]
         corrections = []
-        for ia, ib, _ in pairs:
-            if fa and config.gradient_input == "raw":
-                a = frozen[ia].astype(jnp.float32)
-                corrections.append(
-                    _inverse_gram(jnp.linalg.eigh(a @ a.T), config.ridge)
-                )
-            if not fa:
+        for frozen_factor in frozen_a:
+            a = frozen_factor.astype(jnp.float32)
+            corrections.append(_inverse_gram(jnp.linalg.eigh(a @ a.T), config.ridge))
+        if not fa:
+            for ia, ib, _ in pairs:
                 buffers[ib] = jnp.zeros(
                     (values[ib].shape[0], values[ia].shape[1]),
                     jnp.float32,
@@ -233,7 +238,7 @@ def adapter_transform(plan, config, optimizer, groups, schedule):
                 delta = -step * mu[i] / (jnp.sqrt(nu[i]) + optimizer.eps)
             deltas[i] = decay_after_step(
                 delta, p[i], lr, group.weight_decay_value
-            ).astype(tree_grads[i].dtype)
+            ).astype(jnp.result_type(tree_grads[i], jnp.float32))
         return tree.unflatten(deltas), AdapterState(
             count, tuple(mu), tuple(nu), state.corrections
         )

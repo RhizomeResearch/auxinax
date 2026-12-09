@@ -307,7 +307,7 @@ def shampoo(
                 )
                 direction = jnp.where(state.count >= start, direction, graft_update)
             delta = direction + beta1 * applied_mu if lookahead else applied_mu
-            updates.append((-lr * delta).astype(g.dtype))
+            updates.append((-lr * delta).astype(jnp.result_type(g, jnp.float32)))
             states.append(ShampooLeaf(statistics, factors, mu, warm_mu, diagonal))
         return tree.unflatten(updates), ShampooState(
             _safe_increment(state.count), tuple(states)

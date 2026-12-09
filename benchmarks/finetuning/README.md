@@ -104,3 +104,27 @@ JAX_PLATFORMS=cuda,cpu XLA_PYTHON_CLIENT_PREALLOCATE=false uv run python \
     benchmarks/finetuning/update_paths.py --size small --suites multi \
     --only dion,dion2,dion2_local,dion3,dion3_local,adamw_accum4,adamw_flora4 --output matrix.jsonl
 ```
+
+## APOLLO projection refresh on one H100
+
+Sixteen FP32 matrices of shape 512 by 512 used rank 32 and refreshed every fifth update. Each implementation ran in two
+fresh processes on an H100 80 GB with JAX 0.10.2 and Optax 0.2.8. Each process synchronized 60 measured optimizer
+updates after six warm-up calls. Matrix `i` was filled with `i + 0.125` and its fixed gradient was
+`sin(0.1 * (i + 0.125))`. The learning rate was 0.001. GPU preallocation and the persistent compilation cache were
+disabled.
+
+| Measurement                  | Separate draws per matrix | Draws batched by projection shape |
+| ---------------------------- | ------------------------: | --------------------------------: |
+| Initialization compile time  |               1.32–1.34 s |                       0.43–0.44 s |
+| Update compile time          |               3.19–4.59 s |                       1.15–1.19 s |
+| Median refresh update        |            1.159–1.165 ms |                    0.995–1.013 ms |
+| Median ordinary update       |            1.009–1.015 ms |                    0.956–0.977 ms |
+| XLA update temporary storage |              51,600 bytes |                      51,600 bytes |
+| Peak JAX allocator usage     |         132,119,808 bytes |                 132,119,808 bytes |
+
+These timings cover an optimizer update with fixed gradients and undonated buffers. The allocator peak includes
+initialization and compilation. Projection keys still use the parameter's flattened index and the refresh step.
+
+With eight 2048 by 2048 matrices, rank 256 and donated optimizer state, a separate pair of runs measured 7.14 s and 6.17
+s to compile the update, respectively. Refresh time went from 1.139 ms to 1.104 ms. Both executables used 33,594,960
+temporary bytes and reached 622,894,848 bytes of peak allocator usage.
