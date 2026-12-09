@@ -11,7 +11,7 @@ page covers `ax.muon` first, then the variants that change one part of it (`ax.n
 ([matrix routing](index.md#matrix-routing-and-the-adamw-fallback)). On a matrix it:
 
 1. accumulates a first moment (`beta`) and, with `nesterov=True`, forms a bias-corrected lookahead;
-1. replaces that matrix by an approximately orthogonal one with `ns_steps` quintic Newton-Schulz iterations, run in
+1. replaces that matrix by an approximately orthogonal one with `ns_iters` quintic Newton-Schulz iterations, run in
    FP32;
 1. scales the result by `sqrt(max(1, b / a))` for a leaf of shape `(a, b)`;
 1. adds decoupled weight decay and applies the learning rate.
@@ -63,8 +63,8 @@ assert loss < start
 | ------------------------------- | ------------------- | ------------------------------------------------------------------------------------------ |
 | `learning_rate`                 | required            | Scalar or schedule for the matrix branch, and for the fallback unless overridden.          |
 | `ns_coeffs`                     | `ax.MUON_NS_COEFFS` | [Newton-Schulz coefficients](#newton-schulz-coefficients).                                 |
-| `ns_steps`                      | `5`                 | Newton-Schulz iterations.                                                                  |
-| `beta`                          | `0.95`              | Momentum decay.                                                                            |
+| `ns_iters`                      | `5`                 | Newton-Schulz iterations.                                                                  |
+| `beta1`                         | `0.95`              | Momentum decay.                                                                            |
 | `nesterov`                      | `True`              | Orthogonalize the Nesterov lookahead instead of the momentum.                              |
 | `momentum_accumulator`          | `"ema"`             | `"ema"` or `"heavy_ball"`; see [momentum](#momentum-accumulator).                          |
 | `preconditioning`               | `"frobenius"`       | [Normalization](#preconditioning) applied before the iterations.                           |
@@ -119,8 +119,7 @@ instead of the all-ones vector, which lies in the null space of any momentum who
 
 All of them store one momentum per leaf, controlled by `mu_dtype`; the extra statistics stay FP32. `ax.muon` and
 `ax.rmnp` bias-correct an EMA momentum; the NorMuon and Contra variants do so only with `bias_correction=True`, and
-`ax.trasmuon` never does. Names differ slightly across the family: `ax.muon` and `ax.rmnp` call the momentum decay
-`beta` and the others `beta1`, and `ax.muon` calls the iteration count `ns_steps` where the variants use `ns_iters`.
+`ax.trasmuon` never does. Muon and its NorMuon, ContraMuon and TrasMuon variants use `beta1` and `ns_iters`.
 
 | Optimizer                           | Arguments it adds (defaults)                                                                                                                                                                                                                                                                                                                                 |
 | ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -131,6 +130,11 @@ All of them store one momentum per leaf, controlled by `mu_dtype`; the extra sta
 
 `ax.trasmuon` has no `nesterov`, `consistent_rms` or `adam_eps` argument. Only `ax.muon` takes the Magma arguments and
 `axis_name` ([argument support](index.md#argument-support)).
+
+For the NorMuonH training-script convention, `normalization_rescale="track3"` applies the matrix aspect factor before
+estimating variance and uses `eps` as a variance floor. `ax.track3_hyperball("normuon", ...)` sets the matching
+momentum, polar iteration and projection arguments.
+[Track 3 recipes](wrappers.md#transformer-routing-and-track-3-recipes)
 
 ## Newton-Schulz coefficients
 
@@ -144,7 +148,7 @@ direct transforms (`ax.rmnp` has no iteration):
 | `"dion"`                              | A fixed five-iteration schedule. More than five steps raise `ValueError`.                    |
 | `"polar_express"`                     | A schedule computed for the requested number of steps by `ax.polar_express_coeffs`.          |
 | `(a, b, c)`                           | Your own triple, reused at every iteration.                                                  |
-| A sequence of triples, shape `(n, 3)` | An ordered schedule. The first `ns_steps` rows are used, so `n` must be at least `ns_steps`. |
+| A sequence of triples, shape `(n, 3)` | An ordered schedule. The first `ns_iters` rows are used, so `n` must be at least `ns_iters`. |
 
 The accepted values are typed `ax.NsCoeffs` (`ax.MuonNsCoeffs` is the same alias). `ax.resolve_ns_coeffs` turns any of
 these into the array the optimizers store, and `ax.orthogonalize_via_newton_schulz` runs the iteration on one array:

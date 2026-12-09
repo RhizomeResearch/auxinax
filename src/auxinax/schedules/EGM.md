@@ -36,8 +36,8 @@ built around Optax schedules and `GradientTransformationExtraArgs`.
 - Compatibility Re-exports:
   - `GradClipMode`, `PreconditionerMode`, `precond_update_prob_schedule` (`[__init__.py:__all__]`): Re-exported from
     `auxinax.optim.psgd`.
-  - `soda`, `soda_adam`, `soda_kron`, `soda_muon`, `soda_prism`, `soda_rmnp` (`[soda.py:__all__]`): Backward-compatible
-    submodule re-exports from `auxinax.optim.soda`.
+  - `soda`, `soda_adam`, `soda_kron`, `soda_muon`, `soda_prism`, `soda_rmnp` (`[soda.py:__all__]`): Submodule re-exports
+    from `auxinax.optim.soda`. The `soda_muon` alias accepts the Muon arguments `beta1` and `ns_iters`.
 
 ## Invariants
 

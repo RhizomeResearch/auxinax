@@ -12,6 +12,7 @@ import jax
 import jax.numpy as jnp
 import optax
 
+from auxinax.optim._dion_polar import PolarDType
 from auxinax.optim.adam8 import (
     DYNAMIC_SIGNED_CODEBOOK_ID as ADAM8_FIRST_MOMENT_CODEBOOK_ID,
 )
@@ -1362,6 +1363,9 @@ class Dion3Config:
     mu: float = 0.95
     muon_beta2: float = 0.95
     adjust_lr: Literal["spectral_norm", "rms_norm"] | None = "spectral_norm"
+    use_gram_newton_schulz: bool = True
+    use_symmetric_kernels: bool = True
+    polar_dtype: PolarDType = "float32"
 
 
 @dataclass(frozen=True)
@@ -1513,8 +1517,8 @@ class APOLLOConfig:
 class MuonConfig:
     """Muon/Adam matrix optimizer configuration."""
 
-    ns_steps: int = 5
-    beta: float = 0.95
+    ns_iters: int = 5
+    beta1: float = 0.95
     eps: float = 1e-8
     preconditioning: Literal["frobenius", "spectral", "aol", "schatten"] = "frobenius"
     nesterov: bool = True
@@ -1524,10 +1528,10 @@ class MuonConfig:
     adam_nesterov: bool | None = None
 
     def __post_init__(self) -> None:
-        if self.ns_steps < 1:
-            raise ValueError("Muon ns_steps must be >= 1.")
-        if not 0.0 <= self.beta < 1.0:
-            raise ValueError("Muon beta must satisfy 0 <= beta < 1.")
+        if self.ns_iters < 1:
+            raise ValueError("Muon ns_iters must be >= 1.")
+        if not 0.0 <= self.beta1 < 1.0:
+            raise ValueError("Muon beta1 must satisfy 0 <= beta1 < 1.")
         if self.eps <= 0.0:
             raise ValueError("Muon eps must be positive.")
         if self.consistent_rms is not None and self.consistent_rms <= 0.0:
@@ -1540,8 +1544,8 @@ class MuonConfig:
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema_version": SCHEMA_VERSION,
-            "ns_steps": self.ns_steps,
-            "beta": self.beta,
+            "ns_iters": self.ns_iters,
+            "beta1": self.beta1,
             "eps": self.eps,
             "preconditioning": self.preconditioning,
             "nesterov": self.nesterov,
@@ -1554,8 +1558,8 @@ class MuonConfig:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> MuonConfig:
         return cls(
-            ns_steps=data.get("ns_steps", 5),
-            beta=data.get("beta", 0.95),
+            ns_iters=data.get("ns_iters", data.get("ns_steps", 5)),
+            beta1=data.get("beta1", data.get("beta", 0.95)),
             eps=data.get("eps", 1e-8),
             preconditioning=data.get("preconditioning", "frobenius"),
             nesterov=data.get("nesterov", True),
@@ -1570,7 +1574,7 @@ class MuonConfig:
 class NorMuonConfig:
     """Neuron-normalized Muon, with one FP32 statistic per output filter in Fourier mode."""
 
-    beta: float = 0.95
+    beta1: float = 0.95
     beta2: float = 0.95
     ns_iters: int = 5
     nesterov: bool = True

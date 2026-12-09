@@ -31,9 +31,9 @@ def test_scale_by_muon_orthogonalizes_isotropic_matrix_direction():
     params = {"w": jnp.eye(4, dtype=jnp.float32)}
     grads = {"w": jnp.eye(4, dtype=jnp.float32)}
     tx = scale_by_muon(
-        beta=0.0,
+        beta1=0.0,
         nesterov=False,
-        ns_steps=5,
+        ns_iters=5,
         weight_dimension_numbers={"w": MuonDimensionNumbers()},
     )
 
@@ -49,7 +49,7 @@ def test_scale_by_muon_orthogonalizes_isotropic_matrix_direction():
 def test_muon_partitions_vectors_to_auxinax_adamw():
     params = _params()
     grads = _grads(params)
-    tx = muon(learning_rate=0.01, ns_steps=2)
+    tx = muon(learning_rate=0.01, ns_iters=2)
     state = tx.init(params)
     updates, _ = tx.update(grads, state, params)
     updates = as_array_dict(updates)
@@ -72,7 +72,7 @@ def test_muon_dimension_numbers_for_conv_kernel():
     }
     tx = muon(
         learning_rate=0.01,
-        ns_steps=2,
+        ns_iters=2,
         muon_weight_dimension_numbers=specs,
     )
     updates, _ = tx.update(grads, tx.init(params), params)
@@ -107,10 +107,10 @@ def test_scale_by_muon_shape_callable_spec_requires_params():
 @pytest.mark.parametrize(
     "kwargs",
     [
-        {"beta": -0.1},
-        {"beta": 1.0},
+        {"beta1": -0.1},
+        {"beta1": 1.0},
         {"eps": 0.0},
-        {"ns_steps": 0},
+        {"ns_iters": 0},
     ],
 )
 def test_scale_by_muon_rejects_invalid_static_parameters(kwargs):
@@ -129,7 +129,7 @@ def test_scale_by_muon_rejects_direct_fallback_leaves():
         "b": jnp.ones((2,), dtype=jnp.float32),
     }
     grads = _grads(params)
-    tx = scale_by_muon(ns_steps=2)
+    tx = scale_by_muon(ns_iters=2)
 
     with pytest.raises(ValueError, match=r"scale_by_muon.*matrix dimension specs"):
         tx.update(grads, tx.init(params), params)
@@ -138,7 +138,7 @@ def test_scale_by_muon_rejects_direct_fallback_leaves():
 def test_muon_bf16_momentum_storage_uses_bf16_state_with_finite_updates():
     params = {"w": jnp.ones((4, 4), dtype=jnp.float32)}
     grads = {"w": jnp.ones((4, 4), dtype=jnp.float32) * 0.1}
-    tx = scale_by_muon(mu_dtype=jnp.bfloat16, ns_steps=2)
+    tx = scale_by_muon(mu_dtype=jnp.bfloat16, ns_iters=2)
     updates, state = tx.update(grads, tx.init(params), params)
     state = cast(MuonState, state)
     updates = as_array_dict(updates)
@@ -151,11 +151,11 @@ def test_muon_bf16_momentum_storage_uses_bf16_state_with_finite_updates():
 def test_muon_magma_smoke_changes_update_with_p_one():
     params = {"w": jnp.eye(4, dtype=jnp.float32)}
     grads = {"w": jnp.ones((4, 4), dtype=jnp.float32) * 0.1}
-    base_tx = scale_by_muon(beta=0.0, nesterov=False, ns_steps=2)
+    base_tx = scale_by_muon(beta1=0.0, nesterov=False, ns_iters=2)
     magma_tx = scale_by_muon(
-        beta=0.0,
+        beta1=0.0,
         nesterov=False,
-        ns_steps=2,
+        ns_iters=2,
         use_magma=True,
         magma_p=1.0,
     )
@@ -177,9 +177,9 @@ def test_scale_by_muon_magma_weight_decay_mask():
     }
     grads = jax.tree.map(jnp.zeros_like, params)
     tx = scale_by_muon(
-        beta=0.0,
+        beta1=0.0,
         nesterov=False,
-        ns_steps=2,
+        ns_iters=2,
         use_magma=True,
         magma_p=1.0,
         weight_decay=0.2,
@@ -196,9 +196,9 @@ def test_scale_by_muon_magma_scheduled_weight_decay_uses_pre_increment_count():
     params = {"w": jnp.ones((4, 4), dtype=jnp.float32)}
     grads = jax.tree.map(jnp.zeros_like, params)
     tx = scale_by_muon(
-        beta=0.0,
+        beta1=0.0,
         nesterov=False,
-        ns_steps=2,
+        ns_iters=2,
         use_magma=True,
         magma_p=1.0,
         weight_decay=lambda count: jnp.where(count == 0, 0.2, 0.9),
@@ -216,7 +216,7 @@ def test_scale_by_muon_magma_scheduled_weight_decay_uses_pre_increment_count():
 def test_scale_by_muon_requires_params_for_magma_weight_decay():
     params = {"w": jnp.ones((4, 4), dtype=jnp.float32)}
     grads = jax.tree.map(jnp.zeros_like, params)
-    tx = scale_by_muon(use_magma=True, weight_decay=0.1, ns_steps=2)
+    tx = scale_by_muon(use_magma=True, weight_decay=0.1, ns_iters=2)
 
     with pytest.raises(ValueError, match=r"params.*scale_by_muon"):
         tx.update(grads, tx.init(params))
@@ -230,8 +230,8 @@ def test_muon_magma_wrapper_masks_matrix_and_adam_fallback_weight_decay():
     grads = jax.tree.map(jnp.zeros_like, params)
     tx = muon(
         learning_rate=1.0,
-        ns_steps=2,
-        beta=0.0,
+        ns_iters=2,
+        beta1=0.0,
         nesterov=False,
         use_magma=True,
         magma_p=0.0,
@@ -255,16 +255,16 @@ def test_muon_fallback_adam_inherits_weight_decay_by_default():
 
     inherit_tx = muon(
         learning_rate=1.0,
-        ns_steps=2,
-        beta=0.0,
+        ns_iters=2,
+        beta1=0.0,
         nesterov=False,
         weight_decay=0.2,
         weight_decay_mask={"w": False, "b": True},
     )
     override_tx = muon(
         learning_rate=1.0,
-        ns_steps=2,
-        beta=0.0,
+        ns_iters=2,
+        beta1=0.0,
         nesterov=False,
         weight_decay=0.2,
         adam_weight_decay=0.0,
@@ -283,11 +283,11 @@ def test_muon_fallback_adam_inherits_weight_decay_by_default():
 def test_muon_momentum_accumulator_modes_differ_after_first_step():
     params = {"w": jnp.eye(4, dtype=jnp.float32)}
     grads = {"w": jnp.ones((4, 4), dtype=jnp.float32) * 0.1}
-    ema_tx = scale_by_muon(beta=0.5, nesterov=False, ns_steps=2)
+    ema_tx = scale_by_muon(beta1=0.5, nesterov=False, ns_iters=2)
     heavy_tx = scale_by_muon(
-        beta=0.5,
+        beta1=0.5,
         nesterov=False,
-        ns_steps=2,
+        ns_iters=2,
         momentum_accumulator="heavy_ball",
     )
 
@@ -329,14 +329,14 @@ def test_two_dimensional_coefficients_are_used_in_order():
     coeffs = ((1.0, 0.0, 0.0), (2.0, 0.0, 0.0), (3.0, 0.0, 0.0))
     captured = {}
 
-    def hook(x, ns_coeffs, ns_steps, preconditioning, eps, dimension_numbers):
-        del x, ns_steps, preconditioning, eps, dimension_numbers
+    def hook(x, ns_coeffs, ns_iters, preconditioning, eps, dimension_numbers):
+        del x, ns_iters, preconditioning, eps, dimension_numbers
         captured["coeffs"] = ns_coeffs
         return jnp.ones((2, 2), dtype=jnp.float32)
 
     params = {"w": jnp.ones((2, 2), dtype=jnp.float32)}
     grads = {"w": jnp.ones((2, 2), dtype=jnp.float32)}
-    tx = scale_by_muon(ns_coeffs=coeffs, ns_steps=2, orthogonalize_fn=hook)
+    tx = scale_by_muon(ns_coeffs=coeffs, ns_iters=2, orthogonalize_fn=hook)
     tx.update(grads, tx.init(params), params)
 
     assert jnp.allclose(
@@ -347,7 +347,7 @@ def test_two_dimensional_coefficients_are_used_in_order():
 def test_polar_express_preset_runs():
     params = {"w": jnp.eye(8, dtype=jnp.float32)}
     grads = {"w": jnp.eye(8, dtype=jnp.float32)}
-    tx = muon(learning_rate=0.1, ns_coeffs="polar_express", ns_steps=4)
+    tx = muon(learning_rate=0.1, ns_coeffs="polar_express", ns_iters=4)
     updates, _ = tx.update(grads, tx.init(params), params)
     updates = as_array_dict(updates)
 

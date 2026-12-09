@@ -13,7 +13,10 @@ Detailed release notes are available in [`docs/releases/3.0.0.md`](./docs/releas
 - Forward the fallback AdamW arguments that some constructors dropped: `adam_nesterov` on `contramuon`, `contranormuon`,
   `rmnp`, `trasmuon`, `pion`, `rmnp_hyperball`, `prism_hyperball`, `soda_prism` and `soda_rmnp`; `adam_eps` on
   `trasmuon`; `adam_eps_root` on `pion`; `adam_eps`, `adam_nesterov` and `orthogonalize_fn` on `muon_hyperball` and
-  `soda_muon`; `eps_root` on `schedule_free_adam`. Defaults keep the previous behavior.
+  `soda_muon`; `eps_root` on `schedule_free_adam`. MuonH defaults its auxiliary branch to ordinary Adam.
+
+- Align the Muon momentum and iteration arguments on `beta1` and `ns_iters`. Give Hyperball independent FP32 radii for
+  stacked matrices and convolution groups, sharding-safe caution and Track 3 AdamH, MuonH and NorMuonH recipes.
 
 - Add opt-in convolution layouts for Fourier Muon-C, NorMuon and original PRISM, groupwise matrix optimizers, Equinox
   routing and fine-tuning checkpoint manifests.
@@ -22,7 +25,8 @@ Detailed release notes are available in [`docs/releases/3.0.0.md`](./docs/releas
   Array checkpoints accept shape-only restore templates for typed PRNG keys.
 
 - Add FP32 Adafactor and the Dion, Dion2 and Dion3 optimizer families. Support compressed Dion replica averaging,
-  selectable shard-local top-k and memory estimates from initialized state shapes.
+  selectable shard-local top-k and memory estimates from initialized state shapes. Dion3 defaults to restarted Gram
+  Newton–Schulz with triangular CUDA GEMMs, FP32 accumulation and selectable FP16 polynomial storage.
 
 - Add Flora microbatch accumulation with resumable sketches and weighted loss bundles. ASAM accepts an independent
   adaptive mask. Add reference replays for the Dion family, Flora and Meristax DoRA, plus two-GPU qualification.

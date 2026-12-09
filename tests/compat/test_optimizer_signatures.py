@@ -267,8 +267,13 @@ _KRON_DEFAULTS = {"preconditioner_update_probability"}
 @pytest.mark.parametrize(
     "wrapper, base, excluded, changed_defaults",
     [
-        (auxinax.adamw_hyperball, auxinax.adamw, set(), set()),
-        (auxinax.muon_hyperball, auxinax.muon, {"adam_weight_decay"}, set()),
+        (auxinax.adamw_hyperball, auxinax.adamw, set(), {"weight_decay"}),
+        (
+            auxinax.muon_hyperball,
+            auxinax.muon,
+            {"adam_weight_decay"},
+            {"adam_nesterov"},
+        ),
         (auxinax.rmnp_hyperball, auxinax.rmnp, {"adam_weight_decay"}, set()),
         (auxinax.prism_hyperball, auxinax.prism, set(), set()),
         (auxinax.aurora_hyperball, auxinax.aurora, set(), set()),

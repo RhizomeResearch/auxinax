@@ -83,9 +83,10 @@ single-file or multi-host array checkpoints.
   [Routing guide](../../../docs/finetuning/research_profiles.md#convolution-kernels)
 
 - `compile_optimizer(method=...)` and `FineTuneOptimizerRecipe.method` accept typed projected, tensor, hybrid,
-  Schedule-Free and paired adapter methods. `LoRAPlusConfig` controls the A/B ratio and anchor. Grouped AdamW derives
-  per-group Magma keys from the compiler key. Projected plans enable Magma only on explicit AdamW groups. The compiler
-  rejects Magma when the chosen plan has no implementation for it.
+  Schedule-Free and paired adapter methods. `Dion3Config` serializes and forwards the Gram recurrence, symmetric kernel
+  and polar dtype choices. `LoRAPlusConfig` controls the A/B ratio and anchor. Grouped AdamW derives per-group Magma
+  keys from the compiler key. Projected plans enable Magma only on explicit AdamW groups. The compiler rejects Magma
+  when the chosen plan has no implementation for it.
 
 - A `ScheduleFreeConfig` given with an `adamw`-named `OptimizerConfig` compiles with `b1=0.0`, because `sf_b1` is the
   method's momentum (`[builders.py:_resolve_method]`); ScheduleFree+ and a config named `schedule_free_adam` keep their
@@ -129,7 +130,8 @@ single-file or multi-host array checkpoints.
   closed (`ScheduleConfig(step_counter="micro")`, `GradientPolicy(nonfinite="raise")`, non-default `AccumulationConfig`
   remainder/reduction/finite policies, `PrecisionConfig` with `update_compute_dtype != float32` or
   `cast_back != "nearest"`, `GaLoreConfig(basis_method != "svd")`, and non-`"adamw"` `fallback_optimizer` on
-  `APOLLOConfig`/`MuonConfig`). Enabled EMA/SWA wrappers require current parameters on `update`, and resolving `"ema"`
+  `APOLLOConfig`/`MuonConfig`). `MuonConfig` and `NorMuonConfig` use `beta1` and `ns_iters`. `MuonConfig.from_dict` also
+  reads the earlier field names. Enabled EMA/SWA wrappers require current parameters on `update`, and resolving `"ema"`
   or `"swa"` views via `eval_params` requires host execution outside `jax.jit` (`TypeError` on tracers) with `count > 0`
   (`ValueError`).
 

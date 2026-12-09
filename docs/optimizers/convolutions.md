@@ -178,6 +178,10 @@ scaling is skipped. A flatten update uses the optimizer's normal matrix scaling 
 each frequency block; both are Auxinax extensions of Muon-C
 ([evidence](../finetuning/research_profiles.md#convolution-kernels)).
 
+When a Hyperball wrapper receives a `ConvLayout`, the terminal projection preserves one initial Frobenius norm per group
+in spatial coordinates. This works with either group packing and with both Fourier and flattened Muon directions.
+[Hyperball layouts and overrides](wrappers.md#transformer-routing-and-track-3-recipes)
+
 ## `ConvLayout`
 
 | Field         | Default     | Meaning                                                                                            |

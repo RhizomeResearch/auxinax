@@ -1092,3 +1092,35 @@ def test_convolution_plan_records_routes_and_restores_next_update(
         if jax.dtypes.issubdtype(a.dtype, jax.dtypes.prng_key):
             a, b = jax.random.key_data(a), jax.random.key_data(b)
         np.testing.assert_array_equal(a, b)
+
+
+def test_hyperball_resume_preserves_initial_radii_and_adam_moments(tmp_path):
+    import auxinax as ax
+
+    plan, bundle = _bundle()
+    bundle = replace(bundle, tx=ax.adamw_hyperball(0.03))
+    p = plan.trainable
+    init = bundle.init(p)
+    step = jax.jit(bundle.update)
+    d, state = step(jax.tree.map(jnp.cos, p), init, p)
+    p = ax.apply_updates(p, d, stochastic=False)
+
+    def checkpoint(st):
+        return axft.make_state_checkpoint(bundle, st, model_checkpoint_id="hyperball")
+
+    path = tmp_path / "hyperball.axarr"
+    axft.save_array_state_checkpoint(path, checkpoint(state), limits=ARRAY_LIMITS)
+    restored = axft.load_array_state_checkpoint(
+        path,
+        bundle,
+        template=checkpoint(init),
+        model_checkpoint_id="hyperball",
+        limits=ARRAY_LIMITS,
+    ).state
+    g = jax.tree.map(jnp.sin, p)
+    for actual, expected in zip(
+        jax.tree.leaves(step(g, restored, p)),
+        jax.tree.leaves(step(g, state, p)),
+        strict=True,
+    ):
+        np.testing.assert_array_equal(actual, expected)

@@ -340,6 +340,10 @@ def _normalize_axes(
     """Normalize dimension specs to tuples of positive integers."""
     reduction_axes = _normalize_axis_group(x, dim_nums.reduction_axis, "reduction_axis")
     output_axes = _normalize_axis_group(x, dim_nums.output_axis, "output_axis")
+    if set(reduction_axes).intersection(output_axes):
+        raise ValueError(
+            f"Reduction and output axes must be disjoint. Got {reduction_axes} and {output_axes}."
+        )
     return reduction_axes, output_axes
 
 
@@ -385,18 +389,8 @@ def _compute_matrix_reshape(
     if isinstance(dim_nums, ConvLayout):
         return dim_nums.matrices, lambda matrix: dim_nums.ungroup(matrix, x.shape)
     reduction_axes, output_axes = _normalize_axes(x, dim_nums)
-    reduction_set = set(reduction_axes)
-    output_set = set(output_axes)
-    if reduction_set & output_set:
-        raise ValueError(
-            f"Reduction and output axes must be disjoint. Got {reduction_axes} and {output_axes}."
-        )
-
-    batch_axes = tuple(
-        axis
-        for axis in range(x.ndim)
-        if axis not in reduction_set and axis not in output_set
-    )
+    matrix_axes = set(reduction_axes + output_axes)
+    batch_axes = tuple(axis for axis in range(x.ndim) if axis not in matrix_axes)
     transpose = batch_axes + reduction_axes + output_axes
     inv_transpose_list = [0] * x.ndim
     for output_axis, input_axis in enumerate(transpose):

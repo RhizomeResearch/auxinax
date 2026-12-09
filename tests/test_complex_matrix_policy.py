@@ -14,7 +14,7 @@ from auxinax.optim.trasmuon import scale_by_trasmuon, trasmuon
 @pytest.mark.parametrize(
     "make_tx",
     [
-        lambda: scale_by_muon(ns_steps=2),
+        lambda: scale_by_muon(ns_iters=2),
         lambda: scale_by_prism(ns_iters=2, grad_clip_max_amps=None),
         lambda: scale_by_aurora(polar_ns_iters=2, grad_clip_max_amps=None),
         lambda: scale_by_rmnp(beta=0.0, nesterov=False),
@@ -36,7 +36,7 @@ def test_direct_matrix_transforms_reject_complex_matrix_leaves(make_tx):
 @pytest.mark.parametrize(
     "make_tx",
     [
-        lambda: muon(learning_rate=0.01, ns_steps=2),
+        lambda: muon(learning_rate=0.01, ns_iters=2),
         lambda: prism(learning_rate=0.01, ns_iters=2, grad_clip_max_amps=None),
         lambda: aurora(learning_rate=0.01, polar_ns_iters=2, grad_clip_max_amps=None),
         lambda: rmnp(learning_rate=0.01, beta=0.0, nesterov=False),
@@ -72,7 +72,7 @@ def test_explicit_matrix_spec_still_routes_complex_public_leaf_to_adam():
     grads = {"w": jnp.ones((2, 2), dtype=jnp.complex64) * (1.0 + 2.0j)}
     tx = muon(
         learning_rate=0.01,
-        ns_steps=2,
+        ns_iters=2,
         muon_weight_dimension_numbers={"w": MatrixDimensionNumbers()},
     )
 

@@ -78,6 +78,10 @@ uv run pytest tests/test_docs_snippets.py -q                                # ru
   in `_TRACED_STATE_FAMILIES` and in the traced report estimate of `compile_optimizer`
   (`src/auxinax/finetune/builders.py`). Check a new family by comparing `bundle.report.estimated_state_bytes` and
   `estimate_optimizer_state_memory` with the bytes of an initialized state.
+- **Dion3 polar parity:** Compare compiled FP16 against the pinned PyTorch polar trace. Eager execution alone can miss
+  XLA eliding an intermediate FP16 rounding. For the CUDA triangular path, check a compiled custom call, mirrored edge
+  tiles and manually sharded independent matrices. Use the operand mesh for dispatch. An auto-sharded argument can carry
+  a multi-device mesh when `get_abstract_mesh()` is empty.
 - **Coordinate-dependent state:** Qualify stage transfers with the next update on at least two same-shaped parameters
   with distinct gradients. A shape check alone cannot detect swapped moments or a moment paired with the wrong basis.
 - **Convolution layouts:** Group counts and packed channel axes come from the layer or an explicit layout. For new
@@ -94,3 +98,6 @@ uv run pytest tests/test_docs_snippets.py -q                                # ru
 - **Local `Meristax` integration testing:** Integration tests default to the `meristax` release in `uv.lock`; test an
   unreleased checkout by installing `uv pip install --python <venv>/bin/python -e . -e ../Equimo --group dev` into a
   separate virtual environment. Run its `python -m pytest tests/test_meristax_integration.py tests/integrations`.
+- **Hyperball layout parity:** Compare packed and unpacked logical matrices after applying updates. For manual shards,
+  test unequal caution acceptance fractions and a direction below the norm floor. Track 3 replays compare FP32 Auxinax
+  against the authors’ BF16 polynomial.

@@ -20,13 +20,14 @@ while organizing plan-based fine-tuning and third-party adapters into dedicated 
     `PreconditionerMode`, `PrismDimensionNumbers`, `WeightDimNumOrFn`, `adafactor`, `dion`, `dion2`, `dion3`, `adamw`,
     `adamw8`, `adamw_hyperball`, `apply_hyperball`, `aurora`, `aurora_hyperball`, `contramuon`, `contranormuon`,
     `get_equinox_aurora_spec`, `get_equinox_prism_spec`, `global_l2_norm`, `hyperball_riemannian_aurora`, `kron`,
-    `kron_hyperball`, `muon`, `muon_hyperball`, `normuon`, `orthogonalize_via_newton_schulz`, `pion`,
-    `polar_express_coeffs`, `precond_update_prob_schedule`, `prism`, `prism_hyperball`, `resolve_ns_coeffs`,
-    `riemannian_aurora`, `riemannian_aurora_hyperball`, `rmnp`, `rmnp_hyperball`, `sam_perturbation`, `scale_by_adam`,
-    `scale_by_aurora`, `scale_by_hyperball`, `scale_by_kron`, `scale_by_muon`, `scale_by_muon_shape`,
-    `scale_by_normuon`, `scale_by_normuon_shape`, `scale_by_pion`, `scale_by_prism`, `scale_by_riemannian_aurora`,
-    `scale_by_rmnp`, `scale_by_rmnp_shape`, `scale_by_trasmuon`, `soda`, `soda_adam`, `soda_kron`, `soda_muon`,
-    `soda_prism`, `soda_rmnp`, `trasmuon`, `soap`, `shampoo`, `cautious_preconditioner`.
+    `kron_hyperball`, `track3_hyperball`, `validate_hyperball_radii`, `muon`, `muon_hyperball`, `normuon`,
+    `orthogonalize_via_newton_schulz`, `pion`, `polar_express_coeffs`, `precond_update_prob_schedule`, `prism`,
+    `prism_hyperball`, `resolve_ns_coeffs`, `riemannian_aurora`, `riemannian_aurora_hyperball`, `rmnp`,
+    `rmnp_hyperball`, `sam_perturbation`, `scale_by_adam`, `scale_by_aurora`, `scale_by_hyperball`, `scale_by_kron`,
+    `scale_by_muon`, `scale_by_muon_shape`, `scale_by_normuon`, `scale_by_normuon_shape`, `scale_by_pion`,
+    `scale_by_prism`, `scale_by_riemannian_aurora`, `scale_by_rmnp`, `scale_by_rmnp_shape`, `scale_by_trasmuon`, `soda`,
+    `soda_adam`, `soda_kron`, `soda_muon`, `soda_prism`, `soda_rmnp`, `trasmuon`, `soap`, `shampoo`,
+    `cautious_preconditioner`.
   - Re-exported Schedule Symbols (`[__init__.py:__all__]` from `./schedules`): `WeightingMode`,
     `cosine_annealing_schedule`, `interval_schedule`, `power_decay_schedule`, `schedule_free`, `schedule_free_adam`,
     `schedule_free_aurora`, `schedule_free_eval_params`, `schedule_free_kron`, `schedule_free_prism`, `wsd_schedule`.
@@ -44,7 +45,8 @@ while organizing plan-based fine-tuning and third-party adapters into dedicated 
   - [`integrations`](./integrations/EGM.md): Structural duck-typed adapters for optional third-party fine-tuning plans
     (`meristax`).
   - [`optim`](./optim/EGM.md): First-order, 8-bit quantized, subspace-projected, matrix and tensor optimizers, including
-    convolution routing, cautious masking, Hyperball, SODA and SAM.
+    convolution routing, Dion3 restarted Gram iterations and triangular CUDA products, cautious masking, Hyperball, SODA
+    and SAM.
   - [`schedules`](./schedules/EGM.md): Learning-rate schedules (`wsd`, `cosine_annealing`, `power_decay`, `interval`)
     and Schedule-Free iterate-averaging wrappers.
 

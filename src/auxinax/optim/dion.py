@@ -9,6 +9,7 @@ import optax
 
 from auxinax.utils import _add_decayed_weights, _fresh_prng_key
 
+from ._dion_polar import PolarDType, dion_polar
 from ._tensor_factors import (
     auto_partition_matrix_update,
     factor_sharding,
@@ -17,16 +18,6 @@ from ._tensor_factors import (
     validate_dimension,
 )
 from .adam import scale_by_adam
-from .orthogonalization import _base_newton_schulz_iteration
-
-# Microsoft's five-step Polar Express with its matching 1.02 spectral safety factor.
-_POLAR = (
-    (8.156554524902461, -22.48329292557795, 15.878769915207462),
-    (4.042929935166739, -2.808917465908714, 0.5000178451051316),
-    (3.8916678022926607, -2.772484153217685, 0.5060648178503393),
-    (3.285753657755655, -2.3681294933425376, 0.46449024233003106),
-    (2.3465413258596377, -1.7097828382687081, 0.42323551169305323),
-)
 
 
 class _LowRankState(NamedTuple):
@@ -37,16 +28,6 @@ class _LowRankState(NamedTuple):
 class _SelectedState(NamedTuple):
     momentum: jax.Array
     variance: jax.Array | None
-
-
-@jax.default_matmul_precision("highest")
-def _polar(x, eps):
-    tall = x.shape[0] > x.shape[1]
-    x = x.T if tall else x
-    x = x / (1.02 * jnp.linalg.norm(x) + eps)
-    for coeffs in _POLAR:
-        x = _base_newton_schulz_iteration(x, jnp.asarray(coeffs, dtype=x.dtype))
-    return x.T if tall else x
 
 
 def _average(x, axis):
@@ -92,7 +73,7 @@ def _top_slices(matrix, fraction, shards):
 
 
 def _selected(
-    momentum, grad, variance, fraction, mu, beta2, eps, selection_axis, shards
+    momentum, grad, variance, fraction, mu, beta2, polar, selection_axis, shards
 ):
     transpose = selection_axis == "columns" or (
         selection_axis == "shorter" and grad.shape[0] > grad.shape[1]
@@ -103,7 +84,7 @@ def _selected(
     indices = _top_slices(matrix, fraction, shards)
     # A short last shard can contribute fewer real slices than its quota.
     selected = matrix.at[indices].get(mode="fill", fill_value=0)
-    update = _polar(selected, eps)
+    update = polar(selected)
     if variance is not None:
         v = beta2 * variance.at[indices].get(mode="fill", fill_value=0) + (
             1 - beta2
@@ -138,6 +119,9 @@ def _dion(
     selection_shards=1,
     adam_b1,
     adam_b2,
+    use_gram_newton_schulz=False,
+    use_symmetric_kernels=False,
+    polar_dtype: PolarDType = "float32",
 ):
     if not 0 < fraction <= 1 or not 0 <= mu <= 1 or not 0 <= beta2 < 1:
         raise ValueError(
@@ -152,6 +136,18 @@ def _dion(
     validate_dimension("selection_shards", selection_shards)
     validate_dimension("power_iters", power_iters)
     validate_dimension("rank_multiple_of", rank_multiple_of)
+
+    if polar_dtype not in ("float32", "float16"):
+        raise ValueError("polar_dtype must be float32 or float16.")
+
+    def polar(x):
+        return dion_polar(
+            x,
+            eps,
+            use_gram=use_gram_newton_schulz,
+            kernels=use_symmetric_kernels,
+            dtype=polar_dtype,
+        )
 
     def init(params):
         leaves, tree = jax.tree.flatten(params)
@@ -207,7 +203,7 @@ def _dion(
                         fraction,
                         mu,
                         beta2,
-                        eps,
+                        polar,
                         selection_axis,
                         selection_shards,
                     )
@@ -330,6 +326,9 @@ def dion3(
     mu: float = 0.95,
     muon_beta2: float = 0.95,
     selection_shards: int = 1,
+    use_gram_newton_schulz: bool = True,
+    use_symmetric_kernels: bool = True,
+    polar_dtype: PolarDType = "float32",
     eps: float = 1e-8,
     weight_decay: float = 0.01,
     adjust_lr: Literal["spectral_norm", "rms_norm"] | None = "spectral_norm",
@@ -342,10 +341,17 @@ def dion3(
     mu damps the selected momentum rows. muon_beta2 controls their per-neuron
     variance. The update preserves its Frobenius norm after normalization.
     Set selection_shards to the number of row partitions for shard-local top-k.
+    Rectangular selections use restarted Gram Newton–Schulz by default. Eligible
+    CUDA matrices use triangular GEMMs. Set use_gram_newton_schulz=False for
+    the standard Dion2 polar or use_symmetric_kernels=False for dense products.
+    polar_dtype controls polynomial storage. Both precisions accumulate in FP32.
     """
     return _dion(
         learning_rate,
         variant=3,
+        use_gram_newton_schulz=use_gram_newton_schulz,
+        use_symmetric_kernels=use_symmetric_kernels,
+        polar_dtype=polar_dtype,
         fraction=fraction,
         mu=mu,
         beta2=muon_beta2,

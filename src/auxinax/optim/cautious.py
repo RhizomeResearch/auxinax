@@ -1,5 +1,7 @@
 """Cautious masking of positive preconditioned gradient directions."""
 
+import math
+
 import jax
 import jax.numpy as jnp
 import optax
@@ -7,17 +9,22 @@ import optax
 from auxinax.utils import AxisName, _is_aux_leaf, _reject_complex_tree, dist_reduce
 
 
+def _cautious_mask(gradient, direction, axes=None):
+    """Masked direction and local counts for each independently scaled tensor."""
+    keep = jnp.signbit(gradient) == jnp.signbit(direction)
+    accepted = jnp.sum(keep, axis=axes, keepdims=axes is not None, dtype=jnp.float32)
+    size = keep.size if axes is None else math.prod(keep.shape[i] for i in axes)
+    return jnp.where(keep, direction, 0), accepted, jnp.full_like(accepted, size)
+
+
 def _cautious_direction(gradient, direction, partition_axis_names=None):
     if _is_aux_leaf(direction):
         return direction
-    keep = jnp.signbit(gradient) == jnp.signbit(direction)
-    counts = jnp.stack((jnp.sum(keep, dtype=jnp.float32), jnp.float32(keep.size)))
-    accepted, size = dist_reduce(counts, partition_axis_names, "sum")
-    scale = size / jnp.maximum(accepted, 1)
-    return (
-        jnp.where(keep, direction.astype(jnp.result_type(direction, jnp.float32)), 0.0)
-        * scale
-    ).astype(direction.dtype)
+    masked, accepted, size = _cautious_mask(gradient, direction)
+    accepted, size = dist_reduce(
+        jnp.stack((accepted, size)), partition_axis_names, "sum"
+    )
+    return (masked * (size / jnp.maximum(accepted, 1))).astype(direction.dtype)
 
 
 def cautious_preconditioner(

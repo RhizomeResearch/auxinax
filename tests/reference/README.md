@@ -28,6 +28,11 @@ The replay tests document SVD sign alignment and tolerances for the upstream LoR
   equation-level FP32 comparison, the other captures change the two explicit BF16 conversions (selected slices and polar
   input) to FP32. Every FP32 step checks weights and error feedback. The original BF16 deltas also serve as an
   independent direction check after subtracting decay.
+- `dion_gram.json` captures the same Microsoft pre/post and NorMuon functions, using Dao-AILab's five FP16 polynomials
+  with reset index two and `ns_epsilon=1e-8`. The inputs come from `dion.json`. Both orientations have four successive
+  weights and variance vectors, including upstream BF16 transfer rounding. The fixture also records a direct FP32-input
+  polar replay from PyTorch 2.10.0 on H100, without transport rounding, and coefficients for an independent FP64
+  singular-value polynomial check.
 - The Flora fixture uses the authors' `compressed_acc(steps=3, tau=2, min_dim_size_to_factor=2)` with its automatic side
   choice. Set the tall matrix's left projection key and the wide matrix's right projection key to the two subkeys of the
   saved seed, in that order. Run `accumulate_update` with zero-based microsteps, then `accumulate_build`. Use JAX's tree
@@ -38,3 +43,11 @@ The replay tests document SVD sign alignment and tolerances for the upstream LoR
   settings. Differentiate the inner product of predictions and the saved cotangent, apply PyTorch AdamW to A, B and
   magnitude at LR 0.03 and decay 0.01, then call `train(False)` to fold the weights. Replay with
   `uv run pytest tests/integrations/test_dora_reference.py`.
+
+## Hyperball
+
+`hyperball.json` replays five changing gradients through the pinned Track 3 AdamH, MuonH and NorMuonH scripts on CPU.
+The fixture records the full source URL per profile, the initial FP32 matrix, gradients, learning rate and post-step
+weights. An additional eager author step with two small singular values exercises the polar norm offset, aspect scaling
+and variance floor. The fixture records the NorMuonH variance before clipping. Muon-family references use BF16
+Newton–Schulz while Auxinax uses FP32.

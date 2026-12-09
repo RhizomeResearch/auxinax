@@ -211,7 +211,10 @@ Guide: [low-rank and projected optimizers](low_rank.md).
 Orthogonalized updates on a low-rank part (Dion) or a selected subset of rows or columns (Dion2, Dion3) of the momentum.
 
 - [Dion paper](https://arxiv.org/abs/2504.05295).
-- [Dion3 paper](https://arxiv.org/abs/2608.11612).
+- [Dion3 paper, Algorithms 3 and 4 and symmetric GEMM scheduling](https://arxiv.org/html/2608.11612v1).
+- [Restarted Gram recurrence and kernel dispatch](https://github.com/Dao-AILab/gram-newton-schulz/blob/e45d0aca7083cb275c9a303220c05c4abecd9187/gram_newton_schulz/gram_newton_schulz.py)
+  and
+  [safeguarded polynomial coefficients](https://github.com/Dao-AILab/gram-newton-schulz/blob/e45d0aca7083cb275c9a303220c05c4abecd9187/gram_newton_schulz/coefficients.py).
 - Reference implementation:
   [Microsoft implementation](https://github.com/microsoft/dion/tree/7692479288f928a3d61d1cc58137b4dbe4f71000).
 
@@ -237,19 +240,17 @@ Guides: [wrappers](wrappers.md), [schedules](../schedules.md), [SAM](../finetuni
 
 ### Hyperball
 
-Norm-preserving replacement for decoupled weight decay.
-
-```bibtex
-@online{wen2025hyperball,
-  title   = {Fantastic Pretraining Optimizers and Where to Find Them 2.1: Hyperball Optimization},
-  author  = {Wen, Kaiyue and Dang, Xingyu and Lyu, Kaifeng and Ma, Tengyu and Liang, Percy},
-  year    = {2025},
-  month   = {12},
-  day     = {15},
-  url     = {https://tinyurl.com/muonh},
-  urldate = {2025-12-15}
-}
-```
+- [Wen et al., Hyperball Optimization, Eq. 1](https://arxiv.org/html/2606.16899v2#S2) defines the fixed-radius update.
+- [AdamH](https://github.com/KellerJordan/modded-nanogpt/pull/272),
+  [MuonH](https://github.com/KellerJordan/modded-nanogpt/pull/267) and
+  [NorMuonH](https://github.com/KellerJordan/modded-nanogpt/pull/273) include the authors' Track 3 training scripts and
+  logs. Auxinax replays the archived scripts at revision `4ea6b937337a4889b8cfe3f38a93d120048d8f71`.
+- [HeavyBall](https://github.com/HomebrewML/HeavyBall/blob/44b4bb46483da14d81f2417c2bb39e0c9da42fb3/heavyball/utils.py#L3736-L3761)
+  supplies the optional decay and cautious-mask conventions.
+  [Levanter](https://github.com/marin-community/marin/blob/6706a53dffa82113c6d93211001adadf3ada6fa5/lib/levanter/src/levanter/optim/util.py#L304-L322)
+  applies independent norm constraints to stacked matrices.
+- [Hu et al., Algorithm 2](https://arxiv.org/html/2611.00593) describes the separate row-sphere experiment with learned
+  gains. The benchmark uses its whole-matrix Muon direction, per-row tangent projection and exact scalar retraction.
 
 ### SODA
 

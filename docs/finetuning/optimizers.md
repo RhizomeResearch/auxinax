@@ -186,27 +186,27 @@ for name in ("Muon", "NorMuon", "SOAP", "Schedule-Free"):
 
 What each config selects:
 
-| `method=`            | Update rule                                                             | Leaves it manages                  | Core guide                                                   |
-| -------------------- | ----------------------------------------------------------------------- | ---------------------------------- | ------------------------------------------------------------ |
-| `MuonConfig`         | Momentum orthogonalized with Newton-Schulz iterations                   | Matrices; AdamW for the rest       | [Muon family](../optimizers/muon.md)                         |
-| `NorMuonConfig`      | Muon followed by per-neuron second-moment normalization                 | Matrices; AdamW for the rest       | [Muon family](../optimizers/muon.md)                         |
-| `AuroraConfig`       | Leverage-balanced polar updates for rectangular matrices                | Matrices; Adam for the rest        | [Spectral optimizers](../optimizers/spectral.md)             |
-| `PrismConfig`        | Anisotropic spectral shaping                                            | Matrices; Adam for the rest        | [Spectral optimizers](../optimizers/spectral.md)             |
-| `KronConfig`         | PSGD with Kronecker-factored preconditioners                            | Every trainable leaf               | [Preconditioned optimizers](../optimizers/preconditioned.md) |
-| `SOAPConfig`         | Adam in the eigenbasis of Shampoo statistics                            | Every trainable leaf               | [Preconditioned optimizers](../optimizers/preconditioned.md) |
-| `ShampooConfig`      | Blocked tensor Shampoo (`profile="scalable"` or `"paper"`)              | Every trainable leaf               | [Preconditioned optimizers](../optimizers/preconditioned.md) |
-| `DionConfig`         | Low-rank orthonormal updates by power iteration with error feedback     | Matrices; AdamW for the rest       | [Low-rank optimizers](../optimizers/low_rank.md)             |
-| `Dion2Config`        | Orthogonalizes the fraction of rows or columns with the largest L1 norm | Matrices; AdamW for the rest       | [Low-rank optimizers](../optimizers/low_rank.md)             |
-| `Dion3Config`        | Dion2's row selection with per-neuron variance                          | Matrices; AdamW for the rest       | [Low-rank optimizers](../optimizers/low_rank.md)             |
-| `AdafactorConfig`    | Factored second moments with a relative step size                       | Every trainable leaf               | [Adam family](../optimizers/adam.md)                         |
-| `GaLoreConfig`       | AdamW moments kept in a low-rank projection of large matrix gradients   | Large matrices; AdamW for the rest | [Low-rank optimizers](../optimizers/low_rank.md)             |
-| `APOLLOConfig`       | AdamW-like scaling estimated in a random low-rank projection            | Matrices; AdamW for the rest       | [Low-rank optimizers](../optimizers/low_rank.md)             |
-| `ScheduleFreeConfig` | Schedule-Free AdamW: trains one sequence, evaluates its average         | Every trainable leaf               | [Schedules](../schedules.md#schedule-free-optimizers)        |
-| `LoRAFAConfig`       | LoRA with a frozen `A` factor; only `B` trains                          | Adapter pairs                      | [Adapter fine-tuning](adapters.md)                           |
-| `LoRAProConfig`      | LoRA with gradients corrected toward the full fine-tuning step          | Adapter pairs                      | [Adapter fine-tuning](adapters.md)                           |
+| `method=`            | Update rule                                                                      | Leaves it manages                  | Core guide                                                   |
+| -------------------- | -------------------------------------------------------------------------------- | ---------------------------------- | ------------------------------------------------------------ |
+| `MuonConfig`         | Momentum orthogonalized with Newton-Schulz iterations                            | Matrices; AdamW for the rest       | [Muon family](../optimizers/muon.md)                         |
+| `NorMuonConfig`      | Muon followed by per-neuron second-moment normalization                          | Matrices; AdamW for the rest       | [Muon family](../optimizers/muon.md)                         |
+| `AuroraConfig`       | Leverage-balanced polar updates for rectangular matrices                         | Matrices; Adam for the rest        | [Spectral optimizers](../optimizers/spectral.md)             |
+| `PrismConfig`        | Anisotropic spectral shaping                                                     | Matrices; Adam for the rest        | [Spectral optimizers](../optimizers/spectral.md)             |
+| `KronConfig`         | PSGD with Kronecker-factored preconditioners                                     | Every trainable leaf               | [Preconditioned optimizers](../optimizers/preconditioned.md) |
+| `SOAPConfig`         | Adam in the eigenbasis of Shampoo statistics                                     | Every trainable leaf               | [Preconditioned optimizers](../optimizers/preconditioned.md) |
+| `ShampooConfig`      | Blocked tensor Shampoo (`profile="scalable"` or `"paper"`)                       | Every trainable leaf               | [Preconditioned optimizers](../optimizers/preconditioned.md) |
+| `DionConfig`         | Low-rank orthonormal updates by power iteration with error feedback              | Matrices; AdamW for the rest       | [Low-rank optimizers](../optimizers/low_rank.md)             |
+| `Dion2Config`        | Orthogonalizes the fraction of rows or columns with the largest L1 norm          | Matrices; AdamW for the rest       | [Low-rank optimizers](../optimizers/low_rank.md)             |
+| `Dion3Config`        | Fractional row updates with restarted Gram Newton–Schulz and per-neuron variance | Matrices; AdamW for the rest       | [Low-rank optimizers](../optimizers/low_rank.md)             |
+| `AdafactorConfig`    | Factored second moments with a relative step size                                | Every trainable leaf               | [Adam family](../optimizers/adam.md)                         |
+| `GaLoreConfig`       | AdamW moments kept in a low-rank projection of large matrix gradients            | Large matrices; AdamW for the rest | [Low-rank optimizers](../optimizers/low_rank.md)             |
+| `APOLLOConfig`       | AdamW-like scaling estimated in a random low-rank projection                     | Matrices; AdamW for the rest       | [Low-rank optimizers](../optimizers/low_rank.md)             |
+| `ScheduleFreeConfig` | Schedule-Free AdamW: trains one sequence, evaluates its average                  | Every trainable leaf               | [Schedules](../schedules.md#schedule-free-optimizers)        |
+| `LoRAFAConfig`       | LoRA with a frozen `A` factor; only `B` trains                                   | Adapter pairs                      | [Adapter fine-tuning](adapters.md)                           |
+| `LoRAProConfig`      | LoRA with gradients corrected toward the full fine-tuning step                   | Adapter pairs                      | [Adapter fine-tuning](adapters.md)                           |
 
 Each config's fields mirror the arguments of the core optimizer with the same name; the core guide explains them. Set
-them on the config: `axft.MuonConfig(ns_steps=6, nesterov=False)`, `axft.SOAPConfig(precondition_frequency=20)`.
+them on the config: `axft.MuonConfig(ns_iters=6, nesterov=False)`, `axft.SOAPConfig(precondition_frequency=20)`.
 
 With Schedule-Free, evaluate `optim.eval_params(trainable, opt_state)`, not the trainable tree. The other methods return
 the trained parameters from the same call, so evaluation code written this way survives a method change.

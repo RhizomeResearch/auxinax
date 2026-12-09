@@ -245,6 +245,17 @@ updates themselves, so their cast back to BF16 uses round-to-nearest), dynamic l
 only with applied updates, so a resumed run continues exactly. [Precision policies](finetuning/precision.md) describes
 the modes and the steps that honor them.
 
+## Hyperball projection
+
+Dion3 accepts `polar_dtype="float16"` in both the direct constructor and the fine-tuning config. The reference Gram
+iteration rounds between polynomial products. Auxinax retains FP32 accumulation, initial normalization, row scores,
+variance, feedback and parameter deltas. The default polynomial dtype is FP32.
+[Dion3 precision and backend selection](optimizers/low_rank.md#dion3-orthogonalization)
+
+Hyperball computes logical radii and deltas in FP32, including for scanned layers and grouped convolutions. FP32 masters
+preserve the radius most closely. With direct BF16 storage, `ax.apply_updates` adds the FP32 delta before stochastic or
+deterministic rounding. Visible norms then include the parameter rounding error.
+
 ## Related pages
 
 - [Precision policies](finetuning/precision.md): `axft.PrecisionConfig`, BF16 and FP16 presets, diagnostics.

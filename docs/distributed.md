@@ -143,18 +143,26 @@ assert jnp.allclose(on_mesh, exact)
 
 ## Axis arguments of the core optimizers
 
-| Argument                                                     | Accepted by                                                       | Reduced across the axis                                                                                                        |
-| ------------------------------------------------------------ | ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| `axis_name`                                                  | `ax.adamw`, `ax.muon`                                             | Magma statistics and mask, with `use_magma=True` only.                                                                         |
-| `axis_name`                                                  | `ax.prism`, `ax.aurora`, `ax.riemannian_aurora`                   | The gradient norm of `raw_global_grad_clip`, and Magma.                                                                        |
-| `axis_name`                                                  | `ax.kron`                                                         | Clipping norms (summed) and preconditioner statistics (averaged or maximized).                                                 |
-| `axis_name`                                                  | Hyperball variants, `ax.scale_by_hyperball`, `ax.apply_hyperball` | The weight and update norms of each leaf.                                                                                      |
-| `axis_name`, `partition_axis_names`, `replicated_axis_names` | `ax.global_l2_norm`, `ax.sam_perturbation`                        | The squared norm, as resolved above.                                                                                           |
-| `partition_axis_names`                                       | `ax.cautious_preconditioner`                                      | The count of entries kept by the sign mask, so the rescaling uses the whole tensor.                                            |
-| `replica_axis_name`                                          | `ax.dion`, `ax.dion2`, `ax.dion3`                                 | Averages local gradients across data replicas inside the optimizer; pass unreduced gradients ([Dion](optimizers/low_rank.md)). |
-| `selection_shards`                                           | `ax.dion2`, `ax.dion3`                                            | Nothing: gives each contiguous partition of the selection axis its own top-k quota. `1` is a global top-k.                     |
-| `polyak_axis_name`                                           | `ax.schedule_free` and the `ax.schedule_free_*` optimizers        | Polyak statistics of partitioned parameters: gradient L1 norm and correction summed, loss averaged.                            |
-| `block_layout`                                               | `ax.adamw8`                                                       | Nothing: `"shard_local"` (default) or `"logical_global"` is a label stored with the 8-bit state and its checkpoint metadata.   |
+| Argument                                                     | Accepted by                                                       | Reduced across the axis                                                                                                      |
+| ------------------------------------------------------------ | ----------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `axis_name`                                                  | `ax.adamw`, `ax.muon`                                             | Magma statistics and mask, with `use_magma=True` only.                                                                       |
+| `axis_name`                                                  | `ax.prism`, `ax.aurora`, `ax.riemannian_aurora`                   | The gradient norm of `raw_global_grad_clip`, and Magma.                                                                      |
+| `axis_name`                                                  | `ax.kron`                                                         | Clipping norms (summed) and preconditioner statistics (averaged or maximized).                                               |
+| `axis_name`                                                  | Hyperball variants, `ax.scale_by_hyperball`, `ax.apply_hyperball` | Norms and cautious-mask counts within each logical matrix.                                                                   |
+| `axis_name`, `partition_axis_names`, `replicated_axis_names` | `ax.global_l2_norm`, `ax.sam_perturbation`                        | The squared norm, as resolved above.                                                                                         |
+| `partition_axis_names`                                       | `ax.cautious_preconditioner`                                      | The count of entries kept by the sign mask, so the rescaling uses the whole tensor.                                          |
+| `replica_axis_name`                                          | `ax.dion`, `ax.dion2`, `ax.dion3`                                 | Averages gradients across replicas. Dion averages its thin factors when smaller. Supply unreduced gradients.                 |
+| `selection_shards`                                           | `ax.dion2`, `ax.dion3`                                            | Nothing: gives each contiguous partition of the selection axis its own top-k quota. `1` is a global top-k.                   |
+| `polyak_axis_name`                                           | `ax.schedule_free` and the `ax.schedule_free_*` optimizers        | Polyak statistics of partitioned parameters: gradient L1 norm and correction summed, loss averaged.                          |
+| `block_layout`                                               | `ax.adamw8`                                                       | Nothing: `"shard_local"` (default) or `"logical_global"` is a label stored with the 8-bit state and its checkpoint metadata. |
+
+On a global multi-device mesh Dion3 uses partitionable XLA contractions for Gram Newton–Schulz. A manual `shard_map`
+over independent whole matrices can dispatch the triangular GEMM on each GPU.
+[Dion3 kernel eligibility](optimizers/low_rank.md#dion3-orthogonalization)
+
+For manual Hyperball sharding, pass only mesh axes splitting a logical matrix. An axis distributing independent layers
+or experts owns distinct radii. For grouped kernels sharded along the packed channel axis, pass global arrays under
+`jax.jit` so the layout sees the full group count and JAX infers the reductions.
 
 `ax.soda_adam`, `ax.soda_prism`, `ax.soda_kron` and the `ax.schedule_free_*` optimizers forward `axis_name` to their
 base optimizer. The other core optimizers (`ax.normuon`, `ax.contramuon`, `ax.contranormuon`, `ax.trasmuon`, `ax.rmnp`,

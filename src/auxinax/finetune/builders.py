@@ -608,12 +608,14 @@ def compile_optimizer(
     ):
         family_name = optimizer.name.removesuffix("_adam")
         family_kwargs = asdict(method)
-        family_kwargs.pop("beta")
+        momentum = family_kwargs.pop(
+            "beta1" if isinstance(method, (MuonConfig, NorMuonConfig)) else "beta"
+        )
         if isinstance(method, MuonConfig):
             family_kwargs.pop("fallback_optimizer")
         if isinstance(method, KronConfig):
             family_kwargs["precond_dtype"] = precision.preconditioner_dtype
-        common["optimizer"] = replace(optimizer, b1=method.beta)
+        common["optimizer"] = replace(optimizer, b1=momentum)
         tx = _build_grouped_hybrid_transform(
             **common,
             family=family_name,
@@ -1708,7 +1710,7 @@ def _hybrid_group_transform(
     if family == "normuon":
         return normuon(beta1=b1, **shared)
     if family == "muon":
-        return auxinax_muon(beta=b1, **shared)
+        return auxinax_muon(beta1=b1, **shared)
     if family in ("aurora", "prism"):
         factory = aurora if family == "aurora" else prism
         return factory(b1=b1, axis_name=axis_name, **shared)

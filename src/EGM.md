@@ -16,9 +16,10 @@ diagnostics and checkpoint I/O run on the host. The supported runtime is Python 
   - `auxinax/optim`: [`./auxinax/optim/EGM.md`](./auxinax/optim/EGM.md) - First-order (`adam`, `adam8`, `adafactor`),
     subspace-projected (`galore`, `apollo`), spectral/orthogonalized matrix (the Dion family, `muon`, `normuon`,
     `trasmuon`, `pion`, `prism`, `aurora`, `rmnp`, `orthogonalization`), tensor-preconditioned (`soap`, `shampoo`,
-    `psgd`), norm-projected (`hyperball`), initialization-anchored (`soda`), sharpness-aware (`sam`), and
-    momentum-masked (`magma`) Optax transformations. `convolution` supplies explicit kernel layouts and groupwise matrix
-    routing. `cautious_preconditioner` filters an inner transform's direction by agreement with the gradient sign.
+    `psgd`), per-matrix norm-projected (`hyperball`, including Track 3 recipes), initialization-anchored (`soda`),
+    sharpness-aware (`sam`), and momentum-masked (`magma`) Optax transformations. `convolution` supplies explicit kernel
+    layouts and groupwise matrix routing. `cautious_preconditioner` filters an inner transform's direction by agreement
+    with the gradient sign.
   - `auxinax/schedules`: [`./auxinax/schedules/EGM.md`](./auxinax/schedules/EGM.md) - Learning-rate schedules
     (`wsd_schedule`, `power_decay_schedule`, `cosine_annealing_schedule`, `interval_schedule`) and Schedule-Free /
     Schedule-Free+ iterate-averaging wrappers (`schedulefree.py`).
@@ -37,10 +38,10 @@ diagnostics and checkpoint I/O run on the host. The supported runtime is Python 
   arguments at construction time without converting traced arrays to Python scalars/booleans.
 - Numerical Precision & Stochastic Rounding (`[auxinax/utils.py:apply_updates]`, `[auxinax/finetune/_precision.py]`,
   `[auxinax/optim/aurora.py:_simple_quintic_polar]`): Numerically sensitive reductions, norms, moment updates, bias
-  corrections, and matrix iterations execute in `float32` (or `complex64` where complex parameters are supported;
-  Aurora's polar polynomial defaults to `polar_compute_dtype=jnp.bfloat16` with `float32` norm and `float32` output)
-  before casting to target storage dtypes. Applying parameter deltas with stochastic BF16 rounding requires an explicit
-  key. Optimizers that round their internal state can own a seeded key themselves.
+  corrections, and matrix iterations execute in `float32` (or `complex64` where complex parameters are supported; Aurora
+  defaults to a BF16 polar polynomial and Dion3 optionally uses FP16 polynomial storage, both with FP32 norms and
+  outputs) before casting to target storage dtypes. Applying parameter deltas with stochastic BF16 rounding requires an
+  explicit key. Optimizers that round their internal state can own a seeded key themselves.
 - CUDA-Graph-Safe Branching (`[auxinax/utils.py:_run_if]`, `[auxinax/finetune/transforms.py:always_skip_nonfinite]`):
   Traced update paths avoid top-level `jax.lax.cond`, using `jnp.where` for cheap elementwise selection and shared
   `_run_if` zero-or-one-trip `while_loop` gates for expensive periodic or probabilistic work.

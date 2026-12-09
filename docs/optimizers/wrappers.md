@@ -4,18 +4,18 @@ The transforms on this page do not compute a direction of their own. They change
 Hyperball and SODA both replace tuned weight decay, and `ax.sam_perturbation` builds the perturbed point of a
 sharpness-aware step. The last section explains how Auxinax transforms combine with `optax.chain`.
 
-| Wrapper   | What it does                                                               | Extra state                |
-| --------- | -------------------------------------------------------------------------- | -------------------------- |
-| Hyperball | Keeps each selected leaf at the L2 norm it had at initialization           | One scalar per leaf        |
-| SODA      | Pulls parameters towards their initialization with a weight of `1/(k + 2)` | One copy of the parameters |
-| SAM       | Evaluates the gradient at a nearby point of higher loss                    | None; two gradients a step |
+| Wrapper   | What it does                                                               | Extra state                         |
+| --------- | -------------------------------------------------------------------------- | ----------------------------------- |
+| Hyperball | Projects each selected logical matrix onto its initial Frobenius sphere    | One FP32 radius per selected matrix |
+| SODA      | Pulls parameters towards their initialization with a weight of `1/(k + 2)` | One copy of the parameters          |
+| SAM       | Evaluates the gradient at a nearby point of higher loss                    | None; two gradients a step          |
 
 ## Hyperball
 
-Weight decay keeps weight norms from growing, and its coefficient interacts with the learning rate. Hyperball removes
-that coupling: it normalizes the optimizer's direction, steps by `learning_rate` times the leaf's initial norm, and
-projects the leaf back onto the sphere of that norm. The learning rate becomes a relative step size, and the norm of a
-managed leaf never changes.
+Hyperball steps along the base optimizer's normalized direction by `learning_rate * initial_radius`, then projects the
+trial point back to that radius. The initial Frobenius norm is saved in optimizer state. An exactly zero trial point
+keeps the previous weights. FP32 masters provide the closest replay of the paper. With BF16 or FP16 storage, the final
+parameter cast can perturb the visible norm; the next projection still uses the saved FP32 radius.
 
 ```python
 import jax
@@ -55,9 +55,7 @@ def run(name, optimizer, params=params, steps=20):
     return params
 
 
-trained = run(
-    "AdamW + Hyperball", ax.adamw_hyperball(learning_rate=3e-2, weight_decay=1e-2)
-)
+trained = run("AdamH", ax.adamw_hyperball(learning_rate=3e-2))
 
 initial_norm = jnp.linalg.norm(params["w"])
 print(f"norm of w: {initial_norm:.4f} -> {jnp.linalg.norm(trained['w']):.4f}")
@@ -66,7 +64,7 @@ assert jnp.linalg.norm(trained["b"]) > 0.0
 ```
 
 ```text
-AdamW + Hyperball: loss 4.422 -> 2.792
+AdamH: loss 4.422 -> 2.794
 norm of w: 2.7810 -> 2.7810
 ```
 
@@ -92,7 +90,7 @@ for name, optimizer in {
 
 | Wrapper                          | Base direction                                  | Leaves on the sphere by default | Default `weight_decay` |
 | -------------------------------- | ----------------------------------------------- | ------------------------------- | ---------------------- |
-| `ax.adamw_hyperball`             | Adam                                            | Leaves of rank 2 or more        | `1e-4`                 |
+| `ax.adamw_hyperball`             | Adam                                            | Leaves of rank 2 or more        | `0.0`                  |
 | `ax.kron_hyperball`              | [PSGD Kron](preconditioned.md)                  | Leaves of rank 2 or more        | `0.0`                  |
 | `ax.muon_hyperball`              | [Muon](muon.md), Adam fallback                  | Leaves routed to Muon           | `0.0`                  |
 | `ax.rmnp_hyperball`              | [RMNP](muon.md), Adam fallback                  | Leaves routed to RMNP           | `0.0`                  |
@@ -110,14 +108,14 @@ optimizer's own decay.
 | `hyperball_mask`        | `None`  | Boolean tree, or function of the parameters, selecting the leaves kept on the sphere. `None` gives the default in the table above                                |
 | `weight_decay_mask`     | `None`  | Leaves, or elements, that receive the decay term. `None` is all of them                                                                                          |
 | `fallback_weight_decay` | `False` | `True` gives the leaves that are not selected ordinary decoupled decay with the same coefficient. `False` leaves them undecayed                                  |
-| `caution`               | `False` | Before normalizing, zero the entries whose sign disagrees with the gradient and rescale the rest. Pass `grad=grads` to `update` to test against the raw gradient |
+| `caution`               | `False` | Before normalizing, zero the entries whose sign disagrees with the gradient and rescale the rest. The high-level wrappers capture the raw gradient automatically |
 | `cautious_weight_decay` | `False` | Add the decay term only to entries where the parameter and the direction have the same sign                                                                      |
-| `hyperball_eps`         | `1e-12` | Smallest norm used as a divisor. `ax.apply_hyperball` calls this argument `eps`; a wrapper's own `eps`, where it has one, belongs to the base optimizer          |
+| `hyperball_eps`         | `1e-12` | Floor on the direction norm. `ax.apply_hyperball` calls this argument `eps`; a wrapper's own `eps`, where it has one, belongs to the base optimizer              |
 
-The matrix wrappers take `adam_learning_rate` for the leaves that are not selected; `ax.apply_hyperball` calls it
-`fallback_learning_rate`. Both default to `learning_rate`. A wrapper takes every other argument of the optimizer it
-wraps, with one exception: `adam_weight_decay` is absent, because `fallback_weight_decay` decides whether those leaves
-decay.
+The matrix wrappers take `adam_learning_rate` for the auxiliary leaves. `ax.apply_hyperball` and `ax.adamw_hyperball`
+call it `fallback_learning_rate`. Both default to `learning_rate`. A wrapper takes every other argument of the optimizer
+it wraps, with one exception: `adam_weight_decay` is absent, because `fallback_weight_decay` decides whether those
+leaves decay.
 
 ### Compose it yourself
 
@@ -139,8 +137,64 @@ assert jnp.allclose(jnp.linalg.norm(trained["w"]), initial_norm, rtol=1e-5)
   such leaves with `hyperball_mask`.
 - **`update` requires `params`,** and Hyperball rejects complex parameters.
 
-Reference: *Fantastic Pretraining Optimizers and Where to Find Them 2.1: Hyperball Optimization*
-([Wen et al., 2025](https://tinyurl.com/muonh)); BibTeX in [references](references.md).
+### Transformer routing and Track 3 recipes
+
+Choose hidden attention and MLP projections by their model roles. Embeddings, normalization gains, biases and
+zero-initialized adapters ordinarily belong to the auxiliary optimizer. An embedding and a projection can have the same
+shape. The following tree includes a scanned stack of hidden matrices and a tied embedding/readout shared by the model.
+The author's linear weights have shape `(out, in)`. Auxinax places `reduction_axis` on the matrix rows. The example
+therefore uses the output-feature axis for rows in both its `(layer, out, in)` attention stack and its `(in, out)` MLP
+kernel. Matching that convention also selects the reference variance axis for square matrices.
+
+```python
+transformer_params = {
+    "attention": jr.normal(jr.key(1), (2, 8, 8)),
+    "mlp": jr.normal(jr.key(2), (8, 32)),
+    "token_embedding": jr.normal(jr.key(3), (64, 8)),
+    "gain": jnp.ones(8),
+}
+layouts = {
+    "attention": ax.MatrixDimensionNumbers(reduction_axis=1, output_axis=2),
+    "mlp": ax.MatrixDimensionNumbers(reduction_axis=1, output_axis=0),
+    "token_embedding": None,
+    "gain": None,
+}
+tx = ax.track3_hyperball(
+    "normuon",
+    0.018,
+    weight_dimension_numbers=layouts,
+    auxiliary_optimizer=optax.adam(0.001, b1=0.8, b2=0.95, eps=1e-10),
+)
+state = tx.init(transformer_params)
+ax.validate_hyperball_radii(state)
+```
+
+The method names are `"adam"`, `"muon"` and `"normuon"`. AdamH uses betas 0.9 and 0.95. MuonH and NorMuonH use Nesterov
+momentum 0.95 and twelve Newton–Schulz iterations with coefficients (2, −1.5, 0.5) and a polar norm offset of 1e-7. Both
+multiply the direction by `sqrt(max(1, rows / columns))`. NorMuonH then estimates variance along the shorter matrix axis
+with decay 0.95 and clamps it to 1e-10 before inverse-square-root scaling. Auxinax computes the polynomial in FP32 and
+keeps the initial radius. The authors' benchmark uses a BF16 polynomial and remeasures the current weight norm. Supply a
+learning-rate schedule for the hidden matrices and any Optax transform for the auxiliary parameters, including an
+`optax.partition` with separate embedding and readout schedules. The example's auxiliary rate is illustrative.
+[Author training runs](references.md#hyperball)
+
+For configurable AdamH use `ax.adamw_hyperball(lr, weight_dimension_numbers=layouts, fallback_learning_rate=aux_lr)`.
+For MuonH use `ax.muon_hyperball(lr, muon_weight_dimension_numbers=layouts, adam_learning_rate=aux_lr)`. Its Adam
+fallback uses ordinary Adam by default (`adam_nesterov=False`). The high-level wrappers capture the incoming gradients
+when `caution=True`. A standalone terminal transform accepts the raw tree through `grad=` or `raw_gradients=`.
+
+Matrix axes specify the dimensions reduced for each radius. The remaining axes index independent matrices. A
+`ConvLayout` selects one sphere per convolution group, including input-packed transposed kernels. A selected leaf with a
+`None` layout uses one whole-leaf sphere. Matrix wrappers inherit their base layouts and accept a separate
+`hyperball_dimension_numbers` tree for overrides. For example, an override of `{"kernel": None}` with the kernel
+selected keeps one whole-kernel radius. Use Python booleans for permanent exclusions. A static fallback allocates no
+radius, while a traced mask needs a radius in case the leaf is selected later. Restore the radii with the optimizer
+state when resuming. Call `validate_hyperball_radii` once after initialization to flag zero or nonfinite allocated
+radii, including individual layers in a stack.
+
+The matched-token decoder benchmark compares these three recipes with an experimental model that learns an independent
+gain per output row. It records held-out loss, tokens per second, optimizer-state bytes and peak memory per device.
+[Benchmark setup and measurements](../../benchmarks/finetuning/README.md#hyperball-and-learned-row-gains)
 
 ## SODA
 

@@ -196,7 +196,7 @@ def test_kron_hyperball_accepts_extra_grad_args():
             muon_hyperball,
             {
                 "learning_rate": 0.01,
-                "ns_steps": 2,
+                "ns_iters": 2,
                 "momentum_accumulator": "heavy_ball",
                 "use_magma": True,
                 "magma_p": 1.0,
@@ -258,7 +258,7 @@ def test_public_aliases():
 @pytest.mark.parametrize(
     "optimizer_fn, kwargs",
     [
-        pytest.param(muon_hyperball, {"ns_steps": 2}, id="muon"),
+        pytest.param(muon_hyperball, {"ns_iters": 2}, id="muon"),
         pytest.param(rmnp_hyperball, {}, id="rmnp"),
     ],
 )
@@ -285,7 +285,7 @@ def test_hyperball_routes_vectors_to_adam_fallback(optimizer_fn, kwargs):
 @pytest.mark.parametrize(
     "optimizer_fn, kwargs",
     [
-        pytest.param(muon_hyperball, {"ns_steps": 2}, id="muon"),
+        pytest.param(muon_hyperball, {"ns_iters": 2}, id="muon"),
         pytest.param(rmnp_hyperball, {}, id="rmnp"),
     ],
 )
@@ -349,7 +349,7 @@ def test_muon_hyperball_forwards_magma_axis_and_key_to_partition_branches(
 
     hyperball_module.muon_hyperball(
         learning_rate=0.01,
-        ns_steps=2,
+        ns_iters=2,
         consistent_rms=0.2,
         use_magma=True,
         magma_p=0.75,
@@ -421,7 +421,7 @@ def test_muon_hyperball_keeps_external_shape_scaling_without_magma(monkeypatch):
 
     hyperball_module.muon_hyperball(
         learning_rate=0.01,
-        ns_steps=2,
+        ns_iters=2,
         consistent_rms=0.2,
         use_magma=False,
     )
@@ -430,3 +430,213 @@ def test_muon_hyperball_keeps_external_shape_scaling_without_magma(monkeypatch):
     assert captured_muon["consistent_rms"] == 0.2
     assert len(shape_calls) == 1
     assert shape_calls[0]["consistent_rms"] == 0.2
+
+
+def test_stacked_layout_matches_independent_matrix_updates():
+    w = jnp.arange(1.0, 49.0).reshape(2, 3, 2, 4)
+    u = jnp.cos(w)
+    spec = auxinax.MatrixDimensionNumbers(reduction_axis=1, output_axis=-1)
+    tx = apply_hyperball(0.07, weight_dimension_numbers=spec)
+    state = jax.jit(tx.init)(w)
+    delta, _ = jax.jit(tx.update)(u, state, w)
+    expected = np.empty_like(w)
+    for i, k in np.ndindex(2, 2):
+        p = np.asarray(w[i, :, k, :], dtype=np.float64)
+        g = np.asarray(u[i, :, k, :], dtype=np.float64)
+        radius = np.linalg.norm(p)
+        c = p - 0.07 * radius * g / np.linalg.norm(g)
+        expected[i, :, k, :] = radius * c / np.linalg.norm(c)
+    np.testing.assert_allclose(w + delta, expected, rtol=2e-6)
+
+
+@pytest.mark.parametrize("spatial", [(3,), (2, 3), (2, 2, 2)])
+@pytest.mark.parametrize("packed", ["input", "output"])
+def test_convolution_radii_follow_the_packed_groups(spatial, packed):
+    shape = (*spatial, 4, 3) if packed == "input" else (*spatial, 3, 4)
+    layout = auxinax.ConvLayout(
+        input_axis=-2, output_axis=-1, groups=2, packed_axis=packed
+    )
+    p = jnp.arange(1.0, 1 + np.prod(shape)).reshape(shape)
+    g = jnp.cos(p)
+    tx = apply_hyperball(0.1, weight_dimension_numbers=layout)
+    delta, _ = jax.jit(tx.update)(g, tx.init(p), p)
+    axis = -2 if packed == "input" else -1
+    for pi, gi, out in zip(
+        np.split(np.asarray(p), 2, axis),
+        np.split(np.asarray(g), 2, axis),
+        np.split(np.asarray(p + delta), 2, axis),
+        strict=True,
+    ):
+        radius = np.linalg.norm(pi)
+        c = pi - 0.1 * radius * gi / np.linalg.norm(gi)
+        np.testing.assert_allclose(
+            out, c * radius / np.linalg.norm(c), rtol=2e-6, atol=2e-6
+        )
+
+
+def test_degenerate_spheres_and_fallback_setup():
+    p = {"hidden": jnp.array([[1.0, 0.0], [0.0, 0.0]]), "adapter": jnp.zeros((2, 2))}
+    selected = apply_hyperball(1.0, hyperball_mask={"hidden": True, "adapter": False})
+    state = jax.jit(selected.init)(p)
+    assert isinstance(state.init_norm["adapter"], optax.MaskedNode)
+    auxinax.validate_hyperball_radii(state)
+    delta, _ = jax.jit(selected.update)({**p, "adapter": jnp.ones((2, 2))}, state, p)
+    np.testing.assert_array_equal(delta["hidden"], 0.0)
+    np.testing.assert_array_equal(delta["adapter"], -1.0)
+    with pytest.raises(ValueError, match="adapter"):
+        auxinax.validate_hyperball_radii(apply_hyperball(0.1).init(p))
+
+
+def test_projection_stays_on_sphere_for_large_orthogonal_step():
+    w, g = jnp.eye(2)[0:1], jnp.eye(2)[1:2]
+    tx = apply_hyperball(1e10)
+    delta, _ = jax.jit(tx.update)(g, tx.init(w), w)
+    np.testing.assert_allclose(w + delta, [[0.0, -1.0]], atol=2e-7)
+
+
+@pytest.mark.parametrize("dtype", [jnp.float16, jnp.bfloat16])
+def test_projection_rounds_only_at_parameter_application(dtype):
+    rng = np.random.default_rng(42)
+    p = jnp.asarray(rng.normal(size=(64, 64)), dtype)
+    g = jnp.asarray(rng.normal(size=p.shape), jnp.float32)
+    tx = apply_hyperball(0.018)
+    delta, _ = tx.update(g, tx.init(p), p)
+    assert delta.dtype == jnp.float32
+    w = p.astype(jnp.float32)
+    r = jnp.linalg.norm(w)
+    c = w - 0.018 * r * (g / jnp.linalg.norm(g))
+    expected = (c * (r / jnp.linalg.norm(c))).astype(dtype)
+    np.testing.assert_allclose(
+        apply_updates(p, delta, stochastic=False).astype(jnp.float32),
+        expected.astype(jnp.float32),
+        rtol=float(jnp.finfo(dtype).eps),
+    )
+
+
+def test_adamh_captures_raw_gradient_and_uses_auxiliary_schedule():
+    p = {"w": jnp.arange(1.0, 5.0).reshape(2, 2), "bias": jnp.ones(2)}
+    tx = adamw_hyperball(
+        0.03, caution=True, fallback_learning_rate=lambda t: 0.1 / (t + 1)
+    )
+    state = tx.init(p)
+    base = optax.scale_by_adam()
+    moments = base.init(p)
+    for i, g in enumerate((jnp.ones((2, 2)), jnp.array([[-0.1, 1.0], [-0.3, 1.0]]))):
+        grads = {"w": g, "bias": g[0]}
+        d, state = tx.update(grads, state, p)
+        v, moments = base.update(grads, moments, p)
+        w = p["w"]
+        u = jnp.where(jnp.signbit(v["w"]) == jnp.signbit(g), v["w"], 0.0)
+        r = jnp.sqrt(30.0)
+        c = w - 0.03 * r * u / jnp.linalg.norm(u)
+        np.testing.assert_allclose(w + d["w"], c * r / jnp.linalg.norm(c), rtol=1e-6)
+        np.testing.assert_allclose(d["bias"], -0.1 / (i + 1) * v["bias"], rtol=2e-6)
+        p = apply_updates(p, d, stochastic=False)
+
+
+@pytest.mark.skipif(jax.local_device_count() < 2, reason="requires two devices")
+@pytest.mark.parametrize("magnitude", [1.0, 1e-13])
+def test_cautious_projection_matches_dense_for_model_and_layer_shards(magnitude):
+    from jax.sharding import Mesh
+    from jax.sharding import PartitionSpec as P
+
+    devices = jax.local_devices()
+    layers = 2 if len(devices) >= 4 else 1
+    mesh = Mesh(np.array(devices[: 2 * layers]).reshape(layers, 2), ("layer", "model"))
+    s = P("layer", "model", None)
+    w = jnp.arange(1.0, 33.0).reshape(2, 4, 4) * 0.1
+    u = jnp.full_like(w, magnitude)
+    g = jnp.broadcast_to(
+        jnp.where(jnp.arange(4)[None, :] <= jnp.arange(4)[:, None], 1.0, -1.0), w.shape
+    )
+
+    def step(p, u, g, axis):
+        tx = apply_hyperball(
+            0.1,
+            caution=True,
+            axis_name=axis,
+            weight_dimension_numbers=auxinax.MatrixDimensionNumbers(1, 2),
+        )
+        return tx.update(u, tx.init(p), p, grad=g)[0]
+
+    split = jax.jit(
+        jax.shard_map(
+            lambda p, u, g: step(p, u, g, "model"),
+            mesh=mesh,
+            in_specs=(s, s, s),
+            out_specs=s,
+        )
+    )(w, u, g)
+    dense = step(w, u, g, None)
+    np.testing.assert_allclose(split, dense, atol=2e-6)
+
+
+@pytest.mark.skipif(jax.local_device_count() < 2, reason="requires two devices")
+def test_scanned_muon_keeps_layer_sharded_radii_and_matches_separate_layers():
+    from jax.sharding import Mesh, NamedSharding
+    from jax.sharding import PartitionSpec as P
+
+    devices = jax.local_devices()
+    m = 2 if len(devices) >= 4 else 1
+    mesh = Mesh(np.array(devices[: 2 * m]).reshape((2, m)), ("layer", "model"))
+    w = np.arange(1.0, 49.0, dtype=np.float32).reshape(4, 3, 4)
+    g = np.sin(w)
+    make = lambda spec: muon_hyperball(
+        0.03, ns_iters=2, muon_weight_dimension_numbers=spec
+    )
+    independent = make(auxinax.MatrixDimensionNumbers())
+    expected = np.stack(
+        [
+            independent.update(
+                jnp.asarray(gi), independent.init(jnp.asarray(pi)), jnp.asarray(pi)
+            )[0]
+            for pi, gi in zip(w, g, strict=True)
+        ]
+    )
+    tx = make(auxinax.MatrixDimensionNumbers(1, 2))
+    with jax.set_mesh(mesh):
+        sharding = NamedSharding(mesh, P("layer", None, "model"))
+        p = jax.device_put(w, sharding)
+        grad = jax.device_put(g, sharding)
+        for init in (tx.init, jax.jit(tx.init)):
+            state = init(p)
+            radius = state[-1].init_norm
+            assert radius.sharding.is_equivalent_to(
+                NamedSharding(mesh, P("layer", None, None)), 3
+            )
+            np.testing.assert_allclose(
+                np.asarray(radius).ravel(), np.linalg.norm(w, axis=(1, 2)), rtol=1e-6
+            )
+            delta, _ = jax.jit(tx.update)(grad, state, p)
+            assert delta.sharding.is_equivalent_to(sharding, 3)
+            np.testing.assert_allclose(delta, expected, rtol=2e-4, atol=2e-5)
+
+
+def test_row_gain_experiment_preserves_initial_model_and_takes_tangent_step():
+    from benchmarks.finetuning.hyperball import initialize, row_sphere
+
+    weights = initialize(13, 8, False)
+    factored = initialize(13, 8, True)
+    for w, q, gain in zip(
+        jax.tree.leaves(weights["hidden"]),
+        jax.tree.leaves(factored["hidden"]),
+        jax.tree.leaves(factored["gains"]),
+        strict=True,
+    ):
+        np.testing.assert_allclose(q * gain, w, rtol=2e-6)
+        np.testing.assert_allclose(np.linalg.norm(q, axis=1), 1.0, rtol=1e-6)
+
+    # A full-rank gradient proportional to identity has a scalar polar polynomial.
+    q = jnp.array([[0.6, 0.8], [-0.8, 0.6]])
+    g = jnp.eye(2)
+    tx = row_sphere(0.02)
+    delta, _ = jax.jit(tx.update)(g, tx.init(q), q)
+    z = 1 / np.sqrt(2.0)
+    for _ in range(5):
+        z = 3.4445 * z - 4.7750 * z**3 + 2.0315 * z**5
+    u = 0.2 * np.sqrt(2.0) * z * np.eye(2)
+    w = np.asarray(q)
+    trial = w - 0.02 * (u - (u * w).sum(1, keepdims=True) * w)
+    np.testing.assert_allclose(
+        q + delta, trial / np.linalg.norm(trial, axis=1, keepdims=True), atol=2e-6
+    )

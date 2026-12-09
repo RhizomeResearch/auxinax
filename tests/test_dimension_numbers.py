@@ -209,7 +209,7 @@ def test_callable_dimension_specs_require_params_at_update(registered):
 
     resolver = jax.tree_util.Partial(specs) if registered else specs
     assert _get_dimension_numbers(resolver, params) == {"w": MatrixDimensionNumbers()}
-    tx = scale_by_muon(ns_steps=2, weight_dimension_numbers=resolver)
+    tx = scale_by_muon(ns_iters=2, weight_dimension_numbers=resolver)
 
     with pytest.raises(ValueError, match=r"params.*scale_by_muon"):
         tx.update(grads, tx.init(params))

@@ -180,7 +180,7 @@ def _call_orthogonalize(
     orthogonalize_fn: OrthogonalizeFn,
     x: jax.Array,
     ns_coeffs: jax.Array,
-    ns_steps: jax.typing.ArrayLike,
+    ns_iters: jax.typing.ArrayLike,
     preconditioning: MuonPreconditioning,
     eps: jax.typing.ArrayLike,
     dim_nums: MuonDimensionNumbers | ConvLayout | None,
@@ -188,13 +188,13 @@ def _call_orthogonalize(
     if _is_aux_leaf(x) or dim_nums is None:
         return x
     _validate_matrix_operand(x, dim_nums, "scale_by_muon")
-    return orthogonalize_fn(x, ns_coeffs, ns_steps, preconditioning, eps, dim_nums)
+    return orthogonalize_fn(x, ns_coeffs, ns_iters, preconditioning, eps, dim_nums)
 
 
 def scale_by_muon(
     ns_coeffs: MuonNsCoeffs = _DEFAULT_NS_COEFFS,
-    ns_steps: jax.typing.ArrayLike = 5,
-    beta: jax.typing.ArrayLike = 0.95,
+    ns_iters: jax.typing.ArrayLike = 5,
+    beta1: jax.typing.ArrayLike = 0.95,
     eps: jax.typing.ArrayLike = 1e-8,
     mu_dtype: jax.typing.DTypeLike | None = None,
     *,
@@ -221,9 +221,9 @@ def scale_by_muon(
     complete pre-learning-rate base update, including shape scaling and decay,
     is passed through Magma. Plain Muon keeps those as separate transforms.
     """
-    if isinstance(ns_steps, (int, float)) and ns_steps < 1:
-        raise ValueError(f"ns_steps must be >= 1, got {ns_steps!r}.")
-    _validate_beta_static_scalar("beta", beta)
+    if isinstance(ns_iters, (int, float)) and ns_iters < 1:
+        raise ValueError(f"ns_iters must be >= 1, got {ns_iters!r}.")
+    _validate_beta_static_scalar("beta1", beta1)
     _validate_positive_static_scalar("eps", eps)
     if shape_updates:
         _validate_positive_static_scalar("consistent_rms", consistent_rms)
@@ -245,7 +245,7 @@ def scale_by_muon(
         return MuonState(
             count=jnp.zeros([], jnp.int32),
             mu=_zeros_like_tree(params, canonical_mu_dtype),
-            ns_coeffs=resolve_ns_coeffs(ns_coeffs, ns_steps),
+            ns_coeffs=resolve_ns_coeffs(ns_coeffs, ns_iters),
             magma_s=_init_magma_state(params) if use_magma else (),
             key=state_key,
         )
@@ -271,7 +271,7 @@ def scale_by_muon(
             state.mu,
             state.count,
             state.key,
-            beta,
+            beta1,
             canonical_mu_dtype,
             nesterov=nesterov,
             bias_correction=True,
@@ -293,7 +293,7 @@ def scale_by_muon(
                 # Algorithm 1 shapes the uncorrected EMA lookahead.
                 x = (
                     _tree_momentum_lookahead(
-                        m, g, beta, momentum_accumulator=momentum_accumulator
+                        m, g, beta1, momentum_accumulator=momentum_accumulator
                     )
                     if nesterov
                     else m
@@ -302,7 +302,7 @@ def scale_by_muon(
                     orthogonalize_fn,
                     jnp.asarray(x),
                     state.ns_coeffs,
-                    ns_steps,
+                    ns_iters,
                     preconditioning,
                     eps,
                     spec,
@@ -312,7 +312,7 @@ def scale_by_muon(
                 orthogonalize_fn,
                 x,
                 state.ns_coeffs,
-                ns_steps,
+                ns_iters,
                 preconditioning,
                 eps,
                 spec,
@@ -392,8 +392,8 @@ def scale_by_muon(
 def _build_unscaled_muon_branch(
     *,
     ns_coeffs: MuonNsCoeffs,
-    ns_steps: jax.typing.ArrayLike,
-    beta: jax.typing.ArrayLike,
+    ns_iters: jax.typing.ArrayLike,
+    beta1: jax.typing.ArrayLike,
     eps: jax.typing.ArrayLike,
     mu_dtype: jax.typing.DTypeLike | None,
     nesterov: bool,
@@ -415,8 +415,8 @@ def _build_unscaled_muon_branch(
     components: list[optax.GradientTransformation] = [
         scale_by_muon(
             ns_coeffs=ns_coeffs,
-            ns_steps=ns_steps,
-            beta=beta,
+            ns_iters=ns_iters,
+            beta1=beta1,
             eps=eps,
             mu_dtype=mu_dtype,
             nesterov=nesterov,
@@ -455,8 +455,8 @@ def _build_unscaled_muon_branch(
 def muon(
     learning_rate: optax.ScalarOrSchedule,
     ns_coeffs: MuonNsCoeffs = _DEFAULT_NS_COEFFS,
-    ns_steps: jax.typing.ArrayLike = 5,
-    beta: jax.typing.ArrayLike = 0.95,
+    ns_iters: jax.typing.ArrayLike = 5,
+    beta1: jax.typing.ArrayLike = 0.95,
     eps: jax.typing.ArrayLike = 1e-8,
     weight_decay: optax.ScalarOrSchedule = 0.0,
     weight_decay_mask: Any | Callable[[optax.Params], Any] | None = None,
@@ -497,8 +497,8 @@ def muon(
 
     muon_branch = _build_unscaled_muon_branch(
         ns_coeffs=ns_coeffs,
-        ns_steps=ns_steps,
-        beta=beta,
+        ns_iters=ns_iters,
+        beta1=beta1,
         eps=eps,
         mu_dtype=mu_dtype,
         nesterov=nesterov,

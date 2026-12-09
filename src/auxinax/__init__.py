@@ -60,6 +60,12 @@ from .optim.hyperball import (
 from .optim.hyperball import (
     scale_by_hyperball as scale_by_hyperball,
 )
+from .optim.hyperball import (
+    track3_hyperball as track3_hyperball,
+)
+from .optim.hyperball import (
+    validate_hyperball_radii as validate_hyperball_radii,
+)
 from .optim.muon import MomentumAccumulator as MomentumAccumulator
 from .optim.muon import MuonDimensionNumbers as MuonDimensionNumbers
 from .optim.muon import MuonState as MuonState
@@ -245,7 +251,9 @@ __all__ = [
     "soda_muon",
     "soda_prism",
     "soda_rmnp",
+    "track3_hyperball",
     "trasmuon",
+    "validate_hyperball_radii",
     "wsd_schedule",
 ]
 

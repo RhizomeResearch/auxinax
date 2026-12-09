@@ -41,7 +41,9 @@ def test_hybrid_from_plan_updates_and_reports_groups(builder, optimizer_name):
 
 def test_normuon_config_updates_plan_with_paired_blocks():
     plan = tiny_plan()
-    bundle = axft.compile_optimizer(plan, method=axft.NorMuonConfig(), total_steps=10)
+    config = axft.NorMuonConfig(beta1=0.87, ns_iters=3)
+    bundle = axft.compile_optimizer(plan, method=config, total_steps=10)
+    assert bundle.manifest()["method_config"]["beta1"] == config.beta1
     state = bundle.init(plan.trainable)
 
     updates, _ = bundle.update(
@@ -195,7 +197,7 @@ def test_kron_manifest_marks_psgd_profile_and_no_internal_adam_fallback():
         (
             axft.muon_adam_from_plan,
             "muon_adam",
-            {"muon": axft.MuonConfig(ns_steps=2)},
+            {"muon": axft.MuonConfig(ns_iters=2)},
         ),
     ),
 )
@@ -227,20 +229,25 @@ def test_p2_matrix_builders_update_and_manifest(builder, optimizer_name, kwargs)
 
 def test_muon_config_round_trip():
     muon = axft.MuonConfig(
-        ns_steps=3,
-        beta=0.9,
+        ns_iters=3,
+        beta1=0.9,
         preconditioning="spectral",
         consistent_rms=0.2,
     )
 
-    assert axft.MuonConfig.from_dict(muon.to_dict()) == muon
+    encoded = muon.to_dict()
+    assert {"ns_iters", "beta1"} <= encoded.keys()
+    assert axft.MuonConfig.from_dict(encoded) == muon
+    encoded["ns_steps"] = encoded.pop("ns_iters")
+    encoded["beta"] = encoded.pop("beta1")
+    assert axft.MuonConfig.from_dict(encoded) == muon
 
 
 def test_muon_manifest_marks_auxinax_profile_and_benchmark_gate():
     plan = tiny_plan()
     bundle = axft.muon_adam_from_plan(
         plan,
-        muon=axft.MuonConfig(ns_steps=3, consistent_rms=0.2),
+        muon=axft.MuonConfig(ns_iters=3, consistent_rms=0.2),
         total_steps=10,
         schedule="constant",
         clip_global_norm=None,

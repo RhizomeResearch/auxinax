@@ -6,6 +6,7 @@ by ``MatrixDimensionNumbers``. The default rescaling preserves the Muon update
 norm after normalization, matching the reference implementation.
 """
 
+import math
 from collections.abc import Callable
 from functools import partial
 from numbers import Real
@@ -53,7 +54,7 @@ from auxinax.utils import (
 )
 
 NorMuonNormalizationAxis = Literal["row", "reduction", "column", "output", "auto"]
-NorMuonRescale = Literal["preserve_update_norm", "fixed_rms", "none"]
+NorMuonRescale = Literal["preserve_update_norm", "fixed_rms", "none", "track3"]
 
 
 class ScaleByNorMuonState(NamedTuple):
@@ -203,10 +204,11 @@ def _normuon_leaf_update(
         return calibrate_kernel(adapted, dim_nums.target_rms, eps32), nu_new
 
     matrix = reshape_fn(direction).astype(jnp.float32)
+    track3 = normalization_rescale == "track3"
     muon_update = _orthogonalize_muon(
         matrix,
         ns_iters,
-        eps32,
+        1e-7 if track3 else eps32,
         ns_coeffs,
         preconditioning,
     )
@@ -221,6 +223,10 @@ def _normuon_leaf_update(
         new_norm = jnp.linalg.norm(muon_update, axis=(-2, -1), keepdims=True)
         muon_update = muon_update * (original_norm / jnp.maximum(new_norm, eps32))
 
+    if track3:
+        rows, cols = muon_update.shape[-2:]
+        muon_update = muon_update * math.sqrt(max(1, rows / cols))
+
     if beta2 is None:
         return inverse_fn(muon_update).astype(direction.dtype), nu
 
@@ -228,9 +234,12 @@ def _normuon_leaf_update(
     nu_new = jnp.asarray(beta2, dtype=jnp.float32) * nu.astype(jnp.float32) + (
         1.0 - jnp.asarray(beta2, dtype=jnp.float32)
     ) * jnp.mean(numerics.abs_sq(muon_update), axis=axis, keepdims=keepdims)
-    pre_norm = jnp.linalg.norm(muon_update, axis=(-2, -1), keepdims=True)
+    if track3:
+        adapted = muon_update * jax.lax.rsqrt(jnp.maximum(nu_new, eps32))
+        return inverse_fn(adapted).astype(direction.dtype), nu_new
     adapted = muon_update / jnp.sqrt(nu_new + eps32)
     if normalization_rescale == "preserve_update_norm":
+        pre_norm = jnp.linalg.norm(muon_update, axis=(-2, -1), keepdims=True)
         post_norm = jnp.linalg.norm(adapted, axis=(-2, -1), keepdims=True)
         adapted = adapted * (pre_norm / (post_norm + eps32))
     elif normalization_rescale == "fixed_rms":
@@ -241,7 +250,7 @@ def _normuon_leaf_update(
     elif normalization_rescale != "none":
         raise ValueError(
             "normalization_rescale must be 'preserve_update_norm', "
-            f"'fixed_rms', or 'none', got {normalization_rescale!r}."
+            f"'fixed_rms', 'none', or 'track3', got {normalization_rescale!r}."
         )
     return inverse_fn(adapted).astype(direction.dtype), nu_new
 
@@ -275,7 +284,9 @@ def scale_by_normuon(
     ``"row"`` matches the reference NorMuon implementation by averaging across
     output columns. ``normalization_rescale="preserve_update_norm"`` preserves
     the pre-normalization Muon update norm; ``"fixed_rms"`` scales to
-    ``normalization_rms`` RMS.
+    ``normalization_rms`` RMS. The Track 3 rule uses a 1e-7 polar norm offset,
+    scales by sqrt(max(1, rows/cols)) before updating the variance, and clamps
+    the variance to ``eps`` before taking its inverse square root.
     """
     if ns_iters < 1:
         raise ValueError(f"ns_iters must be >= 1, got {ns_iters}")

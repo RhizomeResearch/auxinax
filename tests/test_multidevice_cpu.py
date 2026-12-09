@@ -751,3 +751,60 @@ def test_bundle_finite_guard_agrees_only_across_partition_axes():
     finite, delta = step(jnp.ones((2, 2)).at[1, 1].set(jnp.nan))
     np.testing.assert_array_equal(finite, [[True, True], [False, False]])
     np.testing.assert_array_equal(delta[1], [0.0, 0.0])
+
+
+def test_dion3_fractional_update_keeps_independent_shards_and_runs_local_kernels():
+    import auxinax as ax
+
+    devices = jax.local_devices()
+    cuda = getattr(devices[0], "compute_capability", None)
+    triangular = (
+        "NVIDIA" in devices[0].device_kind and cuda is not None and float(cuda) >= 8
+    )
+    rows, cols = (512, 320) if triangular else (16, 12)
+    mesh = Mesh(np.array(devices), ("batch",))
+    spec = P("batch", None, None)
+    rng = np.random.default_rng(42)
+    g = jnp.array(rng.standard_normal((len(devices), rows, cols), dtype=np.float32))
+    tx = ax.dion3(fraction=0.5, weight_decay=0)
+
+    @jax.shard_map(mesh=mesh, in_specs=spec, out_specs=spec)
+    def local(g):
+        return tx.update(g, tx.init(g), g)[0]
+
+    placed = jax.device_put(g, NamedSharding(mesh, spec))
+    exe = jax.jit(local).lower(placed).compile()
+    out = exe(placed)
+    assert out.sharding.is_equivalent_to(placed.sharding, out.ndim)
+    if triangular:
+        assert "dion_symmetric_gemm" in exe.as_text()
+    reference = ax.dion3(fraction=0.5, weight_decay=0, use_symmetric_kernels=False)
+    dense = jax.jit(lambda g: reference.update(g, reference.init(g), g)[0])(g)
+    np.testing.assert_array_equal(
+        jnp.any(out != 0, axis=-1), jnp.any(dense != 0, axis=-1)
+    )
+    np.testing.assert_allclose(out, dense, atol=3e-6, rtol=2e-4)
+
+
+def test_dion3_auto_mesh_without_context_preserves_global_fractional_update():
+    import auxinax as ax
+
+    mesh = Mesh(np.array(jax.devices()), ("model",), axis_types=(AxisType.Auto,))
+    rows = NamedSharding(mesh, P("model", None))
+    rng = np.random.default_rng(42)
+    g = jnp.array(rng.standard_normal((512, 320), dtype=np.float32))
+    sharded = jax.device_put(g, rows)
+    tx = ax.dion3(fraction=0.5, weight_decay=0)
+    state = tx.init(sharded)
+    exe = (
+        jax.jit(tx.update, out_shardings=(rows, None))
+        .lower(sharded, state, sharded)
+        .compile()
+    )
+    out, _ = exe(sharded, state, sharded)
+    assert "dion_symmetric_gemm" not in (exe.as_text() or "")
+    assert out.sharding.is_equivalent_to(rows, 2)
+    selected = np.argsort(-np.sum(np.abs(g), axis=1))[:256]
+    np.testing.assert_array_equal(
+        np.flatnonzero(np.any(out, axis=1)), np.sort(selected)
+    )

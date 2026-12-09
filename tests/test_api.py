@@ -84,12 +84,12 @@ def _matrix_and_bias():
         ),
         pytest.param(
             auxinax.muon_hyperball(_LR, adam_eps=1e-2),
-            {"eps": 1e-2, "nesterov": True},
+            {"eps": 1e-2, "nesterov": False},
             id="muon-hyperball-eps",
         ),
         pytest.param(
-            auxinax.muon_hyperball(_LR, adam_nesterov=False),
-            {"nesterov": False},
+            auxinax.muon_hyperball(_LR, adam_nesterov=True),
+            {"nesterov": True},
             id="muon-hyperball-nesterov",
         ),
         pytest.param(

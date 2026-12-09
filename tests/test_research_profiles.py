@@ -575,6 +575,9 @@ def test_dion_replays_microsoft_parameter_and_feedback_trace(method, shape):
         if method == "dion"
         else {"fraction": 0.5}
     )
+    if method == "dion3":
+        # This Microsoft fixture uses its standard Polar Express backend.
+        options["use_gram_newton_schulz"] = False
     tx = getattr(ax, method)(0.03, weight_decay=0.01, **options)
     state = tx.init(p)
     update = jax.jit(tx.update)
@@ -666,6 +669,11 @@ def test_dion_local_selection_honors_each_shard_and_short_last_shard(method, axi
         ft.DionConfig(),
         ft.Dion2Config(),
         ft.Dion3Config(),
+        ft.Dion3Config(
+            use_gram_newton_schulz=False,
+            use_symmetric_kernels=False,
+            polar_dtype="float16",
+        ),
     ),
 )
 def test_plan_compiles_memory_efficient_method_and_reports_measured_state(method):
@@ -687,6 +695,10 @@ def test_plan_compiles_memory_efficient_method_and_reports_measured_state(method
     if isinstance(method, ft.AdafactorConfig):
         assert estimate.by_category["first_moment"] == (8 * 4 + 8) * 4
     if isinstance(method, ft.Dion3Config):
+        profile = bundle.manifest()["method_config"]
+        assert profile["use_gram_newton_schulz"] == method.use_gram_newton_schulz
+        assert profile["use_symmetric_kernels"] == method.use_symmetric_kernels
+        assert profile["polar_dtype"] == method.polar_dtype
         # One variance per matrix row and a dense Adam second moment for the bias.
         assert estimate.by_category["second_moment"] == (8 + 8) * 4
     updates, _ = jax.jit(bundle.update)(p, state, p)
@@ -794,3 +806,140 @@ def test_adalora_terminal_budget_follows_allocation_cadence(
     assert int(state.current_support.sum()) == (1 if mask_steps else 4)
     jax.effects_barrier()
     assert len(sorts) == int(bool(mask_steps))
+
+
+@pytest.mark.parametrize("method", ["adam", "muon", "normuon"])
+@pytest.mark.parametrize("axes", [(0, 1), (1, 0)], ids=["out-in", "in-out"])
+def test_track3_hyperball_replays_author_training_script(method, axes):
+    trace = _trace("hyperball")
+    p = {
+        "w": jnp.array(trace["initial"]).transpose(axes),
+        "embedding": jnp.ones((2, 2)),
+    }
+    tx = ax.track3_hyperball(
+        method,
+        trace["lr"],
+        weight_dimension_numbers={
+            "w": ax.MatrixDimensionNumbers(*axes),
+            "embedding": None,
+        },
+        auxiliary_optimizer=optax.sgd(0.01),
+    )
+    state = tx.init(p)
+    update = jax.jit(tx.update)
+    for i, (grad, expected) in enumerate(
+        zip(trace["gradients"], trace["profiles"][method]["parameters"], strict=True), 1
+    ):
+        u, state = update(
+            {"w": jnp.array(grad).transpose(axes), "embedding": jnp.ones((2, 2))},
+            state,
+            p,
+        )
+        p = ax.apply_updates(p, u, stochastic=False)
+        # Track 3 rounds its orthogonalizer to BF16. Auxinax iterates in FP32.
+        atol = 2e-6 if method == "adam" else 1e-3
+        np.testing.assert_allclose(p["w"].transpose(axes), expected, rtol=0, atol=atol)
+        np.testing.assert_allclose(p["embedding"], 1.0 - i * 0.01, rtol=1e-6)
+
+
+@pytest.mark.parametrize("method", ["muon", "normuon"])
+def test_track3_hyperball_small_gradient_matches_author_variance_floor(method):
+    trace = _trace("hyperball")
+    expected = trace["profiles"][method]
+    weights = jnp.array(trace["initial"])
+    grad = jnp.array(trace["small_gradient"])
+    tx = ax.track3_hyperball(
+        method,
+        trace["lr"],
+        weight_dimension_numbers=ax.MatrixDimensionNumbers(),
+        auxiliary_optimizer=optax.sgd(0.01),
+    )
+    delta, state = jax.jit(tx.update)(grad, tx.init(weights), weights)
+    np.testing.assert_allclose(
+        weights + delta, expected["small_gradient_parameters"], rtol=0, atol=5e-4
+    )
+    np.testing.assert_allclose(optax.tree.get(state, "mu"), 0.05 * grad, rtol=1e-6)
+    if method == "normuon":
+        np.testing.assert_allclose(
+            optax.tree.get(state, "nu")[0],
+            expected["small_gradient_variance"],
+            rtol=0.02,
+            atol=0,
+        )
+
+
+@pytest.mark.parametrize("shape", ["6x4", "4x6"])
+@pytest.mark.parametrize("dtype", ["float32", "float16"])
+def test_dion3_gram_replays_upstream_selected_weights_and_variance(shape, dtype):
+    case = _trace("dion")[shape]
+    trace = _trace("dion_gram")[shape]
+    p = jnp.array(case["weight"])
+    tx = ax.dion3(0.03, fraction=0.5, polar_dtype=dtype)
+    state = tx.init(p)
+    step = jax.jit(tx.update)
+    for grad, expected in zip(case["grads"], trace, strict=True):
+        d, state = step(jnp.array(grad), state, p)
+        p = ax.apply_updates(p, d, stochastic=False)
+        # Microsoft's distributed reference communicates selected rows in BF16.
+        np.testing.assert_allclose(p, expected["weight"], rtol=0, atol=1e-3)
+        v = state[0].inner_states["matrix"].inner_state.variance
+        np.testing.assert_allclose(v, expected["variance"], rtol=0.06, atol=1e-7)
+
+
+@pytest.mark.parametrize("dtype", [jnp.float16, jnp.float32])
+def test_dion_symmetric_gemm_mirrors_diagonal_and_ragged_edge_tiles(dtype):
+    from auxinax.optim._dion_polar import _triangle_product
+
+    rng = np.random.default_rng(42)
+    a = jnp.array(rng.normal(size=(69, 53)), dtype)
+    diag = jnp.diag(jnp.arange(69, dtype=dtype))
+    device = jax.devices()[0]
+    is_cuda = (
+        "NVIDIA" in device.device_kind
+        and float(getattr(device, "compute_capability", 0)) >= 8
+    )
+
+    def step(a, diag):
+        return _triangle_product(
+            a, a, diag, alpha=-0.3, beta=0.1, interpret=not is_cuda
+        )
+
+    compiled = jax.jit(step).lower(a, diag).compile()
+    out = compiled(a, diag)
+    if is_cuda:
+        assert "__gpu$xla.gpu.triton" in compiled.as_text()
+    expected = -0.3 * np.asarray(a).astype(np.float64) @ np.asarray(
+        a
+    ).T + 0.1 * np.array(diag)
+    np.testing.assert_allclose(
+        out, expected, rtol=1e-3 if dtype == jnp.float16 else 1e-5, atol=3e-5
+    )
+    np.testing.assert_array_equal(out, out.T)
+
+
+@pytest.mark.parametrize("shape", [(3, 11), (11, 3), (6, 6)])
+def test_dion_restarted_polar_matches_the_singular_value_polynomial(shape):
+    from auxinax.optim._dion_polar import dion_polar
+
+    mat = np.random.default_rng(42).standard_normal(shape).astype(np.float32)
+    mat[1] = mat[0]
+    tx = jax.jit(
+        lambda x: dion_polar(x, 1e-8, use_gram=True, kernels=True, dtype="float32")
+    )
+    u, s, vh = np.linalg.svd(mat.astype(np.float64), full_matrices=False)
+    s /= np.linalg.norm(s) + 1e-8
+    for a, b, c in _trace("dion_gram")["coefficients"]:
+        s = s * (a + s**2 * (b + c * s**2))
+    np.testing.assert_allclose(tx(jnp.array(mat)), (u * s) @ vh, rtol=2e-4, atol=3e-5)
+    np.testing.assert_array_equal(tx(jnp.zeros_like(mat)), 0.0)
+
+
+def test_compiled_dion_gram_preserves_reference_fp16_rounding_between_iterations():
+    from auxinax.optim._dion_polar import dion_polar
+
+    trace = _trace("dion_gram")["fp16_polar"]
+    polar = jax.jit(
+        lambda x: dion_polar(x, 1e-8, use_gram=True, kernels=False, dtype="float16")
+    )
+    out = polar(jnp.array(trace["input"]))
+    np.testing.assert_allclose(out, trace["output"], rtol=0, atol=1e-3)

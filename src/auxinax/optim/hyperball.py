@@ -2,13 +2,14 @@
 
 Hyperball is a weight-decay alternative that constrains selected parameters to
 remain on the L2 sphere defined by their initialization norm.  Given a positive,
-unscaled optimizer direction ``u_t`` and parameter ``theta_t``, the selected leaf
+unscaled optimizer direction ``u_t`` and logical matrix ``theta_t``, the selected matrix
 update is
 
     d_t       = normalize(u_t + lambda * theta_t)
     theta'   = theta_t - lr * ||theta_0||_2 * d_t
-    theta_{t+1} = ||theta_0||_2 * theta' / max(||theta'||_2, eps)
+    theta_{t+1} = ||theta_0||_2 * theta' / ||theta'||_2
 
+An exactly zero trial point retains the previous weights,
 and the Optax update returned by this transform is ``theta_{t+1} - theta_t``.
 The transform is therefore terminal: do not append ``scale_by_learning_rate``
 after it.
@@ -17,12 +18,11 @@ after it.
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any, NamedTuple, cast
+from typing import Any, Literal, NamedTuple, cast
 
 import jax
 import jax.numpy as jnp
 import optax
-from optax._src import numerics
 
 import auxinax.optim.muon as optax_muon
 from auxinax.optim.adam import scale_by_adam
@@ -32,8 +32,12 @@ from auxinax.optim.aurora import (
 )
 from auxinax.optim.dimension_numbers import (
     WeightDimNumOrFn,
+    _get_dimension_numbers,
+    _make_dimension_numbers_mask,
     _make_matrix_partition_fns,
+    _normalize_axes,
 )
+from auxinax.optim.normuon import scale_by_normuon
 from auxinax.optim.orthogonalization import MUON_NS_COEFFS, MuonPreconditioning
 from auxinax.optim.prism import (
     _build_unscaled_prism_branch,
@@ -46,6 +50,7 @@ from auxinax.optim.psgd import (
 )
 from auxinax.optim.rmnp import _build_unscaled_rmnp_branch
 from auxinax.utils import (
+    AxisName,
     MomentumAccumulator,
     _fresh_prng_key,
     _has_nonzero_or_scheduled,
@@ -57,6 +62,9 @@ from auxinax.utils import (
     _validate_nonnegative_static_scalar,
     dist_reduce,
 )
+
+from .cautious import _cautious_mask
+from .convolution import ConvLayout
 
 MaskOrFn = Any | Callable[[optax.Params], Any] | None
 
@@ -72,29 +80,60 @@ def _is_array_like(x: Any) -> bool:
     return hasattr(x, "shape") and hasattr(x, "dtype")
 
 
-def _leaf_l2_norm(
-    x: jax.Array,
-    *,
-    axis_name: str | None = None,
-) -> jax.Array:
-    sq = jnp.sum(numerics.abs_sq(x.astype(jnp.float32)))
-    sq = dist_reduce(sq, axis_name, "sum")
-    return jnp.sqrt(sq)
+def _sphere_axes(param, layout):
+    if isinstance(layout, ConvLayout):
+        # The grouped representation is (group, output, input, *spatial).
+        return tuple(range(1, param.ndim + 1))
+    if layout is None:
+        return None
+    reduction, output = _normalize_axes(param, layout)
+    axes = reduction + output
+    return None if len(axes) == param.ndim else axes
 
 
-def _safe_norm(x: jax.Array, *, eps: float, axis_name: str | None) -> jax.Array:
-    return jnp.maximum(
-        _leaf_l2_norm(x, axis_name=axis_name),
-        jnp.asarray(eps, dtype=jnp.float32),
+def _sum_squares(x, axes):
+    return jnp.sum(
+        jnp.square(x.astype(jnp.float32)), axis=axes, keepdims=axes is not None
     )
 
 
-def _init_norm_tree(params: optax.Params, axis_name: str | None) -> optax.Params:
-    return jax.tree.map(
-        lambda p: p if _is_aux_leaf(p) else _leaf_l2_norm(p, axis_name=axis_name),
-        params,
-        is_leaf=_is_aux_leaf,
-    )
+def _norm(x, axes, axis_name):
+    return jnp.sqrt(dist_reduce(_sum_squares(x, axes), axis_name, "sum"))
+
+
+def _initial_radius(param, layout, selected, axis_name):
+    if _is_aux_leaf(param):
+        return param
+    if getattr(selected, "ndim", 0) != 0:
+        raise ValueError("hyperball_mask must select entire leaves")
+    if selected is False or _is_aux_leaf(selected):
+        return optax.MaskedNode()
+    axes = _sphere_axes(param, layout)
+    grouped = layout.group(param) if isinstance(layout, ConvLayout) else param
+    return _norm(grouped, axes, axis_name)
+
+
+def validate_hyperball_radii(state: optax.OptState) -> None:
+    """Check allocated radii once on the host after eager or compiled initialization.
+
+    Accepts the state of a complete optimizer, including partitions and chains.
+    Reports the parameter path for zero, underflowed or nonfinite logical radii.
+    Use Python boolean masks for static exclusions that should allocate no radius.
+    """
+    paths = {}
+    for path, substate in jax.tree.leaves_with_path(
+        state, is_leaf=lambda x: isinstance(x, HyperballState)
+    ):
+        if isinstance(substate, HyperballState):
+            for leaf_path, radius in jax.tree.leaves_with_path(substate.init_norm):
+                name = jax.tree_util.keystr(path + leaf_path) or "<root>"
+                paths[name] = jnp.all(jnp.isfinite(radius) & (radius > 0))
+    invalid = [name for name, valid in jax.device_get(paths).items() if not valid]
+    if invalid:
+        raise ValueError(
+            f"Hyperball requires positive finite initial radii at {', '.join(invalid)}. "
+            "Route zero-initialized weights to the auxiliary optimizer."
+        )
 
 
 def _all_true_mask(params: optax.Params) -> optax.Params:
@@ -122,28 +161,6 @@ def _mask_leaf_value(mask_leaf: Any) -> jax.Array:
     if _is_aux_leaf(mask_leaf):
         return jnp.asarray(False, dtype=jnp.bool_)
     return jnp.asarray(mask_leaf, dtype=jnp.bool_)
-
-
-def _caution_update(
-    grad: Any,
-    update: jax.Array,
-) -> jax.Array:
-    """Cautious-update masking with mean-preserving rescaling.
-
-    Elements whose update direction disagrees with ``grad`` are zeroed; retained
-    elements are rescaled by ``numel / max(num_retained, 1)``.  The sign test
-    mirrors HeavyBall's ``signbit(grad) == signbit(update)`` rule.
-    """
-    if _is_aux_leaf(grad):
-        return update
-
-    g = grad.astype(jnp.float32)
-    u = update.astype(jnp.float32)
-    keep = jnp.logical_not(jnp.signbit(g) ^ jnp.signbit(u))
-    keep_f = keep.astype(jnp.float32)
-    count = jnp.sum(keep_f)
-    scale = jnp.asarray(update.size, dtype=jnp.float32) / jnp.maximum(count, 1.0)
-    return jnp.where(keep, u * scale, jnp.zeros_like(u)).astype(jnp.float32)
 
 
 def _add_decay_to_direction(
@@ -175,6 +192,7 @@ def _hyperball_leaf_update(
     param: Any,
     init_norm: Any,
     raw_grad: Any,
+    layout: Any,
     hyperball_leaf: Any,
     decay_leaf: Any,
     *,
@@ -185,52 +203,64 @@ def _hyperball_leaf_update(
     cautious_weight_decay: bool,
     fallback_weight_decay: bool,
     eps: float,
-    axis_name: str | None,
+    axis_name: AxisName | None,
 ) -> Any:
-    if _is_aux_leaf(update) or _is_aux_leaf(param) or _is_aux_leaf(init_norm):
+    if _is_aux_leaf(update) or _is_aux_leaf(param):
         return update
 
-    u32 = update.astype(jnp.float32)
-    p32 = param.astype(jnp.float32)
-    n32 = init_norm.astype(jnp.float32)
-
-    hb = _mask_leaf_value(hyperball_leaf)
+    u = update.astype(jnp.float32)
+    p = param.astype(jnp.float32)
     decay_on = _mask_leaf_value(decay_leaf)
-    lr32 = jnp.asarray(learning_rate, dtype=jnp.float32)
-    fallback_lr32 = jnp.asarray(fallback_learning_rate, dtype=jnp.float32)
 
-    hyperball_direction = _add_decay_to_direction(
-        u32,
-        p32,
-        weight_decay,
-        decay_on,
-        cautious_weight_decay=cautious_weight_decay,
-    )
-    if caution:
-        caution_grad = update if _is_aux_leaf(raw_grad) else raw_grad
-        hyperball_direction = _caution_update(caution_grad, hyperball_direction)
-
-    hyperball_unit = hyperball_direction / _safe_norm(
-        hyperball_direction, eps=eps, axis_name=axis_name
-    )
-    hyperball_candidate = p32 - lr32 * hyperball_unit * n32
-    hyperball_projected = hyperball_candidate * (
-        n32 / _safe_norm(hyperball_candidate, eps=eps, axis_name=axis_name)
-    )
-    hyperball_delta = hyperball_projected - p32
-
-    fallback_direction = u32
-    if fallback_weight_decay:
-        fallback_direction = _add_decay_to_direction(
-            fallback_direction,
-            p32,
+    def with_decay(direction):
+        return _add_decay_to_direction(
+            direction,
+            param,
             weight_decay,
             decay_on,
             cautious_weight_decay=cautious_weight_decay,
         )
-    fallback_delta = -fallback_lr32 * fallback_direction
 
-    return jnp.where(hb, hyperball_delta, fallback_delta).astype(param.dtype)
+    def fallback():
+        return -jnp.asarray(fallback_learning_rate, jnp.float32) * (
+            with_decay(u) if fallback_weight_decay else u
+        )
+
+    if hyperball_leaf is False or _is_aux_leaf(init_norm):
+        return fallback()
+
+    direction = with_decay(u)
+    axes = _sphere_axes(param, layout)
+    grouped = isinstance(layout, ConvLayout)
+    if grouped:
+        direction, p = layout.group(direction), layout.group(p)
+    if caution:
+        grad = update if _is_aux_leaf(raw_grad) else raw_grad
+        if grouped:
+            grad = layout.group(grad)
+        direction, accepted, size = _cautious_mask(grad, direction, axes)
+        stats = jnp.stack((_sum_squares(direction, axes), accepted, size))
+        square, accepted, size = dist_reduce(stats, axis_name, "sum")
+        # Positive cautious rescaling cancels in normalization, except at the eps floor.
+        divisor = jnp.maximum(
+            jnp.sqrt(square), eps * jnp.maximum(accepted, 1) / jnp.maximum(size, 1)
+        )
+    else:
+        divisor = jnp.maximum(_norm(direction, axes, axis_name), eps)
+    unit = direction / divisor
+    step = -jnp.asarray(learning_rate, jnp.float32) * init_norm * unit
+    candidate = p + step
+    length = _norm(candidate, axes, axis_name)
+    # The origin has no radial projection. The previous point is feasible.
+    projected = candidate * (init_norm / jnp.where(length == 0, 1.0, length))
+    # Returning the original step on the sphere also preserves exact no-ops on GPU.
+    delta = jnp.where(length == init_norm, step, projected - p)
+    delta = jnp.where(length == 0, 0.0, delta)
+    if grouped:
+        delta = layout.ungroup(delta, param.shape)
+    if hyperball_leaf is True:
+        return delta
+    return jnp.where(hyperball_leaf, delta, fallback())
 
 
 def apply_hyperball(
@@ -239,12 +269,13 @@ def apply_hyperball(
     weight_decay_mask: MaskOrFn = None,
     *,
     hyperball_mask: MaskOrFn = None,
+    weight_dimension_numbers: WeightDimNumOrFn | None = None,
     fallback_learning_rate: optax.ScalarOrSchedule | None = None,
     fallback_weight_decay: bool = False,
     caution: bool = False,
     cautious_weight_decay: bool = False,
     eps: float = 1e-12,
-    axis_name: str | None = None,
+    axis_name: AxisName | None = None,
 ) -> optax.GradientTransformationExtraArgs:
     """Terminal Optax transform implementing Hyperball projection.
 
@@ -262,6 +293,8 @@ def apply_hyperball(
         hyperball_mask: Boolean tree/callable selecting leaves optimized by
             Hyperball. Defaults to rank >= 2 leaves, matching HeavyBall's matrix
             routing in ``HyperBallAdamW``.
+        weight_dimension_numbers: Matrix axes or convolution groups for each sphere.
+            With explicit layouts, unspecified leaves default to the auxiliary step.
         fallback_learning_rate: Learning rate for non-Hyperball leaves. Defaults to
             ``learning_rate``.
         fallback_weight_decay: If True, non-Hyperball leaves receive ordinary
@@ -274,8 +307,9 @@ def apply_hyperball(
             transformed direction is used.
         cautious_weight_decay: If True, applies decay elementwise only where
             ``sign(param) == sign(direction)``.
-        eps: Minimum norm divisor.
-        axis_name: Optional pmap axis name for distributed L2-norm reductions.
+        eps: Minimum direction norm divisor.
+        axis_name: Named map axes that partition a logical matrix; omit for
+            global JAX arrays and exclude replica or independent-layer axes.
 
     Returns:
         A terminal ``GradientTransformationExtraArgs``.
@@ -285,11 +319,31 @@ def apply_hyperball(
     if isinstance(weight_decay, (int, float)):
         _validate_nonnegative_static_scalar("weight_decay", weight_decay)
 
+    def routes(params):
+        if weight_dimension_numbers is None:
+            layouts = jax.tree.map(lambda _: None, params)
+            default = _default_rank2_hyperball_mask
+        else:
+            layouts = _get_dimension_numbers(weight_dimension_numbers, params)
+
+            def default(p):
+                return _make_dimension_numbers_mask(layouts, p)
+
+        mask = _resolve_mask(hyperball_mask, params, default)
+        return layouts, mask
+
     def init_fn(params: optax.Params) -> HyperballState:
         _reject_complex_tree(params, "Hyperball")
+        layouts, mask = routes(params)
         return HyperballState(
             count=jnp.zeros([], dtype=jnp.int32),
-            init_norm=_init_norm_tree(params, axis_name),
+            init_norm=jax.tree.map(
+                lambda p, d, h: _initial_radius(p, d, h, axis_name),
+                params,
+                layouts,
+                mask,
+                is_leaf=_is_aux_leaf,
+            ),
         )
 
     def update_fn(
@@ -314,20 +368,21 @@ def apply_hyperball(
         )
         wd_step = _resolve_scalar(weight_decay, hyperball_state.count)
 
-        resolved_hyperball_mask = _resolve_mask(
-            hyperball_mask, params, _default_rank2_hyperball_mask
-        )
+        layouts, resolved_hyperball_mask = routes(params)
         resolved_weight_decay_mask = _resolve_mask(
             weight_decay_mask, params, _all_true_mask
         )
-        raw_grad = extra_args.get("grad", extra_args.get("raw_gradients", updates))
+        raw_grad = extra_args.get("grad")
+        if raw_grad is None:
+            raw_grad = extra_args.get("raw_gradients")
 
         new_updates = jax.tree.map(
-            lambda u, p, n, g, hbm, wdm: _hyperball_leaf_update(
+            lambda u, p, n, g, layout, hbm, wdm: _hyperball_leaf_update(
                 u,
                 p,
                 n,
                 g,
+                layout,
                 hbm,
                 wdm,
                 learning_rate=lr_step,
@@ -342,7 +397,8 @@ def apply_hyperball(
             updates,
             params,
             hyperball_state.init_norm,
-            raw_grad,
+            updates if raw_grad is None else raw_grad,
+            layouts,
             resolved_hyperball_mask,
             resolved_weight_decay_mask,
             is_leaf=_is_aux_leaf,
@@ -393,6 +449,18 @@ def _build_unscaled_adam_branch(
     )
 
 
+def _chain_hyperball(caution, direction, terminal):
+    chain = optax.chain(direction, terminal)
+    if not caution:
+        return chain
+
+    def update(updates, state, params=None, **extra_args):
+        extra_args.setdefault("raw_gradients", updates)
+        return chain.update(updates, state, params, **extra_args)
+
+    return optax.GradientTransformationExtraArgs(chain.init, update)
+
+
 def _partitioned_matrix_hyperball(
     *,
     matrix_label: str,
@@ -400,6 +468,7 @@ def _partitioned_matrix_hyperball(
     adam_branch: optax.GradientTransformation,
     param_labels: Any,
     default_hyperball_mask: MaskOrFn,
+    weight_dimension_numbers: WeightDimNumOrFn,
     learning_rate: optax.ScalarOrSchedule,
     fallback_learning_rate: optax.ScalarOrSchedule,
     weight_decay: optax.ScalarOrSchedule,
@@ -423,7 +492,8 @@ def _partitioned_matrix_hyperball(
         param_labels=param_labels,
     )
 
-    return optax.chain(
+    return _chain_hyperball(
+        caution,
         partitioned_updates,
         apply_hyperball(
             learning_rate=learning_rate,
@@ -431,6 +501,7 @@ def _partitioned_matrix_hyperball(
             weight_decay=weight_decay,
             weight_decay_mask=weight_decay_mask,
             hyperball_mask=resolved_hyperball_mask,
+            weight_dimension_numbers=weight_dimension_numbers,
             fallback_weight_decay=fallback_weight_decay,
             caution=caution,
             cautious_weight_decay=cautious_weight_decay,
@@ -447,10 +518,12 @@ def adamw_hyperball(
     eps: jax.typing.ArrayLike = 1e-8,
     eps_root: jax.typing.ArrayLike = 0.0,
     mu_dtype: jax.typing.DTypeLike | None = None,
-    weight_decay: optax.ScalarOrSchedule = 1e-4,
+    weight_decay: optax.ScalarOrSchedule = 0.0,
     weight_decay_mask: MaskOrFn = None,
     *,
     hyperball_mask: MaskOrFn = None,
+    weight_dimension_numbers: WeightDimNumOrFn | None = None,
+    fallback_learning_rate: optax.ScalarOrSchedule | None = None,
     fallback_weight_decay: bool = False,
     caution: bool = False,
     cautious_weight_decay: bool = False,
@@ -463,7 +536,8 @@ def adamw_hyperball(
     key: jax.Array | None = None,
 ) -> optax.GradientTransformationExtraArgs:
     """Adam with Hyperball replacing decoupled weight decay on selected leaves."""
-    return optax.chain(
+    return _chain_hyperball(
+        caution,
         scale_by_adam(
             b1=b1,
             b2=b2,
@@ -484,6 +558,8 @@ def adamw_hyperball(
             weight_decay=weight_decay,
             weight_decay_mask=weight_decay_mask,
             hyperball_mask=hyperball_mask,
+            weight_dimension_numbers=weight_dimension_numbers,
+            fallback_learning_rate=fallback_learning_rate,
             fallback_weight_decay=fallback_weight_decay,
             caution=caution,
             cautious_weight_decay=cautious_weight_decay,
@@ -496,8 +572,8 @@ def adamw_hyperball(
 def muon_hyperball(
     learning_rate: optax.ScalarOrSchedule,
     ns_coeffs: optax_muon.MuonNsCoeffs = MUON_NS_COEFFS,
-    ns_steps: jax.typing.ArrayLike = 5,
-    beta: jax.typing.ArrayLike = 0.95,
+    ns_iters: jax.typing.ArrayLike = 5,
+    beta1: jax.typing.ArrayLike = 0.95,
     eps: jax.typing.ArrayLike = 1e-8,
     weight_decay: optax.ScalarOrSchedule = 0.0,
     weight_decay_mask: MaskOrFn = None,
@@ -518,6 +594,7 @@ def muon_hyperball(
         optax_muon.orthogonalize_via_newton_schulz
     ),
     hyperball_mask: MaskOrFn = None,
+    hyperball_dimension_numbers: WeightDimNumOrFn | None = None,
     fallback_weight_decay: bool = False,
     caution: bool = False,
     cautious_weight_decay: bool = False,
@@ -527,7 +604,7 @@ def muon_hyperball(
     magma_tau: float = 2.0,
     axis_name: str | None = None,
     key: jax.Array | None = None,
-    adam_nesterov: bool | None = None,
+    adam_nesterov: bool | None = False,
 ) -> optax.GradientTransformationExtraArgs:
     """Muon/Adam partition with Hyperball replacing decoupled weight decay.
 
@@ -543,8 +620,8 @@ def muon_hyperball(
     partition = _make_matrix_partition_fns(muon_weight_dimension_numbers, "muon")
     muon_branch = optax_muon._build_unscaled_muon_branch(
         ns_coeffs=ns_coeffs,
-        ns_steps=ns_steps,
-        beta=beta,
+        ns_iters=ns_iters,
+        beta1=beta1,
         eps=eps,
         mu_dtype=mu_dtype,
         nesterov=nesterov,
@@ -582,6 +659,9 @@ def muon_hyperball(
         adam_branch=adam_branch,
         param_labels=partition.labels,
         default_hyperball_mask=partition.default_mask,
+        weight_dimension_numbers=partition.resolve
+        if hyperball_dimension_numbers is None
+        else hyperball_dimension_numbers,
         learning_rate=learning_rate,
         fallback_learning_rate=adam_learning_rate,
         weight_decay=weight_decay,
@@ -592,6 +672,54 @@ def muon_hyperball(
         cautious_weight_decay=cautious_weight_decay,
         hyperball_eps=hyperball_eps,
         axis_name=axis_name,
+    )
+
+
+def track3_hyperball(
+    method: Literal["adam", "muon", "normuon"],
+    learning_rate: optax.ScalarOrSchedule,
+    *,
+    weight_dimension_numbers: WeightDimNumOrFn,
+    auxiliary_optimizer: optax.GradientTransformation,
+) -> optax.GradientTransformationExtraArgs:
+    """Track 3 hidden-matrix direction with the caller's auxiliary optimizer.
+
+    Pass matrix layouts for hidden projections and None for embeddings, gains,
+    biases or readout. To match the author's (out, in) matrices, assign output
+    features to the layout's reduction_axis (matrix rows) and input features
+    to output_axis (columns). The auxiliary transform owns its learning-rate schedule.
+    Auxinax performs Newton-Schulz in FP32 and anchors radii to initialization.
+    """
+    partition = _make_matrix_partition_fns(
+        weight_dimension_numbers, method, "auxiliary"
+    )
+    if method == "adam":
+        direction = scale_by_adam(b1=0.9, b2=0.95)
+    elif method in ("muon", "normuon"):
+        direction = scale_by_normuon(
+            ns_coeffs=(2.0, -1.5, 0.5),
+            ns_iters=12,
+            beta1=0.95,
+            beta2=0.95 if method == "normuon" else None,
+            eps=1e-10,
+            normalization_axis="auto",
+            normalization_rescale="track3",
+            bias_correction=False,
+            weight_dimension_numbers=partition.masked_specs,
+        )
+    else:
+        raise ValueError(f"Unknown Track 3 Hyperball method {method!r}")
+    projected = optax.chain(
+        direction,
+        apply_hyperball(
+            learning_rate,
+            weight_dimension_numbers=partition.masked_specs,
+            eps=1e-10,
+        ),
+    )
+    # A distinct label is required even when Adam supplies both directions.
+    return optax.partition(
+        {method: projected, "auxiliary": auxiliary_optimizer}, partition.labels
     )
 
 
@@ -614,6 +742,7 @@ def rmnp_hyperball(
     rmnp_weight_dimension_numbers: WeightDimNumOrFn | None = None,
     consistent_rms: jax.typing.ArrayLike | None = None,
     hyperball_mask: MaskOrFn = None,
+    hyperball_dimension_numbers: WeightDimNumOrFn | None = None,
     fallback_weight_decay: bool = False,
     caution: bool = False,
     cautious_weight_decay: bool = False,
@@ -661,6 +790,9 @@ def rmnp_hyperball(
         adam_branch=adam_branch,
         param_labels=partition.labels,
         default_hyperball_mask=partition.default_mask,
+        weight_dimension_numbers=partition.resolve
+        if hyperball_dimension_numbers is None
+        else hyperball_dimension_numbers,
         learning_rate=learning_rate,
         fallback_learning_rate=adam_learning_rate,
         weight_decay=weight_decay,
@@ -714,6 +846,7 @@ def kron_hyperball(
     key: jax.Array | None = None,
     *,
     hyperball_mask: MaskOrFn = None,
+    weight_dimension_numbers: WeightDimNumOrFn | None = None,
     fallback_weight_decay: bool = False,
     caution: bool = False,
     cautious_weight_decay: bool = False,
@@ -755,13 +888,15 @@ def kron_hyperball(
         axis_name=axis_name,
         key=key,
     )
-    return optax.chain(
+    return _chain_hyperball(
+        caution,
         optax.GradientTransformation(kron_transform.init, kron_transform.update),
         apply_hyperball(
             learning_rate=learning_rate,
             weight_decay=weight_decay,
             weight_decay_mask=weight_decay_mask,
             hyperball_mask=hyperball_mask,
+            weight_dimension_numbers=weight_dimension_numbers,
             fallback_weight_decay=fallback_weight_decay,
             caution=caution,
             cautious_weight_decay=cautious_weight_decay,
@@ -808,6 +943,7 @@ def prism_hyperball(
     prism_weight_dimension_numbers: WeightDimNumOrFn | None = None,
     *,
     hyperball_mask: MaskOrFn = None,
+    hyperball_dimension_numbers: WeightDimNumOrFn | None = None,
     caution: bool = False,
     cautious_weight_decay: bool = False,
     hyperball_eps: float = 1e-12,
@@ -874,6 +1010,9 @@ def prism_hyperball(
         adam_branch=adam_branch,
         param_labels=partition.labels,
         default_hyperball_mask=partition.default_mask,
+        weight_dimension_numbers=partition.resolve
+        if hyperball_dimension_numbers is None
+        else hyperball_dimension_numbers,
         learning_rate=learning_rate,
         fallback_learning_rate=adam_learning_rate,
         weight_decay=weight_decay,
@@ -925,6 +1064,7 @@ def _partitioned_aurora_hyperball(
     adam_eps: float,
     aurora_weight_dimension_numbers: AuroraWeightDimNumOrFn | None,
     hyperball_mask: MaskOrFn,
+    hyperball_dimension_numbers: WeightDimNumOrFn | None,
     caution: bool,
     cautious_weight_decay: bool,
     hyperball_eps: float,
@@ -990,6 +1130,9 @@ def _partitioned_aurora_hyperball(
         adam_branch=adam_branch,
         param_labels=partition.labels,
         default_hyperball_mask=partition.default_mask,
+        weight_dimension_numbers=partition.resolve
+        if hyperball_dimension_numbers is None
+        else hyperball_dimension_numbers,
         learning_rate=learning_rate,
         fallback_learning_rate=adam_learning_rate,
         weight_decay=weight_decay,
@@ -1036,6 +1179,7 @@ def aurora_hyperball(
     aurora_weight_dimension_numbers: AuroraWeightDimNumOrFn | None = None,
     *,
     hyperball_mask: MaskOrFn = None,
+    hyperball_dimension_numbers: WeightDimNumOrFn | None = None,
     caution: bool = False,
     cautious_weight_decay: bool = False,
     hyperball_eps: float = 1e-12,
@@ -1079,6 +1223,7 @@ def aurora_hyperball(
         adam_eps=adam_eps,
         aurora_weight_dimension_numbers=aurora_weight_dimension_numbers,
         hyperball_mask=hyperball_mask,
+        hyperball_dimension_numbers=hyperball_dimension_numbers,
         caution=caution,
         cautious_weight_decay=cautious_weight_decay,
         hyperball_eps=hyperball_eps,
@@ -1121,6 +1266,7 @@ def riemannian_aurora_hyperball(
     aurora_weight_dimension_numbers: AuroraWeightDimNumOrFn | None = None,
     *,
     hyperball_mask: MaskOrFn = None,
+    hyperball_dimension_numbers: WeightDimNumOrFn | None = None,
     caution: bool = False,
     cautious_weight_decay: bool = False,
     hyperball_eps: float = 1e-12,
@@ -1164,6 +1310,7 @@ def riemannian_aurora_hyperball(
         adam_eps=adam_eps,
         aurora_weight_dimension_numbers=aurora_weight_dimension_numbers,
         hyperball_mask=hyperball_mask,
+        hyperball_dimension_numbers=hyperball_dimension_numbers,
         caution=caution,
         cautious_weight_decay=cautious_weight_decay,
         hyperball_eps=hyperball_eps,
@@ -1186,4 +1333,6 @@ __all__ = [
     "riemannian_aurora_hyperball",
     "rmnp_hyperball",
     "scale_by_hyperball",
+    "track3_hyperball",
+    "validate_hyperball_radii",
 ]

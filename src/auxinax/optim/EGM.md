@@ -57,13 +57,17 @@ momentum-masked (`magma`) optimizers.
 
   - `dion` tracks a residual and a right basis. `dion2` and `dion3` share selected-slice feedback. Their
     `selection_shards` setting gives each contiguous partition its own top-k quota. Dion3 also tracks a variance per row
-    and updates it on selection (`[dion.py]`).
+    and updates it on selection (`[dion.py]`). `[_dion_polar.py]` implements the five-step Gram polynomial with a
+    restart after two iterations, direct square-matrix iterations and FP32 accumulation. The triangular Pallas kernel
+    runs on eligible local CUDA matrices. Global model-parallel contractions remain partitionable.
   - `MomentumAccumulator`, `MuonState`, `MuonDimensionNumbers`, `MuonNsCoeffs`, `scale_by_muon`, `scale_by_muon_shape`
     (`scale_by_shape`), `muon`, plus re-exported `orthogonalize_via_newton_schulz`, `polar_express_coeffs`, and
-    `resolve_ns_coeffs` (`[muon.py:__all__]`).
+    `resolve_ns_coeffs` (`[muon.py:__all__]`). Muon, SODA Muon and Muon Hyperball configure momentum with `beta1` and
+    the polynomial iteration count with `ns_iters`.
   - `NorMuonNormalizationAxis`, `NorMuonRescale`, `ScaleByNorMuonState`, `scale_by_normuon`, `scale_by_normuon_shape`,
     `normuon`, `contramuon`, `contranormuon` (`[normuon.py:__all__]`). `ScaleByNorMuonState.nu` is `None` when
-    `beta2=None`.
+    `beta2=None`. Track 3 uses uncorrected EMA lookahead, a 1e-7 polar norm offset, aspect scaling before the short-axis
+    variance estimate and a variance floor before inverse-square-root scaling.
   - `ScaleByTrasMuonState`, `scale_by_trasmuon`, `trasmuon` (`[trasmuon.py:__all__]`).
   - `ScaleByPionState`, `scale_by_pion`, `pion` (`[pion.py]`).
   - `PrismDimensionNumbers`, `ScaleByPrismState`, `get_equinox_prism_spec`, `scale_by_prism`, `prism` (`[prism.py]`).
@@ -77,7 +81,10 @@ momentum-masked (`magma`) optimizers.
 
   - `HyperballState`, `apply_hyperball` (`scale_by_hyperball`), `adamw_hyperball`, `muon_hyperball`, `rmnp_hyperball`,
     `kron_hyperball`, `prism_hyperball`, `aurora_hyperball`, `riemannian_aurora_hyperball`
-    (`hyperball_riemannian_aurora`) (`[hyperball.py]`).
+    (`hyperball_riemannian_aurora`), `track3_hyperball` and `validate_hyperball_radii` (`[hyperball.py]`). Static
+    auxiliary leaves own no radius. Each selected matrix or convolution group owns its FP32 initial radius. Wrappers
+    pass the original gradient to cautious masking, whose counts reduce over that same matrix. Projected deltas stay
+    FP32 until parameter application. A zero trial point keeps the previous weights.
   - `SodaState`, `soda`, `soda_adam`, `soda_prism`, `soda_kron`, `soda_muon`, `soda_rmnp` (`[soda.py:__all__]`).
   - `global_l2_norm`, `sam_perturbation`, `add_perturbation` (`[sam.py:__all__]`). ASAM uses an inclusion mask and an
     optional adaptive scaling mask. Absent gradient leaves preserve the corresponding parameters during perturbation.
@@ -162,7 +169,7 @@ momentum-masked (`magma`) optimizers.
   (`[adam8.py:_dynamic_codebook_values]`, `[adam8.py:_zero_code_for_quantizer]`, `[convolution.py:_small_dft]`).
 
 - Distributed SPMD collectives (`[_matrix_runtime.py:_tree_global_norm]`, `[magma.py:apply_magma_internal]`,
-  `[psgd.py:scale_by_kron]`, `[hyperball.py:_leaf_l2_norm]`, `[sam.py:global_l2_norm]`): Emits cross-device reductions
+  `[psgd.py:scale_by_kron]`, `[hyperball.py:_norm]`, `[sam.py:global_l2_norm]`): Emits cross-device reductions
   (`dist_reduce` / `jax.lax.psum` / `jax.lax.pmean` / `jax.lax.pmax` / `jax.lax.pmin`) across `axis_name` or
   partition/replicated axes when configured. Magma reduces cosine statistics across shards of a block and shares replica
   zero's entire typed key for a single Bernoulli draw.

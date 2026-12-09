@@ -85,7 +85,9 @@
     "soda_muon",
     "soda_prism",
     "soda_rmnp",
+    "track3_hyperball",
     "trasmuon",
+    "validate_hyperball_radii",
     "wsd_schedule"
   ],
   "auxinax.optim": [

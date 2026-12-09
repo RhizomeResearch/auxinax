@@ -248,7 +248,7 @@ def test_soda_kron():
 @pytest.mark.parametrize(
     "optimizer_fn, kwargs",
     [
-        pytest.param(soda_muon, {"ns_steps": 2}, id="muon"),
+        pytest.param(soda_muon, {"ns_iters": 2}, id="muon"),
         pytest.param(soda_rmnp, {}, id="rmnp"),
     ],
 )
@@ -268,7 +268,7 @@ def test_soda_matrix_wrapper(optimizer_fn, kwargs):
 @pytest.mark.parametrize(
     "optimizer_fn, kwargs",
     [
-        pytest.param(soda_muon, {"ns_steps": 2}, id="muon"),
+        pytest.param(soda_muon, {"ns_iters": 2}, id="muon"),
         pytest.param(soda_rmnp, {}, id="rmnp"),
     ],
 )
@@ -325,7 +325,7 @@ def test_soda_muon_forwards_key(monkeypatch):
         lambda: soda_muon(
             learning_rate=0.01,
             total_steps=20,
-            ns_steps=2,
+            ns_iters=2,
             mu_dtype=jnp.bfloat16,
         ),
         lambda: soda_rmnp(

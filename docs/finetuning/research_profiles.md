@@ -44,6 +44,13 @@ Both Shampoo profiles floor inverse-root eigenvalues at the FP32 resolution of e
 rank-deficient gradients, where roundoff in a nominally zero eigenvalue can amplify an update by orders of magnitude.
 Below that resolution, a smaller `matrix_epsilon` cannot recover the missing precision.
 
+### Track 3 hidden-matrix optimizers
+
+`ax.track3_hyperball` exposes the AdamH, MuonH and NorMuonH hidden-matrix updates with a separately configurable
+auxiliary optimizer. Five-step reference fixtures exercise the archived PyTorch training code in both matrix storage
+orders. A separate small-gradient replay covers the NorMuonH variance floor.
+[Settings, layout routing and precision differences](../optimizers/wrappers.md#transformer-routing-and-track-3-recipes)
+
 ### Convolution kernels
 
 Choose the geometry per parameter. Auxinax's default matrix routing selects real rank-two weights. The opt-in Equinox
@@ -103,9 +110,13 @@ Four-step FP32 tests cover Optax's factored and dense paths, a changing LR, mome
 | Dion3 (NorDion2) | Select output rows and use NorMuon normalization on those rows. This adds one FP32 variance value per row.                  | `mu` damps selected momentum. `muon_beta2` controls variance. `fraction` has the same meaning as in Dion2.                                                                                     |
 
 Use `axft.DionConfig`, `axft.Dion2Config`, `axft.Dion3Config` or `axft.AdafactorConfig` with `compile_optimizer`. Dion2
-and Dion3 treat leading dimensions as independent matrices and use five FP32 Polar Express iterations. Vectors and
-scalars use AdamW. Original Dion also sends tensors with more than two axes to AdamW. The default spectral LR adjustment
-multiplies a matrix's direction by `sqrt(rows / columns)`. Direct constructors accept an Optax schedule.
+and Dion3 treat leading dimensions as independent matrices. Dion3 defaults to five FP32 Polar Express iterations in the
+restarted Gram formulation, with a triangular CUDA kernel for eligible local products. `polar_dtype="float16"` uses the
+authors' polynomial storage precision. `use_symmetric_kernels=False` measures dense products and
+`use_gram_newton_schulz=False` selects the standard Dion2 polynomial.
+[Dion3 controls and mesh dispatch](../optimizers/low_rank.md#dion3-orthogonalization). Vectors and scalars use AdamW.
+Original Dion also sends tensors with more than two axes to AdamW. The default spectral LR adjustment multiplies a
+matrix's direction by `sqrt(rows / columns)`. Direct constructors accept an Optax schedule.
 [Dion paper](https://arxiv.org/abs/2504.05295), [Dion3 paper](https://arxiv.org/abs/2608.11612) and
 [Microsoft implementation](https://github.com/microsoft/dion/tree/7692479288f928a3d61d1cc58137b4dbe4f71000).
 

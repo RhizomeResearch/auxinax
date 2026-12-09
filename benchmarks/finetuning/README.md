@@ -264,3 +264,90 @@ direct short-kernel DFT reduced four-device Muon update time from 0.564 ms to 0.
 critical grid. Single-device time fell from 0.266 ms to 0.205 ms. The cuBLAS workspace remained. The file includes both
 transform implementations, both mesh sizes and collective instruction counts.
 [Kernel sharding measurements](convolution_sharding.csv)
+
+The earlier Dion3 measurements above used standard Newton–Schulz. The accelerated backend measurements below record both
+latency and temporary storage.
+
+## Hyperball and learned row gains
+
+`hyperball.py` compares the Track 3 matrix recipes and an experimental row-sphere decoder on the same tokens. The
+two-block causal Transformer uses four attention heads, BF16 forward operations, sinusoidal positions and FP32
+parameters by default. The row-gain arm factors each hidden matrix into unit output rows and trainable gains. It uses a
+whole-matrix Muon direction, subtracts its radial component per row, and applies the exact scalar polar retraction. The
+gains receive auxiliary Adam updates. This initializes the effective matrix identically across arms. Pass
+`--storage bf16` to measure direct BF16 updates with deterministic parameter rounding.
+
+Run each seed and optimizer in a fresh process for comparable allocator peak memory. The final 10% of the corpus is held
+out, and every arm evaluates the same 16 held-out batches. Throughput excludes compilation and validation and includes
+training batch transfers. Device memory is the maximum allocator high-water mark over local GPUs, including
+initialization and warm-up. Optimizer-state bytes are logical bytes counted once across replicas.
+
+```bash
+curl -fL https://raw.githubusercontent.com/karpathy/char-rnn/6f9487a6fe5b420b7ca9afb0d7c078e37c1d1b4e/data/tinyshakespeare/input.txt -o /tmp/shakespeare.txt
+for seed in 0 1 2; do
+    for method in adam muon normuon row-gain; do
+        XLA_PYTHON_CLIENT_PREALLOCATE=false python benchmarks/finetuning/hyperball.py \
+            /tmp/shakespeare.txt --method "$method" --seed "$seed" --batch 64 --width 128 --length 64 --steps 150
+    done
+done
+python benchmarks/finetuning/hyperball_reductions.py --count 16 --width 256
+```
+
+The reduction microbenchmark compares independent `psum` operations with packing only local sums into a vector. Both
+paths perform the two successive normalizations and check agreement of the resulting weights.
+
+Eight H100 SXM GPUs, JAX 0.11.1 and 614,400 training tokens per run gave these results. Loss is held-out cross-entropy
+in nats, reported as mean ± sample standard deviation over three seeds. Throughput is the median run.
+
+| Hidden matrix update          | Validation loss |  Tokens/s | State bytes | Peak MiB/device |
+| ----------------------------- | --------------: | --------: | ----------: | --------------: |
+| Track 3 AdamH                 | 2.5810 ± 0.0245 | 1,376,291 |   2,621,508 |          210.50 |
+| Track 3 MuonH                 | 2.0967 ± 0.0208 |   923,106 |   1,572,932 |          210.50 |
+| Track 3 NorMuonH              | 2.0902 ± 0.0104 |   818,084 |   1,581,124 |          210.50 |
+| Row sphere with learned gains | 2.0616 ± 0.0050 | 1,101,383 |   1,587,228 |          210.50 |
+
+These runs compare complete recipes at a common learning rate of 0.018. The row-gain arm uses five Muon iterations and
+the two Track 3 Muon variants use twelve. Direct BF16 AdamH finished at 2.5599 on seed zero, compared with 2.5962 for
+FP32 storage. The loss ranking describes this decoder and token budget. [Individual trials](hyperball_trials.csv)
+
+Packing the two successive rounds of local statistics across 16 matrices took 0.864 ms at width 256 and 0.922 ms at
+width 1024. Independent reductions took 0.950 and 0.995 ms respectively. The width-1024 executable requested 1,408
+temporary bytes per GPU for packing and 10,368 for independent reductions.
+
+## Dion3 fractional updates and Gram Newton–Schulz
+
+`dion3.py` times the full compiled optimizer update with fixed FP32 gradients and weights. Each row uses one H100 SXM,
+five warmups and the median of 100 synchronized calls. Temporary storage is the compiled XLA executable's per-device
+allocation. Pass `--case gram-symmetric` (or another named backend) in a fresh process to record the GPU allocator
+high-water mark, including compilation and warmup. State size, selected fraction, dtype and emitted symmetric
+custom-call count are in the [raw trials](dion3_trials.csv).
+
+```bash
+python benchmarks/finetuning/dion3.py --rows 2048 --columns 4096 --fraction 0.25 --polar-dtype float16 --repeats 100
+```
+
+| Matrix      | Fraction | Polar   | Standard dense ms / MiB | Gram dense ms / MiB | Gram symmetric ms / MiB |
+| ----------- | -------: | ------- | ----------------------: | ------------------: | ----------------------: |
+| 1024 × 2048 |     0.25 | FLOAT32 |           0.356 / 36.01 |       0.307 / 38.01 |            0.333 / 4.25 |
+| 2048 × 4096 |     0.25 | FLOAT32 |           0.892 / 25.01 |       0.696 / 25.01 |           0.648 / 25.01 |
+| 2048 × 4096 |     0.25 | FLOAT16 |           0.481 / 12.51 |       0.392 / 16.01 |           0.354 / 12.01 |
+| 4096 × 8192 |     0.25 | FLOAT16 |           1.083 / 82.02 |       0.855 / 64.02 |           1.068 / 48.02 |
+| 1024 × 2048 |      1.0 | FLOAT16 |           0.374 / 44.00 |       0.438 / 48.00 |           0.476 / 14.00 |
+
+All eligible rectangular Gram runs emitted 16 triangular GEMMs. At 4096 × 8192 in FP16 the dense Gram backend had the
+lowest median latency. The symmetric backend used 16 MiB less temporary storage with identical persistent state. In
+separate fresh processes with preallocation disabled, the allocator high-water mark was 768 MiB for dense Gram and
+688.05 MiB for symmetric Gram. The isolated timings were 0.839 ms and 1.058 ms, respectively.
+
+On four H100s, row-sharded and column-sharded 512 × 384 BF16 weights matched the selected rows of a single-device
+reference across three changing gradients, with FP32 and FP16 polynomial storage. The global update preserved weight
+placement. Independent 512 × 320 matrices mapped across four GPUs dispatched the triangular kernel locally and matched
+the dense update. Eight-H100 runs on JAX 0.11.1 and 0.12.1 covered automatically sharded inputs outside an active mesh
+context, manual per-device kernels, ragged and diagonal tiles, and the pinned optimizer traces.
+
+A separate single-seed training check used the same two-block byte decoder at width 512, BF16 forward operations, FP32
+weights, 100 updates of 16 × 32 tokens, fraction 0.5 and hidden-matrix LR 0.01. Embeddings and the output head used Adam
+at 0.001. Held-out loss started at 6.0013. It reached 2.7947 and 2.7895 for FP32 Gram with symmetric and dense products,
+and 2.7878 and 2.7884 for FP16. The symmetric training executables contained 180 triangular custom calls. This short run
+checks training behavior with the kernels active. The paper's large-model accuracy claims require a different training
+budget.

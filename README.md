@@ -183,7 +183,7 @@ params = ax.apply_updates(params, updates, stochastic=False)
 | Spectral and geometric  | `prism`, `aurora`, `riemannian_aurora`, `pion`                                  | `PrismConfig`, `AuroraConfig`                                              | [Spectral optimizers](docs/optimizers/spectral.md)     |
 | Preconditioned          | `kron` (PSGD), `soap`, `shampoo`                                                | `KronConfig`, `SOAPConfig`, `ShampooConfig`                                | [Preconditioned](docs/optimizers/preconditioned.md)    |
 | Low-rank and projected  | `dion`, `dion2`, `dion3`, GaLore, APOLLO                                        | `DionConfig`, `Dion2Config`, `Dion3Config`, `GaLoreConfig`, `APOLLOConfig` | [Low-rank optimizers](docs/optimizers/low_rank.md)     |
-| Wrappers                | Hyperball norm-preserving decay, SODA, SAM perturbations                        | SAM and ASAM steps                                                         | [Wrappers](docs/optimizers/wrappers.md)                |
+| Wrappers                | Hyperball fixed-radius updates and Track 3 recipes, SODA, SAM                   | SAM and ASAM steps                                                         | [Wrappers](docs/optimizers/wrappers.md)                |
 | Schedules               | Warmup-stable-decay, power decay, cosine annealing, Schedule-Free wrappers      | `ScheduleFreeConfig`, `ScheduleConfig`                                     | [Schedules](docs/schedules.md)                         |
 | Convolutions            | Fourier and flattened kernel layouts for matrix optimizers (Muon-C)             | `convolution_spec="fourier"`                                               | [Convolution kernels](docs/optimizers/convolutions.md) |
 
