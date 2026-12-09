@@ -206,16 +206,16 @@ shrinks with the learning rate. Three consequences follow:
   with a numeric `b2`. Route large embedding tables and output heads to the fallback with a
   `pion_weight_dimension_numbers` tree that holds `None` for them.
 
-| Argument                        | Default  | Meaning                                                                                                             |
-| ------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------- |
-| `learning_rate`                 | required | Rotation step size; a number or an Optax schedule                                                                   |
-| `b1`                            | `0.9`    | Decay of the two first moments                                                                                      |
-| `b2`                            | `None`   | `None` uses first moments only. A number in `[0, 1)` allocates second moments and normalizes each direction by them |
-| `rms_constant`                  | `0.2`    | The first-order step has root-mean-square `learning_rate * rms_constant`                                            |
-| `alternating`                   | `False`  | `False` rotates both sides every step. `True` rotates one side per step, starting with the right (column) side      |
-| `weight_decay`                  | `0.0`    | Decoupled decay on the AdamW fallback only                                                                          |
-| `adam_learning_rate`            | `None`   | Fallback learning rate; `None` uses `learning_rate`                                                                 |
-| `pion_weight_dimension_numbers` | `None`   | Which leaves Pion manages; `None` selects real rank-2 leaves                                                        |
+| Argument                        | Default  | Meaning                                                                                                                                                               |
+| ------------------------------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `learning_rate`                 | required | Rotation step size; a number or an Optax schedule                                                                                                                     |
+| `b1`                            | `0.9`    | Decay of the two first moments                                                                                                                                        |
+| `b2`                            | `None`   | `None` uses first moments only. A number in `[0, 1)` allocates second moments and normalizes each direction by them                                                   |
+| `rms_constant`                  | `0.2`    | The first-order step has root-mean-square `learning_rate * rms_constant`                                                                                              |
+| `alternating`                   | `False`  | `False` rotates both sides every step. `True` rotates one side per step, starting with the right (column) side                                                        |
+| `weight_decay`                  | `0.0`    | Decoupled decay on the AdamW fallback only                                                                                                                            |
+| `adam_learning_rate`            | `None`   | Fallback learning rate; `None` uses `learning_rate`. `adam_b1=0.9`, `adam_b2=0.999`, `adam_eps=1e-8`, `adam_eps_root=0.0` and `adam_nesterov=False` tune the fallback |
+| `pion_weight_dimension_numbers` | `None`   | Which leaves Pion manages; `None` selects real rank-2 leaves                                                                                                          |
 
 Reference: *Pion: A Spectrum-Preserving Optimizer via Orthogonal Equivalence Transformation* (Shi et al., 2026,
 [arXiv:2605.12492](https://arxiv.org/abs/2605.12492)); BibTeX in [references](references.md). The

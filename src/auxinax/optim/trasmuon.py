@@ -416,11 +416,13 @@ def trasmuon(
     mu_dtype: jax.typing.DTypeLike | None = None,
     adam_b1: jax.typing.ArrayLike = 0.9,
     adam_b2: jax.typing.ArrayLike = 0.999,
+    adam_eps: jax.typing.ArrayLike | None = None,
     adam_eps_root: jax.typing.ArrayLike = 0.0,
     adam_weight_decay: optax.ScalarOrSchedule | None = None,
     adam_learning_rate: optax.ScalarOrSchedule | None = None,
     trasmuon_weight_dimension_numbers: WeightDimNumOrFn | None = None,
     key: jax.Array | None = None,
+    adam_nesterov: bool = False,
 ) -> optax.GradientTransformation:
     """TrasMuon optimizer with automatic matrix/AdamW partitioning."""
     if adam_learning_rate is None:
@@ -470,11 +472,12 @@ def trasmuon(
                 learning_rate=adam_learning_rate,
                 b1=adam_b1,
                 b2=adam_b2,
-                eps=eps,
+                eps=eps if adam_eps is None else adam_eps,
                 eps_root=adam_eps_root,
                 weight_decay=effective_adam_weight_decay,
                 weight_decay_mask=weight_decay_mask,
                 mu_dtype=mu_dtype,
+                nesterov=adam_nesterov,
                 key=key_adam,
             ),
         },

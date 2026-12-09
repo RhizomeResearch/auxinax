@@ -593,6 +593,7 @@ def contramuon(
     contramuon_weight_dimension_numbers: WeightDimNumOrFn | None = None,
     consistent_rms: jax.typing.ArrayLike | None = None,
     key: jax.Array | None = None,
+    adam_nesterov: bool | None = None,
 ) -> optax.GradientTransformation:
     """ContraMuon optimizer with automatic matrix/AdamW partitioning.
 
@@ -619,6 +620,7 @@ def contramuon(
         mu_dtype=mu_dtype,
         nesterov=nesterov,
         bias_correction=bias_correction,
+        adam_nesterov=adam_nesterov,
         adam_b1=adam_b1,
         adam_b2=adam_b2,
         adam_eps=adam_eps,
@@ -660,6 +662,7 @@ def contranormuon(
     contranormuon_weight_dimension_numbers: WeightDimNumOrFn | None = None,
     consistent_rms: jax.typing.ArrayLike | None = None,
     key: jax.Array | None = None,
+    adam_nesterov: bool | None = None,
 ) -> optax.GradientTransformation:
     """ContraMuon plus NorMuon normalization with AdamW fallback."""
     return _partitioned_muon_variant(
@@ -682,6 +685,7 @@ def contranormuon(
         mu_dtype=mu_dtype,
         nesterov=nesterov,
         bias_correction=bias_correction,
+        adam_nesterov=adam_nesterov,
         adam_b1=adam_b1,
         adam_b2=adam_b2,
         adam_eps=adam_eps,

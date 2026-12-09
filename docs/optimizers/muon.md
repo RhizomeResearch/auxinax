@@ -204,17 +204,16 @@ assert fit(ax.muon(1e-2, consistent_rms=0.2)) < start
 Leaves without a matrix layout (here `b`) go to `ax.adamw`. The fallback shares `weight_decay_mask` and `mu_dtype` with
 the matrix branch.
 
-| Argument             | Default        | Meaning                                                                                                                         |
-| -------------------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| `adam_learning_rate` | `None`         | Fallback learning rate. `None` reuses `learning_rate`.                                                                          |
-| `adam_weight_decay`  | `None`         | Fallback weight decay. `None` reuses `weight_decay`.                                                                            |
-| `adam_b1`, `adam_b2` | `0.9`, `0.999` | Fallback moment decays.                                                                                                         |
-| `adam_eps`           | `None`         | `None` reuses `eps`. `ax.rmnp` defaults it to `1e-8`; `ax.trasmuon` has no such argument and always reuses `eps`.               |
-| `adam_eps_root`      | `0.0`          | Passed to the fallback's `eps_root`.                                                                                            |
-| `adam_nesterov`      | `None`         | On `ax.muon` and `ax.normuon` only. `None` reuses `nesterov`, so with the defaults the fallback is NAdamW. `False` gives AdamW. |
+| Argument             | Default        | Meaning                                                                                                                                                 |
+| -------------------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `adam_learning_rate` | `None`         | Fallback learning rate. `None` reuses `learning_rate`.                                                                                                  |
+| `adam_weight_decay`  | `None`         | Fallback weight decay. `None` reuses `weight_decay`.                                                                                                    |
+| `adam_b1`, `adam_b2` | `0.9`, `0.999` | Fallback moment decays.                                                                                                                                 |
+| `adam_eps`           | `None`         | `None` reuses `eps`. `ax.rmnp` defaults it to `1e-8`.                                                                                                   |
+| `adam_eps_root`      | `0.0`          | Passed to the fallback's `eps_root`.                                                                                                                    |
+| `adam_nesterov`      | `None`         | `None` reuses `nesterov`, so with the defaults the fallback is NAdamW. `False` gives AdamW. `ax.trasmuon` has no `nesterov` and defaults it to `False`. |
 
-`ax.contramuon`, `ax.contranormuon` and `ax.rmnp` always pass their `nesterov` to the fallback; `ax.trasmuon`'s fallback
-is plain AdamW.
+Every constructor on this page takes these arguments.
 
 ```python
 assert (

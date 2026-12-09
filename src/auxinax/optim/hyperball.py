@@ -509,10 +509,14 @@ def muon_hyperball(
     momentum_accumulator: MomentumAccumulator = "ema",
     adam_b1: jax.typing.ArrayLike = 0.9,
     adam_b2: jax.typing.ArrayLike = 0.999,
+    adam_eps: jax.typing.ArrayLike | None = None,
     adam_eps_root: jax.typing.ArrayLike = 0.0,
     adam_learning_rate: optax.ScalarOrSchedule | None = None,
     muon_weight_dimension_numbers: optax_muon.WeightDimNumOrFn | None = None,
     consistent_rms: jax.typing.ArrayLike | None = None,
+    orthogonalize_fn: optax_muon.OrthogonalizeFn = (
+        optax_muon.orthogonalize_via_newton_schulz
+    ),
     hyperball_mask: MaskOrFn = None,
     fallback_weight_decay: bool = False,
     caution: bool = False,
@@ -523,6 +527,7 @@ def muon_hyperball(
     magma_tau: float = 2.0,
     axis_name: str | None = None,
     key: jax.Array | None = None,
+    adam_nesterov: bool | None = None,
 ) -> optax.GradientTransformationExtraArgs:
     """Muon/Adam partition with Hyperball replacing decoupled weight decay.
 
@@ -546,7 +551,7 @@ def muon_hyperball(
         adaptive=adaptive,
         preconditioning=preconditioning,
         weight_dimension_numbers=partition.masked_specs,
-        orthogonalize_fn=optax_muon.orthogonalize_via_newton_schulz,
+        orthogonalize_fn=orthogonalize_fn,
         momentum_accumulator=momentum_accumulator,
         use_magma=use_magma,
         magma_p=magma_p,
@@ -560,10 +565,10 @@ def muon_hyperball(
     adam_branch = _build_unscaled_adam_branch(
         b1=adam_b1,
         b2=adam_b2,
-        eps=eps,
+        eps=eps if adam_eps is None else adam_eps,
         eps_root=adam_eps_root,
         mu_dtype=mu_dtype,
-        nesterov=nesterov,
+        nesterov=nesterov if adam_nesterov is None else adam_nesterov,
         use_magma=use_magma,
         magma_p=magma_p,
         magma_tau=magma_tau,
@@ -615,6 +620,7 @@ def rmnp_hyperball(
     hyperball_eps: float = 1e-12,
     axis_name: str | None = None,
     key: jax.Array | None = None,
+    adam_nesterov: bool | None = None,
 ) -> optax.GradientTransformationExtraArgs:
     """RMNP/Adam partition with Hyperball replacing decoupled weight decay.
 
@@ -645,7 +651,7 @@ def rmnp_hyperball(
         eps=adam_eps,
         eps_root=adam_eps_root,
         mu_dtype=mu_dtype,
-        nesterov=nesterov,
+        nesterov=nesterov if adam_nesterov is None else adam_nesterov,
         key=key_adam,
     )
 
@@ -806,6 +812,7 @@ def prism_hyperball(
     cautious_weight_decay: bool = False,
     hyperball_eps: float = 1e-12,
     fallback_weight_decay: bool = False,
+    adam_nesterov: bool | None = None,
 ) -> optax.GradientTransformationExtraArgs:
     """PRISM/Adam partition with Hyperball replacing decoupled weight decay.
 
@@ -853,7 +860,7 @@ def prism_hyperball(
         b2=adam_b2,
         eps=adam_eps,
         mu_dtype=mu_dtype,
-        nesterov=nesterov,
+        nesterov=nesterov if adam_nesterov is None else adam_nesterov,
         use_magma=use_magma,
         magma_p=magma_p,
         magma_tau=magma_tau,

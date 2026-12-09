@@ -136,6 +136,27 @@ def test_schedule_free_implicit_fp32_state_matches_explicit_fp32_reference():
         )
 
 
+def test_schedule_free_adam_forwards_eps_root():
+    # On the first step the iterate moves along the Adam direction
+    # g / (sqrt(g**2 + eps_root) + eps): 3 / 5 of the default with g = 3.
+    params = {"w": jnp.ones((2,), dtype=jnp.float32)}
+    grads = {"w": jnp.full((2,), 3.0, dtype=jnp.float32)}
+    steps = []
+    for eps_root in (0.0, 16.0):
+        tx = schedules.schedule_free_adam(
+            0.1,
+            total_steps=10,
+            warmup_fraction=0.0,
+            decay_fraction=0.0,
+            eps_root=eps_root,
+        )
+        updates, _ = tx.update(grads, tx.init(params), params)
+        steps.append(as_array_dict(updates)["w"])
+
+    assert jnp.all(steps[0] != 0.0)
+    assert jnp.allclose(steps[1] / steps[0], 3.0 / 5.0, rtol=1e-5)
+
+
 def test_public_schedule_free_exports():
     assert auxinax.schedule_free is schedule_free
     assert schedules.schedule_free is schedule_free

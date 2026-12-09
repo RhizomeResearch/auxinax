@@ -33,6 +33,8 @@ from auxinax.optim.orthogonalization import (
     MUON_NS_COEFFS,
     MuonNsCoeffs,
     MuonPreconditioning,
+    OrthogonalizeFn,
+    orthogonalize_via_newton_schulz,
 )
 from auxinax.optim.prism import prism
 from auxinax.optim.psgd import (
@@ -201,6 +203,7 @@ def soda_prism(
     adam_eps: float = 1e-8,
     prism_weight_dimension_numbers: WeightDimNumOrFn | None = None,
     key: jax.Array | None = None,
+    adam_nesterov: bool | None = None,
 ) -> optax.GradientTransformationExtraArgs:
     """PRISM base optimizer wrapped with SODA."""
     prism_schedule, adam_schedule = _make_wsd_schedule_pair(
@@ -244,6 +247,7 @@ def soda_prism(
         adam_eps=adam_eps,
         prism_weight_dimension_numbers=prism_weight_dimension_numbers,
         key=key,
+        adam_nesterov=adam_nesterov,
     )
     return soda(base_optimizer, state_dtype=state_dtype)
 
@@ -353,6 +357,9 @@ def soda_muon(
     muon_weight_dimension_numbers: WeightDimNumOrFn | None = None,
     consistent_rms: jax.typing.ArrayLike | None = None,
     key: jax.Array | None = None,
+    adam_eps: jax.typing.ArrayLike | None = None,
+    orthogonalize_fn: OrthogonalizeFn = orthogonalize_via_newton_schulz,
+    adam_nesterov: bool | None = None,
 ) -> optax.GradientTransformationExtraArgs:
     """Auxinax Muon base optimizer wrapped with SODA."""
     muon_schedule, adam_schedule = _make_wsd_schedule_pair(
@@ -380,12 +387,15 @@ def soda_muon(
         momentum_accumulator=momentum_accumulator,
         adam_b1=adam_b1,
         adam_b2=adam_b2,
+        adam_eps=adam_eps,
         adam_eps_root=adam_eps_root,
         adam_weight_decay=0.0,
         adam_learning_rate=adam_schedule,
         muon_weight_dimension_numbers=muon_weight_dimension_numbers,
         consistent_rms=consistent_rms,
+        orthogonalize_fn=orthogonalize_fn,
         key=key,
+        adam_nesterov=adam_nesterov,
     )
     return soda(base_optimizer, state_dtype=state_dtype)
 
@@ -410,6 +420,7 @@ def soda_rmnp(
     rmnp_weight_dimension_numbers: WeightDimNumOrFn | None = None,
     consistent_rms: jax.typing.ArrayLike | None = None,
     key: jax.Array | None = None,
+    adam_nesterov: bool | None = None,
 ) -> optax.GradientTransformationExtraArgs:
     """RMNP base optimizer wrapped with SODA."""
     rmnp_schedule, adam_schedule = _make_wsd_schedule_pair(
@@ -439,6 +450,7 @@ def soda_rmnp(
         rmnp_weight_dimension_numbers=rmnp_weight_dimension_numbers,
         consistent_rms=consistent_rms,
         key=key,
+        adam_nesterov=adam_nesterov,
     )
     return soda(base_optimizer, state_dtype=state_dtype)
 

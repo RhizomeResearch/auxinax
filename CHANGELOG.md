@@ -10,6 +10,11 @@ All notable changes to Auxinax, published as Rollfast until 1.7.1, are documente
 
 Detailed release notes are available in [`docs/releases/3.0.0.md`](./docs/releases/3.0.0.md).
 
+- Forward the fallback AdamW arguments that some constructors dropped: `adam_nesterov` on `contramuon`, `contranormuon`,
+  `rmnp`, `trasmuon`, `pion`, `rmnp_hyperball`, `prism_hyperball`, `soda_prism` and `soda_rmnp`; `adam_eps` on
+  `trasmuon`; `adam_eps_root` on `pion`; `adam_eps`, `adam_nesterov` and `orthogonalize_fn` on `muon_hyperball` and
+  `soda_muon`; `eps_root` on `schedule_free_adam`. Defaults keep the previous behavior.
+
 - Add opt-in convolution layouts for Fourier Muon-C, NorMuon and original PRISM, groupwise matrix optimizers, Equinox
   routing and fine-tuning checkpoint manifests.
 

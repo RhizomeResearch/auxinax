@@ -236,6 +236,7 @@ def rmnp(
     rmnp_weight_dimension_numbers: WeightDimNumOrFn | None = None,
     consistent_rms: jax.typing.ArrayLike | None = None,
     key: jax.Array | None = None,
+    adam_nesterov: bool | None = None,
 ) -> optax.GradientTransformation:
     """RMNP optimizer with AdamW fallback for non-matrix parameters."""
     if adam_learning_rate is None:
@@ -278,7 +279,7 @@ def rmnp(
                 weight_decay=effective_adam_weight_decay,
                 weight_decay_mask=weight_decay_mask,
                 mu_dtype=mu_dtype,
-                nesterov=nesterov,
+                nesterov=nesterov if adam_nesterov is None else adam_nesterov,
                 key=key_adam,
             ),
         },

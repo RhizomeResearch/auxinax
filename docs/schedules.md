@@ -259,8 +259,9 @@ takes that role.
 | `ax.schedule_free_aurora` | Aurora on matrices, `aurora_b1=0.0`; `riemannian=True` for Riemannian Aurora | AdamW fallback, optionally at `adam_learning_rate` |
 | `ax.schedule_free_kron`   | PSGD Kron with whitened gradients and no momentum                            |                                                    |
 
-The remaining arguments are those of the base optimizer ([choosing an optimizer](optimizers/index.md)), except
-`momentum_accumulator`, which these wrappers do not expose. All four train the same way:
+The remaining arguments are those of the base optimizer ([choosing an optimizer](optimizers/index.md)), except Magma and
+the momentum arguments that Schedule-Free replaces (`nesterov`, `bias_correction`, `momentum_accumulator`,
+`adam_nesterov`). All four train the same way:
 
 ```python
 for build in (

@@ -383,6 +383,8 @@ def pion(
     adam_eps: float = 1e-8,
     precision: jax.lax.PrecisionLike = jax.lax.Precision.HIGHEST,
     key: jax.Array | None = None,
+    adam_eps_root: float = 0.0,
+    adam_nesterov: bool = False,
 ) -> optax.GradientTransformation:
     """Pion optimizer with AdamW fallback for non-matrix parameters.
 
@@ -419,9 +421,11 @@ def pion(
                 b1=adam_b1,
                 b2=adam_b2,
                 eps=adam_eps,
+                eps_root=adam_eps_root,
                 weight_decay=weight_decay,
                 weight_decay_mask=weight_decay_mask,
                 mu_dtype=mu_dtype,
+                nesterov=adam_nesterov,
                 key=key_adam,
             ),
         },

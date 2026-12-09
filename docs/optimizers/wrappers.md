@@ -115,7 +115,9 @@ optimizer's own decay.
 | `hyperball_eps`         | `1e-12` | Smallest norm used as a divisor. `ax.apply_hyperball` calls this argument `eps`; a wrapper's own `eps`, where it has one, belongs to the base optimizer          |
 
 The matrix wrappers take `adam_learning_rate` for the leaves that are not selected; `ax.apply_hyperball` calls it
-`fallback_learning_rate`. Both default to `learning_rate`.
+`fallback_learning_rate`. Both default to `learning_rate`. A wrapper takes every other argument of the optimizer it
+wraps, with one exception: `adam_weight_decay` is absent, because `fallback_weight_decay` decides whether those leaves
+decay.
 
 ### Compose it yourself
 

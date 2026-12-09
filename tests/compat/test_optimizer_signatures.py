@@ -245,3 +245,91 @@ def test_public_signature_keeps_required_parameters(function, required_parameter
     parameters = inspect.signature(function).parameters
     for name in required_parameters:
         assert name in parameters, f"{function.__name__} is missing {name}"
+
+
+# A wrapper takes every argument of the optimizer it wraps, except the ones its
+# method replaces: SODA replaces weight decay, Schedule-Free replaces momentum,
+# and Hyperball owns the fallback decay through ``fallback_weight_decay``.
+# Neither SODA nor Schedule-Free composes with Magma, and Muon reads
+# ``axis_name`` only for Magma. Kron's ``verbose`` is a host-side debug print.
+_DECAY = {"weight_decay", "weight_decay_mask", "adam_weight_decay"}
+_MAGMA = {"use_magma", "magma_p", "magma_tau"}
+_MOMENTUM = {
+    "b1",
+    "nesterov",
+    "adam_nesterov",
+    "bias_correction",
+    "momentum_accumulator",
+}
+_KRON_DEFAULTS = {"preconditioner_update_probability"}
+
+
+@pytest.mark.parametrize(
+    "wrapper, base, excluded, changed_defaults",
+    [
+        (auxinax.adamw_hyperball, auxinax.adamw, set(), set()),
+        (auxinax.muon_hyperball, auxinax.muon, {"adam_weight_decay"}, set()),
+        (auxinax.rmnp_hyperball, auxinax.rmnp, {"adam_weight_decay"}, set()),
+        (auxinax.prism_hyperball, auxinax.prism, set(), set()),
+        (auxinax.aurora_hyperball, auxinax.aurora, set(), set()),
+        (
+            auxinax.riemannian_aurora_hyperball,
+            auxinax.riemannian_aurora,
+            set(),
+            set(),
+        ),
+        (auxinax.kron_hyperball, auxinax.kron, {"verbose"}, _KRON_DEFAULTS),
+        (auxinax.soda_adam, auxinax.adamw, _DECAY | _MAGMA, set()),
+        (auxinax.soda_muon, auxinax.muon, _DECAY | _MAGMA | {"axis_name"}, set()),
+        (auxinax.soda_rmnp, auxinax.rmnp, _DECAY, set()),
+        (auxinax.soda_prism, auxinax.prism, _DECAY | _MAGMA, set()),
+        (
+            auxinax.soda_kron,
+            auxinax.kron,
+            _DECAY | _MAGMA | {"verbose"},
+            _KRON_DEFAULTS | {"learning_rate"},
+        ),
+        (
+            auxinax.schedule_free_adam,
+            auxinax.adamw,
+            _MAGMA | {"nesterov"},
+            {"b1", "b2", "weight_decay"},
+        ),
+        (
+            auxinax.schedule_free_prism,
+            auxinax.prism,
+            _MAGMA | _MOMENTUM,
+            {"adam_b1", "adam_b2"},
+        ),
+        (
+            auxinax.schedule_free_kron,
+            auxinax.kron,
+            _MAGMA | {"b1", "mu_dtype", "whiten_grad", "verbose"},
+            _KRON_DEFAULTS | {"learning_rate"},
+        ),
+        (
+            auxinax.schedule_free_aurora,
+            auxinax.aurora,
+            _MAGMA | _MOMENTUM,
+            {"weight_decay", "adam_b1", "adam_b2"},
+        ),
+    ],
+    ids=lambda value: getattr(value, "__name__", None),
+)
+def test_wrapper_takes_the_arguments_of_its_base_optimizer(
+    wrapper, base, excluded, changed_defaults
+):
+    wrapped = inspect.signature(wrapper).parameters
+    based = inspect.signature(base).parameters
+
+    missing = {name for name in based if name not in wrapped}
+    changed = {
+        name
+        for name in based
+        if name in wrapped
+        and based[name].default is not wrapped[name].default
+        and based[name].default != wrapped[name].default
+    }
+
+    assert missing == excluded & set(based)
+    assert changed == changed_defaults

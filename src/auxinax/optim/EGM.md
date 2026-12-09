@@ -138,6 +138,11 @@ momentum-masked (`magma`) optimizers.
   `apply_hyperball` owns sphere-projected decay; `soda_*` wrappers take `(learning_rate, total_steps, ...)` to build
   internal WSD schedules and force `weight_decay=0.0` and `use_magma=False`.
 
+- Wrapper signatures (`[hyperball.py]`, `[soda.py]`, `[../schedules/schedulefree.py]`): a wrapper takes every argument
+  of the optimizer it wraps except the ones its method replaces, and keeps the base defaults. The allowed exclusions and
+  changed defaults are listed in `tests/compat/test_optimizer_signatures.py`; a new base argument must be forwarded or
+  added to that list.
+
 - Optional Equinox specs & PSGD tensor rank (`[aurora.py:get_equinox_aurora_spec]`, `[prism.py:get_equinox_prism_spec]`,
   `[psgd.py:_init_Q_exprs]`): The Aurora and PRISM spec helpers import Equinox on demand and raise `ImportError` with
   installation instructions if the package is missing. PSGD Kron requires tensor `ndim <= 13` (`ValueError`).
