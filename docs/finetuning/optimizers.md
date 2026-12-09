@@ -229,10 +229,19 @@ implementation:
 `ScheduleFreeConfig(schedule_free_plus=True)` changes its `b1`, `b2` to `0.9`, `0.95`.
 
 With a recipe, the recipe's optimizer settings and schedule replace this table for every method, including the ones
-designed around different settings. `ScheduleFreeConfig` under `axft.full_ft_adamw(...)` therefore runs with the
-recipe's `b1=0.9`, `eps=1e-6`, weight decay and warmup-cosine schedule. For the reference Schedule-Free settings (no
-inner momentum, no decay schedule), compile it without a recipe, use `axft.schedule_free_adam_from_plan`, or override
-the parts you need with `optimizer=axft.OptimizerConfig(...)` and `schedule=axft.ScheduleConfig(kind="constant", ...)`.
+designed around different settings. Schedule-Free is the exception, because two AdamW settings contradict it:
+
+- **Momentum.** Schedule-Free's momentum is the interpolation coefficient `sf_b1`. The `b1` of an AdamW recipe would add
+  a second, inner momentum, so `ScheduleFreeConfig()` compiles with `b1=0.0`, as in the
+  [paper](https://arxiv.org/abs/2405.15682) and the authors' optimizer. `ScheduleFreeConfig(schedule_free_plus=True)`
+  keeps the recipe's `b1`, as ScheduleFree+ has an inner first moment.
+- **Decay.** The averaged iterate replaces the decay phase, while warmup is still needed. The recipe's schedule keeps
+  its warmup and then holds the peak (`end_lr_ratio=1.0`).
+
+The recipe's learning rate, `b2`, `eps`, weight decay and clipping still apply. The authors report that learning rates
+1x to 10x larger than with a schedule work well, so tune it again. To choose these settings yourself, pass
+`schedule=axft.ScheduleConfig(...)`, which is used as given, or
+`optimizer=axft.OptimizerConfig(name="schedule_free_adam", b1=...)`, whose `b1` is the inner momentum.
 
 ```python docs-test:requires=meristax,equinox
 bare = axft.compile_optimizer(plan, method=axft.SOAPConfig(), total_steps=10)

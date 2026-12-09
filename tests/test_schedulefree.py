@@ -252,6 +252,41 @@ def test_schedule_free_wrappers_forward_key_to_outer_state():
         assert jnp.array_equal(state.key, key)
 
 
+@pytest.mark.parametrize(
+    "make_tx",
+    (
+        schedule_free_adam,
+        lambda **kwargs: schedule_free_prism(ns_iters=2, **kwargs),
+        lambda **kwargs: schedule_free_kron(
+            preconditioner_update_probability=1.0, **kwargs
+        ),
+        lambda **kwargs: schedule_free_aurora(polar_ns_iters=2, **kwargs),
+    ),
+    ids=("adam", "prism", "kron", "aurora"),
+)
+def test_schedule_free_wrappers_cool_down_without_a_zero_step(make_tx):
+    # arXiv:2511.07767, eq. 8: the cooldown is (total_steps - count) / decay_steps.
+    peak, total_steps, decay_steps = 0.01, 10, 5
+    params = {"w": jnp.eye(4, dtype=jnp.float32)}
+    grads = {"w": jnp.full((4, 4), 0.1, dtype=jnp.float32)}
+    tx = make_tx(
+        learning_rate=peak,
+        total_steps=total_steps,
+        warmup_fraction=0.0,
+        decay_fraction=decay_steps / total_steps,
+    )
+    state = tx.init(params)
+
+    for count in range(total_steps):
+        updates, state = tx.update(grads, state, params)
+        params = apply_updates(params, updates, stochastic=False)
+        expected = peak * min(1.0, (total_steps - count) / decay_steps)
+        scheduled = cast(ScheduleFreeState, state).scheduled_lr
+        assert scheduled["w"] == pytest.approx(expected)
+
+    assert jnp.any(as_array_dict(updates)["w"] != 0.0)
+
+
 def test_schedule_free_kron_does_not_expose_mu_dtype():
     assert "mu_dtype" not in inspect.signature(schedule_free_kron).parameters
 

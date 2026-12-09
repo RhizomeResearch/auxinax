@@ -348,6 +348,15 @@ def _resolve_method(method: FineTuneMethod | None, optimizer: OptimizerConfig | 
             raise ValueError(
                 f"{type(method).__name__} cannot configure {optimizer.name}."
             )
+        if (
+            isinstance(method, ScheduleFreeConfig)
+            and optimizer.name == "adamw"
+            and not method.schedule_free_plus
+        ):
+            # Schedule-Free's momentum is the interpolation coefficient sf_b1.
+            # AdamW's first moment would be a second momentum on top of it; only
+            # ScheduleFree+ keeps one. A config named schedule_free_adam opts in.
+            optimizer = replace(optimizer, b1=0.0)
         return method, replace(optimizer, name=family)
     if isinstance(method, SOAPConfig):
         optimizer = OptimizerConfig(
@@ -411,7 +420,18 @@ def compile_optimizer(
     """
 
     if recipe is not None:
-        method = method if method is not None else getattr(recipe, "method", None)
+        recipe_method = getattr(recipe, "method", None)
+        if (
+            schedule is None
+            and isinstance(method, ScheduleFreeConfig)
+            and not isinstance(recipe_method, ScheduleFreeConfig)
+        ):
+            # The recipe's schedule was written for another optimizer. Iterate
+            # averaging replaces its decay phase and warmup stays, so the
+            # schedule keeps its warmup slots and then holds the peak. A recipe
+            # or schedule argument written for Schedule-Free is used as given.
+            schedule = replace(recipe.schedule, end_lr_ratio=1.0)
+        method = method if method is not None else recipe_method
         lora_plus = (
             lora_plus if lora_plus is not None else getattr(recipe, "lora_plus", None)
         )

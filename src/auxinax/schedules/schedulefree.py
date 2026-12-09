@@ -40,6 +40,18 @@ from auxinax.utils import (
     _validate_nonnegative_static_scalar,
 )
 
+
+def _cooldown_floor(total_steps: int, decay_fraction: float) -> float:
+    """Floor that makes ``wsd_schedule`` the cooldown of arXiv:2511.07767, eq. 8.
+
+    That cooldown is ``(total_steps - count) / decay_steps``: its last slot is
+    ``1 / decay_steps`` of the peak, so every step of the run moves the
+    iterates. A zero floor would weight the last gradient by zero.
+    """
+    decay_steps = int(total_steps * decay_fraction)
+    return 1.0 / decay_steps if decay_steps > 0 else 0.0
+
+
 ScheduleFreeLearningRate = (
     optax.ScalarOrSchedule | Callable[[jax.typing.ArrayLike, optax.Params | None], Any]
 )
@@ -697,6 +709,7 @@ def schedule_free_prism(
         total_steps=total_steps,
         warmup_fraction=warmup_fraction,
         decay_fraction=decay_fraction,
+        final_lr_ratio=_cooldown_floor(total_steps, decay_fraction),
     )
 
     partition = _make_matrix_partition_fns(prism_weight_dimension_numbers, "prism")
@@ -851,7 +864,9 @@ def schedule_free_kron(
         learning_rate: Peak learning rate.
         total_steps: Total training steps (required for WSD schedule generation).
         warmup_fraction: Fraction of steps for warmup.
-        decay_fraction: Fraction of steps for decay.
+        decay_fraction: Fraction of steps for the cooldown, which follows
+            ``(total_steps - count) / decay_steps`` and ends at ``1 / decay_steps``
+            of the peak.
         weighting_mode: The weighting strategy (Practical, Theoretical, Schedulet).
         sf_b1: Schedule-free interpolation parameter (replaces momentum).
         state_dtype: Dtype for schedule-free z-sequence.
@@ -909,6 +924,7 @@ def schedule_free_kron(
         total_steps=total_steps,
         warmup_fraction=warmup_fraction,
         decay_fraction=decay_fraction,
+        final_lr_ratio=_cooldown_floor(total_steps, decay_fraction),
     )
 
     base_opt_components: list[Any] = [
@@ -1038,6 +1054,7 @@ def schedule_free_adam(
         total_steps=total_steps,
         warmup_fraction=warmup_fraction,
         decay_fraction=decay_fraction,
+        final_lr_ratio=_cooldown_floor(total_steps, decay_fraction),
     )
 
     base_optimizer = adamw(
@@ -1143,6 +1160,7 @@ def schedule_free_aurora(
         total_steps=total_steps,
         warmup_fraction=warmup_fraction,
         decay_fraction=decay_fraction,
+        final_lr_ratio=_cooldown_floor(total_steps, decay_fraction),
     )
 
     root_key = _fresh_prng_key(key)

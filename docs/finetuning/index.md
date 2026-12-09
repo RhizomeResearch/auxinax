@@ -181,8 +181,9 @@ Three things to know before comparing methods:
 - These are research optimizers. [Research profiles](research_profiles.md) records, per method, the reference
   implementation it was checked against and where it deviates; the [stability policy](../stability.md) says what that
   maturity label does and does not promise. Tune the learning rate per method.
-- A recipe's betas, epsilon and schedule apply to whichever method you select, so Schedule-Free AdamW under an AdamW
-  recipe keeps the recipe's warmup and cosine decay.
+- A recipe's betas, epsilon and schedule apply to whichever method you select. Schedule-Free AdamW is the exception: it
+  keeps the recipe's warmup, then holds the peak learning rate, and runs without AdamW's `b1`
+  ([why](optimizers.md#defaults-without-a-recipe)).
 - Without a recipe, `compile_optimizer(plan, method=..., total_steps=...)` uses the method's own defaults: a constant
   schedule, no gradient clipping and a family-specific learning rate. Pass a recipe, or `schedule=` and
   `gradient_policy=`, to keep the comparison controlled.

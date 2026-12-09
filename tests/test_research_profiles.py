@@ -403,19 +403,36 @@ def test_named_methods_compile_and_export_a_serializable_manifest(method):
     assert jax.tree.leaves(state)
 
 
-def test_schedule_free_training_and_evaluation_match_the_author_trace():
+@pytest.mark.parametrize("source", ("optimizer_config", "adamw_recipe"))
+def test_schedule_free_training_and_evaluation_match_the_author_trace(source):
     trace = _trace("schedule_free")
     p = jnp.array(trace["initial"])
     plan = TinyPlan(
         {"w": p}, {"w": "head"}, {"head": TinyGroup("head", "head", None, 1.0, True)}
     )
-    bundle = ft.compile_optimizer(
-        plan,
-        method=ft.ScheduleFreeConfig(),
-        optimizer=ft.OptimizerConfig(
-            base_lr=0.03, b1=0.0, b2=0.999, eps=1e-8, weight_decay=0.01
-        ),
-    )
+    if source == "optimizer_config":
+        bundle = ft.compile_optimizer(
+            plan,
+            method=ft.ScheduleFreeConfig(),
+            optimizer=ft.OptimizerConfig(
+                base_lr=0.03, b1=0.0, b2=0.999, eps=1e-8, weight_decay=0.01
+            ),
+        )
+    else:
+        # An AdamW recipe with momentum and cosine decay: switching the method
+        # must give the authors' optimizer, not Schedule-Free on top of both.
+        recipe = ft.FineTuneOptimizerRecipe(
+            optimizer=ft.OptimizerConfig(
+                base_lr=0.03, b1=0.9, b2=0.999, eps=1e-8, weight_decay=0.01
+            ),
+            schedule=ft.ScheduleConfig(
+                kind="warmup_cosine", total_steps=len(trace["steps"]), warmup_steps=0
+            ),
+            gradient_policy=ft.GradientPolicy(clip_global_norm=None),
+        )
+        bundle = ft.compile_optimizer(
+            plan, recipe=recipe, method=ft.ScheduleFreeConfig()
+        )
     state = bundle.init(plan.trainable)
     params = plan.trainable
     step = jax.jit(bundle.update)

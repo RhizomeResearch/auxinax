@@ -176,6 +176,7 @@ def _make_wsd_schedule_pair(
     total_steps: int,
     warmup_fraction: float,
     decay_fraction: float,
+    final_lr_ratio: float = 0.0,
 ) -> tuple[optax.Schedule, optax.Schedule]:
     """Build matrix/fallback WSD schedules with shared defaults."""
     matrix_schedule = wsd_schedule(
@@ -183,6 +184,7 @@ def _make_wsd_schedule_pair(
         total_steps=total_steps,
         warmup_fraction=warmup_fraction,
         decay_fraction=decay_fraction,
+        final_lr_ratio=final_lr_ratio,
     )
     if adam_learning_rate is None or adam_learning_rate == learning_rate:
         return matrix_schedule, matrix_schedule
@@ -191,6 +193,7 @@ def _make_wsd_schedule_pair(
         total_steps=total_steps,
         warmup_fraction=warmup_fraction,
         decay_fraction=decay_fraction,
+        final_lr_ratio=final_lr_ratio,
     )
 
 

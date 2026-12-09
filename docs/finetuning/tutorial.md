@@ -216,10 +216,11 @@ for name, overrides in variants.items():
     )
 ```
 
-The recipe's learning rate, schedule and clipping apply to every variant, Schedule-Free included, which is what you want
-for a first comparison ([defaults with and without a recipe](optimizers.md#defaults-without-a-recipe)). It is not a
-tuned comparison: each method has its own good learning-rate range, and sixteen synthetic images say nothing about which
-is better on your task. The report of each bundle shows what changed, for example the raised `lora_B` rate under LoRA+:
+The recipe's learning rate, schedule and clipping apply to every variant, which is what you want for a first comparison.
+Schedule-Free keeps the warmup and holds the peak learning rate instead of decaying
+([defaults with and without a recipe](optimizers.md#defaults-without-a-recipe)). It is not a tuned comparison: each
+method has its own good learning-rate range, and sixteen synthetic images say nothing about which is better on your
+task. The report of each bundle shows what changed, for example the raised `lora_B` rate under LoRA+:
 
 ```python docs-test:requires=meristax,equinox
 lora_plus = axft.compile_optimizer(

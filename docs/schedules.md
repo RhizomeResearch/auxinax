@@ -246,8 +246,11 @@ it does here; early in a run the average can also lag behind. Keep training on `
 ### Prebuilt optimizers
 
 Each prebuilt optimizer takes a peak `learning_rate` and `total_steps`, and builds an internal linear
-`ax.wsd_schedule(learning_rate, total_steps, warmup_fraction=0.1, decay_fraction=0.1)` for the step size. The base
-optimizers run without their own momentum; `sf_b1` (default `0.9`) takes that role.
+warmup-stable-decay schedule for the step size, with `warmup_fraction=0.1` and `decay_fraction=0.1`. Its cooldown is the
+one analysed for Schedule-Free in [Schedulers for Schedule-free](https://arxiv.org/abs/2511.07767):
+`(total_steps - count) / decay_steps` of the peak, which is `1 / decay_steps` at the last count instead of zero, so the
+last gradient still moves the parameters. The base optimizers run without their own momentum; `sf_b1` (default `0.9`)
+takes that role.
 
 | Optimizer                 | Base update                                                                  | Other leaves                                       |
 | ------------------------- | ---------------------------------------------------------------------------- | -------------------------------------------------- |
@@ -385,8 +388,8 @@ prebuilt optimizer differs, its default follows in parentheses.
 - **Evaluating the training sequence.** Validate and export `ax.schedule_free_eval_params(opt_state, params)`. To resume
   a run, save the training parameters and the optimizer state instead; the average is recomputed from them.
 - **`update` needs `params`.** `optimizer.update(grads, opt_state)` raises `ValueError`.
-- **`total_steps` is the real length of the run.** The internal schedule decays to zero: the update at count
-  `total_steps - 1` and every later one is zero.
+- **`total_steps` is the real length of the run.** The internal schedule places its warmup and cooldown from it. Past
+  `total_steps` the step size stays at the last cooldown value, `learning_rate / decay_steps`.
 - **Wrapped state.** `ax.schedule_free_eval_params` needs the Schedule-Free state itself. Inside `optax.chain`, pass
   that element of the chain's state.
 - **Complex parameters** are rejected at `init` and `update`.

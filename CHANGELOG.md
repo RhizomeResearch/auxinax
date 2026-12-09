@@ -44,6 +44,15 @@ All notable changes to Auxinax, published as Rollfast until 1.7.1, are documente
   NorMuon and ContraNorMuon could return a neighboring leaf's statistics as an update, and `NorMuonConfig` failed on
   plans with two stacked blocks.
 
+- Compile `ScheduleFreeConfig` on an AdamW recipe as the authors' Schedule-Free AdamW: no inner first moment, and the
+  recipe's warmup followed by a constant learning rate instead of its decay. ScheduleFree+ keeps the recipe's `b1`, and
+  an explicit `schedule=` or an optimizer config named `schedule_free_adam` is used as given.
+  [Defaults with and without a recipe](docs/finetuning/optimizers.md#defaults-without-a-recipe).
+
+- End the cooldown of `schedule_free_adam`, `schedule_free_prism`, `schedule_free_aurora` and `schedule_free_kron` at
+  `1 / decay_steps` of the peak, as in the schedule analysed for Schedule-Free, instead of zero. The last update of a
+  run was zero. [Prebuilt optimizers](docs/schedules.md#prebuilt-optimizers).
+
 - Reorganize the documentation around workflows: a landing-page README, a documentation index, guides for each optimizer
   family, and fine-tuning guides that start from a Meristax plan and switch method with one argument. The test suite now
   runs every Python example in the README and guides and checks relative links. [Documentation index](docs/index.md).

@@ -88,6 +88,11 @@ single-file or multi-host array checkpoints.
   per-group Magma keys from the compiler key. Projected plans enable Magma only on explicit AdamW groups. The compiler
   rejects Magma when the chosen plan has no implementation for it.
 
+- A `ScheduleFreeConfig` given with an `adamw`-named `OptimizerConfig` compiles with `b1=0.0`, because `sf_b1` is the
+  method's momentum (`[builders.py:_resolve_method]`); ScheduleFree+ and a config named `schedule_free_adam` keep their
+  `b1`. Passed as `method=` over a recipe written for another optimizer, it keeps the recipe schedule's warmup and sets
+  `end_lr_ratio=1.0` unless `schedule=` is given (`[builders.py:compile_optimizer]`).
+
 - `[adapter_optim.py]` binds `AdapterPair` logical IDs with their forward scale. `LoRAFAConfig.gradient_input` selects
   whether the optimizer applies the frozen-A correction or the model already supplied corrected gradients.
   `LoRAProConfig` uses FP32 dense-equivalent Adam moments for each pair. The zero-B shortcut depends on the current

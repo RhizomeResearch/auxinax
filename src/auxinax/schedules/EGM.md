@@ -66,7 +66,9 @@ built around Optax schedules and `GradientTransformationExtraArgs`.
   `[schedulefree.py:schedule_free_kron]`, `[schedulefree.py:schedule_free_prism]`): `WeightingMode.POWER` forces
   `use_lr_max=True`; while `step_count < c_warmup`, `weight_sum` is held constant and `ck = 1.0`;
   `schedule_free_plus=True` defaults `polyak`, `use_adamc`, and `sf_use_lr_max` to `True`, moves weight decay to outer
-  `adamc_weight_decay`, and shifts omitted Adam `(b1, b2)` defaults to `(0.9, 0.95)`.
+  `adamc_weight_decay`, and shifts omitted Adam `(b1, b2)` defaults to `(0.9, 0.95)`. The four prebuilt wrappers pass
+  `final_lr_ratio=1 / decay_steps` to their WSD schedule (`[schedulefree.py:_cooldown_floor]`), so the cooldown is
+  `(total_steps - count) / decay_steps` and the last update of a run is not zero.
 - Evaluation reconstruction (`[schedulefree.py:schedule_free_eval_params]`): Requires `state` to carry non-`None` `b1`
   and `z` attributes (`ValueError`) and clamps `b1` to `>= 1e-8`.
 

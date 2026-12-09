@@ -41,6 +41,68 @@ def test_schedule_free_adam_from_plan_honors_explicit_warmup_cosine():
     )
 
 
+def _adamw_recipe(total_steps=40, base_lr=1e-3):
+    return axft.full_ft_adamw(total_steps=total_steps, base_lr=base_lr)
+
+
+def test_schedule_free_on_adamw_recipe_keeps_warmup_and_drops_decay_and_momentum():
+    recipe = _adamw_recipe()
+
+    bundle = axft.compile_optimizer(
+        tiny_plan(), recipe=recipe, method=axft.ScheduleFreeConfig()
+    )
+
+    # The recipe warms up over int(40 * 0.05) = 2 slots: half the peak, then the peak.
+    peak = max(group.effective_lr for group in bundle.report.groups)
+    preview = axft.preview_schedule(
+        bundle.schedule_config, peak_lr=peak, steps=(0, 1, 2, 20, 39)
+    )
+    assert [point.value for point in preview] == pytest.approx(
+        [peak / 2, peak, peak, peak, peak]
+    )
+    assert bundle.optimizer_config.b1 == 0.0
+    assert bundle.optimizer_config.b2 == recipe.optimizer.b2
+    assert bundle.optimizer_config.eps == recipe.optimizer.eps
+    assert bundle.optimizer_config.weight_decay == recipe.optimizer.weight_decay
+    assert bundle.method_config["config"]["sf_b1"] == 0.9
+
+
+def test_schedule_free_plus_on_adamw_recipe_keeps_inner_momentum():
+    recipe = _adamw_recipe()
+
+    bundle = axft.compile_optimizer(
+        tiny_plan(),
+        recipe=recipe,
+        method=axft.ScheduleFreeConfig(schedule_free_plus=True),
+    )
+
+    assert bundle.optimizer_config.b1 == recipe.optimizer.b1
+
+
+def test_schedule_free_on_adamw_recipe_honors_explicit_schedule():
+    recipe = _adamw_recipe()
+
+    bundle = axft.compile_optimizer(
+        tiny_plan(),
+        recipe=recipe,
+        method=axft.ScheduleFreeConfig(),
+        schedule=recipe.schedule,
+    )
+
+    assert bundle.schedule_config == recipe.schedule
+
+
+def test_schedule_free_named_optimizer_config_opts_into_inner_momentum():
+    bundle = axft.compile_optimizer(
+        tiny_plan(),
+        method=axft.ScheduleFreeConfig(),
+        optimizer=axft.OptimizerConfig(name="schedule_free_adam", b1=0.9),
+        total_steps=40,
+    )
+
+    assert bundle.optimizer_config.b1 == 0.9
+
+
 def test_schedule_free_adam_from_plan_reports_grouped_lrs():
     bundle = axft.schedule_free_adam_from_plan(
         tiny_plan(),
