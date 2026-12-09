@@ -23,10 +23,11 @@ Repository-specific reference for `auxinax` (Python 3.12+ JAX/Optax optimizers, 
 ## Cross-Cutting Code Conventions
 
 - **Base import firewall & public API snapshot:** Base `import auxinax` depends only on `jax` and `optax`—never pull
-  `equinox`, `meristax`, `auxinax.finetune`, or `auxinax.integrations` into the base import path. Intentional `__all__`
-  changes across public packages ([docs/stability.md](docs/stability.md)) must update `tests/compat/public_api_v3.json`.
-  Keep the released 2.x snapshot for historical comparisons. Keep `version` in `pyproject.toml` and
-  `src/auxinax/__init__.py` identical (CI asserts equality).
+  `equinox`, `meristax`, `auxinax.finetune`, or `auxinax.integrations` into the base import path. To detect eager
+  optional imports, inspect `sys.modules` immediately after `import auxinax` in a fresh process with the extras
+  installed. Intentional `__all__` changes across public packages ([docs/stability.md](docs/stability.md)) must update
+  `tests/compat/public_api_v3.json`. Keep the released 2.x snapshot for historical comparisons. Keep `version` in
+  `pyproject.toml` and `src/auxinax/__init__.py` identical (CI asserts equality).
 - **Optax PyTree, sharding, precision, and `apply_updates`:** Keep `init`/`update` pure over JAX PyTrees (`None` and
   `optax.MaskedNode` preserved, static args validated at construction, input shardings preserved via helpers in
   `src/auxinax/utils.py` and `src/auxinax/optim/_matrix_runtime.py`). Run sensitive reductions, norms, moments, bias

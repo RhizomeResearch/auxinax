@@ -4,7 +4,8 @@
 
 Top-level Python package (`auxinax`) re-exporting experimental JAX/Optax gradient transformations, full optimizer
 wrappers, learning-rate schedules, Schedule-Free wrappers, and shared low-precision/sharding/PyTree runtime helpers,
-while organizing plan-based fine-tuning and third-party adapters into dedicated subpackages.
+while organizing plan-based fine-tuning and third-party adapters into dedicated subpackages. The
+[3.x public API snapshot](../../tests/compat/public_api_v3.json) lists the exports for each package.
 
 ## Interface
 
@@ -37,20 +38,21 @@ while organizing plan-based fine-tuning and third-party adapters into dedicated 
     `[utils.py:astype_preserving_sharding]`, `[utils.py:zeros_like_preserving_sharding]`, `[utils.py:dist_reduce]`,
     `[utils.py:resolve_partition_norm_axis_name]`).
 - Subpackages:
-  - [`finetune`](./finetune/EGM.md): Plan validation, parameter-group rules, recipes, optimizer/step compilation,
-    AdaLoRA, evaluation views, diagnostics, host offload, state migration, and checkpoints.
+  - [`finetune`](./finetune/EGM.md): Plan validation, parameter-group rules, recipes, optimizer/step compilation, paired
+    adapter methods, AdaLoRA, Flora microbatch accumulation, evaluation views, diagnostics, host offload, state
+    migration, and checkpoints.
   - [`integrations`](./integrations/EGM.md): Structural duck-typed adapters for optional third-party fine-tuning plans
     (`meristax`).
-  - [`optim`](./optim/EGM.md): First-order, 8-bit quantized, subspace-projected, spectral/orthogonalized matrix,
-    Kronecker-preconditioned, norm-projected, initialization-anchored, and SAM optimizers.
+  - [`optim`](./optim/EGM.md): First-order, 8-bit quantized, subspace-projected, matrix and tensor optimizers, including
+    convolution routing, cautious masking, Hyperball, SODA and SAM.
   - [`schedules`](./schedules/EGM.md): Learning-rate schedules (`wsd`, `cosine_annealing`, `power_decay`, `interval`)
     and Schedule-Free iterate-averaging wrappers.
 
 ## Invariants
 
-- Minimal base import path (`[__init__.py:__all__]`): Importing `auxinax` loads only core `jax`/`optax`-backed `.optim`,
-  `.schedules`, and `.utils` symbols; `.finetune`, `.integrations`, and optional `equinox`/`meristax` dependencies are
-  never pulled into the base import path.
+- Base dependencies (`[__init__.py:__all__]`). JAX and Optax are the two direct runtime requirements. The root imports
+  `.optim`, `.schedules` and `.utils`. Fine-tuning and integrations have separate entry points. Aurora and PRISM probe
+  for Equinox during import and load it when installed. [Optimizer import behavior](./optim/EGM.md#side-effects)
 - Explicit stochastic-rounding PRNG ownership (`[utils.py:apply_updates]`, `[utils.py:apply_updates_prefix]`,
   `[utils.py:_stochastic_round_bf16]`): `apply_updates` and `apply_updates_prefix` raise `ValueError` when
   `stochastic=True` and `key is None`, skip `jax.random.split` when `stochastic=False`, accumulate `bfloat16` parameter
@@ -84,5 +86,4 @@ while organizing plan-based fine-tuning and third-party adapters into dedicated 
 
 ## Verification
 
-- Run:
-  `uv run pytest tests/test_api.py tests/test_utils.py tests/test_stochastic_rounding.py tests/test_research_profiles.py`
+- `uv run pytest tests/compat tests/test_api.py tests/test_utils.py tests/test_stochastic_rounding.py tests/test_research_profiles.py`

@@ -3,10 +3,10 @@
 ## Overview
 
 Experimental and structured JAX/Optax gradient transformations and full optimizer wrappers, including first-order
-(`adam`, `adam8`), subspace-projected (`galore`, `apollo`), spectral/orthogonalized matrix (`muon`, `normuon`,
-`trasmuon`, `pion`, `prism`, `aurora`, `rmnp`, `orthogonalization`), tensor-preconditioned (`psgd`, `soap`, `shampoo`),
-norm-constrained (`hyperball`), initialization-anchored (`soda`), sharpness-aware (`sam`), and momentum-masked (`magma`)
-optimizers.
+(`adam`, `adam8`, `adafactor`), subspace-projected (`galore`, `apollo`), spectral/orthogonalized matrix (`dion`, `muon`,
+`normuon`, `trasmuon`, `pion`, `prism`, `aurora`, `rmnp`, `orthogonalization`), tensor-preconditioned (`psgd`, `soap`,
+`shampoo`), norm-constrained (`hyperball`), initialization-anchored (`soda`), sharpness-aware (`sam`), and
+momentum-masked (`magma`) optimizers.
 
 ## Interface
 
@@ -16,23 +16,30 @@ optimizers.
     `magma`, `muon`, `normuon`, `orthogonalization`, `pion`, `prism`, `psgd`, `rmnp`, `sam`, `shampoo`, `soap`,
     `cautious`, `soda`, `trasmuon`.
 
-- Dimension Routing & Orthogonalization (`[dimension_numbers.py]`, `[orthogonalization.py]`):
+- Dimension Routing & Orthogonalization (`[dimension_numbers.py]`, `[convolution.py]`, `[orthogonalization.py]`):
 
-  - `ConvLayout` describes stored channel axes, group packing and Fourier or flatten mode. `equinox_convolution_spec`
-    reads module metadata. `grouped_convolution` and `partition_convolutions` adapt keyed matrix optimizers per group.
+  - `ConvLayout` describes the channel axes and group packing of a 1D, 2D or 3D kernel. `equinox_convolution_spec` reads
+    Conv and ConvTranspose metadata, including grouped and depthwise layers. It delegates bias and, by default,
+    pointwise kernels. For bare arrays, supply layouts explicitly.
+  - Fourier Muon applies the polar iteration to each group's channel matrix at each spatial frequency and rescales the
+    real kernel direction to `target_rms`. Fourier NorMuon uses a variance per output filter. Original PRISM includes
+    the innovation in the frequency block. Kernels of up to 27 taps use cached DFT matrices and larger kernels use a
+    real FFT on the stored spatial support.
+    [Convolution modes and optimizer coverage](../../../docs/finetuning/research_profiles.md#convolution-kernels)
+  - Flatten mode forms one `(outputs_per_group, inputs_per_group * taps)` matrix per group. `grouped_convolution` adapts
+    a keyed matrix optimizer to this view with independent group state and keys. `partition_convolutions` combines these
+    kernels, ordinary matrices and a caller-supplied fallback in one transform.
   - `MatrixDimensionNumbers(reduction_axis=0, output_axis=1)` (`[dimension_numbers.py:MatrixDimensionNumbers]`),
     `DimNumsTree`, `WeightDimNumOrFn`, `MaskOrFn`, `ReshapeFn`.
   - `MUON_NS_COEFFS`, `DION_NS_COEFFS`, `NS_COEFFS_PRESETS`, `MuonPreconditioning`, `NsCoeffTriple`, `NsCoeffs`,
     `MuonNsCoeffs`, `OrthogonalizeFn`, `polar_express_coeffs`, `resolve_ns_coeffs`, `quintic_newton_schulz`,
     `orthogonalize_via_newton_schulz` (`[orthogonalization.py]`).
 
-- First-Order, Quantized & Subspace-Projected Optimizers (`[adam.py]`, `[adam8.py]`, `[galore.py]`, `[apollo.py]`):
+- First-Order, Quantized & Subspace-Projected Optimizers (`[adafactor.py]`, `[adam.py]`, `[adam8.py]`, `[galore.py]`,
+  `[apollo.py]`):
 
-  - `adafactor` places FP32 row and column factors on their surviving parameter axes. Matrix initializers derive factor
-    placement from concrete arrays or traced types inside `jax.set_mesh` with explicit axes. Matrix updates use
-    automatic partitioning for intermediate contractions and restore the gradient and state layouts at their boundary.
-  - `dion` tracks a residual and a right basis. `dion2` and `dion3` share selected-slice feedback and support explicit
-    local quotas. Dion3 also tracks selected neuron variances.
+  - `adafactor` uses FP32 factored or dense second moments. With no learning rate override it uses
+    `min(0.01, 1/sqrt(t))` starting at `t=1`. Its weight decay is a per-step fraction of the parameter.
   - `ScaleByAdamState`, `scale_by_adam`, `adamw` (`[adam.py]`).
   - `DYNAMIC_SIGNED_CODEBOOK_ID`, `DYNAMIC_UNSIGNED_CODEBOOK_ID`, `SYMMETRIC_INT8_CODEBOOK_ID`, `BlockLayout`,
     `CodebookQuantizer`, `QuantizedBlocks`, `ScaleByAdam8State`, `quantize_blocks`, `dequantize_blocks`,
@@ -43,10 +50,14 @@ optimizers.
   - `APOLLOLeafState`, `ScaleByAPOLLOState`, `apollo_adamw`, `apollo_state_nbytes` (`[apollo.py:__all__]`), plus module
     aliases/constants `Scaling`, `Orientation`, `REFERENCE_EPS`, and `SCALING_FACTOR_EPS` (`[apollo.py:Scaling]`,
     `[apollo.py:Orientation]`, `[apollo.py:REFERENCE_EPS]`, `[apollo.py:SCALING_FACTOR_EPS]`).
+  - GaLore, APOLLO and SOAP share FP32 Adam moment arithmetic in `[_projected_adam.py]`.
 
 - Matrix, Spectral & Preconditioned Optimizers (`[muon.py]`, `[normuon.py]`, `[trasmuon.py]`, `[pion.py]`, `[prism.py]`,
   `[aurora.py]`, `[rmnp.py]`, `[psgd.py]`):
 
+  - `dion` tracks a residual and a right basis. `dion2` and `dion3` share selected-slice feedback. Their
+    `selection_shards` setting gives each contiguous partition its own top-k quota. Dion3 also tracks a variance per row
+    and updates it on selection (`[dion.py]`).
   - `MomentumAccumulator`, `MuonState`, `MuonDimensionNumbers`, `MuonNsCoeffs`, `scale_by_muon`, `scale_by_muon_shape`
     (`scale_by_shape`), `muon`, plus re-exported `orthogonalize_via_newton_schulz`, `polar_express_coeffs`, and
     `resolve_ns_coeffs` (`[muon.py:__all__]`).
@@ -71,30 +82,29 @@ optimizers.
     optional adaptive scaling mask. Absent gradient leaves preserve the corresponding parameters during perturbation.
   - `validate_magma_args`, `apply_magma_internal` (`[magma.py]`).
 
-- `soap` and `shampoo` maintain FP32 per-mode statistics. SOAP refreshes its projected Adam basis by QR. Shampoo batches
-  full and ragged blocks by shape and refreshes inverse roots with EIGH. Its scalable profile tests native shape
-  eligibility before merging or allocating factors. Skipped tensors use grafting with one momentum buffer. Both share
-  axis layout helpers in `_tensor_factors.py`. Shampoo floors inverse-root eigenvalues at the per-block FP32 resolution
-  and respects the remaining diagonal prior after statistics decay.
+- `soap` and `shampoo` maintain FP32 per-mode statistics (`[soap.py]`, `[shampoo.py]`). SOAP refreshes its projected
+  Adam basis by QR. Shampoo batches full and ragged blocks by shape and refreshes inverse roots with EIGH. Its scalable
+  profile tests native shape eligibility before merging or allocating factors. Skipped tensors use grafting with one
+  momentum buffer. Both share axis layout helpers in `_tensor_factors.py`. Shampoo floors inverse-root eigenvalues at
+  the per-block FP32 resolution and respects the remaining diagonal prior after statistics decay.
 
-- `cautious_preconditioner` masks positive preconditioned directions before learning rate and decay, using the accepted
-  sign fraction across a parameter's shards.
+- `cautious_preconditioner` retains entries where the gradient and preconditioned direction have matching sign bits,
+  then divides by the retained fraction across the parameter's shards. Chain weight decay and the negative learning-rate
+  scale after the mask (`[cautious.py]`).
 
 ## Invariants
 
-- Matrix routing and complex exclusion (`[dimension_numbers.py:_validate_matrix_operand]`,
-  `[dimension_numbers.py:_get_dimension_numbers]`, `[dimension_numbers.py:_resolve_update_dimension_numbers]`,
-  `[dimension_numbers.py:_make_matrix_labels]`): Direct `scale_by_*` matrix transforms (`normuon`, `trasmuon`, `prism`,
-  `aurora`, `rmnp`, and `muon`) validate non-`None`, non-`MaskedNode` leaves as real with `ndim >= 2` (though
-  `scale_by_muon` with `shape_updates=False` resets rank-2 `dimension_numbers` to `(0, 1)` inside
-  `orthogonalize_via_newton_schulz`, and `scale_by_pion.update` checks `d is None` without calling
-  `_validate_matrix_operand`). Passing a bare `MatrixDimensionNumbers` instance is restricted to single-leaf `params`
-  (`ValueError` on structured PyTrees); callable `weight_dimension_numbers` requires `params is not None` on `update`.
-  Default `weight_dimension_numbers=None` assigns `MatrixDimensionNumbers(0, 1)` to rank-2 leaves, while
-  `_make_matrix_labels` / `_make_dimension_numbers_mask` additionally exclude complex leaves from matrix branches in
-  partitioned wrappers (`scale_by_*_shape` leaves `ndim != 2` untouched without filtering complex rank-2 inputs).
-  `adamw8`, `apollo_adamw`, `galore_adamw`, `apply_hyperball`, and `soda` reject complex PyTrees outright
-  (`ValueError`).
+- Matrix routing (`[dimension_numbers.py:_get_dimension_numbers]`, `[dimension_numbers.py:_make_matrix_labels]`).
+  Dimension-number wrappers select real rank-2 leaves by default. A bare `MatrixDimensionNumbers` or `ConvLayout`
+  applies to a single array. For a PyTree, pass a matching spec tree or a resolver callable. The callable requires
+  parameters at update time. An explicit matrix spec selects disjoint reduction and output axes and treats the remaining
+  axes as independent batches. Direct matrix transforms require real operands. Complex parameters can use the Adam
+  fallback in partitioned matrix wrappers. AdamW8, APOLLO, GaLore, Hyperball and SODA reject complex trees.
+
+- Derived state placement (`[_tensor_factors.py:factor_sharding]`, `[_tensor_factors.py:auto_partition_matrix_update]`).
+  Factors inherit the mesh axes of the parameter dimensions they index. The helpers read placement from concrete arrays
+  or traced types during compiled initialization. Explicit-mesh updates can use automatic partitioning for intermediate
+  contractions and restore the gradient and state layouts at the boundary.
 
 - CUDA-graph-safe control flow (`[galore.py:_refresh_projected_leaves]`, `[apollo.py:_refresh_projections]`,
   `[pion.py:_alternate_sides]`, `[psgd.py:_norm_lower_bound]`, `[psgd.py:scale_by_kron]`,
@@ -106,15 +116,12 @@ optimizers.
 - Working precision and low-precision state (`[_matrix_runtime.py]`, `[adam.py:scale_by_adam]`,
   `[adam8.py:quantize_blocks]`, `[adam8.py:scale_by_adam8]`, `[psgd.py:scale_by_kron]`,
   `[orthogonalization.py:quintic_newton_schulz]`, `[aurora.py:_simple_quintic_polar]`): Reductions, norms, moment
-  updates, bias correction, Kronecker updates, and `quintic_newton_schulz` / `_newton_schulz_spd` run in `float32`,
-  while Aurora's `_simple_quintic_polar` defaults to `polar_compute_dtype=jnp.bfloat16` (with `float32` Frobenius norm
-  and `polar_output_dtype=jnp.float32`). In `scale_by_adam`, `nu` uses `float32` when `mu_dtype` is `None`, `float32`,
-  or complex, and uses `mu_dtype` when `mu_dtype` is real low precision (`bfloat16`/`float16`, after `init_fn` allocates
-  `complex64` on complex `params`). Storing `bfloat16` moments/preconditioners uses stochastic rounding across `adam`,
-  `psgd`, `pion`, `muon`, `normuon`, `trasmuon`, `rmnp`, `prism`, and `aurora` (while `galore` and `apollo` cast
-  deterministically via `.astype(mu_dtype)`); direct `quantize_blocks(..., stochastic_rounding=True)` requires a
-  non-`None` `key` (`[adam8.py:_round_scaled]`, `[adam8.py:_quantize_to_codebook]`), whereas `scale_by_adam8` and
-  `adamw8` seed `key=None` automatically via `_fresh_prng_key`.
+  updates and bias correction for low-precision real parameters use `float32`. The quintic iteration uses `float32` for
+  real matrices and `complex64` for Fourier channel matrices. Aurora's polar iteration defaults to BF16 arithmetic with
+  an FP32 Frobenius norm and FP32 output. Adam stores both moments in FP32 by default for real parameters. Setting
+  `mu_dtype` to BF16 enables stochastic moment storage. GaLore and APOLLO cast their moments deterministically. Direct
+  stochastic quantization with `quantize_blocks` requires a key. AdamW8 owns its rounding key in optimizer state
+  (`[adam8.py:_round_scaled]`, `[adam8.py:_quantize_to_codebook]`).
 
 - Weight-decay, `params`, and terminal-wrapper ownership (`[adam.py:adamw]`, `[muon.py:scale_by_muon]`,
   `[muon.py:_build_unscaled_muon_branch]`, `[prism.py:_build_unscaled_prism_branch]`,
@@ -145,10 +152,10 @@ optimizers.
   `[adam8.py:QuantizedBlocks]`, `[apollo.py:APOLLOLeafState]`, `[galore.py:GaLoreLeafState]`,
   `[psgd.py:_DEFAULT_SCALE_BY_KRON_SCHEDULE]`, `[psgd.py:_DEFAULT_KRON_SCHEDULE]`,
   `[hyperball.py:_DEFAULT_KRON_HYPERBALL_SCHEDULE]`, `[soda.py:_DEFAULT_SODA_KRON_SCHEDULE]`): Importing `auxinax.optim`
-  imports all 18 submodules (including optional `equinox` in `aurora.py`/`prism.py` when installed), evaluates default
-  `precond_update_prob_schedule()` closures, and registers `QuantizedBlocks`, `APOLLOLeafState`, and `GaLoreLeafState`
-  in JAX's global PyTree node registry; `adam8` populates `@lru_cache` tables on first call to
-  `[adam8.py:_dynamic_codebook_values]` and `[adam8.py:_zero_code_for_quantizer]`.
+  imports the submodules in `__all__`, creates default probability schedule closures and registers the three state types
+  in JAX's PyTree registry. Aurora and PRISM attempt to import Equinox while defining their layer types. The package can
+  load without Equinox. Adam8 codebooks and small-kernel DFT matrices are cached on demand
+  (`[adam8.py:_dynamic_codebook_values]`, `[adam8.py:_zero_code_for_quantizer]`, `[convolution.py:_small_dft]`).
 
 - Distributed SPMD collectives (`[_matrix_runtime.py:_tree_global_norm]`, `[magma.py:apply_magma_internal]`,
   `[psgd.py:scale_by_kron]`, `[hyperball.py:_leaf_l2_norm]`, `[sam.py:global_l2_norm]`): Emits cross-device reductions
@@ -161,5 +168,9 @@ optimizers.
 
 ## Verification
 
-- Run:
-  `uv run pytest tests/test_adam.py tests/test_adam8.py tests/test_aurora.py tests/test_hyperball.py tests/test_magma.py tests/test_matrix_runtime.py tests/test_convolution.py tests/test_muon.py tests/test_normuon.py tests/test_optimizer_performance.py tests/test_orthogonalization.py tests/test_pion.py tests/test_prism.py tests/test_psgd.py tests/test_rmnp.py tests/test_sam.py tests/test_soda.py tests/test_trasmuon.py tests/test_research_profiles.py`
+- The top-level suites cover optimizer families, reference updates, complex policies, convolution layouts and compiled
+  factor placement. Run them from the repository root with a 2-by-2 CPU mesh available.
+
+  ```bash
+  JAX_PLATFORMS=cpu XLA_FLAGS=--xla_force_host_platform_device_count=4 uv run pytest tests/test_*.py
+  ```

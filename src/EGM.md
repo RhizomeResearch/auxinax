@@ -4,19 +4,21 @@
 
 Source root (`src/`) for the `auxinax` Python library of experimental JAX/Optax gradient transformations, learning-rate
 schedules, Schedule-Free wrappers, plan-driven fine-tuning pipelines, and optional third-party plan integrations. All
-functional code resides under the [`auxinax`](./auxinax/EGM.md) package hierarchy and operates functionally over JAX
-PyTrees under `jax.jit`, mixed precision, and multi-device SPMD sharding.
+training code resides under the [`auxinax`](./auxinax/EGM.md) package and operates on JAX PyTrees. Plan compilation,
+diagnostics and checkpoint I/O run on the host. The supported runtime is Python 3.12+, JAX 0.11.1+ and Optax
+`>=0.2.8,<0.3.0`. [Support policy](../docs/stability.md)
 
 ## Subdirectories & System Boundaries
 
 - `auxinax`: [`./auxinax/EGM.md`](./auxinax/EGM.md) - Top-level package re-exporting public optimizers, schedules,
-  `apply_updates` / `apply_updates_prefix`, and shared PyTree, sharding, collective, and stochastic-rounding utilities
-  (`utils.py`).
+  `apply_updates` and `apply_updates_prefix`. The shared PyTree, sharding, collective and stochastic-rounding helpers
+  live in `utils.py`.
   - `auxinax/optim`: [`./auxinax/optim/EGM.md`](./auxinax/optim/EGM.md) - First-order (`adam`, `adam8`, `adafactor`),
-    subspace-projected (`galore`, `apollo`), spectral/orthogonalized matrix (`dion`, `muon`, `normuon`, `trasmuon`,
-    `pion`, `prism`, `aurora`, `rmnp`, `orthogonalization`), tensor-preconditioned (`soap`, `shampoo`, `psgd`),
-    norm-projected (`hyperball`), initialization-anchored (`soda`), sharpness-aware (`sam`), and momentum-masked
-    (`magma`) Optax transformations.
+    subspace-projected (`galore`, `apollo`), spectral/orthogonalized matrix (the Dion family, `muon`, `normuon`,
+    `trasmuon`, `pion`, `prism`, `aurora`, `rmnp`, `orthogonalization`), tensor-preconditioned (`soap`, `shampoo`,
+    `psgd`), norm-projected (`hyperball`), initialization-anchored (`soda`), sharpness-aware (`sam`), and
+    momentum-masked (`magma`) Optax transformations. `convolution` supplies explicit kernel layouts and groupwise matrix
+    routing. `cautious_preconditioner` filters an inner transform's direction by agreement with the gradient sign.
   - `auxinax/schedules`: [`./auxinax/schedules/EGM.md`](./auxinax/schedules/EGM.md) - Learning-rate schedules
     (`wsd_schedule`, `power_decay_schedule`, `cosine_annealing_schedule`, `interval_schedule`) and Schedule-Free /
     Schedule-Free+ iterate-averaging wrappers (`schedulefree.py`).
@@ -37,16 +39,16 @@ PyTrees under `jax.jit`, mixed precision, and multi-device SPMD sharding.
   `[auxinax/optim/aurora.py:_simple_quintic_polar]`): Numerically sensitive reductions, norms, moment updates, bias
   corrections, and matrix iterations execute in `float32` (or `complex64` where complex parameters are supported;
   Aurora's polar polynomial defaults to `polar_compute_dtype=jnp.bfloat16` with `float32` norm and `float32` output)
-  before casting to target storage dtypes; `bfloat16` stochastic rounding requires explicit PRNG key ownership
-  (`key is not None` when `stochastic=True`).
+  before casting to target storage dtypes. Applying parameter deltas with stochastic BF16 rounding requires an explicit
+  key. Optimizers that round their internal state can own a seeded key themselves.
 - CUDA-Graph-Safe Branching (`[auxinax/utils.py:_run_if]`, `[auxinax/finetune/transforms.py:always_skip_nonfinite]`):
   Traced update paths avoid top-level `jax.lax.cond`, using `jnp.where` for cheap elementwise selection and shared
   `_run_if` zero-or-one-trip `while_loop` gates for expensive periodic or probabilistic work.
 - Optional Dependency & Trust Boundaries (`[auxinax/__init__.py]`, `[auxinax/integrations/meristax.py]`,
-  `[auxinax/finetune/serialization.py]`, `[auxinax/finetune/array_storage.py]`): Base imports depend only on `jax` and
-  `optax`; `load_state_checkpoint` rejects pickle deserialization unless `trusted=True`, and
-  `load_array_state_checkpoint` enforces resource limits, `O_NOFOLLOW` regular-file checks, SHA-256 verification, and
-  template-guided PyTree reconstruction without instantiating schema-named classes.
+  `[auxinax/finetune/serialization.py]`, `[auxinax/finetune/array_storage.py]`): The base installation requires JAX and
+  Optax. `load_state_checkpoint` rejects pickle deserialization unless `trusted=True`, and `load_array_state_checkpoint`
+  enforces resource limits, `O_NOFOLLOW` regular-file checks, SHA-256 verification, and template-guided PyTree
+  reconstruction without instantiating schema-named classes.
 
 ## Global Side Effects
 
@@ -65,4 +67,10 @@ PyTrees under `jax.jit`, mixed precision, and multi-device SPMD sharding.
 
 ## System Verification
 
-- Run: `uv run pytest`
+Run from the repository root with the development dependencies and four logical CPU devices to include the mesh and
+checkpoint cases. For an unreleased Meristax checkout, use the separate environment described in the
+[repository testing instructions](../AGENTS.md#commands-and-tooling-pitfalls).
+
+```bash
+JAX_PLATFORMS=cpu XLA_FLAGS=--xla_force_host_platform_device_count=4 uv run pytest
+```

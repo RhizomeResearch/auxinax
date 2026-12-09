@@ -43,7 +43,8 @@ built around Optax schedules and `GradientTransformationExtraArgs`.
 
 - Cosine annealing bounds (`[cosine_annealing.py:cosine_annealing_schedule]`): Requires `t_max > 0`,
   `end_lr_ratio >= 0.0`, `warmup_steps >= 0`, and `after_end in ("clamp", "cycle")` (`ValueError`); casts `count` to
-  `float32` and evaluates `sin(0.5 * pi * remaining)^2` to prevent `float32` cancellation near zero.
+  `float32` and evaluates `sin(0.5 * pi * remaining)^2` to prevent `float32` cancellation near zero. The first
+  post-warmup slot is the peak and the floor occurs `t_max` slots later.
 - Interval stepping (`[interval.py:interval_schedule]`): Requires `steps_per_interval` to be a non-`bool` `int >= 1`
   (`ValueError`); returns `schedule` unchanged when `steps_per_interval == 1`.
 - WSD and power-decay validation (`[wsd.py:wsd_schedule]`, `[wsd.py:power_decay_schedule]`, `[wsd.py:_validate_shape]`):
@@ -51,7 +52,8 @@ built around Optax schedules and `GradientTransformationExtraArgs`.
   `final_lr_ratio` and `end_lr_ratio` when both are non-default/provided, positive power exponents,
   `exponential_rate != 0.0`, `resolved_warmup_steps >= 0`, `resolved_decay_steps >= 0`, and
   `resolved_warmup_steps + resolved_decay_steps <= total_steps` (`ValueError`); clamps outputs via
-  `jnp.maximum(0.0, val)`.
+  `jnp.maximum(0.0, val)`. WSD includes count `warmup_steps` in the warmup and its positive-length decay reaches the
+  requested floor at count `total_steps - 1`.
 - Schedule-Free constructor, parameter, and dtype contracts (`[schedulefree.py:schedule_free]`): Validates
   `c_warmup >= 0`, `b1_anneal_steps >= 0`, `0.0 <= polyak_beta < 1.0`, and `b1 > 0.0` when `polyak=True` (`ValueError`);
   rejects complex-valued PyTrees in `init` and `update` via `_reject_complex_tree`; requires `params is not None` on
@@ -75,10 +77,10 @@ built around Optax schedules and `GradientTransformationExtraArgs`.
 - SPMD collectives (`[schedulefree.py:schedule_free]`): Emits `jax.lax.psum` (on `grad_l1` and `ip_term`) and
   `jax.lax.pmean` (on `f_value`) across `polyak_axis_name` during `update` when `polyak=True` and `polyak_axis_name` is
   set.
-- PRNG initialization (`[schedulefree.py:schedule_free]`, `[schedulefree.py:schedule_free_prism]`,
-  `[schedulefree.py:schedule_free_aurora]`): Generates a fresh JAX PRNG key via `_fresh_prng_key(key)` when
-  `key is None`.
+- PRNG ownership (`[schedulefree.py:schedule_free]`, `[../utils.py:_fresh_prng_key]`). Each initialized state owns its
+  rounding key. Omitting `key` uses a deterministic default seed. The update splits the state key and returns the
+  advanced key with the new iterate.
 
 ## Verification
 
-- Run: `uv run pytest tests/test_schedulefree.py tests/test_wsd.py`
+- `uv run pytest tests/test_schedulefree.py tests/test_wsd.py tests/finetune/test_schedules.py tests/finetune/test_schedule_free_from_plan.py`

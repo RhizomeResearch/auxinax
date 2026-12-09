@@ -3,15 +3,17 @@
 ## Overview
 
 Plan-driven fine-tuning subsystem compiling parameter-group rules, learning-rate schedules, mixed-precision/quantization
-policies, EMA/SWA/Schedule-Free evaluation views, stateful and SAM/ASAM update steps, AdaLoRA rank controllers,
-optimizer state migration, diagnostics, host offloading, and single-file or multi-host array checkpoints.
+policies, EMA/SWA/Schedule-Free evaluation views, stateful and SAM/ASAM update steps, paired adapter methods, AdaLoRA
+rank controllers, dense or Flora gradient accumulation, optimizer state migration, diagnostics, host offloading, and
+single-file or multi-host array checkpoints.
 
 ## Interface
 
 - Protocols & Plan Validation (`[_protocols.py]`, `[validation.py]`, `[groups.py]`):
 
   - `PyTree`, `GroupSpecProtocol`, `FineTunePlanProtocol`, `CombinableFineTunePlanProtocol` (`[_protocols.py:__all__]`).
-  - `NormalizedPlan`, `validate_plan`, `plan_fingerprint` (`[validation.py:__all__]`).
+  - `NormalizedPlan`, `validate_plan`, `plan_fingerprint` (`[validation.py:__all__]`). `[_fingerprint.py]` encodes
+    static PyTree metadata and key paths for reproducible plan fingerprints.
   - `compile_groups`, `matches_rule`, `preview_groups`, `unmatched_rule_warnings` (`[groups.py:__all__]`).
 
 - Configuration, Recipes & Schedules (`[config.py]`, `[recipes.py]`, `[schedules.py]`):
@@ -19,7 +21,8 @@ optimizer state migration, diagnostics, host offloading, and single-file or mult
   - `SCHEMA_VERSION`, `OptimizerConfig`, `OptimizerProfile`, `ScheduleConfig`, `SchedulePoint`, `GradientPolicy`,
     `AccumulationConfig`, `PrecisionConfig`, `PrecisionReport`, `StateQuantizationConfig`, `GroupRule`, `PlanGroup`,
     `CompiledGroup`, `EMAConfig`, `SWAConfig`, `SAMConfig`, `ASAMConfig`, `AdaLoRAControllerConfig`, `GaLoreConfig`,
-    `AdafactorConfig`, `DionConfig`, `Dion2Config`, `Dion3Config`, `APOLLOConfig`, `MuonConfig`, `LoRAPlusConfig`,
+    `AdafactorConfig`, `DionConfig`, `Dion2Config`, `Dion3Config`, `APOLLOConfig`, `MuonConfig`, `NorMuonConfig`,
+    `AuroraConfig`, `PrismConfig`, `KronConfig`, `SOAPConfig`, `ShampooConfig`, `ScheduleFreeConfig`, `LoRAPlusConfig`,
     `ShardingPolicy`, `StateOffloadPolicy`, `LossBundle`, `AuxLossRule`, `NormalizedLeaf`, `CompiledPolicyTrees`,
     `AlgorithmSemantics`, `OptimizerReport`, `OptimizerBundle`, `AccumulationState`, `LossScaleState`, `StepCounters`,
     `RNGStreams`, `FineTuneStepState`, `AveragingSourceView` (`[config.py:__all__]`, `[__init__.py:__all__]`), plus
@@ -31,8 +34,9 @@ optimizer state migration, diagnostics, host offloading, and single-file or mult
     (`[recipes.py:__all__]`).
   - `build_schedule`, `preview_schedule` (`[schedules.py:__all__]`).
 
-- `[flora.py]` stores one projection key per accumulation window and a one-sided FP32 sketch per eligible matrix. Both
-  the compiled optimizer and the weighted loss-bundle step reconstruct on the update boundary.
+- `AccumulationConfig.flora_rank` enables a one-sided FP32 sketch for eligible real matrices. Other leaves accumulate
+  densely. A window stores a key used to regenerate its projections at the update boundary. Both compiled accumulation
+  and the weighted loss-bundle step use this representation (`[flora.py]`).
 
 - Optimizer Compilation, Transforms & Step Builders (`[builders.py]`, `[transforms.py]`, `[step.py]`,
   `[update_status.py]`):
@@ -73,23 +77,30 @@ optimizer state migration, diagnostics, host offloading, and single-file or mult
   - `StatePolicy`, `CounterPolicy`, `OptimizerMigrationReport`, `StateTransferReport`, `reconfigure_optimizer`,
     `transfer_optimizer_state` (`[state_migration.py:__all__]`, re-exported by `[reconfigure.py:__all__]`).
 
-- `compile_optimizer(convolution_spec=...)` accepts Equinox routing modes or a layout tree. The manifest records
-  per-leaf layouts for checkpoint compatibility. `NorMuonConfig` configures the normalized Muon/AdamW hybrid.
+- `compile_optimizer(convolution_spec=...)` accepts an explicit layout tree or an Equinox routing mode. Muon, NorMuon
+  and original PRISM support Fourier kernels. Aurora, Dion/Dion2/Dion3, GaLore and APOLLO support groupwise flattening
+  or delegation. The manifest records matrix axes, convolution layouts and delegated leaves by logical parameter ID
+  under `method_config["convolution_routes"]`.
+  [Routing guide](../../../docs/finetuning/research_profiles.md#convolution-kernels)
 
 - `compile_optimizer(method=...)` and `FineTuneOptimizerRecipe.method` accept typed projected, tensor, hybrid,
   Schedule-Free and paired adapter methods. `LoRAPlusConfig` controls the A/B ratio and anchor. Grouped AdamW derives
   per-group Magma keys from the compiler key. Projected plans enable Magma only on explicit AdamW groups. The compiler
   rejects Magma when the chosen plan has no implementation for it.
 
-- `adapter_optim.py` binds `AdapterPair` logical IDs with their forward scale. LoRA-FA caches the frozen A correction
-  for raw gradients. LoRA-Pro holds FP32 dense-equivalent Adam moments for each pair. The zero-B shortcut depends on the
-  current factors, including when a fresh optimizer is initialized from trained adapters.
+- `[adapter_optim.py]` binds `AdapterPair` logical IDs with their forward scale. `LoRAFAConfig.gradient_input` selects
+  whether the optimizer applies the frozen-A correction or the model already supplied corrected gradients.
+  `LoRAProConfig` uses FP32 dense-equivalent Adam moments for each pair. The zero-B shortcut depends on the current
+  factors, including when a fresh optimizer is initialized from trained adapters.
 
 - `AdaLoRATriplet` and `AdaLoRAFactorState` support per-weight importance and cadence on applied updates.
   `adalora_orthogonality_loss` computes the mean Frobenius penalty. Composite checkpoints include optional rank state.
 
-- Tensor, projected and paired-adapter memory estimates use abstract initialization. Measured memory reports count real
-  shard shapes on each addressable device, including replicas.
+- `estimate_optimizer_state_memory` uses abstract initialization for the Dion family, Adafactor, SOAP, Shampoo, NorMuon,
+  projected and paired-adapter methods, and for bundles with Flora or explicit convolution routes. AdamW8 estimates use
+  the same group and size eligibility rules as the optimizer (`[state_estimation.py]`). Measured reports count shard
+  bytes on each addressable device, including replicas. Diagnostics and migration share state traversal and path
+  encoding in `[_state_tree.py]`.
 
 ## Invariants
 
@@ -97,10 +108,9 @@ optimizer state migration, diagnostics, host offloading, and single-file or mult
   `[builders.py:_validate_complex_plan_compatibility]`): `trainable`, `frozen`, `labels`, and `identities` must share an
   identical PyTree structure (`None` as leaf); every active trainable leaf must be `jnp.inexact` with `frozen is None`,
   a non-`"frozen"` group label in `group_specs`, and a unique `logical_id`; `*_no_decay` specs require
-  `weight_decay == False` (`GroupRule` cannot re-enable decay on undecayed plan groups).
-  `_validate_complex_plan_compatibility` rejects complex trainable leaves in `adamw8`, `galore_adamw`, `apollo_adamw`,
-  and `schedule_free_adam`, whereas `adamw` and hybrid builders (`aurora_adam`, `prism_adam`, `kron_adam`, `muon_adam`)
-  accept complex leaves (routing complex leaves to Adam fallback in matrix/Adam hybrids or handling them in `kron`).
+  `weight_decay == False` (`GroupRule` cannot re-enable decay on undecayed plan groups). The compiler permits complex
+  trainable leaves for plain AdamW and the Aurora, PRISM, Muon, NorMuon and Kron hybrids. The matrix/Adam hybrids
+  delegate complex leaves to Adam. Other compiler families reject complex trainable parameters during validation.
 
 - Schedule clocks, fail-closed config variants, and evaluation views (`[config.py:ScheduleConfig]`,
   `[builders.py:_SCHEDULE_CLOCK_STATES]`, `[builders.py:_require_optimizer_schedule_clock]`,
@@ -108,25 +118,28 @@ optimizer state migration, diagnostics, host offloading, and single-file or mult
   intervals of `steps_per_interval` updates while `total_updates` (`total_steps * steps_per_interval`) drives
   `OptimizerReport.total_steps`, SWA start steps, and default previews; `step_counter="attempt"` advances only
   `ScaleByScheduleState` and `_FactorizedAdamWState` counts on rejected/skipped attempts and is forbidden
-  (`NotImplementedError`) for `schedule_free_adam`, `galore_adamw`, and `apollo_adamw`. Several `Literal`-typed config
-  options fail closed (`ScheduleConfig(step_counter="micro")`, `GradientPolicy(nonfinite="raise")`, non-default
-  `AccumulationConfig` remainder/reduction/finite policies, `PrecisionConfig` with `update_compute_dtype != float32` or
+  (`NotImplementedError`) for Schedule-Free Adam, GaLore, APOLLO, Adafactor, Dion/Dion2/Dion3, SOAP, Shampoo, LoRA-FA
+  and LoRA-Pro, whose learning-rate counts also drive optimizer state. Several `Literal`-typed config options fail
+  closed (`ScheduleConfig(step_counter="micro")`, `GradientPolicy(nonfinite="raise")`, non-default `AccumulationConfig`
+  remainder/reduction/finite policies, `PrecisionConfig` with `update_compute_dtype != float32` or
   `cast_back != "nearest"`, `GaLoreConfig(basis_method != "svd")`, and non-`"adamw"` `fallback_optimizer` on
-  `APOLLOConfig`/`MuonConfig`). `wrap_with_averaging` requires `params is not None` on `update`, and resolving `"ema"`
+  `APOLLOConfig`/`MuonConfig`). Enabled EMA/SWA wrappers require current parameters on `update`, and resolving `"ema"`
   or `"swa"` views via `eval_params` requires host execution outside `jax.jit` (`TypeError` on tracers) with `count > 0`
   (`ValueError`).
 
 - Precision, accumulation, and CUDA-graph-safe step commits (`[_precision.py:validate_precision]`,
   `[transforms.py:always_skip_nonfinite]`, `[step.py:_check_accumulation_guard]`, `[step.py:_commit_optimizer_result]`,
   `[step.py:_make_sam_core]`): `PrecisionConfig.accumulation_dtype` must equal `AccumulationConfig.accumulate_dtype`;
-  `parameter_rounding="stochastic"` requires `master_params="never"`, `bfloat16` trainable leaves, and `RNGStreams`.
+  `parameter_rounding="stochastic"` requires `master_params="never"`, at least one BF16 trainable leaf, and an owned
+  rounding stream in the step. Wider trainable leaves may coexist with BF16. FP16 leaves require a different policy.
   Loss-scaled and stateful master step builders (`make_loss_scaled_master_update_step`,
   `make_plan_loss_scaled_master_update_step`, `make_stateful_loss_scaled_master_update_step`,
   `make_finetune_update_step`) require `gradient_policy.nonfinite="skip"` when `accumulation.steps > 1`
   (`NotImplementedError`); SAM builders, `make_skip_attempt_step`, and `make_accumulating_loss_bundle_update_step`
   require `optimizer.accumulation_config.steps == 1` (with `make_accumulating_loss_bundle_update_step` taking its own
   `accumulation.steps > 1` config). Step commits, `always_skip_nonfinite`, and EMA/SWA updates select via `jnp.where`
-  without `jax.lax.cond`, and declared collective axes require unanimous finiteness/acceptance agreement
+  without `jax.lax.cond`. Finiteness and acceptance require agreement across the declared parameter-partition axes. The
+  weighted step gates reconstruction and the optimizer update on a complete finite window
   (`[step.py:_agree_across_axes]`).
 
 - Checkpoint trust boundaries and schema compatibility (`[serialization.py:load_state_checkpoint]`,
@@ -144,10 +157,12 @@ optimizer state migration, diagnostics, host offloading, and single-file or mult
   by logical key coordinates. The trailing key-word dimension belongs to each shard's payload. Both concrete and
   shape-only templates supply the typed key dtype for reconstruction.
 
-- Pre-2.0 checkpoint rejection (`[serialization.py:_is_legacy_name]`, `[serialization.py:load_state_checkpoint]`,
-  `[serialization.py:_validate_checkpoint_schema]`, `[array_storage.py:_prepare_array_load]`): Format tags and recorded
-  module paths name `auxinax`; `rollfast.*` names from the package's pre-2.0 releases are recognized only to raise
-  `OptimizerStateRestoreError(_LEGACY_CHECKPOINT_ERROR)`, never restored.
+- Historical checkpoints (`[serialization.py:_validate_checkpoint_schema]`,
+  `[serialization.py:_validate_update_equations]`). Rollfast 1.x formats raise `OptimizerStateRestoreError`. For Auxinax
+  2.x checkpoints the reader checks the saved update equations even with `strict=False`. Older GaLore and APOLLO
+  equations, missing Adam fallback momentum settings in Muon/Aurora/PRISM, or missing Schedule-Free averaging settings
+  require a weights-only warm start in 3.x.
+  [Compatibility by optimizer](../../../docs/finetuning/compatibility.md#resuming-a-2x-run)
 
 - Standalone weighted windows carry their config as static PyTree metadata. Strict array restore checks the separately
   recorded `external_accumulation_config` against the template and checks legacy pending counts after reading the
@@ -181,4 +196,9 @@ optimizer state migration, diagnostics, host offloading, and single-file or mult
 
 ## Verification
 
-- Run: `uv run pytest tests/finetune`
+- Run the plan and step tests together with their mesh and research-profile checks:
+
+  ```bash
+  JAX_PLATFORMS=cpu XLA_FLAGS=--xla_force_host_platform_device_count=4 uv run pytest \
+      tests/finetune tests/test_multidevice_cpu.py tests/test_research_profiles.py tests/test_convolution.py
+  ```
