@@ -1,3 +1,4 @@
+import jax
 import jax.numpy as jnp
 import pytest
 
@@ -36,6 +37,28 @@ def test_hybrid_from_plan_updates_and_reports_groups(builder, optimizer_name):
     assert groups["block_00_decay"].optimizer == optimizer_name
     assert groups["block_00_decay"].effective_lr == pytest.approx(2.5e-4)
     assert groups["block_00_no_decay"].weight_decay_value == 0.0
+
+
+def test_normuon_config_updates_plan_with_paired_blocks():
+    plan = tiny_plan()
+    bundle = axft.compile_optimizer(plan, method=axft.NorMuonConfig(), total_steps=10)
+    state = bundle.init(plan.trainable)
+
+    updates, _ = bundle.update(
+        ones_like_trainable(plan.trainable), state, plan.trainable
+    )
+
+    first, second = updates["blocks"]
+    assert updates["embed"] is None
+    assert jax.tree.structure(updates) == jax.tree.structure(plan.trainable)
+    assert first["w"].shape == (2, 2)
+    assert jnp.all(jnp.isfinite(first["w"]))
+    assert jnp.any(first["w"] != 0.0)
+    # Both blocks receive the same gradient, and NorMuon's direction ignores the
+    # parameter values when decay is zero, so the updates differ only by group rate.
+    rates = {group.source_label: group.effective_lr for group in bundle.report.groups}
+    ratio = rates["block_01_decay"] / rates["block_00_decay"]
+    assert jnp.allclose(second["w"], ratio * first["w"])
 
 
 def test_hybrid_no_decay_leaf_unchanged_under_zero_gradients():

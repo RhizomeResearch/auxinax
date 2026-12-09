@@ -70,6 +70,10 @@ uv run pytest tests/test_docs_snippets.py -q                                # ru
   projected methods in the same coordinates. SVD signs and Gaussian draws can differ across backends. For mixed
   precision with deterministic rounding, compare FP32 masters across meshes and check each visible weight against its
   rounded master. Two close masters can fall on opposite sides of a BF16 rounding midpoint.
+- **Per-leaf tuple results:** A `jax.tree.map` that returns several values per leaf must be split with
+  `auxinax.utils._unzip_leaf_tuple_tree(..., like=<mapped tree>, is_leaf=<same predicate>)`. Model containers can be
+  tuples of any length, so a result tuple cannot be recognized by its length. Test new matrix paths on a tuple of leaves
+  whose length equals the number of returned values.
 - **Coordinate-dependent state:** Qualify stage transfers with the next update on at least two same-shaped parameters
   with distinct gradients. A shape check alone cannot detect swapped moments or a moment paired with the wrong basis.
 - **Convolution layouts:** Group counts and packed channel axes come from the layer or an explicit layout. For new

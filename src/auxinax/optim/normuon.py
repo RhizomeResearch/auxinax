@@ -366,7 +366,9 @@ def scale_by_normuon(
             state.nu,
             is_leaf=_is_dimension_numbers_leaf,
         )
-        new_updates, nu = _unzip_leaf_tuple_tree(result, 2)
+        new_updates, nu = _unzip_leaf_tuple_tree(
+            result, 2, like=direction, is_leaf=_is_dimension_numbers_leaf
+        )
 
         return new_updates, ScaleByNorMuonState(
             count=count_inc,

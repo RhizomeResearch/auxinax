@@ -155,6 +155,7 @@ learning rate, schedule, clipping, accumulation, and the per-group multipliers f
 ```python docs-test:requires=meristax,equinox
 methods = {
     "Muon": axft.MuonConfig(),
+    "NorMuon": axft.NorMuonConfig(),
     "Aurora": axft.AuroraConfig(),
     "PRISM": axft.PrismConfig(),
     "PSGD Kron": axft.KronConfig(),
@@ -176,7 +177,7 @@ print({name: candidate.optimizer_config.name for name, candidate in compiled.ite
 
 baseline = train(plan, axft.compile_optimizer(plan, recipe=recipe))
 print(f"{'AdamW':14s} loss {baseline[0]:.3f} -> {baseline[-1]:.3f}")
-for name in ("Muon", "SOAP", "Schedule-Free"):
+for name in ("Muon", "NorMuon", "SOAP", "Schedule-Free"):
     losses = train(plan, compiled[name])
     print(f"{name:14s} loss {losses[0]:.3f} -> {losses[-1]:.3f}")
     assert losses[-1] < losses[0]

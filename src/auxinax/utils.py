@@ -510,13 +510,22 @@ def _store_moment_tree(
     return _cast_state_tree(tree, target_dtype), key
 
 
-def _unzip_leaf_tuple_tree(tree: optax.Params, width: int) -> tuple[optax.Params, ...]:
-    """Split a PyTree whose leaves are fixed-width tuples into tuple components."""
-    is_tuple_leaf = lambda x: isinstance(x, tuple) and len(x) == width
-    return tuple(
-        jax.tree.map(lambda x, i=i: x[i], tree, is_leaf=is_tuple_leaf)
-        for i in range(width)
-    )
+def _unzip_leaf_tuple_tree(
+    tree: optax.Params,
+    width: int,
+    *,
+    like: optax.Params,
+    is_leaf: Callable[[Any], bool] | None = None,
+) -> tuple[optax.Params, ...]:
+    """Split per-leaf ``width``-tuples into ``width`` trees shaped like ``like``.
+
+    ``like`` and ``is_leaf`` are the first tree and predicate of the map that
+    produced ``tree``. The split follows that structure because a parameter
+    container can itself be a tuple of ``width`` leaves.
+    """
+    treedef = jax.tree.structure(like, is_leaf=is_leaf)
+    rows = treedef.flatten_up_to(tree)
+    return tuple(treedef.unflatten([row[i] for row in rows]) for i in range(width))
 
 
 def _tree_update_moment_f32(

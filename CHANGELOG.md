@@ -39,6 +39,11 @@ All notable changes to Auxinax, published as Rollfast until 1.7.1, are documente
 - Stabilize Shampoo inverse roots for rank-deficient gradients, apply LoRA-Pro's coupled update when starting from
   trained adapters, and preserve movable JAX counters when restoring a checkpoint to a device mesh.
 
+- Fix NorMuon, ContraNorMuon, TrasMuon and Pion on parameter trees containing a tuple whose length equals the number of
+  values the optimizer computes per leaf: two for NorMuon and ContraNorMuon, five for TrasMuon, four or five for Pion.
+  NorMuon and ContraNorMuon could return a neighboring leaf's statistics as an update, and `NorMuonConfig` failed on
+  plans with two stacked blocks.
+
 - Reorganize the documentation around workflows: a landing-page README, a documentation index, guides for each optimizer
   family, and fine-tuning guides that start from a Meristax plan and switch method with one argument. The test suite now
   runs every Python example in the README and guides and checks relative links. [Documentation index](docs/index.md).

@@ -6,8 +6,10 @@ import optax
 import pytest
 from optax.transforms import _masking
 
+import auxinax
 from auxinax.utils import (
     _map_non_aux,
+    _unzip_leaf_tuple_tree,
     apply_updates,
     apply_updates_prefix,
     dist_reduce,
@@ -156,3 +158,58 @@ def test_map_non_aux_skips_none_and_masked_leaves():
     assert jnp.allclose(mapped["w"], jnp.array([2.0, 2.0], dtype=jnp.float32))
     assert mapped["none"] is None
     assert isinstance(mapped["masked"], _masking.MaskedNode)
+
+
+@pytest.mark.parametrize("width", (2, 3))
+def test_unzip_leaf_tuple_tree_keeps_tuple_containers_of_the_result_width(width):
+    like = {
+        "blocks": tuple(jnp.full((2,), float(index)) for index in range(width)),
+        "none": None,
+    }
+    zipped = jax.tree.map(
+        lambda leaf: tuple(leaf + offset for offset in range(width)), like
+    )
+
+    parts = _unzip_leaf_tuple_tree(zipped, width, like=like)
+
+    assert len(parts) == width
+    for offset, part in enumerate(parts):
+        assert jax.tree.structure(part) == jax.tree.structure(like)
+        for index, leaf in enumerate(part["blocks"]):
+            assert jnp.array_equal(leaf, jnp.full((2,), float(index + offset)))
+
+
+@pytest.mark.parametrize(
+    ("factory", "width"),
+    (
+        (auxinax.normuon, 2),
+        (auxinax.contranormuon, 2),
+        (auxinax.trasmuon, 5),
+        (auxinax.pion, 4),
+        (auxinax.pion, 5),
+    ),
+)
+def test_matrix_updates_do_not_depend_on_tuple_container_width(factory, width):
+    matrices = [
+        jax.random.normal(jax.random.key(index), (4, 3)) for index in range(width)
+    ]
+    grads = [
+        jax.random.normal(jax.random.key(100 + index), (4, 3)) for index in range(width)
+    ]
+    optimizer = factory(1e-2, key=jax.random.key(0))
+
+    def first_update(container):
+        params = {"blocks": container(matrices)}
+        state = optimizer.init(params)
+        updates, _ = optimizer.update({"blocks": container(grads)}, state, params)
+        return updates["blocks"]
+
+    as_tuple = first_update(tuple)
+    as_list = first_update(list)
+
+    assert isinstance(as_tuple, tuple)
+    assert len(as_tuple) == width
+    for from_tuple, from_list in zip(as_tuple, as_list, strict=True):
+        assert from_tuple.shape == (4, 3)
+        assert jnp.array_equal(from_tuple, from_list)
+        assert jnp.any(from_tuple != 0.0)

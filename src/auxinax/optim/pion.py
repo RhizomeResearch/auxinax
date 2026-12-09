@@ -266,7 +266,9 @@ def scale_by_pion(
             dim_nums,
             is_leaf=_is_dimension_numbers_leaf,
         )
-        m_in, v_in, m_out, v_out = _unzip_leaf_tuple_tree(states, 4)
+        m_in, v_in, m_out, v_out = _unzip_leaf_tuple_tree(
+            states, 4, like=params, is_leaf=_is_dimension_numbers_leaf
+        )
         return ScaleByPionState(
             count=jnp.zeros([], jnp.int32),
             m_in=m_in,
@@ -330,7 +332,9 @@ def scale_by_pion(
             is_leaf=_is_dimension_numbers_leaf,
         )
 
-        new_updates, m_in, v_in, m_out, v_out = _unzip_leaf_tuple_tree(out, 5)
+        new_updates, m_in, v_in, m_out, v_out = _unzip_leaf_tuple_tree(
+            out, 5, like=updates, is_leaf=_is_dimension_numbers_leaf
+        )
         if alternating:
             new_updates = _alternate_sides(new_updates, count_inc)
 

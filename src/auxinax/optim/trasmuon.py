@@ -377,7 +377,7 @@ def scale_by_trasmuon(
             is_leaf=_is_dimension_numbers_leaf,
         )
         tras_updates, v_row, energy_ref, clip_ema, clip_last = _unzip_leaf_tuple_tree(
-            tras_result, 5
+            tras_result, 5, like=mu, is_leaf=_is_dimension_numbers_leaf
         )
 
         return tras_updates, ScaleByTrasMuonState(

@@ -161,6 +161,7 @@ recipe = axft.full_ft_adamw(total_steps=20, base_lr=3e-3)
 methods = {
     "AdamW": None,
     "Muon": axft.MuonConfig(),
+    "NorMuon": axft.NorMuonConfig(),
     "SOAP": axft.SOAPConfig(),
     "PSGD Kron": axft.KronConfig(),
     "Dion": axft.DionConfig(),
