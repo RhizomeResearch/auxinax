@@ -21,7 +21,9 @@ from auxinax.optim._matrix_runtime import (
     init_matrix_momentum_state,
     prepare_matrix_runtime_step,
 )
+from auxinax.optim._tensor_factors import auto_partition_matrix_update
 from auxinax.optim.adam import adamw
+from auxinax.optim.convolution import ConvLayout, calibrate_kernel, fourier_direction
 from auxinax.optim.dimension_numbers import (
     DimNumsTree,
     MatrixDimensionNumbers,
@@ -352,7 +354,7 @@ def _prism_ortho_step(
     ns_iters: int,
     ns_coeffs: jax.Array,
     mu_nest: jax.Array | None = None,
-    dim_nums: PrismDimensionNumbers | None = None,
+    dim_nums: PrismDimensionNumbers | ConvLayout | None = None,
     mode: str = "original",
     preconditioning: MuonPreconditioning = "frobenius",
     inv_steps: int = 6,
@@ -376,6 +378,21 @@ def _prism_ortho_step(
     _validate_matrix_operand(updates, dim_nums, "scale_by_prism")
 
     m_target_eff = mu_nest if mu_nest is not None else mu_raw
+    if isinstance(dim_nums, ConvLayout) and dim_nums.mode == "fourier":
+        if mode != "original":
+            raise ValueError(
+                "Bidirectional PRISM requires a flatten convolution layout."
+            )
+        direction = fourier_direction(
+            dim_nums,
+            m_target_eff,
+            lambda block, coeffs: _quintic_newton_schulz(
+                block, ns_iters, preconditioning=preconditioning, ns_coeffs=coeffs
+            ),
+            gamma * (updates - mu_raw),
+            polar_args=(ns_coeffs,),
+        )
+        return calibrate_kernel(direction, dim_nums.target_rms, 1e-8)
     is_fast_2d = updates.ndim == 2 and _is_standard_2d_spec(dim_nums)
 
     # Original Newton-Schulz on augmented matrix
@@ -556,6 +573,7 @@ def scale_by_prism(
             key=state_key,
         )
 
+    @auto_partition_matrix_update
     def update_fn(updates, state, params=None):
         resolved_dim_nums = _resolve_update_dimension_numbers(
             weight_dimension_numbers,
@@ -754,6 +772,7 @@ def prism(
     adam_b2: float = 0.999,
     adam_eps: float = 1e-8,
     prism_weight_dimension_numbers: WeightDimNumOrFn | None = None,
+    adam_nesterov: bool | None = None,
 ) -> optax.GradientTransformation:
     """PRISM optimizer with automatic matrix/AdamW partitioning.
 
@@ -877,7 +896,7 @@ def prism(
                 weight_decay=weight_decay,
                 weight_decay_mask=weight_decay_mask,
                 mu_dtype=mu_dtype,
-                nesterov=nesterov,
+                nesterov=nesterov if adam_nesterov is None else adam_nesterov,
                 use_magma=use_magma,
                 magma_p=magma_p,
                 magma_tau=magma_tau,

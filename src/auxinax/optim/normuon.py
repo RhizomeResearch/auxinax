@@ -15,7 +15,9 @@ import jax.numpy as jnp
 import optax
 from optax._src import numerics, utils
 
+from auxinax.optim._tensor_factors import auto_partition_matrix_update, factor_sharding
 from auxinax.optim.adam import adamw
+from auxinax.optim.convolution import ConvLayout, calibrate_kernel
 from auxinax.optim.dimension_numbers import (
     MatrixDimensionNumbers,
     WeightDimNumOrFn,
@@ -64,7 +66,7 @@ class ScaleByNorMuonState(NamedTuple):
 
 def _zeros_for_nu(
     param: Any,
-    dim_nums: MatrixDimensionNumbers | None,
+    dim_nums: MatrixDimensionNumbers | ConvLayout | None,
     dtype: jax.typing.DTypeLike,
     normalization_axis: NorMuonNormalizationAxis,
 ) -> Any:
@@ -73,11 +75,19 @@ def _zeros_for_nu(
     reshape_fn, _ = _compute_matrix_reshape(param, dim_nums)
     matrix = reshape_fn(param)
     axis, _ = _normalize_axis_for_nor(matrix, normalization_axis)
+    if isinstance(dim_nums, ConvLayout) and dim_nums.mode == "fourier":
+        axis = -1
     if axis == -1:
         shape = (*matrix.shape[:-1], 1)
     else:
         shape = (*matrix.shape[:-2], 1, matrix.shape[-1])
-    return jnp.zeros(shape, dtype=dtype)
+    return jnp.zeros(
+        shape,
+        dtype=dtype,
+        device=factor_sharding(
+            matrix, 0, 1 if axis == -1 else None, None if axis == -1 else 2
+        ),
+    )
 
 
 def _orthogonalize_muon(
@@ -141,7 +151,7 @@ def _normalize_axis_for_nor(
 
 def _normuon_leaf_update(
     direction: Any,
-    dim_nums: MatrixDimensionNumbers | None,
+    dim_nums: MatrixDimensionNumbers | ConvLayout | None,
     nu: Any,
     *,
     beta2: jax.typing.ArrayLike | None,
@@ -165,8 +175,29 @@ def _normuon_leaf_update(
         )
 
     reshape_fn, inverse_fn = _compute_matrix_reshape(direction, dim_nums)
-    matrix = reshape_fn(direction).astype(jnp.float32)
     eps32 = jnp.asarray(eps, dtype=jnp.float32)
+    if isinstance(dim_nums, ConvLayout) and dim_nums.mode == "fourier":
+        if (
+            contra_enabled
+            or normalization_axis not in ("row", "reduction")
+            or normalization_rescale != "preserve_update_norm"
+        ):
+            raise ValueError(
+                "Fourier NorMuon uses per-output normalization and ConvLayout.target_rms; use flatten for other normalization or ContraMuon."
+            )
+        ortho = orthogonalize_via_newton_schulz(
+            direction, ns_coeffs, ns_iters, preconditioning, eps32, dim_nums
+        )
+        if beta2 is None:
+            return calibrate_kernel(ortho, dim_nums.target_rms, eps32), nu
+        rows = reshape_fn(ortho)
+        nu_new = beta2 * nu + (1 - beta2) * jnp.mean(
+            jnp.square(rows), axis=-1, keepdims=True
+        )
+        adapted = inverse_fn(rows / jnp.sqrt(nu_new + eps32))
+        return calibrate_kernel(adapted, dim_nums.target_rms, eps32), nu_new
+
+    matrix = reshape_fn(direction).astype(jnp.float32)
     muon_update = _orthogonalize_muon(
         matrix,
         ns_iters,
@@ -264,6 +295,8 @@ def scale_by_normuon(
         jnp.float32 if mu_dtype is None else utils.canonicalize_dtype(mu_dtype),
     )
 
+    contra_enabled = not isinstance(contra_coeff, Real) or contra_coeff != 0.0
+
     def resolve_dim_nums(params_or_updates):
         return _get_dimension_numbers(weight_dimension_numbers, params_or_updates)
 
@@ -282,6 +315,7 @@ def scale_by_normuon(
             key=state_key,
         )
 
+    @auto_partition_matrix_update
     def update_fn(updates, state, params=None):
         dim_nums = _resolve_update_dimension_numbers(
             weight_dimension_numbers,
@@ -310,11 +344,6 @@ def scale_by_normuon(
         direction = runtime.direction
 
         resolved_ns_coeffs = resolve_ns_coeffs(ns_coeffs, ns_iters)
-        try:
-            contra_enabled = bool(jnp.any(jnp.asarray(contra_coeff) != 0.0))
-        except TypeError:
-            contra_enabled = True
-
         result = jax.tree.map(
             lambda u, d, v: _normuon_leaf_update(
                 u,
@@ -381,8 +410,10 @@ def _partitioned_muon_variant(
     mu_dtype: jax.typing.DTypeLike | None,
     nesterov: bool,
     bias_correction: bool,
+    adam_nesterov: bool | None = None,
     adam_b1: jax.typing.ArrayLike,
     adam_b2: jax.typing.ArrayLike,
+    adam_eps: jax.typing.ArrayLike | None = None,
     adam_eps_root: jax.typing.ArrayLike,
     adam_weight_decay: optax.ScalarOrSchedule | None,
     adam_learning_rate: optax.ScalarOrSchedule | None,
@@ -437,12 +468,12 @@ def _partitioned_muon_variant(
                 learning_rate=adam_learning_rate,
                 b1=adam_b1,
                 b2=adam_b2,
-                eps=eps,
+                eps=eps if adam_eps is None else adam_eps,
                 eps_root=adam_eps_root,
                 weight_decay=effective_adam_weight_decay,
                 weight_decay_mask=weight_decay_mask,
                 mu_dtype=mu_dtype,
-                nesterov=nesterov,
+                nesterov=nesterov if adam_nesterov is None else adam_nesterov,
                 key=key_adam,
             ),
         },
@@ -470,12 +501,14 @@ def normuon(
     bias_correction: bool = False,
     adam_b1: jax.typing.ArrayLike = 0.9,
     adam_b2: jax.typing.ArrayLike = 0.999,
+    adam_eps: jax.typing.ArrayLike | None = None,
     adam_eps_root: jax.typing.ArrayLike = 0.0,
     adam_weight_decay: optax.ScalarOrSchedule | None = None,
     adam_learning_rate: optax.ScalarOrSchedule | None = None,
     normuon_weight_dimension_numbers: WeightDimNumOrFn | None = None,
     consistent_rms: jax.typing.ArrayLike | None = None,
     key: jax.Array | None = None,
+    adam_nesterov: bool | None = None,
 ) -> optax.GradientTransformation:
     """NorMuon optimizer with automatic matrix/AdamW partitioning.
 
@@ -505,8 +538,10 @@ def normuon(
         mu_dtype=mu_dtype,
         nesterov=nesterov,
         bias_correction=bias_correction,
+        adam_nesterov=adam_nesterov,
         adam_b1=adam_b1,
         adam_b2=adam_b2,
+        adam_eps=adam_eps,
         adam_eps_root=adam_eps_root,
         adam_weight_decay=adam_weight_decay,
         adam_learning_rate=adam_learning_rate,
@@ -534,6 +569,7 @@ def contramuon(
     bias_correction: bool = False,
     adam_b1: jax.typing.ArrayLike = 0.9,
     adam_b2: jax.typing.ArrayLike = 0.999,
+    adam_eps: jax.typing.ArrayLike | None = None,
     adam_eps_root: jax.typing.ArrayLike = 0.0,
     adam_weight_decay: optax.ScalarOrSchedule | None = None,
     adam_learning_rate: optax.ScalarOrSchedule | None = None,
@@ -568,6 +604,7 @@ def contramuon(
         bias_correction=bias_correction,
         adam_b1=adam_b1,
         adam_b2=adam_b2,
+        adam_eps=adam_eps,
         adam_eps_root=adam_eps_root,
         adam_weight_decay=adam_weight_decay,
         adam_learning_rate=adam_learning_rate,
@@ -599,6 +636,7 @@ def contranormuon(
     bias_correction: bool = False,
     adam_b1: jax.typing.ArrayLike = 0.9,
     adam_b2: jax.typing.ArrayLike = 0.999,
+    adam_eps: jax.typing.ArrayLike | None = None,
     adam_eps_root: jax.typing.ArrayLike = 0.0,
     adam_weight_decay: optax.ScalarOrSchedule | None = None,
     adam_learning_rate: optax.ScalarOrSchedule | None = None,
@@ -629,6 +667,7 @@ def contranormuon(
         bias_correction=bias_correction,
         adam_b1=adam_b1,
         adam_b2=adam_b2,
+        adam_eps=adam_eps,
         adam_eps_root=adam_eps_root,
         adam_weight_decay=adam_weight_decay,
         adam_learning_rate=adam_learning_rate,

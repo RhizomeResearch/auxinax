@@ -14,18 +14,18 @@ while organizing plan-based fine-tuning and third-party adapters into dedicated 
     - `apply_updates(params, updates, key=None, stochastic=True) -> optax.Params`
     - `apply_updates_prefix(model, updates, key=None, stochastic=True) -> optax.Params`
   - Re-exported Optimizer Symbols (`[__init__.py:__all__]` from `./optim`): `MUON_NS_COEFFS`, `AuroraDimensionNumbers`,
-    `GradClipMode`, `MatrixDimensionNumbers`, `MomentumAccumulator`, `MuonDimensionNumbers`, `MuonNsCoeffs`,
-    `MuonState`, `NsCoeffs`, `PreconditionerMode`, `PrismDimensionNumbers`, `WeightDimNumOrFn`, `adafactor`, `dion`,
-    `dion2`, `dion3`, `adamw`, `adamw8`, `adamw_hyperball`, `apply_hyperball`, `aurora`, `aurora_hyperball`,
-    `contramuon`, `contranormuon`, `get_equinox_aurora_spec`, `get_equinox_prism_spec`, `global_l2_norm`,
-    `hyperball_riemannian_aurora`, `kron`, `kron_hyperball`, `muon`, `muon_hyperball`, `normuon`,
-    `orthogonalize_via_newton_schulz`, `pion`, `polar_express_coeffs`, `precond_update_prob_schedule`, `prism`,
-    `prism_hyperball`, `resolve_ns_coeffs`, `riemannian_aurora`, `riemannian_aurora_hyperball`, `rmnp`,
-    `rmnp_hyperball`, `sam_perturbation`, `scale_by_adam`, `scale_by_aurora`, `scale_by_hyperball`, `scale_by_kron`,
-    `scale_by_muon`, `scale_by_muon_shape`, `scale_by_normuon`, `scale_by_normuon_shape`, `scale_by_pion`,
-    `scale_by_prism`, `scale_by_riemannian_aurora`, `scale_by_rmnp`, `scale_by_rmnp_shape`, `scale_by_trasmuon`, `soda`,
-    `soda_adam`, `soda_kron`, `soda_muon`, `soda_prism`, `soda_rmnp`, `trasmuon`, `soap`, `shampoo`,
-    `cautious_preconditioner`.
+    `ConvLayout`, `equinox_convolution_spec`, `grouped_convolution`, `partition_convolutions`, `GradClipMode`,
+    `MatrixDimensionNumbers`, `MomentumAccumulator`, `MuonDimensionNumbers`, `MuonNsCoeffs`, `MuonState`, `NsCoeffs`,
+    `PreconditionerMode`, `PrismDimensionNumbers`, `WeightDimNumOrFn`, `adafactor`, `dion`, `dion2`, `dion3`, `adamw`,
+    `adamw8`, `adamw_hyperball`, `apply_hyperball`, `aurora`, `aurora_hyperball`, `contramuon`, `contranormuon`,
+    `get_equinox_aurora_spec`, `get_equinox_prism_spec`, `global_l2_norm`, `hyperball_riemannian_aurora`, `kron`,
+    `kron_hyperball`, `muon`, `muon_hyperball`, `normuon`, `orthogonalize_via_newton_schulz`, `pion`,
+    `polar_express_coeffs`, `precond_update_prob_schedule`, `prism`, `prism_hyperball`, `resolve_ns_coeffs`,
+    `riemannian_aurora`, `riemannian_aurora_hyperball`, `rmnp`, `rmnp_hyperball`, `sam_perturbation`, `scale_by_adam`,
+    `scale_by_aurora`, `scale_by_hyperball`, `scale_by_kron`, `scale_by_muon`, `scale_by_muon_shape`,
+    `scale_by_normuon`, `scale_by_normuon_shape`, `scale_by_pion`, `scale_by_prism`, `scale_by_riemannian_aurora`,
+    `scale_by_rmnp`, `scale_by_rmnp_shape`, `scale_by_trasmuon`, `soda`, `soda_adam`, `soda_kron`, `soda_muon`,
+    `soda_prism`, `soda_rmnp`, `trasmuon`, `soap`, `shampoo`, `cautious_preconditioner`.
   - Re-exported Schedule Symbols (`[__init__.py:__all__]` from `./schedules`): `WeightingMode`,
     `cosine_annealing_schedule`, `interval_schedule`, `power_decay_schedule`, `schedule_free`, `schedule_free_adam`,
     `schedule_free_aurora`, `schedule_free_eval_params`, `schedule_free_kron`, `schedule_free_prism`, `wsd_schedule`.

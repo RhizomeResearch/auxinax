@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Hashable, Iterable, Mapping
 from dataclasses import asdict, replace
+from functools import partial
 from typing import Any, NamedTuple, cast
 
 import jax
@@ -15,9 +16,19 @@ from auxinax.optim.adam import adamw, scale_by_adam
 from auxinax.optim.adam8 import adamw8
 from auxinax.optim.apollo import apollo_adamw, apollo_state_nbytes
 from auxinax.optim.aurora import aurora
+from auxinax.optim.convolution import (
+    ConvLayout,
+    equinox_convolution_spec,
+    partition_convolutions,
+)
+from auxinax.optim.dimension_numbers import (
+    MatrixDimensionNumbers,
+    _is_dimension_numbers_leaf,
+)
 from auxinax.optim.dion import dion, dion2, dion3
 from auxinax.optim.galore import galore_adamw, projected_state_nbytes
 from auxinax.optim.muon import muon as auxinax_muon
+from auxinax.optim.normuon import normuon
 from auxinax.optim.prism import prism
 from auxinax.optim.psgd import kron
 from auxinax.optim.shampoo import shampoo
@@ -50,6 +61,7 @@ from .config import (
     KronConfig,
     LoRAPlusConfig,
     MuonConfig,
+    NorMuonConfig,
     OptimizerBundle,
     OptimizerConfig,
     OptimizerName,
@@ -233,7 +245,7 @@ _RESEARCH_FAMILIES: dict[type, OptimizerName] = {
 }
 
 _TRACED_STATE_FAMILIES = frozenset(
-    (*_RESEARCH_FAMILIES.values(), "galore_adamw", "apollo_adamw")
+    (*_RESEARCH_FAMILIES.values(), "galore_adamw", "apollo_adamw", "normuon_adam")
 )
 
 _METHOD_FAMILIES: dict[type, OptimizerName] = {
@@ -241,6 +253,7 @@ _METHOD_FAMILIES: dict[type, OptimizerName] = {
     GaLoreConfig: "galore_adamw",
     APOLLOConfig: "apollo_adamw",
     MuonConfig: "muon_adam",
+    NorMuonConfig: "normuon_adam",
     AuroraConfig: "aurora_adam",
     PrismConfig: "prism_adam",
     KronConfig: "kron_adam",
@@ -248,8 +261,17 @@ _METHOD_FAMILIES: dict[type, OptimizerName] = {
 }
 
 
+def _keyed_matrix_factory(key, *, factory, options):
+    if factory is dion:
+        return factory(**{**options, "key": key})
+    if factory is apollo_adamw:
+        seed = jax.random.bits(jax.random.fold_in(key, options["projection_seed"]), ())
+        return factory(**{**options, "projection_seed": seed})
+    return factory(**options)
+
+
 def _build_research_transform(
-    plan, method, optimizer, groups, schedule, precision, key
+    plan, method, optimizer, groups, schedule, precision, key, convolution_spec=None
 ):
     _require_optimizer_schedule_clock(schedule, optimizer.name)
     if jnp.dtype(precision.moment_dtype) != jnp.float32:
@@ -276,11 +298,34 @@ def _build_research_transform(
     for index, group in enumerate(groups):
         if root_key is not None:
             options["key"] = jax.random.fold_in(root_key, index)
-        transforms[group.source_label] = factory(
-            build_schedule(schedule, peak_lr=group.effective_lr),
-            weight_decay=group.weight_decay_value,
-            **options,
-        )
+        lr = build_schedule(schedule, peak_lr=group.effective_lr)
+        if convolution_spec is None:
+            transforms[group.source_label] = factory(
+                lr, weight_decay=group.weight_decay_value, **options
+            )
+        else:
+            create = partial(
+                _keyed_matrix_factory,
+                factory=factory,
+                options={
+                    **options,
+                    "learning_rate": lr,
+                    "weight_decay": group.weight_decay_value,
+                },
+            )
+            group_key = jax.random.fold_in(_fresh_prng_key(key), index)
+            transforms[group.source_label] = partition_convolutions(
+                create,
+                convolution_spec,
+                key=group_key,
+                fallback=adamw(
+                    lr,
+                    weight_decay=group.weight_decay_value,
+                    b1=optimizer.b1,
+                    b2=optimizer.b2,
+                    eps=optimizer.eps,
+                ),
+            )
     return _multi_transform(transforms, plan.labels)
 
 
@@ -353,11 +398,17 @@ def compile_optimizer(
     sharding: ShardingPolicy | None = None,
     ema: EMAConfig | None = None,
     swa: SWAConfig | None = None,
+    convolution_spec: Any = None,
     group_rules: Iterable[GroupRule] | None = None,
     total_steps: int | None = None,
     allow_empty_groups: bool = False,
 ) -> OptimizerBundle:
-    """Compile a structural fine-tuning plan into an Optax transformation."""
+    """Compile a structural fine-tuning plan into an Optax transformation.
+
+    For a matrix optimizer, convolution_spec selects the treatment of convolution
+    weights. Supply a matching tree of ConvLayout, MatrixDimensionNumbers and None,
+    or use "fourier", "flatten" or "delegate" on an Equinox plan.
+    """
 
     if recipe is not None:
         method = method if method is not None else getattr(recipe, "method", None)
@@ -418,10 +469,31 @@ def compile_optimizer(
         optimizer = replace(optimizer, name="adamw8")
 
     normalized = validate_plan(plan, allow_empty_groups=allow_empty_groups)
+    if isinstance(convolution_spec, str):
+        convolution_spec = equinox_convolution_spec(
+            normalized.trainable, mode=convolution_spec
+        )
+    if convolution_spec is not None and not isinstance(
+        method,
+        (
+            MuonConfig,
+            NorMuonConfig,
+            PrismConfig,
+            AuroraConfig,
+            DionConfig,
+            Dion2Config,
+            Dion3Config,
+            GaLoreConfig,
+            APOLLOConfig,
+        ),
+    ):
+        raise ValueError("This optimizer does not use a convolution matrix layout.")
     _validate_complex_plan_compatibility(
         normalized.trainable,
         family="adamw"
-        if isinstance(method, (MuonConfig, AuroraConfig, PrismConfig, KronConfig))
+        if isinstance(
+            method, (MuonConfig, NorMuonConfig, AuroraConfig, PrismConfig, KronConfig)
+        )
         else optimizer.name,
     )
     _validate_builder_precision(
@@ -461,7 +533,14 @@ def compile_optimizer(
     if optimizer.use_magma:
         if isinstance(
             method,
-            (ScheduleFreeConfig, MuonConfig, AuroraConfig, PrismConfig, KronConfig),
+            (
+                ScheduleFreeConfig,
+                MuonConfig,
+                NorMuonConfig,
+                AuroraConfig,
+                PrismConfig,
+                KronConfig,
+            ),
         ):
             raise ValueError(f"The {optimizer.name} plan builder does not apply Magma.")
         if isinstance(method, (GaLoreConfig, APOLLOConfig)) and not any(
@@ -478,7 +557,9 @@ def compile_optimizer(
             schedule_free_plus=method.schedule_free_plus,
         )
         method_config["config"].update(asdict(method))
-    elif isinstance(method, (MuonConfig, AuroraConfig, PrismConfig, KronConfig)):
+    elif isinstance(
+        method, (MuonConfig, NorMuonConfig, AuroraConfig, PrismConfig, KronConfig)
+    ):
         family_name = optimizer.name.removesuffix("_adam")
         family_kwargs = asdict(method)
         family_kwargs.pop("beta")
@@ -494,7 +575,12 @@ def compile_optimizer(
             adam_b2=optimizer.b2,
             adam_eps=optimizer.eps,
             key=key,
-            family_kwargs=family_kwargs,
+            family_kwargs=family_kwargs
+            if convolution_spec is None
+            else {
+                **family_kwargs,
+                f"{family_name}_weight_dimension_numbers": convolution_spec,
+            },
         )
         method_config = _hybrid_method_config(
             family_name,
@@ -513,7 +599,12 @@ def compile_optimizer(
             g.source_label for g in compiled_groups if g.optimizer == "galore_adamw"
         }
         communication = _estimate_galore_refresh_communication_bytes(
-            normalized.trainable, normalized.labels, method, projected_labels, sharding
+            normalized.trainable,
+            normalized.labels,
+            method,
+            projected_labels,
+            sharding,
+            convolution_spec,
         )
         if communication and not method.allow_gathered_svd:
             raise ValueError(
@@ -523,7 +614,9 @@ def compile_optimizer(
         method_config = _galore_method_config(
             method, sharding, refresh_communication_bytes=communication
         )
-        tx = _build_grouped_galore_transform(**common, galore=method, key=key)
+        tx = _build_projected_transform(
+            **common, method=method, key=key, convolution_spec=convolution_spec
+        )
         warnings = [
             *_galore_profile_warnings(method),
             *_galore_sharding_warnings(refresh_communication_bytes=communication),
@@ -541,7 +634,9 @@ def compile_optimizer(
         }
     elif isinstance(method, APOLLOConfig):
         method_config = _apollo_method_config(method)
-        tx = _build_grouped_apollo_transform(**common, apollo=method, key=key)
+        tx = _build_projected_transform(
+            **common, method=method, key=key, convolution_spec=convolution_spec
+        )
         warnings = list(_apollo_profile_warnings())
         state_estimate = _estimate_apollo_state_bytes(
             normalized.trainable,
@@ -561,7 +656,14 @@ def compile_optimizer(
         }
     elif type(method) in _RESEARCH_FAMILIES:
         base_tx = _build_research_transform(
-            normalized, method, optimizer, compiled_groups, schedule, precision, key
+            normalized,
+            method,
+            optimizer,
+            compiled_groups,
+            schedule,
+            precision,
+            key,
+            convolution_spec,
         )
         method_config = {
             "method": optimizer.name,
@@ -569,10 +671,13 @@ def compile_optimizer(
             "profile_fidelity": "experimental",
             "reference_validated": False,
         }
-        state_estimate = sum(
-            x.size * x.dtype.itemsize
-            for x in jax.tree.leaves(jax.eval_shape(base_tx.init, normalized.trainable))
-        )
+        if convolution_spec is None:
+            state_estimate = sum(
+                x.size * x.dtype.itemsize
+                for x in jax.tree.leaves(
+                    jax.eval_shape(base_tx.init, normalized.trainable)
+                )
+            )
         state_policies = {g.source_label: optimizer.name for g in compiled_groups}
         tx = _with_guard_and_accumulation(
             _chain_with_clipping(base_tx, gradient_policy),
@@ -583,6 +688,38 @@ def compile_optimizer(
     else:
         tx = _build_grouped_transform(
             **common, state_quantization=state_quantization, key=key
+        )
+    if convolution_spec is not None:
+        routes = {}
+
+        group_methods = {g.source_label: g.optimizer for g in compiled_groups}
+
+        def record(p, identity, spec, label):
+            if p is None:
+                return
+            if group_methods[label] != optimizer.name or jnp.iscomplexobj(p):
+                routes[identity.logical_id] = {"mode": "delegate"}
+            elif isinstance(spec, ConvLayout):
+                routes[identity.logical_id] = asdict(spec)
+            elif isinstance(spec, MatrixDimensionNumbers):
+                routes[identity.logical_id] = {
+                    "mode": "matrix",
+                    "reduction_axis": spec.reduction_axis,
+                    "output_axis": spec.output_axis,
+                }
+            else:
+                routes[identity.logical_id] = {"mode": "delegate"}
+
+        jax.tree.map(
+            record,
+            normalized.trainable,
+            normalized.identities,
+            convolution_spec,
+            normalized.labels,
+            is_leaf=_is_dimension_numbers_leaf,
+        )
+        method_config.update(
+            convolution_routes=routes, matrix_eligibility="explicit_layout"
         )
     tx, eval_fn, views, default_view = _build_averaging(
         tx,
@@ -601,6 +738,13 @@ def compile_optimizer(
         labels=normalized.labels,
         groups=compiled_groups,
     )
+    if convolution_spec is not None or isinstance(method, NorMuonConfig):
+        state_estimate = sum(
+            x.size * x.dtype.itemsize
+            for x in jax.tree.leaves(jax.eval_shape(tx.init, normalized.trainable))
+        )
+        if state_policies is None:
+            state_policies = {g.source_label: g.optimizer for g in compiled_groups}
     report = _make_report(
         normalized.fingerprint,
         normalized.logical_id_table_hash,
@@ -1474,6 +1618,8 @@ def _hybrid_group_transform(
     if family == "kron":
         return kron(b1=b1, axis_name=axis_name, **shared)
     shared.update(adam_b1=adam_b1, adam_b2=adam_b2, adam_eps=adam_eps)
+    if family == "normuon":
+        return normuon(beta1=b1, **shared)
     if family == "muon":
         return auxinax_muon(beta=b1, **shared)
     if family in ("aurora", "prism"):
@@ -1606,7 +1752,35 @@ def _adamw_for_group(
     )
 
 
-def _build_grouped_galore_transform(
+def _projection_options(
+    method: GaLoreConfig | APOLLOConfig, label: str
+) -> dict[str, Any]:
+    if isinstance(method, GaLoreConfig):
+        return {
+            "rank": _galore_rank_for_group(method, label),
+            "update_interval": method.update_interval,
+            "scale": method.scale,
+            "projection": method.projection,
+            "basis_method": method.basis_method,
+            "canonicalize_basis": method.canonicalize_basis,
+            "basis_dtype": method.basis_dtype,
+            "state_on_basis_refresh": method.state_on_basis_refresh,
+            "min_matrix_size": method.min_matrix_size,
+        }
+    return {
+        "rank": method.rank,
+        "projection_seed": method.projection_seed,
+        "projection_refresh_interval": method.projection_refresh_interval,
+        "scaling": method.scaling,
+        "mini": method.mini,
+        "scale": _apollo_effective_scale(method),
+        "scale_front": method.scale_front,
+        "disable_norm_growth_limiter": method.disable_norm_growth_limiter,
+        "norm_growth_limiter": method.norm_growth_limiter,
+    }
+
+
+def _build_projected_transform(
     *,
     labels: Any,
     groups: tuple[CompiledGroup, ...],
@@ -1615,51 +1789,49 @@ def _build_grouped_galore_transform(
     gradient_policy: GradientPolicy,
     accumulation: AccumulationConfig,
     precision: PrecisionConfig,
-    galore: GaLoreConfig,
+    method: GaLoreConfig | APOLLOConfig,
+    convolution_spec: Any = None,
     key: jax.Array | None,
 ) -> optax.GradientTransformation:
-    _require_optimizer_schedule_clock(schedule, "galore_adamw")
+    _require_optimizer_schedule_clock(schedule, optimizer.name)
+    factory = galore_adamw if isinstance(method, GaLoreConfig) else apollo_adamw
     transforms = {}
     root_key = _fresh_prng_key(key)
     for index, group in enumerate(groups):
-        lr_schedule = build_schedule(
-            schedule,
-            peak_lr=group.effective_lr,
-            total_steps=schedule.total_steps,
+        lr = build_schedule(
+            schedule, peak_lr=group.effective_lr, total_steps=schedule.total_steps
         )
-        if group.optimizer == "galore_adamw":
-            transforms[group.source_label] = galore_adamw(
-                learning_rate=lr_schedule,
-                rank=_galore_rank_for_group(galore, group.source_label),
-                update_interval=galore.update_interval,
-                scale=galore.scale,
-                projection=galore.projection,
-                basis_method=galore.basis_method,
-                canonicalize_basis=galore.canonicalize_basis,
-                basis_dtype=galore.basis_dtype,
-                state_on_basis_refresh=galore.state_on_basis_refresh,
-                min_matrix_size=galore.min_matrix_size,
-                b1=optimizer.b1,
-                b2=optimizer.b2,
-                eps=optimizer.eps,
-                eps_root=optimizer.eps_root,
-                mu_dtype=precision.moment_dtype,
-                weight_decay=group.weight_decay_value,
-            )
-        elif group.optimizer == galore.fallback_optimizer == "adamw":
+        group_key = jax.random.fold_in(root_key, index)
+        if group.optimizer != optimizer.name:
+            if group.optimizer != "adamw" or method.fallback_optimizer != "adamw":
+                raise NotImplementedError(
+                    f"Unsupported optimizer for {optimizer.name} builder: {group.optimizer!r}."
+                )
             transforms[group.source_label] = _adamw_for_group(
-                group,
-                lr_schedule,
-                optimizer,
-                precision,
-                gradient_policy,
-                jax.random.fold_in(root_key, index),
+                group, lr, optimizer, precision, gradient_policy, group_key
             )
+            continue
+        options: dict[str, Any] = {
+            **_projection_options(method, group.source_label),
+            "learning_rate": lr,
+            "b1": optimizer.b1,
+            "b2": optimizer.b2,
+            "eps": optimizer.eps,
+            "eps_root": optimizer.eps_root,
+            "mu_dtype": precision.moment_dtype,
+            "weight_decay": group.weight_decay_value,
+        }
+        if convolution_spec is None:
+            transforms[group.source_label] = factory(**options)
         else:
-            raise NotImplementedError(
-                f"Unsupported optimizer for GaLore builder: {group.optimizer!r}."
+            transforms[group.source_label] = partition_convolutions(
+                partial(_keyed_matrix_factory, factory=factory, options=options),
+                convolution_spec,
+                key=group_key,
+                fallback=_adamw_for_group(
+                    group, lr, optimizer, precision, gradient_policy, group_key
+                ),
             )
-
     tx = _chain_with_clipping(_multi_transform(transforms, labels), gradient_policy)
     return _with_guard_and_accumulation(tx, gradient_policy, accumulation, schedule)
 
@@ -1820,64 +1992,6 @@ def _build_grouped_transform(
                 precision,
                 gradient_policy,
                 jax.random.fold_in(root_key, index),
-            )
-
-    tx = _chain_with_clipping(_multi_transform(transforms, labels), gradient_policy)
-    return _with_guard_and_accumulation(tx, gradient_policy, accumulation, schedule)
-
-
-def _build_grouped_apollo_transform(
-    *,
-    labels: Any,
-    groups: tuple[CompiledGroup, ...],
-    optimizer: OptimizerConfig,
-    schedule: ScheduleConfig,
-    gradient_policy: GradientPolicy,
-    accumulation: AccumulationConfig,
-    precision: PrecisionConfig,
-    apollo: APOLLOConfig,
-    key: jax.Array | None,
-) -> optax.GradientTransformation:
-    _require_optimizer_schedule_clock(schedule, "apollo_adamw")
-    transforms = {}
-    root_key = _fresh_prng_key(key)
-    for index, group in enumerate(groups):
-        lr_schedule = build_schedule(
-            schedule,
-            peak_lr=group.effective_lr,
-            total_steps=schedule.total_steps,
-        )
-        if group.optimizer == "apollo_adamw":
-            transforms[group.source_label] = apollo_adamw(
-                learning_rate=lr_schedule,
-                rank=apollo.rank,
-                projection_seed=apollo.projection_seed,
-                projection_refresh_interval=apollo.projection_refresh_interval,
-                scaling=apollo.scaling,
-                mini=apollo.mini,
-                scale=_apollo_effective_scale(apollo),
-                scale_front=apollo.scale_front,
-                disable_norm_growth_limiter=apollo.disable_norm_growth_limiter,
-                norm_growth_limiter=apollo.norm_growth_limiter,
-                b1=optimizer.b1,
-                b2=optimizer.b2,
-                eps=optimizer.eps,
-                eps_root=optimizer.eps_root,
-                mu_dtype=precision.moment_dtype,
-                weight_decay=group.weight_decay_value,
-            )
-        elif group.optimizer == apollo.fallback_optimizer == "adamw":
-            transforms[group.source_label] = _adamw_for_group(
-                group,
-                lr_schedule,
-                optimizer,
-                precision,
-                gradient_policy,
-                jax.random.fold_in(root_key, index),
-            )
-        else:
-            raise NotImplementedError(
-                f"Unsupported optimizer for APOLLO builder: {group.optimizer!r}."
             )
 
     tx = _chain_with_clipping(_multi_transform(transforms, labels), gradient_policy)
@@ -2083,6 +2197,16 @@ def _hybrid_profile_warnings(family: str) -> tuple[str, ...]:
 def _hybrid_method_config(
     family: str, family_kwargs: Mapping[str, Any]
 ) -> dict[str, Any]:
+    if family == "normuon":
+        return {
+            "method": family,
+            **family_kwargs,
+            "implemented_profile": "auxinax_normuon",
+            "matrix_eligibility": "rank_2_parameters",
+            "fallback_optimizer": "adamw",
+            "profile_fidelity": "experimental",
+            "reference_validated": False,
+        }
     if family == "muon":
         return {
             "method": "muon",
@@ -2281,14 +2405,26 @@ def _estimate_galore_refresh_communication_bytes(
     galore: GaLoreConfig,
     projected_labels: set[str],
     sharding: ShardingPolicy,
+    convolution_spec: Any = None,
 ) -> int:
     total = 0
-    for leaf, label in zip(
-        jax.tree.leaves(trainable, is_leaf=lambda x: x is None),
+    leaves = jax.tree.leaves(trainable, is_leaf=lambda x: x is None)
+    specs = (
+        [None] * len(leaves)
+        if convolution_spec is None
+        else jax.tree.leaves(convolution_spec, is_leaf=_is_dimension_numbers_leaf)
+    )
+    for leaf, label, spec in zip(
+        leaves,
         jax.tree.leaves(labels, is_leaf=lambda x: x is None),
+        specs,
         strict=True,
     ):
-        if leaf is None or label not in projected_labels:
+        if (
+            leaf is None
+            or label not in projected_labels
+            or (convolution_spec is not None and spec is None)
+        ):
             continue
         placed = getattr(leaf, "sharding", None)
         partitioned = bool(sharding.parameter_axes) or (
@@ -2296,8 +2432,9 @@ def _estimate_galore_refresh_communication_bytes(
         )
         if (
             partitioned
-            and len(leaf.shape) == 2
-            and int(leaf.size) >= galore.min_matrix_size
+            and (len(leaf.shape) == 2 or isinstance(spec, ConvLayout))
+            and int(leaf.size) // (spec.groups if isinstance(spec, ConvLayout) else 1)
+            >= galore.min_matrix_size
         ):
             total += int(leaf.size * jnp.dtype(jnp.float32).itemsize)
     return total

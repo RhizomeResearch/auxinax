@@ -26,6 +26,7 @@ from ._tensor_factors import (
     auto_partition_matrix_update,
     factor_sharding,
     normal_sketches_from_keys,
+    place_factor,
 )
 
 Scaling = Literal["channel", "tensor"]
@@ -284,7 +285,7 @@ def _init_leaf_state(
     channel_dim = cols if orientation == "left" else rows
     resolved_rank = projection.shape[0]
     axis = 0 if orientation == "left" else 1
-    projection = jax.device_put(projection, factor_sharding(param, None, axis))
+    projection = place_factor(projection, param, None, axis)
     zeros = jnp.zeros(
         (resolved_rank, channel_dim),
         dtype=mu_dtype,

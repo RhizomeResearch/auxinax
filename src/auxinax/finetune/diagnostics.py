@@ -247,6 +247,7 @@ def estimate_optimizer_state_memory(
     leaves = []
     traced = (
         bundle.accumulation_config.flora_rank is not None
+        or "convolution_routes" in bundle.method_config
         or bundle.optimizer_config.name in _TRACED_STATE_FAMILIES
     )
     if traced:

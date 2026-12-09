@@ -67,6 +67,7 @@ OptimizerName = Literal[
     "prism_adam",
     "kron_adam",
     "muon_adam",
+    "normuon_adam",
 ]
 ProfileFidelity = Literal[
     "safe_default",
@@ -1360,6 +1361,7 @@ class AuroraConfig:
 class PrismConfig:
     beta: float = 0.95
     ns_iters: int = 5
+    adam_nesterov: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -1590,6 +1592,7 @@ class MuonConfig:
     adaptive: bool = False
     consistent_rms: float | None = None
     fallback_optimizer: OptimizerName = "adamw"
+    adam_nesterov: bool | None = None
 
     def __post_init__(self) -> None:
         if self.ns_steps < 1:
@@ -1616,6 +1619,7 @@ class MuonConfig:
             "adaptive": self.adaptive,
             "consistent_rms": self.consistent_rms,
             "fallback_optimizer": self.fallback_optimizer,
+            "adam_nesterov": self.adam_nesterov,
         }
 
     @classmethod
@@ -1629,7 +1633,20 @@ class MuonConfig:
             adaptive=data.get("adaptive", False),
             consistent_rms=data.get("consistent_rms"),
             fallback_optimizer=data.get("fallback_optimizer", "adamw"),
+            adam_nesterov=data.get("adam_nesterov"),
         )
+
+
+@dataclass(frozen=True)
+class NorMuonConfig:
+    """Neuron-normalized Muon, with one FP32 statistic per output filter in Fourier mode."""
+
+    beta: float = 0.95
+    beta2: float = 0.95
+    ns_iters: int = 5
+    nesterov: bool = True
+    eps: float = 1e-8
+    adam_nesterov: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -1974,6 +1991,7 @@ __all__ = (
     "LossBundle",
     "LossScaleState",
     "MuonConfig",
+    "NorMuonConfig",
     "NormalizedLeaf",
     "OptimizerBundle",
     "OptimizerConfig",

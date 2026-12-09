@@ -1027,3 +1027,68 @@ def test_static_callable_checkpoint_survives_restart(tmp_path):
     assert written["fingerprint"] == restored["fingerprint"]
     assert restored["mode"] == "read"
     assert all(file.read_bytes() == contents for file, contents in files.items())
+
+
+@pytest.mark.parametrize(
+    "method,mode",
+    [
+        (axft.MuonConfig(), "fourier"),
+        (axft.NorMuonConfig(), "fourier"),
+        (axft.PrismConfig(), "fourier"),
+        (axft.AuroraConfig(), "flatten"),
+        (axft.DionConfig(), "flatten"),
+        (axft.Dion2Config(), "flatten"),
+        (axft.Dion3Config(), "flatten"),
+        (axft.GaLoreConfig(rank=2, min_matrix_size=1), "flatten"),
+        (axft.APOLLOConfig(rank=2), "flatten"),
+    ],
+)
+def test_convolution_plan_records_routes_and_restores_next_update(
+    tmp_path, method, mode
+):
+    from auxinax import ConvLayout
+
+    plan = TinyPlan(
+        {
+            "kernel": jax.random.normal(jax.random.key(0), (4, 2, 3)),
+            "bias": jnp.ones(4),
+        },
+        {"kernel": "weights", "bias": "biases"},
+        {
+            n: TinyGroup(n, "backbone", 0, 1.0, decay)
+            for n, decay in [("weights", True), ("biases", False)]
+        },
+    )
+    bundle = axft.compile_optimizer(
+        plan,
+        method=method,
+        convolution_spec={"kernel": ConvLayout(groups=2, mode=mode), "bias": None},
+        total_steps=5,
+    )
+    routes = bundle.manifest()["method_config"]["convolution_routes"]
+    assert routes["kernel"]["mode"] == mode
+    assert routes["bias"]["mode"] == "delegate"
+    saved, template = _checkpoints(plan, bundle)
+    actual_bytes = sum(x.size * x.dtype.itemsize for x in jax.tree.leaves(saved.state))
+    assert bundle.report.estimated_state_bytes == actual_bytes
+    assert (
+        axft.estimate_optimizer_state_memory(plan, bundle).total_bytes == actual_bytes
+    )
+    path = tmp_path / "conv.axarr"
+    axft.save_array_state_checkpoint(path, saved, limits=ARRAY_LIMITS)
+    loaded = axft.load_array_state_checkpoint(
+        path,
+        bundle,
+        template=template,
+        model_checkpoint_id="training-model-1",
+        base_model_value_hash="model-digest",
+        applied_updates=1,
+        limits=ARRAY_LIMITS,
+    )
+    update = jax.jit(bundle.update)
+    expected = update(plan.trainable, saved.state, plan.trainable)
+    actual = update(plan.trainable, loaded.state, plan.trainable)
+    for a, b in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
+        if jax.dtypes.issubdtype(a.dtype, jax.dtypes.prng_key):
+            a, b = jax.random.key_data(a), jax.random.key_data(b)
+        np.testing.assert_array_equal(a, b)

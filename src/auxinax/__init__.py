@@ -21,6 +21,12 @@ from .optim.aurora import (
     scale_by_riemannian_aurora as scale_by_riemannian_aurora,
 )
 from .optim.cautious import cautious_preconditioner as cautious_preconditioner
+from .optim.convolution import (
+    ConvLayout,
+    equinox_convolution_spec,
+    grouped_convolution,
+    partition_convolutions,
+)
 from .optim.dimension_numbers import MatrixDimensionNumbers as MatrixDimensionNumbers
 from .optim.dimension_numbers import WeightDimNumOrFn as WeightDimNumOrFn
 from .optim.dion import dion, dion2, dion3
@@ -156,6 +162,7 @@ from .utils import (
 __all__ = [
     "MUON_NS_COEFFS",
     "AuroraDimensionNumbers",
+    "ConvLayout",
     "GradClipMode",
     "MatrixDimensionNumbers",
     "MomentumAccumulator",
@@ -184,9 +191,11 @@ __all__ = [
     "dion",
     "dion2",
     "dion3",
+    "equinox_convolution_spec",
     "get_equinox_aurora_spec",
     "get_equinox_prism_spec",
     "global_l2_norm",
+    "grouped_convolution",
     "hyperball_riemannian_aurora",
     "interval_schedule",
     "kron",
@@ -195,6 +204,7 @@ __all__ = [
     "muon_hyperball",
     "normuon",
     "orthogonalize_via_newton_schulz",
+    "partition_convolutions",
     "pion",
     "polar_express_coeffs",
     "power_decay_schedule",

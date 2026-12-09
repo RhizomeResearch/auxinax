@@ -24,6 +24,7 @@ from .config import (
     KronConfig,
     LoRAPlusConfig,
     MuonConfig,
+    NorMuonConfig,
     OptimizerConfig,
     PrecisionConfig,
     PrismConfig,
@@ -51,6 +52,7 @@ FineTuneMethod = (
     | KronConfig
     | ScheduleFreeConfig
     | MuonConfig
+    | NorMuonConfig
 )
 
 

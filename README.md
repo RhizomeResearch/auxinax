@@ -44,6 +44,21 @@ iterations, and uses AdamW as the fallback for non-matrix leaves.
 - **Partitioning**: Automatically routes 2D matrices to Muon and routes vectors, scalars, and unspecified tensors to
   AdamW. Use `muon_weight_dimension_numbers` for high-rank tensors.
 
+For spatial convolution kernels, select Muon-C with the layer's channel and group metadata. The same layout tree works
+with `normuon` and original `prism` through their respective weight-dimension arguments.
+
+```python
+import auxinax as ax
+
+layout = ax.equinox_convolution_spec(model)
+tx = ax.muon(
+    learning_rate=0.01, muon_weight_dimension_numbers=layout, adam_nesterov=False
+)
+```
+
+For raw JAX kernels, groupwise flattening, projected optimizers and fine-tuning, see
+[convolution routing and precision](docs/finetuning/research_profiles.md#convolution-kernels).
+
 ### 2. PRISM (Anisotropic Spectral Shaping)
 
 PRISM allows for structured optimization by applying anisotropic spectral shaping to parameter updates. Unlike standard

@@ -44,6 +44,83 @@ Both Shampoo profiles floor inverse-root eigenvalues at the FP32 resolution of e
 rank-deficient gradients, where roundoff in a nominally zero eigenvalue can amplify an update by orders of magnitude.
 Below that resolution, a smaller `matrix_epsilon` cannot recover the missing precision.
 
+### Convolution kernels
+
+Choose the geometry per parameter. Auxinax's default matrix routing selects real rank-two weights. The opt-in Equinox
+helper identifies actual Conv and ConvTranspose weights in 1D, 2D and 3D, including grouped and depthwise layers. It
+delegates biases and pointwise convolutions to the fallback and preserves ordinary matrix routing. Set
+`pointwise="flatten"` to include pointwise weights. A bare parameter tree with no module metadata needs explicit
+convolution layouts.
+
+| Optimizer                                                                    | Spatial kernel treatment                                                                   |
+| ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| Muon, including its Hyperball and SODA wrappers                              | Critical-grid Fourier Muon-C, groupwise flatten or delegate                                |
+| NorMuon                                                                      | Fourier shaping and FP32 variance per output filter, groupwise flatten or delegate         |
+| Original PRISM                                                               | Fourier shaping of the augmented momentum/innovation blocks, groupwise flatten or delegate |
+| Bidirectional PRISM, Pion, Aurora, RMNP, ContraMuon, ContraNorMuon, TrasMuon | Groupwise flatten or delegate through their weight-dimension argument                      |
+| Dion, Dion2, Dion3, GaLore, APOLLO                                           | Groupwise flatten with independent matrix state and group keys, or delegate                |
+| Adafactor, PSGD/Kron, Shampoo, SOAP                                          | Use each optimizer's existing tensor rules directly                                        |
+
+Muon-C uses the stored spatial support as its Fourier grid. At each frequency it applies the configured matrix
+polynomial to each group's channel map, then restores the real kernel. The standard settings use FP32 EMA momentum,
+Nesterov lookahead, five complex64 quintic iterations and whole-kernel update RMS 0.2 before decoupled weight decay. The
+real FFT stores only the independent half of the final frequency axis. Kernels with up to 27 taps use cached real
+matrices for the forward and inverse DFT. Larger kernels use `rfftn` and `irfftn`. Persistent momentum stays in weight
+coordinates. The critical grid is independent of the activation size. Stride, dilation, transposed convolution, boundary
+padding and output padding affect the gradient through the actual forward operation. The circular-operator polar
+identity applies to the kernel grid. For an exact norm incorporating strided subsampling, the paper leaves the
+characterization open. [Muon-C, Algorithm 1 and §5.4](https://arxiv.org/html/2609.09676)
+
+Fourier NorMuon and Fourier PRISM are Auxinax research extensions. NorMuon averages the squared inverse-transformed
+direction across the group's input channels and taps, applies its output-filter preconditioner and restores the
+requested kernel RMS. Original PRISM appends the scaled innovation to the rows of each frequency block before the polar
+step, then keeps its momentum rows. Use flatten mode for bidirectional PRISM, Contra variants, or alternative NorMuon
+normalization policies.
+
+```python
+import auxinax as ax
+import auxinax.finetune as ft
+
+# JAX HWIO with two feature groups. None delegates the bias to AdamW.
+routes = {"kernel": ax.ConvLayout(input_axis=2, output_axis=3, groups=2), "bias": None}
+tx = ax.muon(0.01, muon_weight_dimension_numbers=routes, adam_nesterov=False)
+bundle = ft.compile_optimizer(
+    plan, method=ft.NorMuonConfig(adam_nesterov=False), convolution_spec=routes
+)
+```
+
+Set `adam_nesterov=False` for standard AdamW on delegated parameters while the matrix branch uses Nesterov. The default
+`None` inherits the matrix setting.
+
+Equinox stores both regular and transposed kernels as output channels, input channels per group, then spatial axes. For
+an input-packed transposed kernel stored as `(I, O/groups, *spatial)`, pass
+`ConvLayout(input_axis=0, output_axis=1, packed_axis="input", groups=groups)`. A depth multiplier is represented by
+multiple outputs per group. `target_rms` controls the Fourier branch. Flatten mode uses the optimizer's normal matrix
+scaling on independent `(outputs_per_group, inputs_per_group * taps)` matrices.
+
+On an Equinox plan, pass `convolution_spec="fourier"`, `"flatten"`, or `"delegate"` to derive routes. Inspect
+`bundle.manifest()["method_config"]["convolution_routes"]` to see the layouts keyed by logical parameter ID. For a
+direct Optax composition, `partition_convolutions(factory, specs, fallback=..., key=...)` adapts a keyed matrix
+optimizer factory to a mixed tree. `grouped_convolution(factory, layout, key=...)` adapts a single flatten layout.
+GaLore's projection-size threshold applies to each group matrix. Pion and other factorized optimizers still allocate
+state according to their native matrix dimensions. Wide flattened kernels can have substantial factor storage. The
+benchmark reports persistent state, XLA temporaries and measured device peaks separately.
+[Convolution experiments](../../benchmarks/finetuning/README.md#cifar-10-convolution-comparisons)
+
+For example, apply Dion to each flattened group with its own random starting basis. The factory also handles ordinary
+rank-two weights in their native storage order.
+
+```python
+import jax
+
+tx = ax.partition_convolutions(
+    lambda key: ax.dion(learning_rate=0.01, key=key),
+    ax.equinox_convolution_spec(model, mode="flatten"),
+    fallback=ax.adamw(learning_rate=0.001),
+    key=jax.random.key(42),
+)
+```
+
 ### Adafactor and the Dion family
 
 `auxinax.adafactor(learning_rate)` factors the two largest axes when both have at least 128 entries. For an eligible

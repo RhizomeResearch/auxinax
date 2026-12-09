@@ -15,6 +15,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from auxinax.optim.convolution import ConvLayout, fourier_direction
 from auxinax.optim.dimension_numbers import (
     MatrixDimensionNumbers,
     _compute_matrix_reshape,
@@ -33,7 +34,7 @@ OrthogonalizeFn = Callable[
         jax.typing.ArrayLike,
         MuonPreconditioning,
         jax.typing.ArrayLike,
-        MatrixDimensionNumbers | None,
+        MatrixDimensionNumbers | ConvLayout | None,
     ],
     jax.Array,
 ]
@@ -186,6 +187,16 @@ def quintic_newton_schulz(
     eps: jax.typing.ArrayLike = 1e-8,
 ) -> jax.Array:
     """Apply quintic Newton-Schulz orthogonalization over the last two axes."""
+    axes = jax.sharding.get_abstract_mesh().explicit_axes
+    if axes:
+        # A Gram product contracts a possibly partitioned channel axis.
+        return jax.sharding.auto_axes(
+            lambda matrix, coeffs, epsilon: quintic_newton_schulz(
+                matrix, coeffs, ns_steps, preconditioning, epsilon
+            ),
+            axes=axes,
+            out_sharding=jax.typeof(x).sharding.spec,
+        )(x, ns_coeffs, eps)
     if ns_coeffs.ndim > 2 or ns_coeffs.shape[-1] != 3:
         raise ValueError(
             "Newton-Schulz coefficients must have shape (3,) or "
@@ -194,7 +205,7 @@ def quintic_newton_schulz(
     if x.ndim < 2:
         raise ValueError(f"Input must have rank >= 2, got shape={x.shape}.")
 
-    matrix = x.astype(jnp.float32)
+    matrix = x.astype(jnp.complex64 if jnp.iscomplexobj(x) else jnp.float32)
     transposed = False
     if matrix.shape[-2] > matrix.shape[-1]:
         matrix = jnp.swapaxes(matrix, -1, -2)
@@ -222,7 +233,7 @@ def quintic_newton_schulz(
             jnp.linalg.norm(matrix, ord=2, axis=(-2, -1), keepdims=True) + eps
         )
 
-    coeffs = ns_coeffs.astype(matrix.dtype)
+    coeffs = ns_coeffs.astype(jnp.float32)
     if coeffs.ndim == 1:
         # The unrolled loop already requires a concrete step count.
         steps = int(cast(int, ns_steps))
@@ -257,12 +268,26 @@ def orthogonalize_via_newton_schulz(
     ns_steps: jax.typing.ArrayLike = 5,
     preconditioning: MuonPreconditioning = "frobenius",
     eps: jax.typing.ArrayLike = 1e-8,
-    dimension_numbers: MatrixDimensionNumbers | None = None,
+    dimension_numbers: MatrixDimensionNumbers | ConvLayout | None = None,
 ) -> jax.Array:
     """Orthogonalize a matrix or matrix-shaped tensor via Newton-Schulz."""
     if _is_aux_leaf(x):
         return x
-    if x.ndim != 2 and not isinstance(dimension_numbers, MatrixDimensionNumbers):
+    if (
+        isinstance(dimension_numbers, ConvLayout)
+        and dimension_numbers.mode == "fourier"
+    ):
+        return fourier_direction(
+            dimension_numbers,
+            x,
+            lambda blocks, coeffs, epsilon: quintic_newton_schulz(
+                blocks, coeffs, ns_steps, preconditioning, epsilon
+            ),
+            polar_args=(ns_coeffs, eps),
+        )
+    if x.ndim != 2 and not isinstance(
+        dimension_numbers, (MatrixDimensionNumbers, ConvLayout)
+    ):
         raise ValueError(
             "Input must have shape (m, n) or weight dimension numbers must be "
             f"provided. Got shape={x.shape} and {dimension_numbers=}."

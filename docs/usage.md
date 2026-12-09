@@ -36,17 +36,19 @@ prism_tx = prism(learning_rate=1e-3, mode="bidirectional")
 aurora_tx = aurora(learning_rate=3e-4, polar_ns_iters=12)
 ```
 
-For Equinox modules or convolution kernels, use the exported dimension-number helpers when a high-rank tensor should be
-flattened as a matrix:
+Pass a convolution layout tree to select spatial kernels. Equinox can derive it from layer types and feature groups.
 
 ```python
-from auxinax import get_equinox_aurora_spec
+from auxinax import equinox_convolution_spec
 
 optimizer = aurora(
     learning_rate=3e-4,
-    aurora_weight_dimension_numbers=get_equinox_aurora_spec,
+    aurora_weight_dimension_numbers=equinox_convolution_spec(model, mode="flatten"),
 )
 ```
+
+Muon, NorMuon and original PRISM also support critical-grid Fourier updates. For raw JAX layouts, depthwise kernels,
+transposed convolutions and fine-tuning, see [convolution kernels](finetuning/research_profiles.md#convolution-kernels).
 
 ## Schedule-Free Evaluation
 

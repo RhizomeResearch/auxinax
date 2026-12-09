@@ -10,6 +10,8 @@ import jax
 import jax.numpy as jnp
 import optax
 
+from .convolution import ConvLayout
+
 
 class MatrixDimensionNumbers(NamedTuple):
     """Specification for flattening tensor axes into a matrix optimizer layout.
@@ -25,7 +27,10 @@ class MatrixDimensionNumbers(NamedTuple):
 
 DimNumsTree = optax.Params
 WeightDimNumOrFn = (
-    MatrixDimensionNumbers | DimNumsTree | Callable[[optax.Params], DimNumsTree]
+    MatrixDimensionNumbers
+    | ConvLayout
+    | DimNumsTree
+    | Callable[[optax.Params], DimNumsTree]
 )
 # A bare MatrixDimensionNumbers is intentionally single-leaf only. It is useful
 # for direct transforms over one array, but it is not broadcast over PyTrees:
@@ -45,7 +50,9 @@ class _MatrixPartitionFns(NamedTuple):
 
 
 def _is_dimension_numbers_leaf(x: Any) -> bool:
-    return x is None or isinstance(x, (MatrixDimensionNumbers, optax.MaskedNode))
+    return x is None or isinstance(
+        x, (MatrixDimensionNumbers, ConvLayout, optax.MaskedNode)
+    )
 
 
 def _is_array_like_leaf(x: Any) -> bool:
@@ -64,12 +71,20 @@ def _is_real_array(x: Any) -> bool:
 
 def _validate_matrix_operand(
     x: Any,
-    dim_nums: MatrixDimensionNumbers | None,
+    dim_nums: MatrixDimensionNumbers | ConvLayout | None,
     transform_name: str,
 ) -> None:
     """Reject leaves that a direct matrix transform cannot safely handle."""
     if x is None or isinstance(x, optax.MaskedNode):
         return
+    if isinstance(dim_nums, ConvLayout):
+        dim_nums.grouped_shape(x.shape)
+        if dim_nums.mode == "fourier" and transform_name not in (
+            "scale_by_muon",
+            "scale_by_normuon",
+            "scale_by_prism",
+        ):
+            raise ValueError(f"{transform_name} requires a flatten convolution layout.")
     if dim_nums is None or isinstance(dim_nums, optax.MaskedNode):
         raise ValueError(
             f"`{transform_name}` only supports leaves with matrix dimension specs. "
@@ -82,6 +97,18 @@ def _validate_matrix_operand(
             "complex parameters to an Adam fallback branch or convert them to a "
             "real-valued representation before using matrix optimizers."
         )
+
+
+def _is_spec_function(spec, tree):
+    if not callable(spec):
+        return False
+    # Equinox layout trees inherit their model's __call__. A callable that
+    # does not have the parameter structure (including jax.tree_util.Partial)
+    # is a resolver.
+    return jax.tree_util.all_leaves([spec]) or (
+        jax.tree.structure(spec, is_leaf=_is_dimension_numbers_leaf)
+        != jax.tree.structure(tree, is_leaf=_is_dimension_numbers_leaf)
+    )
 
 
 def _get_dimension_numbers(
@@ -103,22 +130,22 @@ def _get_dimension_numbers(
             is_leaf=lambda x: isinstance(x, optax.MaskedNode) or x is None,
         )
 
-    if callable(weight_dimension_numbers):
+    if _is_spec_function(weight_dimension_numbers, params):
         dim_num_fn = cast(
             Callable[[optax.Params], DimNumsTree], weight_dimension_numbers
         )
         return dim_num_fn(params)
 
-    if isinstance(weight_dimension_numbers, MatrixDimensionNumbers):
+    if isinstance(weight_dimension_numbers, (MatrixDimensionNumbers, ConvLayout)):
         if _is_array_like_leaf(params):
-            return weight_dimension_numbers
+            return cast(optax.Params, weight_dimension_numbers)
         raise ValueError(
             "A bare MatrixDimensionNumbers can only be used with a single array "
             "leaf. For PyTree params, pass a matching PyTree of specs/None or a "
             "callable dimension-spec function; bare specs are not broadcast."
         )
 
-    return weight_dimension_numbers
+    return cast(DimNumsTree, weight_dimension_numbers)
 
 
 def _resolve_update_dimension_numbers(
@@ -130,7 +157,7 @@ def _resolve_update_dimension_numbers(
 ) -> optax.Params:
     """Resolve update-time dimension specs with consistent params requirements."""
     if params is None:
-        if callable(weight_dimension_numbers):
+        if _is_spec_function(weight_dimension_numbers, updates):
             raise ValueError(
                 f"`params` must be provided to `{transform_name}` when "
                 "`weight_dimension_numbers` is callable."
@@ -200,7 +227,27 @@ def _make_matrix_partition_fns(
     """
 
     def resolve(params: optax.Params) -> optax.Params:
-        return _get_dimension_numbers(weight_dimension_numbers, params)
+        specs = _get_dimension_numbers(weight_dimension_numbers, params)
+
+        if weight_dimension_numbers is None:
+            return specs
+
+        def validate(p, d):
+            if isinstance(p, optax.MaskedNode) or p is None:
+                return None
+            if isinstance(d, ConvLayout):
+                d.grouped_shape(p.shape)
+                if d.mode == "fourier" and matrix_label not in (
+                    "muon",
+                    "normuon",
+                    "prism",
+                ):
+                    raise ValueError(
+                        f"{matrix_label} requires a flatten convolution layout."
+                    )
+            return d
+
+        return jax.tree.map(validate, params, specs, is_leaf=_is_dimension_numbers_leaf)
 
     def labels(params: optax.Params) -> optax.Params:
         return _make_matrix_labels(
@@ -274,8 +321,10 @@ def _make_equinox_matrix_spec(
     )
 
 
-def _is_standard_2d_spec(dim_nums: MatrixDimensionNumbers) -> bool:
+def _is_standard_2d_spec(dim_nums: MatrixDimensionNumbers | ConvLayout) -> bool:
     """Return whether a spec is the ordinary 2D ``(reduction=0, output=1)`` layout."""
+    if isinstance(dim_nums, ConvLayout):
+        return False
     red = dim_nums.reduction_axis
     out = dim_nums.output_axis
 
@@ -319,7 +368,7 @@ def _normalize_axis_group(
 
 
 def _compute_matrix_reshape(
-    x: jax.Array, dim_nums: MatrixDimensionNumbers
+    x: jax.Array, dim_nums: MatrixDimensionNumbers | ConvLayout
 ) -> tuple[ReshapeFn, ReshapeFn]:
     """Build forward/inverse reshapes for ``(batch, reduction, output)`` layout."""
     if jnp.issubdtype(jnp.dtype(x.dtype), jnp.complexfloating):
@@ -333,6 +382,8 @@ def _compute_matrix_reshape(
             f"Matrix-optimized parameters must have rank >= 2, got {x.ndim=}."
         )
 
+    if isinstance(dim_nums, ConvLayout):
+        return dim_nums.matrices, lambda matrix: dim_nums.ungroup(matrix, x.shape)
     reduction_axes, output_axes = _normalize_axes(x, dim_nums)
     reduction_set = set(reduction_axes)
     output_set = set(output_axes)

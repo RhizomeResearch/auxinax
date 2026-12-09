@@ -17,7 +17,9 @@ import jax.numpy as jnp
 import optax
 from optax._src import utils
 
+from auxinax.optim._tensor_factors import auto_partition_matrix_update
 from auxinax.optim.adam import adamw
+from auxinax.optim.convolution import ConvLayout, calibrate_kernel
 from auxinax.optim.dimension_numbers import (
     MatrixDimensionNumbers as MuonDimensionNumbers,
 )
@@ -49,6 +51,7 @@ from auxinax.utils import (
     _prepare_first_moment_runtime,
     _resolve_mask,
     _resolve_scalar,
+    _tree_momentum_lookahead,
     _validate_beta_static_scalar,
     _validate_positive_static_scalar,
     _zeros_like_tree,
@@ -68,8 +71,11 @@ class MuonState(NamedTuple):
 
 
 def _get_shape_products(
-    x: jax.Array, dim_nums: MuonDimensionNumbers
+    x: jax.Array, dim_nums: MuonDimensionNumbers | ConvLayout
 ) -> tuple[int, int]:
+    if isinstance(dim_nums, ConvLayout):
+        _, rows, cols, *spatial = dim_nums.grouped_shape(x.shape)
+        return cols * math.prod(spatial), rows
     reduction_axes, output_axes = _normalize_axes(x, dim_nums)
     fan_in = math.prod(x.shape[axis] for axis in reduction_axes)
     fan_out = math.prod(x.shape[axis] for axis in output_axes)
@@ -78,23 +84,35 @@ def _get_shape_products(
 
 def _scale_update_for_width_transfer(
     update: Any,
-    dim_nums: MuonDimensionNumbers | None,
+    dim_nums: MuonDimensionNumbers | ConvLayout | None,
     *,
     rows_over_columns: bool = False,
 ) -> Any:
-    if _is_aux_leaf(update) or dim_nums is None:
+    if (
+        _is_aux_leaf(update)
+        or dim_nums is None
+        or (isinstance(dim_nums, ConvLayout) and dim_nums.mode == "fourier")
+    ):
         return update
     fan_in, fan_out = _get_shape_products(update, dim_nums)
-    ratio = fan_in / fan_out if rows_over_columns else fan_out / fan_in
+    # Convolution matrices store outputs in rows. Both the row/column and
+    # fan-out/fan-in rules therefore use the same ratio for this layout.
+    ratio = fan_out / fan_in
+    if rows_over_columns and not isinstance(dim_nums, ConvLayout):
+        ratio = fan_in / fan_out
     return update * math.sqrt(max(1.0, ratio))
 
 
 def _scale_update_for_consistent_rms(
     update: Any,
-    dim_nums: MuonDimensionNumbers | None,
+    dim_nums: MuonDimensionNumbers | ConvLayout | None,
     consistent_rms: jax.typing.ArrayLike,
 ) -> Any:
-    if _is_aux_leaf(update) or dim_nums is None:
+    if (
+        _is_aux_leaf(update)
+        or dim_nums is None
+        or (isinstance(dim_nums, ConvLayout) and dim_nums.mode == "fourier")
+    ):
         return update
     fan_in, fan_out = _get_shape_products(update, dim_nums)
     return (
@@ -165,7 +183,7 @@ def _call_orthogonalize(
     ns_steps: jax.typing.ArrayLike,
     preconditioning: MuonPreconditioning,
     eps: jax.typing.ArrayLike,
-    dim_nums: MuonDimensionNumbers | None,
+    dim_nums: MuonDimensionNumbers | ConvLayout | None,
 ) -> jax.Array:
     if _is_aux_leaf(x) or dim_nums is None:
         return x
@@ -232,6 +250,7 @@ def scale_by_muon(
             key=state_key,
         )
 
+    @auto_partition_matrix_update
     def update_fn(updates, state, params=None):
         raw_gradients = updates
         dim_nums = _resolve_update_dimension_numbers(
@@ -265,17 +284,45 @@ def scale_by_muon(
         count_inc = runtime.count
         mu_hat = runtime.direction
 
-        muon_updates = jax.tree.map(
-            lambda x, dim_num: _call_orthogonalize(
+        def shape_direction(x, m, g, spec):
+            if (
+                isinstance(spec, ConvLayout)
+                and spec.mode == "fourier"
+                and not _is_aux_leaf(x)
+            ):
+                # Algorithm 1 shapes the uncorrected EMA lookahead.
+                x = (
+                    _tree_momentum_lookahead(
+                        m, g, beta, momentum_accumulator=momentum_accumulator
+                    )
+                    if nesterov
+                    else m
+                )
+                direction = _call_orthogonalize(
+                    orthogonalize_fn,
+                    jnp.asarray(x),
+                    state.ns_coeffs,
+                    ns_steps,
+                    preconditioning,
+                    eps,
+                    spec,
+                )
+                return calibrate_kernel(direction, spec.target_rms, eps)
+            return _call_orthogonalize(
                 orthogonalize_fn,
                 x,
                 state.ns_coeffs,
                 ns_steps,
                 preconditioning,
                 eps,
-                dim_num,
-            ),
+                spec,
+            )
+
+        muon_updates = jax.tree.map(
+            shape_direction,
             mu_hat,
+            mu,
+            raw_gradients,
             dim_nums,
             is_leaf=_is_dimension_numbers_leaf,
         )
@@ -433,6 +480,7 @@ def muon(
     magma_tau: float = 2.0,
     axis_name: str | None = None,
     key: jax.Array | None = None,
+    adam_nesterov: bool | None = None,
 ) -> optax.GradientTransformation:
     """Muon optimizer with automatic Muon/AdamW partitioning."""
     if adam_learning_rate is None:
@@ -484,7 +532,7 @@ def muon(
                 weight_decay=effective_adam_weight_decay,
                 weight_decay_mask=weight_decay_mask,
                 mu_dtype=mu_dtype,
-                nesterov=nesterov,
+                nesterov=nesterov if adam_nesterov is None else adam_nesterov,
                 use_magma=use_magma,
                 magma_p=magma_p,
                 magma_tau=magma_tau,

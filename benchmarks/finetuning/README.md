@@ -148,3 +148,119 @@ synchronized six warm-up steps and 40 measured steps.
 
 The earlier implementation repartitioned the statistic on the first update. The new initializer allocates each shard
 directly. Both runs ended at loss 9.84874. The measured peak includes initialization, compilation and training.
+
+## CIFAR-10 convolution comparisons
+
+`convolutions.py` compares critical-grid Fourier and grouped flatten updates for Muon, NorMuon and original PRISM, an
+AdamW baseline, and an 8-by-8 padded/cropped Muon baseline. The latter uses FreqMuon's full FFT and two-step complex
+polynomial with the same momentum, RMS calibration and decay as the critical-grid experiment.
+[FreqMuon reference implementation](https://github.com/leloykun/ortho-conv-cifar10/blob/23902bb238236df44c6d915c42b56b568eaaab9a/freqmuon.py)
+
+Supply an NPZ with `train_x` and `test_x` as uint8 NHWC arrays in the official CIFAR-10 split order and `train_y` and
+`test_y` as integer class IDs. For example, convert a local copy of the official binary archive once.
+
+```python
+import tarfile
+import numpy as np
+
+data = {}
+with tarfile.open("cifar-10-binary.tar.gz") as archive:
+    for split, names in [
+        ("train", [f"data_batch_{i}.bin" for i in range(1, 6)]),
+        ("test", ["test_batch.bin"]),
+    ]:
+        rows = np.concatenate(
+            [
+                np.frombuffer(
+                    archive.extractfile("cifar-10-batches-bin/" + n).read(), np.uint8
+                ).reshape(-1, 3073)
+                for n in names
+            ]
+        )
+        data[split + "_x"] = rows[:, 1:].reshape(-1, 3, 32, 32).transpose(0, 2, 3, 1)
+        data[split + "_y"] = rows[:, 0]
+np.savez("cifar10.npz", **data)
+```
+
+```bash
+python benchmarks/finetuning/convolutions.py --data cifar10.npz --arch resnet --method muon-fourier --lr .003 --test
+python benchmarks/finetuning/convolutions.py --data cifar10.npz --arch depthwise --task source --method adamw \
+  --lr .003 --seed 19 --steps 800 --save source.npz
+python benchmarks/finetuning/convolutions.py --data cifar10.npz --arch depthwise --task transfer --pretrained source.npz \
+  --method normuon-fourier --lr .003 --steps 600 --test
+```
+
+Both networks have three residual blocks and a trainable classifier. The depthwise variant uses depthwise spatial
+kernels followed by pointwise channel mixing. Both use BF16 convolution activations, FP32 master weights and FP32
+optimizer state, uniform sampling with replacement and random horizontal flips. Spatial kernel directions use target RMS
+0.2 across geometry variants. The classifier, biases and pointwise kernels use a common AdamW branch. The AdamW baseline
+applies its native scaling to every parameter.
+
+The scratch task uses ten classes. The source task trains on class IDs 0–4. Transfer reuses its backbone and trains a
+fresh head and all backbone weights on classes 5–9. Ten percent of each training split is reserved for validation using
+split seed 42. The held-out official test split is scored only with `--test`. Time-to-target uses the first validation
+check crossing `--target`. Training seconds cover batch selection, transfers and synchronized updates. Compilation and
+validation are timed outside that interval. Peak bytes come from the JAX device allocator in a fresh trial process.
+
+`convolution_sharding.py` measures donated optimizer updates alone. Run each comparison in a fresh process. For example,
+partition the output and input channels over four physical devices with
+
+```bash
+JAX_PLATFORMS=cuda,cpu XLA_PYTHON_CLIENT_PREALLOCATE=false python benchmarks/finetuning/convolution_sharding.py \
+  --method muon --mode fourier --mesh 2 2 --groups 4
+```
+
+The default kernel has 256 outputs, 256 total inputs and 3-by-3 taps. Each run has five warmup updates and 50
+synchronized timing samples. Its JSON includes the median time, logical optimizer bytes, per-device XLA buffer
+estimates, allocator high-water mark and collective instructions in the compiled executable.
+
+### H100 results
+
+The table gives held-out CIFAR-10 top-1 accuracy in percent, with mean and sample standard deviation over paired seeds
+0, 1 and 2. Each evaluation used 600 updates, batch size 128 and width 32. For each architecture, task and method, we
+selected the best final validation accuracy at 200 updates with seed 19. The learning-rate grid was 0.001, 0.003, 0.01
+and 0.03. We extended the initial two-rate grid equally after most matrix methods selected its upper bound. Each
+architecture used one shared source checkpoint trained for 800 steps with AdamW, seed 19 and LR 0.003. Trials ran in
+separate processes on single 80 GB H100s, using JAX 0.11.1, Optax 0.2.8 and NVIDIA driver 580.196.07.
+
+The training and test arrays were decoded in order from the pinned CIFAR-10 Parquet splits.
+[Dataset revision](https://huggingface.co/datasets/uoft-cs/cifar10/tree/0b2714987fa478483af9968de7c934580d0bb9a2/plain_text)
+
+| Method          | Residual scratch | Residual transfer | Depthwise scratch | Depthwise transfer |
+| --------------- | ---------------: | ----------------: | ----------------: | -----------------: |
+| adamw           |     46.62 ± 1.77 |      79.91 ± 0.18 |      48.62 ± 0.65 |       79.13 ± 0.04 |
+| muon-padded     |     65.30 ± 0.99 |      88.23 ± 0.65 |      54.12 ± 0.41 |       81.51 ± 0.40 |
+| muon-flatten    |     69.46 ± 0.52 |      89.63 ± 0.42 |      53.87 ± 1.10 |       81.32 ± 0.73 |
+| muon-fourier    |     72.16 ± 0.80 |      90.40 ± 0.77 |      54.43 ± 1.64 |       81.69 ± 0.42 |
+| normuon-flatten |     68.75 ± 1.02 |      89.35 ± 0.65 |      53.32 ± 0.61 |       81.53 ± 0.86 |
+| normuon-fourier |     71.95 ± 0.60 |      90.26 ± 0.23 |      55.74 ± 0.62 |       82.09 ± 0.40 |
+| prism-flatten   |     70.33 ± 1.45 |      90.12 ± 0.51 |      54.77 ± 1.06 |       81.15 ± 2.44 |
+| prism-fourier   |     70.34 ± 1.63 |      89.71 ± 0.41 |      52.82 ± 3.12 |       82.13 ± 1.25 |
+
+On the dense scratch model, critical-grid Muon improved mean accuracy by 2.70 percentage points over grouped flattening.
+Flattened Muon reached 55% validation accuracy sooner in training time (median 0.223 s versus 0.268 s), with 100-step
+evaluation intervals. All three seeds reached this target for both geometries. On the depthwise scratch model, Fourier
+NorMuon improved mean accuracy by 2.42 points over flattened NorMuon. PRISM's preferred geometry varied by workload. The
+measurements cover short classification and transfer runs on these two small architectures. Eleven of the 32
+method/task/architecture combinations selected the largest LR tested.
+
+The trial file includes both learning-rate grids, all evaluations and per-trial throughput, memory, selected LR and time
+to target. Filter to `stage=evaluation` and `selected_lr=True` to reproduce the table. Compile times can include
+persistent JAX cache hits. Trials shared the host with other GPU jobs. [Trial measurements](convolution_trials.csv)
+
+For an explicitly channel-sharded 256-by-64-by-3-by-3 kernel with four groups, the four-H100 measurements were:
+
+| Method  | Geometry | Median update (ms) | Logical state (KiB) | XLA temporary (MiB/device) | Max allocator peak (MiB/device) |
+| ------- | -------- | -----------------: | ------------------: | -------------------------: | ------------------------------: |
+| Muon    | Flatten  |              0.349 |               576.0 |                       0.67 |                           129.3 |
+| Muon    | Fourier  |              0.484 |               576.0 |                      33.69 |                           145.5 |
+| NorMuon | Flatten  |              0.337 |               577.0 |                       0.53 |                           129.2 |
+| NorMuon | Fourier  |              0.494 |               577.0 |                      33.69 |                           145.4 |
+| PRISM   | Flatten  |              0.454 |               576.0 |                       1.69 |                           131.9 |
+| PRISM   | Fourier  |              0.563 |               576.0 |                      35.01 |                           145.4 |
+
+The compiled single-device Fourier Muon update requested a 32 MiB cuBLASLt workspace for complex matrix products. The
+direct short-kernel DFT reduced four-device Muon update time from 0.564 ms to 0.484 ms relative to `rfftn` on the same
+critical grid. Single-device time fell from 0.266 ms to 0.205 ms. The cuBLAS workspace remained. The file includes both
+transform implementations, both mesh sizes and collective instruction counts.
+[Kernel sharding measurements](convolution_sharding.csv)

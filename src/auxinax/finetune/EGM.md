@@ -73,6 +73,9 @@ optimizer state migration, diagnostics, host offloading, and single-file or mult
   - `StatePolicy`, `CounterPolicy`, `OptimizerMigrationReport`, `StateTransferReport`, `reconfigure_optimizer`,
     `transfer_optimizer_state` (`[state_migration.py:__all__]`, re-exported by `[reconfigure.py:__all__]`).
 
+- `compile_optimizer(convolution_spec=...)` accepts Equinox routing modes or a layout tree. The manifest records
+  per-leaf layouts for checkpoint compatibility. `NorMuonConfig` configures the normalized Muon/AdamW hybrid.
+
 - `compile_optimizer(method=...)` and `FineTuneOptimizerRecipe.method` accept typed projected, tensor, hybrid,
   Schedule-Free and paired adapter methods. `LoRAPlusConfig` controls the A/B ratio and anchor. Grouped AdamW derives
   per-group Magma keys from the compiler key. Projected plans enable Magma only on explicit AdamW groups. The compiler

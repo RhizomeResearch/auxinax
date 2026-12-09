@@ -199,14 +199,17 @@ def test_bare_dimension_spec_works_without_params_for_single_leaf_update():
     assert jnp.all(jnp.isfinite(updates))
 
 
-def test_callable_dimension_specs_require_params_at_update():
+@pytest.mark.parametrize("registered", (False, True))
+def test_callable_dimension_specs_require_params_at_update(registered):
     params = {"w": jnp.ones((4, 4), dtype=jnp.float32)}
     grads = {"w": jnp.ones_like(params["w"]) * 0.1}
 
     def specs(model):
         return jax.tree.map(lambda _: MatrixDimensionNumbers(), model)
 
-    tx = scale_by_muon(ns_steps=2, weight_dimension_numbers=specs)
+    resolver = jax.tree_util.Partial(specs) if registered else specs
+    assert _get_dimension_numbers(resolver, params) == {"w": MatrixDimensionNumbers()}
+    tx = scale_by_muon(ns_steps=2, weight_dimension_numbers=resolver)
 
     with pytest.raises(ValueError, match=r"params.*scale_by_muon"):
         tx.update(grads, tx.init(params))

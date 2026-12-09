@@ -13,6 +13,7 @@ from ._tensor_factors import (
     auto_partition_matrix_update,
     factor_sharding,
     normal_sketches,
+    place_factor,
     validate_dimension,
 )
 from .adam import scale_by_adam
@@ -170,9 +171,11 @@ def _dion(
                 raise ValueError("Dion requires nonempty real matrices.")
             momentum = jnp.zeros_like(p, dtype=jnp.float32)
             if variant == 1:
-                basis = jax.device_put(
+                basis = place_factor(
                     bases[i],
-                    factor_sharding(p, 0 if p.shape[0] < p.shape[1] else 1, None),
+                    p,
+                    0 if p.shape[0] < p.shape[1] else 1,
+                    None,
                 )
                 states.append(_LowRankState(momentum, basis))
                 continue

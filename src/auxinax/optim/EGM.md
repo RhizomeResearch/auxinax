@@ -12,12 +12,14 @@ optimizers.
 
 - Exported Submodule Namespaces (`[__init__.py:__all__]`):
 
-  - `adafactor`, `dion`, `adam`, `adam8`, `apollo`, `aurora`, `dimension_numbers`, `galore`, `hyperball`, `magma`,
-    `muon`, `normuon`, `orthogonalization`, `pion`, `prism`, `psgd`, `rmnp`, `sam`, `shampoo`, `soap`, `cautious`,
-    `soda`, `trasmuon`.
+  - `adafactor`, `dion`, `adam`, `adam8`, `apollo`, `aurora`, `convolution`, `dimension_numbers`, `galore`, `hyperball`,
+    `magma`, `muon`, `normuon`, `orthogonalization`, `pion`, `prism`, `psgd`, `rmnp`, `sam`, `shampoo`, `soap`,
+    `cautious`, `soda`, `trasmuon`.
 
 - Dimension Routing & Orthogonalization (`[dimension_numbers.py]`, `[orthogonalization.py]`):
 
+  - `ConvLayout` describes stored channel axes, group packing and Fourier or flatten mode. `equinox_convolution_spec`
+    reads module metadata. `grouped_convolution` and `partition_convolutions` adapt keyed matrix optimizers per group.
   - `MatrixDimensionNumbers(reduction_axis=0, output_axis=1)` (`[dimension_numbers.py:MatrixDimensionNumbers]`),
     `DimNumsTree`, `WeightDimNumOrFn`, `MaskOrFn`, `ReshapeFn`.
   - `MUON_NS_COEFFS`, `DION_NS_COEFFS`, `NS_COEFFS_PRESETS`, `MuonPreconditioning`, `NsCoeffTriple`, `NsCoeffs`,
@@ -160,4 +162,4 @@ optimizers.
 ## Verification
 
 - Run:
-  `uv run pytest tests/test_adam.py tests/test_adam8.py tests/test_aurora.py tests/test_hyperball.py tests/test_magma.py tests/test_matrix_runtime.py tests/test_muon.py tests/test_normuon.py tests/test_optimizer_performance.py tests/test_orthogonalization.py tests/test_pion.py tests/test_prism.py tests/test_psgd.py tests/test_rmnp.py tests/test_sam.py tests/test_soda.py tests/test_trasmuon.py tests/test_research_profiles.py`
+  `uv run pytest tests/test_adam.py tests/test_adam8.py tests/test_aurora.py tests/test_hyperball.py tests/test_magma.py tests/test_matrix_runtime.py tests/test_convolution.py tests/test_muon.py tests/test_normuon.py tests/test_optimizer_performance.py tests/test_orthogonalization.py tests/test_pion.py tests/test_prism.py tests/test_psgd.py tests/test_rmnp.py tests/test_sam.py tests/test_soda.py tests/test_trasmuon.py tests/test_research_profiles.py`

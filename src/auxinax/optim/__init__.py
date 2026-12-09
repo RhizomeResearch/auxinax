@@ -6,6 +6,7 @@ from . import adam8 as adam8
 from . import apollo as apollo
 from . import aurora as aurora
 from . import cautious as cautious
+from . import convolution as convolution
 from . import dimension_numbers as dimension_numbers
 from . import dion as dion
 from . import galore as galore
@@ -31,6 +32,7 @@ __all__ = [
     "apollo",
     "aurora",
     "cautious",
+    "convolution",
     "dimension_numbers",
     "dion",
     "galore",

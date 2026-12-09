@@ -64,6 +64,9 @@ uv run mdformat --check --wrap 120 ./*.md benchmarks docs examples src tests
   rounded master. Two close masters can fall on opposite sides of a BF16 rounding midpoint.
 - **Coordinate-dependent state:** Qualify stage transfers with the next update on at least two same-shaped parameters
   with distinct gradients. A shape check alone cannot detect swapped moments or a moment paired with the wrong basis.
+- **Convolution layouts:** Group counts and packed channel axes come from the layer or an explicit layout. For new
+  matrix paths, check both output- and input-sharded kernels, including eager and compiled initialization. Fourier
+  reference parity uses a full spatial DFT and a singular-value polynomial.
 - **Sharded resume:** Eager optimizer initialization can produce uncommitted single-device counters alongside mesh
   arrays. JIT can move those counters. Array checkpoint restore must preserve that behavior. Use the logical sharding
   index map for typed RNG keys, whose shard indices can include a physical key-word axis. Verify the next compiled

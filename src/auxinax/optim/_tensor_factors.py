@@ -102,6 +102,16 @@ def factor_sharding(param, *source_axes):
     return sharding if _is_single_device_sharding(sharding) else None
 
 
+def place_factor(value, param, *source_axes):
+    """Place a sampled factor during eager, jitted, or vmapped initialization."""
+    sharding = factor_sharding(param, *source_axes)
+    if isinstance(sharding, NamedSharding) and isinstance(
+        sharding.mesh, jax.sharding.AbstractMesh
+    ):
+        return jax.sharding.reshard(value, sharding.spec)
+    return jax.device_put(value, sharding)
+
+
 def outer_sharding(left, left_axis, right, right_axis):
     """Place a matrix on its row and column source axes without using a mesh axis twice."""
     rows = _parameter_sharding(left)
