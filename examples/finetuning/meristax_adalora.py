@@ -6,7 +6,7 @@ import jax.numpy as jnp
 import meristax.finetune as mxft
 
 import auxinax as ax
-import auxinax.finetune as ft
+import auxinax.finetune as axft
 
 model = mxft.apply_adalora(
     eqx.nn.MLP(4, 2, 8, 2, key=jax.random.key(0)),
@@ -16,19 +16,19 @@ model = mxft.apply_adalora(
 plan = mxft.prepare_finetune(
     model, trainable=mxft.TrainableSpec(mode="peft", method_name="adalora")
 )
-controller = ft.make_adalora_controller(
+controller = axft.make_adalora_controller(
     mxft.lora_rank_groups(model),
     total_steps=12,
-    config=ft.AdaLoRAControllerConfig(
+    config=axft.AdaLoRAControllerConfig(
         target_budget=5, t_init=2, t_final=3, allocation_interval=2
     ),
 )
-optimizer = ft.adamw_from_plan(plan, total_steps=12, schedule="constant")
+optimizer = axft.adamw_from_plan(plan, total_steps=12, schedule="constant")
 
 
 def factors(tree):
     return {
-        mxft.path_to_str(path): ft.AdaLoRATriplet(module.P, module.singular, module.Q)
+        mxft.path_to_str(path): axft.AdaLoRATriplet(module.P, module.singular, module.Q)
         for path, module in mxft.iter_adalora_modules(tree)
     }
 
@@ -37,7 +37,7 @@ def loss(params, x):
     prediction = plan.combine(params)(x)
     return jnp.mean(
         prediction**2
-    ) + controller.config.orthogonal_reg_weight * ft.adalora_orthogonality_loss(
+    ) + controller.config.orthogonal_reg_weight * axft.adalora_orthogonality_loss(
         factors(params)
     )
 

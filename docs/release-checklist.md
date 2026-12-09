@@ -15,7 +15,8 @@ uv run ruff format --check .
 uv run mdformat --check --wrap 120 ./*.md benchmarks docs examples src tests
 uv run ty check
 uv run pytest
-XLA_FLAGS=--xla_force_host_platform_device_count=4 uv run pytest tests/test_multidevice_cpu.py
+XLA_FLAGS=--xla_force_host_platform_device_count=4 uv run pytest \
+    tests/test_multidevice_cpu.py tests/finetune/test_array_storage.py
 uv run python examples/adamw_quickstart.py
 uv run python examples/schedule_free_eval.py
 uv run python examples/finetuning/state_memory_report.py

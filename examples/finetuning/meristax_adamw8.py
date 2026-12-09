@@ -1,11 +1,10 @@
-"""Compile Auxinax AdamW with blockwise 8-bit state for an Meristax plan."""
+"""Compile Auxinax AdamW with blockwise 8-bit state for a Meristax plan."""
 
 import jax
 import meristax.finetune as mxft
 import meristax.vision.models as mxvm
 
 import auxinax.finetune as axft
-from auxinax.optim.adam8 import tree_state_nbytes
 
 key = jax.random.PRNGKey(0)
 model = mxvm.vit_tiny_patch16_224(num_classes=10, key=key)
@@ -29,4 +28,10 @@ optim = axft.adamw8_from_plan(
 opt_state = optim.init(plan.trainable)
 
 print(optim.report.group_table())
-print({"optimizer_state_bytes": tree_state_nbytes(opt_state)})
+summary = axft.optimizer_state_memory_summary(optim, opt_state)
+print(
+    {
+        "optimizer_state_bytes": summary.total_bytes,
+        "by_category": dict(summary.by_category),
+    }
+)

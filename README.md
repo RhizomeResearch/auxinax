@@ -1,1138 +1,240 @@
-# auxinax: Advanced Optimization Primitives in JAX
+# Auxinax: Research Optimizers and Fine-Tuning for JAX
 
-> `auxinax` was published as `rollfast` until 1.7.1. See [`docs/migrating-to-2.0.md`](./docs/migrating-to-2.0.md) to
-> switch an existing project.
+Auxinax is an optimization library for JAX. It provides recent research optimizers (Muon, SOAP, PSGD Kron, PRISM,
+Aurora, Dion, Schedule-Free and more) as drop-in [Optax](https://github.com/google-deepmind/optax) transformations, and
+a fine-tuning compiler that turns a description of *what* to train into a grouped optimizer, a training step and
+resumable checkpoints.
 
-`auxinax` is an optimization library for JAX, designed to implement cutting-edge optimizers that go beyond standard
-Euclidean gradient descent. It provides experimental algorithm implementations such as **Muon** (orthogonalized
-momentum), **PSGD** (Preconditioned Stochastic Gradient Descent), **PRISM** (Anisotropic Spectral Shaping), **Aurora**
-(leverage-aware rectangular matrix optimization), and **Pion** (spectrum-preserving orthogonal equivalence updates),
-plus **RMNP** (row-momentum normalized preconditioning), **NorMuon**, **ContraMuon**, **TrasMuon** (trust-region
-adaptive scaling for Muon), **Hyperball** norm-preserving weight decay, **SODA**, and a robust **Schedule-Free**
-wrapper.
-
-Built on top of the [Optax](https://github.com/google-deepmind/optax) ecosystem, `auxinax` supports JAX PyTrees,
-JIT-compiled updates, mixed precision, and partition-aware reductions. Accelerator performance and sharding behavior are
-workload-dependent and should be verified on the target hardware.
+It is designed to work in tandem with [Meristax](https://github.com/RhizomeResearch/meristax), a library of JAX/Equinox
+models with pretrained weights. Meristax decides what trains: heads, blocks, LoRA and other adapters, layer-wise
+learning-rate decay. Auxinax decides how. Neither imports the other, so the optimizers also work on any PyTree and the
+fine-tuning tools on any Equinox model.
 
 The name comes from auxin, the plant hormone that sets up concentration gradients across tissues and so decides where,
-and in which direction, a plant grows. Likewise, `auxinax` shapes gradients to decide how parameters move.
+and in which direction, a plant grows. Auxinax shapes gradients to decide how parameters move.
 
-## Research optimizers and fine-tuning
+> Auxinax was published as `rollfast` until 1.7.1. See [migrating to 2.0](docs/migrating-to-2.0.md) to switch an
+> existing project.
 
-Auxinax 3.0 adds SOAP, scalable and original Shampoo, paired LoRA-FA and LoRA-Pro optimizers, and per-weight AdaLoRA
-rank allocation. Adafactor and Dion, Dion2 and Dion3 are available as Optax transformations and as plan methods. Flora
-reduces the persistent microbatch accumulator for eligible matrices. Use typed method configurations to select a profile
-and inspect the compiled parameter groups before training. The research guide lists the tested equations, pinned
-upstream code, precision and memory costs, and where the implementations differ.
-[Choosing a research optimizer](./docs/finetuning/research_profiles.md). Existing runs have a separate
-[2.x checkpoint migration guide](./docs/finetuning/compatibility.md#resuming-a-2x-run).
+## Highlights
 
-## Algorithms
+- **Standard and research optimizers behind one interface.** AdamW, Adafactor and 8-bit AdamW next to Muon and its
+  variants, PRISM, Aurora, Pion, PSGD Kron, SOAP, Shampoo and the Dion family. All are Optax transformations
+  ([choosing an optimizer](docs/optimizers/index.md)).
+- **Switch method with one argument.** Start from a standard AdamW recipe, then pass `method=axft.MuonConfig()` or
+  `axft.SOAPConfig()` to compare a research optimizer under the same schedule, clipping and per-layer rates
+  ([switching optimizers](docs/finetuning/optimizers.md)).
+- **Plan-aware fine-tuning with Meristax.** Linear probes, full fine-tuning with layer-wise decay, LoRA, LoRA+, LoRA-FA,
+  LoRA-Pro, AdaLoRA, SAM, EMA and SWA, compiled from a plan into one jittable step
+  ([fine-tuning](docs/finetuning/index.md)).
+- **See the run before it starts.** Every compiled optimizer reports each group's effective learning rate, weight decay
+  and estimated state size, and exports a manifest for your experiment log.
+- **Low precision that keeps training.** BF16 and FP16 parameters with float32 masters or stochastic rounding, loss
+  scaling, and float32 math for the numerically sensitive parts of every optimizer
+  ([low precision](docs/low-precision.md), [precision policies](docs/finetuning/precision.md)).
+- **Built for scale.** Sharding-preserving optimizer state, partition-aware norms and clipping, 8-bit and low-rank
+  optimizer state, host offload ([multi-device training](docs/distributed.md), [memory](docs/finetuning/memory.md)).
+- **Checkpoints that refuse the wrong model.** Optimizer state is saved with a plan fingerprint and restored strictly,
+  including a non-executable array format ([state and checkpoints](docs/finetuning/state_and_checkpoints.md)).
 
-### 1. Muon
-
-Muon is a matrix optimizer that applies momentum, orthogonalizes the matrix direction with quintic Newton-Schulz
-iterations, and uses AdamW as the fallback for non-matrix leaves.
-
-- **Mechanism**: Tracks first momentum, optionally forms a Nesterov lookahead, applies shared Muon-family Newton-Schulz
-  coefficient schedules, and scales matrix updates by shape.
-- **Coefficient schedules**: `ns_coeffs` accepts `"standard"`, `"dion"`, `"polar_express"`, a single `(a, b, c)` tuple,
-  or an ordered `(n, 3)` schedule.
-- **Momentum**: `momentum_accumulator="ema"` matches the default exponential moving average; `"heavy_ball"` uses
-  heavy-ball accumulation. Muon-family matrix optimizers expose the same choice.
-- **Partitioning**: Automatically routes 2D matrices to Muon and routes vectors, scalars, and unspecified tensors to
-  AdamW. Use `muon_weight_dimension_numbers` for high-rank tensors.
-
-For spatial convolution kernels, select Muon-C with the layer's channel and group metadata. The same layout tree works
-with `normuon` and original `prism` through their respective weight-dimension arguments.
-
-```python
-import auxinax as ax
-
-layout = ax.equinox_convolution_spec(model)
-tx = ax.muon(
-    learning_rate=0.01, muon_weight_dimension_numbers=layout, adam_nesterov=False
-)
-```
-
-For raw JAX kernels, groupwise flattening, projected optimizers and fine-tuning, see
-[convolution routing and precision](docs/finetuning/research_profiles.md#convolution-kernels).
-
-### 2. PRISM (Anisotropic Spectral Shaping)
-
-PRISM allows for structured optimization by applying anisotropic spectral shaping to parameter updates. Unlike standard
-adaptive methods (Adam) that operate element-wise, or full-matrix second-order methods (Shampoo/PSGD) that approximate
-the Hessian, PRISM optimizes the singular value distribution of weight matrices directly.
-
-- **Mechanism**: Decomposes updates using Newton-Schulz iterations to approximate SVD, applying "innovation" updates to
-  the singular vectors while damping singular values.
-- **Modes**: Supports `original` (Newton-Schulz iterations on an augmented matrix) and `bidirectional` (Shampoo-style
-  bilateral shaping of both left and right singular-vector spaces). `ns_coeffs` applies to `original`; `bidirectional`
-  uses separate inverse-root coefficients.
-- **Partitioning**: Automatically routes 2D matrix leaves to PRISM and routes vectors, scalars, and unspecified tensors
-  to AdamW. Use `prism_weight_dimension_numbers` or `get_equinox_prism_spec` to opt high-rank/Conv tensors into PRISM.
-- **Reference**: *PRISM: Structured Optimization via Anisotropic Spectral Shaping* (Yang, 2026) and
-  *Bidirectional-PRISM: Kronecker-Factored Optimization via Anisotropic Spectral Shaping* (Cesista, 2026).
-
-### 3. Aurora (Leverage-Aware Matrix Optimization)
-
-Aurora optimizes matrix-shaped parameters by applying polar-style updates with leverage-aware balancing for rectangular
-matrices. This gives rectangular layers row/column-aware update geometry instead of treating every element
-independently.
-
-- **Mechanism**: Uses Newton-Schulz polar iterations, with practical diagonal balancing for rectangular matrices.
-  `riemannian_aurora` provides a more expensive balanced-Stiefel variant for reference-quality updates.
-- **Coefficient schedules**: Aurora intentionally does not accept Muon/PRISM `ns_coeffs`; it keeps the fixed
-  simple-quintic polar path from the Aurora reference implementation.
-- **Partitioning**: Automatically applies Aurora to matrix leaves and AdamW to vectors/scalars. Explicit dimension specs
-  can opt convolution kernels or other high-rank tensors into Aurora.
-- **Reference**: *Aurora: A Leverage-Aware Optimizer for Rectangular Matrices* (Dewulf et al., 2026).
-
-### 4. PSGD Kron (Lie Group Preconditioning)
-
-PSGD reformulates preconditioner estimation as a strongly convex optimization problem on Lie groups. It updates the
-preconditioner $Q$ (where $P = Q^T Q$) using multiplicative updates that avoid explicit matrix inversion.
-
-- **Mechanism**: Maintains a Kronecker-factored preconditioner updated via the triangular or orthogonal group.
-- **Reference**: *Stochastic Hessian Fittings with Lie Groups* (Li, 2024).
-
-### 5. Hyperball Optimization
-
-Hyperball replaces ordinary decoupled weight decay with a terminal projection that keeps selected parameters on the L2
-sphere defined by their initialization norm. Given an unscaled optimizer direction, Hyperball adds the decay direction,
-normalizes the result, takes a step proportional to the initial norm, and projects the parameter back to that sphere.
-
-- **Mechanism**: `apply_hyperball` is a terminal Optax transform; it should be the final transform in a chain and should
-  not be followed by a learning-rate scale transform.
-- **Wrappers**: `adamw_hyperball`, `kron_hyperball`, `muon_hyperball`, `rmnp_hyperball`, `prism_hyperball`,
-  `aurora_hyperball`, and `riemannian_aurora_hyperball` replace decoupled weight decay in the corresponding optimizer
-  families.
-- **Partitioning**: By default, Hyperball applies to rank >= 2 leaves. Muon, PRISM, RMNP, and Aurora wrappers apply
-  Hyperball to the same leaves routed to the structured optimizer branch, while fallback leaves use Adam-style updates.
-- **Reference**: *Fantastic Pretraining Optimizers and Where to Find Them 2.1: Hyperball Optimization* (Wen et al.,
-  2025).
-
-### 6. Pion (Spectrum-Preserving Orthogonal Equivalence)
-
-Pion updates matrix parameters by multiplying the current weight by left and right orthogonal transformations rather
-than adding an ambient-space update. This keeps each optimized matrix on its iso-spectral manifold, preserving its
-singular values up to the numerical error of the second-order exponential approximation.
-
-- **Mechanism**: Builds in-side and out-side skew-symmetric Lie-algebra gradients, tracks first moments in those tangent
-  spaces, and applies bilateral second-order exponential updates at target RMS 0.2. A numeric `b2` enables second
-  moments.
-- **Partitioning**: Automatically routes 2D matrices to Pion and routes vectors, scalars, and unspecified tensors to
-  AdamW.
-- **Weight decay**: `pion(..., weight_decay=...)` applies decay only on the AdamW fallback leaves. Pion-managed matrices
-  stay on their iso-spectral path.
-- **Reference**: *Pion: A Spectrum-Preserving Optimizer via Orthogonal Equivalence Transformation* (Shi et al., 2026).
-
-### 7. RMNP (Row-Momentum Normalized Preconditioning)
-
-RMNP is a Muon-style matrix optimizer that replaces Newton-Schulz orthogonalization with row-wise L2 normalization of
-the momentum matrix. This keeps the matrix branch linear in the number of parameters while preserving the
-matrix/fallback partitioning pattern used by Muon-like optimizers.
-
-- **Mechanism**: Accumulates heavy-ball momentum, normalizes rows in the configured matrix layout, and scales by
-  `sqrt(max(1, rows / columns))`.
-- **Partitioning**: Automatically routes 2D matrices to RMNP and routes vectors, scalars, and unspecified tensors to
-  AdamW.
-- **Wrappers**: `soda_rmnp` and `rmnp_hyperball` are provided.
-- **Reference**: *RMNP: Row-Momentum Normalized Preconditioning for Scalable Matrix-Based Optimization* (Deng et al.,
-  2026).
-
-### 8. TrasMuon (Trust-Region Adaptive Scaling Muon)
-
-TrasMuon is a Muon-style matrix optimizer that keeps Newton-Schulz orthogonalized momentum, then stabilizes update
-magnitude with global RMS calibration and feature-wise trust-region damping.
-
-- **Mechanism**: Tracks first momentum, applies Muon Newton-Schulz orthogonalization, normalizes row RMS, calibrates
-  each matrix update to a global Frobenius target, and damps high-energy columns using relative energy ratios.
-- **Partitioning**: Automatically routes 2D matrices to TrasMuon and routes vectors, scalars, and unspecified tensors to
-  AdamW.
-- **Reference**: *TrasMuon: Trust-Region Adaptive Scaling for Orthogonalized Momentum Optimizers* (Cheng et al., 2026).
-
-### 9. NorMuon and ContraMuon
-
-`normuon` implements NorMuon's second-moment normalization in Auxinax's standard matrix/AdamW partitioning style.
-
-- **NorMuon**: Applies Muon Newton-Schulz orthogonalization, then tracks a second moment along the configured matrix
-  layout. By default this is row-wise after reshaping tensors to `(..., reduction, output)`, matching the reference
-  NorMuon implementation's `mean(..., dim=-1, keepdim=True)`. Set `normalization_axis="auto"` to use rows for tall
-  matrices and columns for wide matrices. The default `normalization_rescale="preserve_update_norm"` preserves the Muon
-  update norm after normalization; use `"fixed_rms"` with `normalization_rms` for a fixed-RMS direction, or `"none"` to
-  skip post-normalization rescaling.
-- **ContraMuon**: Subtracts `contra_coeff / 2` times a power-iteration estimate of the operator-normalized momentum
-  gradient from the Muon update, then restores the pre-Contra Frobenius norm.
-- **ContraNorMuon**: Combines the ContraMuon spectral correction with NorMuon second-moment normalization.
-- **Partitioning**: Automatically routes 2D matrices to the Muon variant and routes vectors, scalars, and unspecified
-  tensors to AdamW.
-
-### 10. SODA (Optimistic Dual Averaging Wrapper)
-
-SODA wraps an existing base optimizer and replaces tuned weight decay with a parameter-free initialization-centered
-anchor term that decays as `1 / (k + 2)`.
-
-- **Mechanism**: Adds `(z0 - params) / (k + 2)` to the base optimizer update, where `z0` is the initialization. The base
-  optimizer should include its learning-rate schedule and should not include weight decay.
-- **Wrappers**: `soda_adam`, `soda_prism`, `soda_kron`, `soda_muon`, and `soda_rmnp` are provided. `soda_muon` uses
-  Auxinax's local Muon as its base optimizer.
-- **Reference**: *Optimistic Dual Averaging Unifies Modern Optimizers* (Pethick et al., 2026).
-
-### 11. Schedule-Free Optimization
-
-A wrapper that eliminates the need for complex learning rate schedules by maintaining two sequences of parameters: a
-primary sequence $z$ (stepped via the base optimizer) and an averaged sequence $x$ (used for evaluation). Available for
-PRISM, Aurora, PSGD Kron, and Adam.
-
-- **Features**: Supports "Practical", "Schedulet", "Theoretical", and "Power" (SF+) weighting modes for theoretically
-  grounded averaging. Optionally supports the newer **ScheduleFree+** components (e.g., Polyak step sizes).
-- **Reference**: *The Road Less Scheduled* (Defazio et al., 2024) and *ScheduleFree+: Scaling Learning-Rate-Free &
-  Schedule-Free Learning to Large Language Models* (Defazio, 2026).
-
-### 12. Magma (Momentum-Aligned Gradient Masking)
-
-Magma draws one Bernoulli mask per parameter tensor. On a retained tensor it scales the complete optimizer update by a
-smoothed measure of gradient–momentum alignment. Moments and alignment scores advance even when the update is dropped.
-Auxinax defaults to the paper's retention probability of 0.5 and temperature of 2.0.
-[Algorithm 1 and ablations](https://arxiv.org/html/2602.15322v1).
-
-______________________________________________________________________
+These are research optimizers. Each method's reference implementation, tested equations and known deviations are
+recorded in [research profiles](docs/finetuning/research_profiles.md); validate them on your workload before relying on
+them.
 
 ## Installation
-
-Auxinax 3.0 requires Python 3.12+, JAX 0.11.1+ and Optax `>=0.2.8,<0.3.0`.
 
 ```bash
 pip install auxinax
 ```
 
-Equinox integration helpers such as `get_equinox_prism_spec` and `get_equinox_aurora_spec` require Equinox, which is
-optional:
+Auxinax requires Python 3.12+, JAX 0.11.1+ and Optax `>=0.2.8,<0.3.0`. Helpers that read layer types from an Equinox
+model need the optional extra: `pip install "auxinax[equinox]"`.
 
-```bash
-pip install "auxinax[equinox]"
-```
+To fine-tune Meristax models, install Meristax 3.x next to Auxinax. Meristax 3.0 is not on PyPI yet; until it is
+released, install it from a checkout
+(`git clone https://github.com/RhizomeResearch/meristax.git && pip install -e meristax`).
 
-The stability policy describes the supported Python API, checkpoint compatibility and the maturity of research profiles.
+## Quickstart
 
-- [`docs/stability.md`](./docs/stability.md) for the 3.x compatibility contract;
-- [`docs/migrating-to-2.0.md`](./docs/migrating-to-2.0.md) when upgrading from Rollfast 1.x;
-- [`docs/releases/2.0.0.md`](./docs/releases/2.0.0.md) and [`CHANGELOG.md`](./CHANGELOG.md) for release notes.
+### Fine-tune a Meristax model
 
-## Examples and Fine-Tuning
+Build a plan with Meristax, compile it with Auxinax, and train. The model here is a tiny randomly initialized ViT so the
+example runs offline in seconds; a pretrained backbone such as `mxvm.dinov2_vits14_reg(pretrained=True)` follows the
+same steps.
 
-See [`docs/usage.md`](./docs/usage.md) for compact examples covering AdamW, structured optimizers, Schedule-Free
-evaluation parameters, and stochastic rounding helpers.
-
-Runnable examples live under [`examples/`](./examples):
-
-| Script                                                                           | Covers                                                                                              |
-| -------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| [`examples/adamw_quickstart.py`](./examples/adamw_quickstart.py)                 | AdamW on a small PyTree with a weight-decay mask                                                    |
-| [`examples/schedule_free_eval.py`](./examples/schedule_free_eval.py)             | Schedule-Free Adam training parameters and averaged eval parameters                                 |
-| [`examples/finetuning/`](./examples/finetuning)                                  | Meristax plan-aware optimizers, EMA/SWA, SAM/ASAM, AdaLoRA, state migration, and memory diagnostics |
-| [`examples/finetuning/low_precision.py`](./examples/finetuning/low_precision.py) | BF16 precision modes, stochastic parameter rounding, and exact step-state resume, without Meristax  |
-
-`auxinax.finetune` compiles model-library fine-tuning plans into grouped Optax optimizers. It is designed for Meristax's
-`meristax.finetune.FineTunePlan`, but the core only requires a structural plan with five fields: `trainable`, `frozen`,
-`labels`, `group_specs`, and `identities`. The `frozen`, `labels`, and `identities` trees must align structurally with
-`trainable`, and each trainable identity must provide a stable `logical_id`. Plan-aware step helpers additionally
-require a `combine(trainable)` method; compiler-only plans do not.
-
-The development integration supports Meristax `>=3.0.0,<4.0.0`. A future 4.x API must be verified before widening this
-interval.
-
-```python
-import auxinax.finetune as axft
-
-optim = axft.adamw_from_plan(
-    plan,
-    total_steps=20_000,
-    base_lr=5e-4,
-    schedule="warmup_cosine",
-    weight_decay=0.05,
-    clip_global_norm=1.0,
-)
-
-print(optim.report)
-opt_state = optim.init(plan.trainable)
-```
-
-Group rules can override the plan's learning-rate and weight-decay policy. They match normalized plan groups, not
-individual parameter leaves, so tag-based rules depend on the plan producer's `group_specs` metadata and label
-granularity. The plan-level `weight_decay` flag is boolean: when it is enabled, Auxinax uses the optimizer's global
-`weight_decay`; when disabled, the compiled group uses `0.0`. Rules can change the decay of groups the plan decays, but
-never enable decay on a group the plan marks as no-decay (biases, norms, layer scales, vectors, embeddings).
-
-Use `head_backbone_adamw(...)` for a common discriminative fine-tuning setup where the backbone and head use different
-LR/WD values and standard no-decay tags force zero decay:
-
-```python
-recipe = axft.head_backbone_adamw(
-    total_steps=20_000,
-    backbone_lr=1e-5,
-    head_lr=1e-3,
-    backbone_weight_decay=0.05,
-    head_weight_decay=0.01,
-    no_decay_tags=axft.DEFAULT_NO_DECAY_TAGS,
-)
-
-optim = axft.compile_optimizer(plan, recipe=recipe)
-print(optim.report.policy_table())
-```
-
-For direct builders, `discriminative_adamw_rules(...)` returns `(base_lr, weight_decay, group_rules)`:
-
-```python
-base_lr, weight_decay, rules = axft.discriminative_adamw_rules(
-    backbone_lr=1e-5,
-    head_lr=1e-3,
-    backbone_weight_decay=0.05,
-    head_weight_decay=0.01,
-)
-
-optim = axft.adamw_from_plan(
-    plan,
-    total_steps=20_000,
-    base_lr=base_lr,
-    weight_decay=weight_decay,
-    group_rules=rules,
-)
-```
-
-`weight_decay` and `weight_decay_value` are mutually exclusive on one `GroupRule`. If multiple matching decay rules have
-the same priority, they must resolve to the same coefficient; otherwise compilation raises a conflict. The compiled
-report shows the effective numeric value as each group's `weight_decay_value`. Named rules appear in
-`CompiledGroup.matched_rule_names`, `preview_groups(...)`, and `OptimizerReport.group_table(verbose=True)`; unmatched
-named rules are reported as warnings. Schedule-Free AdamC mode still supports only one nonzero decay coefficient across
-groups.
-
-Set `GroupRule(required=True, name="...")` for a selector that must match at least one trainable group. Compilation
-raises `ValueError` if the selector is absent or matches only an empty group; optional rules continue to warn when named
-and unmatched. Rules select groups, so inspect `plan.report.parameters` and `optim.report.policy_table()` when the exact
-trainable logical IDs matter. A plan with duplicate trainable logical IDs is rejected before optimizer state is created.
-When adding required rules to a recipe, pass `(*recipe.group_rules, *required_rules)` as `group_rules`; supplying
-`group_rules` replaces the recipe's rules.
-
-`ScheduleConfig.warmup_cosine_from_epochs(...)` converts epoch-based training lengths to steps for the fine-tuning
-builders. Auxinax's warmup schedules preserve the existing behavior that step 0 starts at `peak_lr / warmup_steps` when
-warmup is enabled. AdamW fine-tuning defaults keep `eps=1e-6`; pass `eps=1e-8` when mirroring Optax/PyTorch-style AdamW
-settings exactly. `optim.manifest()` records the resolved optimizer, schedule, clipping and precision configs and
-representative schedule values. The schedule counter starts at zero for the first applied optimizer update; the final
-planned update uses index `total_updates - 1`, which is `total_steps - 1` unless `steps_per_interval` holds each value
-for several updates. Preview a particular group with
-`preview_schedule(optim.schedule_config, peak_lr=group.effective_lr, steps=(0, optim.schedule_config.total_updates - 1))`.
-
-`ScheduleConfig(steps_per_interval=k)` holds every schedule kind for `k` updates, the way PyTorch schedulers are usually
-stepped once per epoch; `total_steps`, `warmup_steps`, `decay_steps`, and `t_max` then count intervals.
-`kind="cosine_annealing"` is PyTorch's `CosineAnnealingLR` closed form, which stays above its floor until interval
-`t_max`. The warmup and floor defaults are shared by every kind, so matching PyTorch needs them set to zero:
-
-```python
-optim = axft.adamw_from_plan(
-    plan,
-    base_lr=1e-3,
-    weight_decay=5e-4,
-    eps=1e-8,
-    clip_global_norm=None,
-    schedule=axft.ScheduleConfig(
-        kind="cosine_annealing",
-        total_steps=epochs,  # PyTorch's T_max
-        steps_per_interval=updates_per_epoch,
-        warmup_fraction=0.0,
-        end_lr_ratio=0.0,  # PyTorch's eta_min / lr
-    ),
-)
-```
-
-Every `*_from_plan` builder takes `gradient_policy=axft.GradientPolicy(...)`, as `compile_optimizer` does; for example,
-`nonfinite="none"` applies every update so that the caller can stop on a nonfinite loss. `clip_global_norm` and
-`axis_name` remain shorthands and must match an explicit policy.
-
-Fine-tuning docs are in [`docs/finetuning/`](./docs/finetuning), with compatibility and migration guidance in
-[`docs/finetuning/compatibility.md`](./docs/finetuning/compatibility.md), state and checkpoint guidance in
-[`docs/finetuning/state_and_checkpoints.md`](./docs/finetuning/state_and_checkpoints.md), query-model and mutable-state
-guidance in [`docs/finetuning/query_models.md`](./docs/finetuning/query_models.md), configuration support in
-[`docs/finetuning/configuration.md`](./docs/finetuning/configuration.md), BF16/FP16 training guidance in
-[`docs/finetuning/precision.md`](./docs/finetuning/precision.md), and averaging guidance in
-[`docs/finetuning/averaging.md`](./docs/finetuning/averaging.md). The checkpoint guide includes bounded, non-executable
-array storage for shared POSIX filesystems; a runnable example is in
-[`examples/finetuning/array_checkpoint.py`](./examples/finetuning/array_checkpoint.py).
-
-## Usage
-
-### 1. Muon
-
-Muon automatically partitions parameters: 2D leaves use the Muon matrix branch, while vectors and scalars use AdamW.
-
-```python
-import jax.numpy as jnp
-from auxinax import MatrixDimensionNumbers, muon
-
-params = {
-    "linear": {"w": jnp.zeros((128, 128)), "b": jnp.zeros((128,))},
-}
-
-optimizer = muon(
-    learning_rate=1e-3,
-    ns_steps=5,
-    ns_coeffs="polar_express",
-    momentum_accumulator="ema",  # or "heavy_ball"
-)
-```
-
-For convolution kernels or other high-rank tensors, pass explicit dimension specs with `MatrixDimensionNumbers`:
-
-```python
-specs = {
-    "conv": {
-        "kernel": MatrixDimensionNumbers(
-            reduction_axis=(1, 2, 3),
-            output_axis=0,
-        )
-    }
-}
-
-optimizer = muon(
-    learning_rate=1e-3,
-    muon_weight_dimension_numbers=specs,
-)
-```
-
-### 2. PRISM (Standard)
-
-PRISM automatically handles parameter partitioning. You simply provide the learning rate and structural hyperparameters.
-
-```python
+```python docs-test:requires=meristax,equinox
+import equinox as eqx
 import jax
 import jax.numpy as jnp
-from auxinax import prism, get_equinox_prism_spec
-
-# Define parameters
-params = {
-    "linear": {"w": jnp.zeros((128, 128)), "b": jnp.zeros((128,))},
-}
-
-# Initialize PRISM
-# 'w' will be optimized by PRISM (Spectral Shaping)
-# 'b' will be optimized by AdamW
-optimizer = prism(
-    learning_rate=1e-3,
-    mode="bidirectional",  # or 'original'
-    ns_iters=5,  # Newton-Schulz iterations (for 'original' mode)
-    ns_coeffs="standard",  # only used by 'original' mode
-    inv_steps=6,  # Polynomial iterations (for 'bidirectional' mode)
-    gamma=1.0,  # Innovation damping
-    weight_decay=0.01,
-)
-
-opt_state = optimizer.init(params)
-```
-
-**Equinox Integration:** `get_equinox_prism_spec` automatically constructs the dimension specification PyTree matching
-an Equinox model. Install the optional Equinox dependency with `pip install "auxinax[equinox]"` before using it.
-
-```python
-import equinox as eqx
-
-model = ...  # Your Equinox model
-specs = get_equinox_prism_spec(model)
-optimizer = prism(
-    learning_rate=1e-3,
-    prism_weight_dimension_numbers=specs,
-)
-```
-
-You may also pass `get_equinox_prism_spec` itself as a callable dimension spec; Auxinax will call it with the
-parameter/model PyTree supplied to `init` and `update`.
-
-### 3. Aurora
-
-Aurora uses the same automatic matrix/AdamW partitioning pattern as PRISM: 2D leaves are optimized with Aurora, while
-vectors and scalars fall back to AdamW.
-
-```python
-import jax.numpy as jnp
-from auxinax import aurora
-
-params = {
-    "linear": {"w": jnp.zeros((256, 128)), "b": jnp.zeros((256,))},
-}
-
-# 'w' will be optimized by Aurora
-# 'b' will be optimized by AdamW
-optimizer = aurora(
-    learning_rate=3e-4,
-    b1=0.95,
-    pp_iterations=2,
-    pp_beta=0.5,
-    polar_ns_iters=12,
-    weight_decay=0.025,
-)
-
-opt_state = optimizer.init(params)
-```
-
-For convolution kernels or other high-rank tensors, pass an explicit dimension spec. The Equinox Aurora helper returns
-compatible specs for Aurora and requires the optional Equinox dependency.
-
-```python
-from auxinax import aurora, get_equinox_aurora_spec
-
-model = ...  # Your Equinox model
-optimizer = aurora(
-    learning_rate=3e-4,
-    aurora_weight_dimension_numbers=get_equinox_aurora_spec(model),
-)
-```
-
-As with PRISM, `aurora_weight_dimension_numbers` also accepts the helper itself as a callable spec.
-
-Use `riemannian_aurora` when you want the more expensive balanced-Stiefel variant. Aurora does not use Muon/PRISM
-`ns_coeffs`; tune `polar_ns_iters`, `polar_compute_dtype`, and the Aurora-specific balancing arguments instead.
-
-### 4. Hyperball
-
-Hyperball wrappers use the same base optimizer arguments as their non-Hyperball counterparts, but interpret
-`weight_decay` as the Hyperball decay coefficient on selected leaves.
-
-```python
-from auxinax.optim.hyperball import prism_hyperball
-
-optimizer = prism_hyperball(
-    learning_rate=1e-3,
-    weight_decay=0.01,
-    mode="bidirectional",
-    inv_steps=6,
-    hyperball_mask=None,  # Defaults to the PRISM-routed leaves
-    fallback_weight_decay=False,
-)
-```
-
-Muon is available as a first-class Auxinax optimizer, with Hyperball support:
-
-```python
-from auxinax import muon, muon_hyperball
-
-optimizer = muon(
-    learning_rate=1e-3,
-    ns_coeffs="polar_express",
-    ns_steps=5,
-)
-
-hyperball_optimizer = muon_hyperball(
-    learning_rate=1e-3,
-    weight_decay=0.01,
-    ns_steps=5,
-)
-```
-
-RMNP has a matching Hyperball wrapper:
-
-```python
-from auxinax import rmnp_hyperball
-
-optimizer = rmnp_hyperball(
-    learning_rate=1e-3,
-    weight_decay=0.01,
-)
-```
-
-For direct Optax composition, use `apply_hyperball` as the final transform in the chain.
-
-```python
+import jax.random as jr
 import optax
-from auxinax.optim.hyperball import apply_hyperball
 
-optimizer = optax.chain(
-    optax.scale_by_adam(), apply_hyperball(learning_rate=1e-3, weight_decay=0.01)
+import auxinax.finetune as axft
+import meristax.finetune as mxft
+import meristax.vision.models as mxvm
+
+model = mxvm.VisionTransformer(
+    img_size=16,
+    in_channels=3,
+    dim=32,
+    patch_size=8,
+    num_heads=2,
+    depths=[2],
+    num_classes=4,
+    key=jr.key(0),
 )
+labels = jnp.arange(16) % 4
+images = jr.normal(jr.key(1), (16, 3, 16, 16)) + labels[:, None, None, None]
+
+
+def loss_fn(model, images, labels):
+    logits = jax.vmap(lambda image: model(image, inference=True))(images)
+    return optax.softmax_cross_entropy_with_integer_labels(logits, labels).mean()
+
+
+# Meristax: what trains. Here, everything, with layer-wise learning-rate decay.
+plan = mxft.prepare_finetune(
+    model,
+    trainable=mxft.TrainableSpec(mode="full"),
+    labels=mxft.LLRDConfig(decay=0.75),
+)
+
+# Auxinax: how it trains. AdamW, warmup then cosine decay, gradient clipping, one group per plan label.
+recipe = axft.full_ft_adamw(total_steps=20, base_lr=3e-3)
+optim = axft.compile_optimizer(plan, recipe=recipe)
+print(optim.report)  # every group's effective learning rate and weight decay
+
+
+def train(optim):
+    step = eqx.filter_jit(axft.make_plan_update_step(plan, loss_fn, optim))
+    trainable, opt_state = plan.trainable, optim.init(plan.trainable)
+    for _ in range(20):
+        trainable, opt_state, loss = step(trainable, opt_state, images, labels)
+    return plan.combine(optim.eval_params(trainable, opt_state)), float(loss)
+
+
+finetuned, loss = train(optim)
 ```
 
-### 5. Schedule-Free Optimization
+### Switch to a research optimizer
 
-The `schedule_free_*` convenience functions wrap base optimizers with the Schedule-Free logic and generate an internal
-WSD (Warmup-Stable-Decay) schedule for the step size. The generic `schedule_free` wrapper takes an already scaled base
-optimizer and an explicit learning-rate scalar or schedule used for averaging weights. Their `update` method needs the
-current `params`, because Schedule-Free interpolates between the averaged iterate and its internal z-sequence.
+The plan, the recipe and the loop stay as they are. `method=` changes the update rule:
+
+```python docs-test:requires=meristax,equinox
+muon = axft.compile_optimizer(
+    plan, recipe=recipe, method=axft.MuonConfig()
+)  # orthogonalized momentum
+soap = axft.compile_optimizer(
+    plan, recipe=recipe, method=axft.SOAPConfig()
+)  # Adam in Shampoo's eigenbasis
+kron = axft.compile_optimizer(
+    plan, recipe=recipe, method=axft.KronConfig()
+)  # PSGD Kronecker preconditioning
+
+for name, candidate in {
+    "AdamW": optim,
+    "Muon": muon,
+    "SOAP": soap,
+    "PSGD Kron": kron,
+}.items():
+    _, loss = train(candidate)
+    print(f"{name:10s} final loss {loss:.3f}")
+```
+
+Sixteen synthetic images make this a smoke test, not a comparison: tune the learning rate for each method on your own
+task.
+
+Adapters work the same way: wrap the model with `mxft.apply_lora`, compile with `axft.lora_adamw(...)`, then add
+`lora_plus=axft.LoRAPlusConfig()` for LoRA+ or a LoRA-Pro `method=`. The [tutorial](docs/finetuning/tutorial.md) runs
+that end to end, with checkpoints.
+
+### Use an optimizer on any PyTree
+
+Every optimizer is an Optax transformation, so it also drops into an existing training loop:
 
 ```python
+import jax
 import jax.numpy as jnp
 
-from auxinax import apply_updates, schedule_free_eval_params, schedule_free_prism
+import auxinax as ax
 
-optimizer = schedule_free_prism(
-    learning_rate=1.0,  # Peak LR for internal steps
-    total_steps=10000,  # Required for WSD schedule generation
-    warmup_fraction=0.1,
-    weighting_mode="schedulet",
-    sf_b1=0.9,  # Schedule-Free interpolation (beta)
-    gamma=0.8,  # PRISM specific arg
-)
+params = {"w": jnp.ones((8, 4)), "b": jnp.zeros((8,))}
+grads = jax.tree.map(jnp.ones_like, params)
 
-params = {"linear": {"w": jnp.zeros((128, 128)), "b": jnp.zeros((128,))}}
-grads = {"linear": {"w": jnp.ones((128, 128)), "b": jnp.ones((128,))}}
+optimizer = ax.adamw(learning_rate=1e-3, weight_decay=0.01)
+# optimizer = ax.muon(learning_rate=1e-3)   # matrices get Muon, vectors fall back to AdamW
+# optimizer = ax.soap(learning_rate=1e-3)
+
 opt_state = optimizer.init(params)
-
-# During training, apply updates to the z-sequence parameters.
 updates, opt_state = optimizer.update(grads, opt_state, params)
-params = apply_updates(params, updates, stochastic=False)
-
-# For evaluation/validation, use the averaged x-sequence parameters:
-eval_params = schedule_free_eval_params(opt_state, params)
+params = ax.apply_updates(params, updates, stochastic=False)
 ```
 
-*Note: We also provide `schedule_free_kron`, `schedule_free_aurora`, and `schedule_free_adam`.*
-
-### 6. Pion
-
-```python
-from auxinax import pion
-
-optimizer = pion(
-    learning_rate=1e-3,
-    b1=0.9,
-    b2=None,
-    rms_constant=0.2,
-    alternating=False,
-    momentum_accumulator="ema",
-)
-```
-
-### 7. RMNP
-
-```python
-from auxinax import rmnp
-
-optimizer = rmnp(
-    learning_rate=1e-3,
-    beta=0.95,
-    momentum_accumulator="heavy_ball",
-    consistent_rms=None,
-)
-```
-
-For Equinox modules or convolution kernels, pass explicit dimension specs with `MatrixDimensionNumbers` via
-`rmnp_weight_dimension_numbers` so row normalization uses the intended flattened matrix layout.
-
-### 8. TrasMuon
-
-```python
-from auxinax import trasmuon
-
-optimizer = trasmuon(
-    learning_rate=1e-3,
-    beta1=0.95,
-    beta2=0.95,
-    momentum_accumulator="ema",
-    ns_iters=5,
-    ns_coeffs="polar_express",
-    trigger=1.0,
-    clip_min=0.1,
-)
-```
-
-For Equinox modules or convolution kernels, pass explicit dimension specs with `MatrixDimensionNumbers` via
-`trasmuon_weight_dimension_numbers`.
-
-### 9. NorMuon / ContraMuon
-
-`normuon` uses NorMuon's second-moment normalization recipe in Auxinax's `MatrixDimensionNumbers` layout. The default
-`normalization_axis="row"` keeps one statistic per reduction row after reshaping to `(..., reduction, output)`, matching
-the reference implementation. Use `normalization_axis="auto"` for rows on tall matrices and columns on wide matrices.
-
-```python
-from auxinax import contramuon, contranormuon, normuon
-
-optimizer = normuon(
-    learning_rate=1e-3,
-    beta1=0.95,
-    beta2=0.95,
-    momentum_accumulator="ema",
-    ns_iters=5,
-    ns_coeffs="dion",
-    normalization_axis="row",
-    normalization_rescale="preserve_update_norm",
-    preconditioning="frobenius",
-)
-
-contra_optimizer = contramuon(
-    learning_rate=1e-3,
-    beta1=0.95,
-    contra_coeff=0.4,
-    ns_iters=5,
-)
-
-contra_nor_optimizer = contranormuon(
-    learning_rate=1e-3,
-    beta1=0.95,
-    beta2=0.95,
-    contra_coeff=0.4,
-    ns_iters=5,
-    normalization_rescale="fixed_rms",
-    normalization_rms=0.2,
-)
-```
-
-Use `normuon_weight_dimension_numbers`, `contramuon_weight_dimension_numbers`, or
-`contranormuon_weight_dimension_numbers` for high-rank tensors.
-
-### Direct `scale_by_*` transforms
-
-The direct transforms such as `scale_by_rmnp`, `scale_by_normuon`, `scale_by_trasmuon`, and `scale_by_pion` are
-low-level matrix-branch primitives. They do not include the AdamW fallback used by public wrappers such as `rmnp`,
-`normuon`, `trasmuon`, and `pion`; direct matrix transforms reject updated non-auxiliary leaves without matrix dimension
-specs instead of silently using them as fallback leaves.
-
-By default, only 2D array leaves receive matrix dimension numbers. For convolution kernels or other high-rank tensors,
-either use the public wrapper so unsupported leaves route to AdamW, or pass an explicit PyTree/callable
-`weight_dimension_numbers` spec to the direct transform.
-
-Matrix optimizers operate on real matrix geometry. Complex parameters should be routed to an Adam fallback branch or
-represented as real-valued tensors before using Muon/PRISM/Aurora/RMNP/NorMuon/TrasMuon/Pion matrix branches.
-
-Complex-parameter support is explicit:
-
-| Surface                                                      | Complex-parameter policy                        |
-| ------------------------------------------------------------ | ----------------------------------------------- |
-| Adam/AdamW and Magma                                         | Supported                                       |
-| Public Muon/PRISM/Aurora/RMNP/NorMuon/TrasMuon/Pion wrappers | Complex leaves route to Adam                    |
-| Direct matrix transforms                                     | Rejected                                        |
-| SAM/ASAM and global-norm clipping                            | Supported with Hermitian magnitude              |
-| Plain fine-tuning AdamW, including master parameters         | Supported; complex leaves keep complex masters  |
-| AdamW8, APOLLO, GaLore, SODA, Schedule-Free, and Hyperball   | Rejected before real-only state or update casts |
-
-A bare `MatrixDimensionNumbers(...)` is only for a single array leaf. It is not broadcast across PyTrees; for structured
-params, pass a matching PyTree of specs/`None` or a callable such as `get_equinox_prism_spec`.
-
-### 10. SODA
-
-```python
-from auxinax import soda_adam, soda_kron, soda_muon, soda_prism, soda_rmnp
-
-optimizer = soda_prism(
-    learning_rate=1e-3,
-    total_steps=10000,
-    mode="bidirectional",
-    inv_steps=6,
-)
-
-muon_optimizer = soda_muon(
-    learning_rate=1e-3,
-    total_steps=10000,
-    ns_steps=5,
-)
-
-rmnp_optimizer = soda_rmnp(
-    learning_rate=1e-3,
-    total_steps=10000,
-)
-
-adam_optimizer = soda_adam(
-    learning_rate=1e-3,
-    total_steps=10000,
-)
-
-kron_optimizer = soda_kron(
-    learning_rate=1e-3,
-    total_steps=10000,
-)
-```
-
-SODA convenience wrappers disable base optimizer weight decay and add the initialization-centered `1 / (k + 2)` anchor
-term from the paper.
-
-### 11. PSGD Kron
-
-The classic Kronecker-factored PSGD optimizer.
-
-```python
-from auxinax import kron
-
-optimizer = kron(
-    learning_rate=1e-3,
-    b1=0.9,
-    preconditioner_lr=0.1,
-    preconditioner_mode="Q0.5EQ1.5",  # Procrustes-regularized update
-    whiten_grad=True,
-)
-```
-
-### Advanced: Scanned Layers (Memory Efficiency)
-
-For deep architectures (e.g., Transformers) implemented via `jax.lax.scan`, `auxinax` supports explicit handling of
-scanned layers to prevent unrolling computation graphs.
-
-```python
-import jax
-from auxinax import kron
-
-# Boolean pytree mask where True indicates a scanned parameter
-scanned_layers_mask = ...
-
-optimizer = kron(
-    learning_rate=3e-4,
-    scanned_layers=scanned_layers_mask,
-    lax_map_scanned_layers=True,  # Use lax.map for preconditioner updates
-    lax_map_batch_size=8,
-)
-```
-
-### Advanced: Stochastic Rounding (Low Precision)
-
-Training models in **pure BF16** (where parameters, moments, and gradients are all low precision) can lead to the
-"vanishing update" problem: when the weight update $\Delta \theta$ is smaller than the precision limit of the current
-weight $\theta$, deterministic rounding (Round-to-Nearest-Even) collapses it to zero.
-
-Stochastic Rounding (SR) solves this by mapping the update's fractional part to a probability of rounding up, ensuring
-that even small updates contribute to the training trajectory on average.
-
-`auxinax` provides an SR implementation using an **integer-only bit manipulation pipeline** designed to remain fusible
-by XLA and avoid additional floating-point conversions.
-
-#### 1. Pure BF16 Training Step
-
-To enable SR for your model parameters, use `apply_updates_prefix` (compatible with Equinox/PyTrees) or `apply_updates`
-(Optax-style) within your JIT-compiled step.
-
-```python
-import jax
-import jax.numpy as jnp
-import equinox as eqx
-from auxinax import apply_updates_prefix
-
-# Initial Model (usually in FP32)
-model = ...
-
-# Cast model to BF16 for pure low-precision training
-model = jax.tree.map(
-    lambda x: x.astype(jnp.bfloat16) if eqx.is_inexact_array(x) else x, model
-)
-
-
-@eqx.filter_jit
-def step(model, opt_state, batch, key):
-    fwd_key, sr_key = jax.random.split(key)
-
-    # Compute gradients (model is BF16, gradients will be BF16)
-    (loss, aux), grads = eqx.filter_value_and_grad(compute_loss)(model, batch, fwd_key)
-
-    # Update optimizer
-    # 'updates' PyTree structure matches the filtered model.
-    filtered_model = eqx.filter(model, eqx.is_inexact_array)
-    updates, new_opt_state = optimizer.update(grads, opt_state, filtered_model)
-
-    # Apply updates with Stochastic Rounding
-    # This is critical when 'model' is BF16 to prevent vanishing updates.
-    new_model = apply_updates_prefix(model, updates, sr_key, stochastic=True)
-
-    return new_model, new_opt_state, loss
-```
-
-For Meristax models, select the optimized leaves with `meristax.core.parameters.trainable_mask(model)` instead of
-`eqx.is_inexact_array`, so that buffers such as frozen PEFT bases stay out of the optimizer, and pass
-`weight_decay_mask=meristax.core.parameters.weight_decay_mask` to optimizers that decay weights.
-
-Plan-aware fine-tuning applies the same rounding through
-`PrecisionConfig(master_params="never", parameter_rounding="stochastic")`, or the `axft.bf16_master_free_precision()`
-preset, with `axft.make_finetune_update_step`. Its rounding keys come from a checkpointed RNG stream that advances only
-with applied updates, so a resumed run continues exactly. Float32 master parameters are the alternative: they keep small
-updates themselves, so their cast back to BF16 uses round-to-nearest. See
-[`docs/finetuning/precision.md`](./docs/finetuning/precision.md).
-
-#### 2. Memory-Efficient Optimizer Moments
-
-If you are bottlenecked by VRAM, you can also store selected optimizer state in **BF16 with stochastic rounding** by
-passing `mu_dtype=jnp.bfloat16`. The exact state affected depends on the optimizer:
-
-| Optimizer family                               | State affected by `mu_dtype`                                                    |
-| :--------------------------------------------- | :------------------------------------------------------------------------------ |
-| `adamw`                                        | First and second Adam moment trees, `mu` and `nu`.                              |
-| `muon`, `prism`, `aurora`, `rmnp`, `psgd/kron` | First momentum tree, `mu`. PSGD preconditioners use `precond_dtype` separately. |
-| `normuon`, `contramuon`, `contranormuon`       | First momentum tree, `mu`; NorMuon second-moment statistics stay FP32.          |
-| `trasmuon`                                     | First momentum tree, `mu`; row, energy, and clip statistics stay FP32.          |
-| `pion`                                         | All Pion Lie-algebra moment trees: `m_in`, `v_in`, `m_out`, and `v_out`.        |
-
-Composition wrappers such as SODA, Hyperball, and Schedule-Free forward `mu_dtype` to their base optimizer branches when
-those branches expose momentum state. `schedule_free_kron` is the exception: it runs Kron with `b1=0.0`, so there is no
-momentum buffer for `mu_dtype` to control; use `precond_dtype` for Kron preconditioner storage.
-
-```python
-import jax.numpy as jnp
-from auxinax import adamw
-
-optimizer = adamw(
-    learning_rate=1e-3,
-    mu_dtype=jnp.bfloat16,  # Selected optimizer state is stored as BF16 with SR
-)
-```
-
-______________________________________________________________________
-
-## Configuration
-
-### Stability & Clipping Parameters
-
-These parameters ensure robustness against gradient spikes and numerical instability, critical for training at scale.
-
-| Parameter                     | Default          | Description                                                                                                                                                |
-| :---------------------------- | :--------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `raw_global_grad_clip`        | `None`           | If set, computes the global L2 norm of gradients *before* the optimizer step. If the norm exceeds this threshold, the update is either clipped or skipped. |
-| `permissive_spike_protection` | `True`           | Controls behavior when `raw_global_grad_clip` is triggered. `True` clips the gradient and proceeds; `False` strictly skips the update (zeroing the step).  |
-| `grad_clip_mode`              | `per_tensor_rms` | Strategy for clipping gradients (`per_tensor_rms` or `global_rms`). Used by PSGD.                                                                          |
-| `grad_clip_max_amps`          | `(2.0, 10.0)`    | Post-processing clipping. Clips individual tensors by RMS (`2.0`) and absolute value (`10.0`) to prevent heavy tails in the update distribution.           |
-
-### Schedule-Free Hyperparameters
-
-When using `schedule_free_*` optimizers, these arguments control the underlying WSD (Warmup-Stable-Decay) schedule and
-the iterate averaging.
-
-| Parameter         | Default     | Description                                                                                                     |
-| :---------------- | :---------- | :-------------------------------------------------------------------------------------------------------------- |
-| `warmup_fraction` | `0.1`       | Fraction of `total_steps` used for linear warmup.                                                               |
-| `decay_fraction`  | `0.1`       | Fraction of `total_steps` used for linear decay (cooldown) at the end of training.                              |
-| `weighting_mode`  | `PRACTICAL` | Strategy for $c_t$ calculation: `THEORETICAL` ($1/t$), `PRACTICAL` ($\gamma_t^2$), or `SCHEDULET` ($\gamma_t$). |
-
-For the WSD schedule, `warmup_steps = int(total_steps * warmup_fraction)` and
-`decay_steps = int(total_steps * decay_fraction)`. Counts `0..warmup_steps` are warmup, counts after
-`total_steps - decay_steps` are decay, and the final count `total_steps - 1` reaches `final_lr_ratio * peak_lr`.
-
-### Muon Specifics
-
-| Parameter                       | Default       | Description                                                                                                                                        |
-| :------------------------------ | :------------ | :------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ns_steps`                      | `5`           | Newton-Schulz iterations for Muon orthogonalization.                                                                                               |
-| `ns_coeffs`                     | Muon default  | Shared Newton-Schulz coefficients; accepts `"standard"`, `"dion"`, `"polar_express"`, a single `(a, b, c)` tuple, or an ordered `(n, 3)` schedule. |
-| `momentum_accumulator`          | `"ema"`       | `"ema"` for exponential moving average momentum, or `"heavy_ball"` for heavy-ball accumulation.                                                    |
-| `preconditioning`               | `"frobenius"` | Matrix normalization before Newton-Schulz: `"frobenius"`, `"spectral"`, `"aol"`, or `"schatten"`.                                                  |
-| `muon_weight_dimension_numbers` | `None`        | Optional PyTree/callable spec for reshaping high-rank tensors into matrices. Defaults to 2D leaves.                                                |
-
-`momentum_accumulator` is also available on PRISM, Aurora, NorMuon, ContraNorMuon, ContraMuon, TrasMuon, RMNP, and Pion.
-Schedule-Free wrappers keep their own interpolation state and do not expose this option.
-
-### PRISM Specifics
-
-| Parameter              | Default      | Description                                                                                                                       |
-| :--------------------- | :----------- | :-------------------------------------------------------------------------------------------------------------------------------- |
-| `mode`                 | `original`   | `original` (Newton-Schulz augmented) or `bidirectional` (Shampoo-style bilateral shaping).                                        |
-| `ns_iters`             | `5`          | Newton-Schulz iterations. Higher values provide better orthogonality but cost more compute.                                       |
-| `ns_coeffs`            | Muon default | Shared Newton-Schulz coefficients for `mode="original"`; ignored by `mode="bidirectional"`, which uses inverse-root coefficients. |
-| `inv_steps`            | `6`          | Polynomial iterations for mode `bidirectional`.                                                                                   |
-| `gamma`                | `1.0`        | Damping coefficient for the innovation term. Controls the "anisotropy" of spectral shaping.                                       |
-| `shape_nesterov`       | `True`       | If True, shapes Nesterov momentum; otherwise shapes raw momentum.                                                                 |
-| `momentum_accumulator` | `"ema"`      | `"ema"` for exponential moving average momentum, or `"heavy_ball"` for heavy-ball accumulation.                                   |
-| `adam_learning_rate`   | `None`       | Optional override for the Adam branch learning rate. Defaults to `learning_rate` if None.                                         |
-
-### Aurora Specifics
-
-| Parameter                         | Default        | Description                                                                                         |
-| :-------------------------------- | :------------- | :-------------------------------------------------------------------------------------------------- |
-| `b1`                              | `0.95`         | Momentum used before Aurora shaping.                                                                |
-| `momentum_accumulator`            | `"ema"`        | `"ema"` for exponential moving average momentum, or `"heavy_ball"` for heavy-ball accumulation.     |
-| `pp_iterations`                   | `2`            | Practical diagonal-balancing iterations for rectangular matrices.                                   |
-| `pp_beta`                         | `0.5`          | Exponent for Aurora's row-balance multiplier updates.                                               |
-| `polar_ns_iters`                  | `12`           | Newton-Schulz iterations used to approximate the polar factor.                                      |
-| `polar_compute_dtype`             | `jnp.bfloat16` | Compute dtype for the polar iterations.                                                             |
-| `aurora_weight_dimension_numbers` | `None`         | Optional PyTree/callable spec for reshaping high-rank tensors into matrices. Defaults to 2D leaves. |
-
-`riemannian_aurora` also exposes `outer_steps`, `cg_steps`, `riemannian_eta`, and `retraction_steps` for its
-balanced-Stiefel solve.
-
-### Hyperball Specifics
-
-| Parameter               | Default | Description                                                                                                                                                  |
-| :---------------------- | :------ | :----------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `hyperball_mask`        | `None`  | Boolean PyTree/callable selecting leaves projected by Hyperball. Defaults to rank >= 2 leaves, or the structured branch for Muon/PRISM/RMNP/Aurora wrappers. |
-| `fallback_weight_decay` | `False` | If True, non-Hyperball leaves receive ordinary decoupled AdamW-style decay.                                                                                  |
-| `caution`               | `False` | Applies cautious update masking before Hyperball normalization.                                                                                              |
-| `cautious_weight_decay` | `False` | Applies the decay term elementwise only where `sign(param) == sign(direction)`.                                                                              |
-| `hyperball_eps` / `eps` | `1e-12` | Minimum norm divisor used by the projection. Wrapper functions expose this as `hyperball_eps`; `apply_hyperball` uses `eps`.                                 |
-
-### PSGD Specifics
-
-| Parameter                   | Default | Description                                                                                                                                                 |
-| :-------------------------- | :------ | :---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `track_lipschitz`           | `True`  | Enables adaptive step sizes for the preconditioner $Q$ by tracking the Lipschitz constant of the gradient.                                                  |
-| `max_skew_triangular`       | `1.0`   | Threshold for diagonal approximation. If a dimension's aspect ratio squared exceeds this relative to total numel, it is treated as diagonal to save memory. |
-| `preconditioner_init_scale` | `None`  | Initial scale for $Q$. If `None`, it is estimated on the first step using gradient statistics.                                                              |
-
-#### Preconditioner Modes
-
-The geometry of the preconditioner update $dQ$ is controlled via `preconditioner_mode`.
-
-| Mode        | Formula                            | Description                                                                                                                       |
-| :---------- | :--------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------- |
-| `Q0.5EQ1.5` | $dQ = Q^{0.5} \mathcal{E} Q^{1.5}$ | **Recommended**. Uses an online orthogonal Procrustes solver to keep $Q$ approximately SPD. Numerically stable for low precision. |
-| `EQ`        | $dQ = \mathcal{E} Q$               | Triangular preconditioner update. Requires triangular solves. Only mode compatible with triangular $Q$.                           |
-| `QUAD`      | Quadratic Form                     | Ensures $Q$ remains symmetric positive definite via quadratic form updates.                                                       |
-| `NS`        | Newton-Schulz                      | Iteratively projects $Q$ onto the SPD manifold using Newton-Schulz iterations. Exact but more expensive.                          |
-| `EXP`       | Matrix Exponential                 | Geodesic update on the SPD manifold. Uses matrix exponential.                                                                     |
-| `TAYLOR2`   | Taylor Expansion                   | Second-order Taylor approximation of the matrix exponential update.                                                               |
-| `HYPER`     | Hyperbolic                         | Multiplicative hyperbolic update.                                                                                                 |
-
-### Magma Specifics
-
-AdamW, Muon, PRISM, Aurora and PSGD/Kron expose `use_magma=True` directly. They apply the mask after including weight
-decay. Hyperball performs its terminal projection separately, and SODA applies its initialization anchor separately. In
-the fine-tuning compiler, grouped AdamW supports Magma. A GaLore or APOLLO plan can apply it to groups explicitly
-assigned to AdamW. The projected groups keep their own update rules.
-[Research profiles](docs/finetuning/research_profiles.md#magma).
-
-| Parameter   | Default | Description                                                                                                                                           |
-| ----------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `use_magma` | `False` | Enable one mask and one FP32 alignment score per active parameter tensor. Scores start at 0.5.                                                        |
-| `magma_p`   | `0.5`   | Probability of keeping a tensor's update. At zero its weights stay fixed while its moments advance. At one every update receives the alignment score. |
-| `magma_tau` | `2.0`   | Positive, finite temperature for the alignment sigmoid.                                                                                               |
-| `key`       | Seed 42 | Seed for reproducible mask draws. The fine-tuning compiler derives a distinct stream for each AdamW group.                                            |
-
-For a given gradient and optimizer state, the expected update is the proposed update multiplied by `magma_p * score`.
-Select the learning rate using the target workload.
-[Learning-rate ablation](https://arxiv.org/html/2602.15322v1#A3.SS5).
-
-______________________________________________________________________
-
-## Development Validation
-
-Before release, run the same validation surfaces used by CI:
+[Getting started](docs/getting-started.md) walks through all three, including training an Equinox model without a plan.
+
+## What's inside
+
+### Optimizers
+
+| Family                  | Optimizers                                                                      | On a plan (`method=`)                                                      | Guide                                                  |
+| ----------------------- | ------------------------------------------------------------------------------- | -------------------------------------------------------------------------- | ------------------------------------------------------ |
+| Adam                    | `adamw`, `adamw8` (8-bit moments), `adafactor`; Magma masking; cautious updates | default, `AdafactorConfig`                                                 | [Adam family](docs/optimizers/adam.md)                 |
+| Orthogonalized momentum | `muon`, `normuon`, `contramuon`, `contranormuon`, `trasmuon`, `rmnp`            | `MuonConfig`, `NorMuonConfig`                                              | [Muon family](docs/optimizers/muon.md)                 |
+| Spectral and geometric  | `prism`, `aurora`, `riemannian_aurora`, `pion`                                  | `PrismConfig`, `AuroraConfig`                                              | [Spectral optimizers](docs/optimizers/spectral.md)     |
+| Preconditioned          | `kron` (PSGD), `soap`, `shampoo`                                                | `KronConfig`, `SOAPConfig`, `ShampooConfig`                                | [Preconditioned](docs/optimizers/preconditioned.md)    |
+| Low-rank and projected  | `dion`, `dion2`, `dion3`, GaLore, APOLLO                                        | `DionConfig`, `Dion2Config`, `Dion3Config`, `GaLoreConfig`, `APOLLOConfig` | [Low-rank optimizers](docs/optimizers/low_rank.md)     |
+| Wrappers                | Hyperball norm-preserving decay, SODA, SAM perturbations                        | SAM and ASAM steps                                                         | [Wrappers](docs/optimizers/wrappers.md)                |
+| Schedules               | Warmup-stable-decay, power decay, cosine annealing, Schedule-Free wrappers      | `ScheduleFreeConfig`, `ScheduleConfig`                                     | [Schedules](docs/schedules.md)                         |
+| Convolutions            | Fourier and flattened kernel layouts for matrix optimizers (Muon-C)             | `convolution_spec="fourier"`                                               | [Convolution kernels](docs/optimizers/convolutions.md) |
+
+In the short CIFAR-10 runs recorded in this repository (600 updates, three seeds, learning rate selected per method),
+Muon with Fourier kernel handling reached 72.2% held-out top-1 on a small residual network trained from scratch, against
+46.6% for AdamW. The [benchmark notes](benchmarks/finetuning/README.md#cifar-10-convolution-comparisons) give the setup,
+the other methods and tasks, and the limits of that comparison.
+
+### Fine-tuning
+
+| You want to                                            | Use                                                                | Guide                                                                     |
+| ------------------------------------------------------ | ------------------------------------------------------------------ | ------------------------------------------------------------------------- |
+| Compile a plan into an optimizer                       | `axft.compile_optimizer`, recipes such as `axft.lora_adamw`        | [Choosing and switching optimizers](docs/finetuning/optimizers.md)        |
+| Set per-group rates, schedules, clipping, accumulation | `axft.GroupRule`, `axft.ScheduleConfig`, `axft.GradientPolicy`     | [Groups, schedules and gradient policy](docs/finetuning/configuration.md) |
+| Train adapters                                         | LoRA+, LoRA-FA, LoRA-Pro, AdaLoRA rank allocation                  | [Adapter fine-tuning](docs/finetuning/adapters.md)                        |
+| Get a jittable training step                           | `axft.make_plan_update_step`, `axft.make_finetune_update_step`     | [Training steps](docs/finetuning/training_steps.md)                       |
+| Improve generalization                                 | `axft.make_sam_step`, `axft.EMAConfig`, `axft.SWAConfig`           | [SAM](docs/finetuning/sam.md), [averaging](docs/finetuning/averaging.md)  |
+| Train in BF16 or FP16                                  | `axft.bf16_mixed_precision()`, `axft.bf16_master_free_precision()` | [Precision policies](docs/finetuning/precision.md)                        |
+| Save, resume, change stage (LP-FT)                     | `axft.make_state_checkpoint`, `axft.reconfigure_optimizer`         | [State and checkpoints](docs/finetuning/state_and_checkpoints.md)         |
+| Measure and reduce optimizer memory                    | `axft.estimate_optimizer_state_memory`, `axft.adamw8_from_plan`    | [Memory and diagnostics](docs/finetuning/memory.md)                       |
+
+## Documentation
+
+| Topic          | Guides                                                                                                                                                                                                                       |
+| -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Start here     | [Documentation index](docs/index.md), [Getting started](docs/getting-started.md), [Fine-tuning tutorial](docs/finetuning/tutorial.md)                                                                                        |
+| Optimizers     | [Choosing an optimizer](docs/optimizers/index.md), [Schedules](docs/schedules.md), [Convolution kernels](docs/optimizers/convolutions.md), [References](docs/optimizers/references.md)                                       |
+| Fine-tuning    | [Overview](docs/finetuning/index.md), [Plans](docs/finetuning/plans.md), [Switching optimizers](docs/finetuning/optimizers.md), [Adapters](docs/finetuning/adapters.md), [Training steps](docs/finetuning/training_steps.md) |
+| Infrastructure | [Low precision](docs/low-precision.md), [Multi-device training](docs/distributed.md), [State and checkpoints](docs/finetuning/state_and_checkpoints.md), [Memory](docs/finetuning/memory.md)                                 |
+| Project        | [Stability policy](docs/stability.md), [Research profiles](docs/finetuning/research_profiles.md), [Changelog](CHANGELOG.md), [Migration](docs/finetuning/compatibility.md), [Examples](examples/README.md)                   |
+
+Every Python example in this README and in the guides runs as part of the test suite.
+
+## Contributing
+
+Run the checks CI runs before opening a change:
 
 ```bash
-uv run ruff format --check .
-uv run ruff check .
-uv run ty check
-uv run pytest -q
+uv run ruff check . && uv run ruff format --check . && uv run ty check
+uv run mdformat --check --wrap 120 ./*.md benchmarks docs examples src tests
+uv run pytest
 ```
 
-The full stable-release procedure, including minimum-dependency, multi-device CPU, artifact-install, and optional
-accelerator gates, is in [`docs/release-checklist.md`](./docs/release-checklist.md).
+[`AGENTS.md`](AGENTS.md) describes the repository conventions, and the [release checklist](docs/release-checklist.md)
+lists the full release gates.
 
-## Citations
+## Citing
 
-If you use `auxinax` in your research, please cite the relevant papers for the algorithms you utilize.
+If you use Auxinax in your research, please cite the papers behind the algorithms you use.
+[References](docs/optimizers/references.md) lists them with BibTeX entries.
 
-**PRISM:**
+## License
 
-```bibtex
-@misc{yang2026prism,
-  Author = {Yujie Yang},
-  Title = {PRISM: Structured Optimization via Anisotropic Spectral Shaping},
-  Year = {2026},
-  Eprint = {arXiv:2602.03096},
-}
-
-@misc{cesista2026bidirectional,
-  Author = {Ferth Louie Cesista},
-  Title = {Bidirectional-PRISM: Kronecker-Factored Optimization via Anisotropic Spectral Shaping},
-  Year = {2026},
-  Url = {https://leloykun.github.io/ponder/shampoo-prism/},
-}
-```
-
-**Aurora:**
-
-```bibtex
-@article{dewulf2026aurora,
-  title   = {Aurora: A Leverage-Aware Optimizer for Rectangular Matrices},
-  author  = {Dewulf, Alec and Pai, Dhruv and Yang, Li and Zhang, Ashley
-             and Keigwin, Ben},
-  year    = {2026},
-  url     = {https://tilderesearch.com/blog/aurora}
-}
-```
-
-**Pion:**
-
-```bibtex
-@article{pion2026,
-  title   = {Pion: A Spectrum-Preserving Optimizer via Orthogonal Equivalence Transformation},
-  author  = {Shi, Kexuan and Li, Hanxuan and Qiu, Zeju and Wen, Yandong
-             and Buchholz, Simon and Liu, Weiyang},
-  journal = {arXiv preprint arXiv:2605.12492},
-  year    = {2026}
-}
-```
-
-**RMNP:**
-
-```bibtex
-@article{deng2026rmnp,
-  title   = {RMNP: Row-Momentum Normalized Preconditioning for Scalable Matrix-Based Optimization},
-  author  = {Deng, Shenyang and Ouyang, Zhuoli and Pang, Tianyu and Liu, Zihang
-             and Jin, Ruochen and Yu, Shuhua and Yang, Yaoqing},
-  journal = {arXiv preprint arXiv:2603.20527},
-  year    = {2026}
-}
-```
-
-**Schedule-Free:**
-
-```bibtex
-@misc{defazio2024road,
-  Author = {Aaron Defazio and Xingyu Alice Yang and Harsh Mehta and Konstantin Mishchenko and Ahmed Khaled and Ashok Cutkosky},
-  Title = {The Road Less Scheduled},
-  Year = {2024},
-  Eprint = {arXiv:2405.15682},
-}
-
-@misc{pun2025schedulers,
-  Author = {Yuen-Man Pun and Matthew Buchholz and Robert M. Gower},
-  Title = {Schedulers for Schedule-free: Theoretically inspired hyperparameters},
-  Year = {2025},
-  Eprint = {arXiv:2511.07767},
-}
-
-@misc{defazio2026schedulefreeplus,
-  Author = {A. Defazio},
-  Title = {ScheduleFree+: Scaling Learning-Rate-Free \& Schedule-Free Learning to Large Language Models},
-  Year = {2026},
-  Eprint = {arXiv:2605.19095},
-}
-```
-
-**SODA:**
-
-```bibtex
-@misc{pethick2026optimistic,
-  Author = {Thomas Pethick and Wanyun Xie and Roman Machacek and Volkan Cevher},
-  Title = {Optimistic Dual Averaging Unifies Modern Optimizers},
-  Year = {2026},
-  Eprint = {arXiv:2605.11172},
-}
-```
-
-**PSGD:**
-
-```bibtex
-@article{li2024stochastic,
-  title={Stochastic Hessian Fittings with Lie Groups},
-  author={Li, Xi-Lin},
-  journal={arXiv preprint arXiv:2402.11858},
-  year={2024}
-}
-```
-
-**Hyperball:**
-
-```bibtex
-@online{wen2025hyperball,
-  title   = {Fantastic Pretraining Optimizers and Where to Find Them 2.1: Hyperball Optimization},
-  author  = {Wen, Kaiyue and Dang, Xingyu and Lyu, Kaifeng and Ma, Tengyu and Liang, Percy},
-  year    = {2025},
-  month   = {12},
-  day     = {15},
-  url     = {https://tinyurl.com/muonh},
-  urldate = {2025-12-15}
-}
-```
-
-**Magma:**
-
-```bibtex
-@misc{joo2026surprising,
-  Author = {Taejong Joo and Wenhan Xia and Cheolmin Kim and Ming Zhang and Eugene Ie},
-  Title = {On Surprising Effectiveness of Masking Updates in Adaptive Optimizers},
-  Year = {2026},
-  Eprint = {arXiv:2602.15322},
-}
-```
+Auxinax is released under the [MIT License](LICENSE).

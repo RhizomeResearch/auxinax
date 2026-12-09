@@ -1,89 +1,289 @@
-# Fine-Tuning Averaging
+# EMA, SWA and evaluation views
 
-Auxinax keeps EMA and SWA on the optimizer side. Meristax still owns the model tree and frozen/trainable partition;
-Auxinax maintains extra parameter views inside the optimizer state.
+An exponential moving average (EMA) and a stochastic weight average (SWA) are averages of the parameters over training,
+evaluated in place of the last iterate. Auxinax keeps both on the optimizer side: Meristax still owns the model tree and
+the frozen/trainable partition, and Auxinax maintains extra parameter copies inside the optimizer state. You read them
+back as named *evaluation views*. Use this page when you want to validate, export or checkpoint something other than the
+raw training parameters.
 
-```python
+## Add EMA and SWA to a bundle
+
+Every builder, and `compile_optimizer`, takes `ema=axft.EMAConfig(...)` and `swa=axft.SWAConfig(...)`. Both configs
+default to `enabled=False`, so set `enabled=True`. The training step does not change:
+
+```python docs-test:requires=meristax,equinox
+import equinox as eqx
+import jax
+import jax.numpy as jnp
+import jax.random as jr
+import optax
+
 import auxinax.finetune as axft
+import meristax.finetune as mxft
+import meristax.vision.models as mxvm
 
+model = mxvm.VisionTransformer(
+    img_size=16,
+    in_channels=3,
+    dim=32,
+    patch_size=8,
+    num_heads=2,
+    depths=[2],
+    num_classes=4,
+    key=jr.key(0),
+)
+labels = jnp.arange(16) % 4
+images = jr.normal(jr.key(1), (16, 3, 16, 16)) + labels[:, None, None, None]
+
+
+def loss_fn(model, images, labels):
+    logits = jax.vmap(lambda image: model(image, inference=True))(images)
+    return optax.softmax_cross_entropy_with_integer_labels(logits, labels).mean()
+
+
+def fit(plan, optim, steps=10):
+    step = eqx.filter_jit(axft.make_plan_update_step(plan, loss_fn, optim))
+    trainable, opt_state = plan.trainable, optim.init(plan.trainable)
+    for _ in range(steps):
+        trainable, opt_state, _ = step(trainable, opt_state, images, labels)
+    return trainable, opt_state
+
+
+plan = mxft.prepare_finetune(model, trainable=mxft.TrainableSpec(mode="full"))
 optim = axft.adamw_from_plan(
     plan,
-    total_steps=20_000,
-    ema=axft.EMAConfig(enabled=True, decay=0.9999),
-    swa=axft.SWAConfig(enabled=True, start_fraction=0.75),
+    total_steps=10,
+    base_lr=3e-3,
+    ema=axft.EMAConfig(enabled=True, decay=0.9),
+    swa=axft.SWAConfig(enabled=True, start_fraction=0.5),
 )
+trainable, opt_state = fit(plan, optim)
+
+print(optim.eval_views, optim.default_eval_view)
+for view in optim.eval_views:
+    eval_model = plan.combine(optim.eval_params(trainable, opt_state, view=view))
+    assert float(loss_fn(eval_model, images, labels)) < float(
+        loss_fn(model, images, labels)
+    )
 ```
 
-`start_fraction` is a fraction of the run's updates, `ScheduleConfig.total_updates`; it equals `total_steps` unless the
-schedule holds each value for `steps_per_interval` updates. `start_step` and `frequency` also count updates.
-
-Use named views when validating or checkpointing:
-
-```python
-from auxinax import apply_updates
-
-trainable = apply_updates(trainable, updates, stochastic=False)
-eval_ema = optim.eval_params(trainable, opt_state, view="ema")
-eval_swa = optim.eval_params(trainable, opt_state, view="swa")
-eval_model = plan.combine(eval_ema)
+```text
+('optimizer', 'ema', 'swa') ema
 ```
 
-`view="optimizer"` returns the ordinary training parameters. Schedule-Free bundles additionally expose
-`view="schedule_free"`.
+`optim.eval_params(trainable, opt_state, view=...)` returns a tree shaped like `trainable`; `plan.combine` turns it into
+a model. The default decay is `0.9999`; the toy run uses `0.9` so that ten updates move the average.
 
-Select a view explicitly when creating an evaluated model from a checkpoint. Use `"optimizer"` for ordinary training
-parameters, even when EMA or SWA is enabled:
+## Evaluation views
 
-```python
+| View              | Returns                                                           | Present when                |
+| ----------------- | ----------------------------------------------------------------- | --------------------------- |
+| `"optimizer"`     | The training parameters you passed in                             | Always                      |
+| `"ema"`           | The exponential moving average                                    | `EMAConfig(enabled=True)`   |
+| `"swa"`           | The uniform average since the SWA start                           | `SWAConfig(enabled=True)`   |
+| `"schedule_free"` | The Schedule-Free evaluation point ([schedules](../schedules.md)) | The bundle is Schedule-Free |
+
+`optim.eval_views` lists the views of a bundle. `optim.default_eval_view`, used when `view` is omitted, is `"ema"` when
+EMA is enabled, otherwise `"swa"` when SWA is enabled, otherwise the bundle's own default (`"schedule_free"` or
+`"optimizer"`). Three rules follow from how the averages are stored:
+
+- **A view exists only after its first average.** `"ema"` and `"swa"` raise `ValueError` until one average has been
+  recorded, and so does a view the bundle does not have. Because the default view is an averaged one, pass
+  `view="optimizer"` when you want the training parameters.
+- **Averaged views are resolved on the host.** Call `eval_params(..., view="ema")` outside `jax.jit`; inside a traced
+  function it raises `TypeError`. The updates themselves stay JIT-compatible, and `view="optimizer"` works anywhere.
+- **Averaged leaves come back in `state_dtype`**, FP32 by default, also when the training parameters are BF16.
+
+```python docs-test:requires=meristax,equinox
+try:
+    optim.eval_params(plan.trainable, optim.init(plan.trainable), view="swa")
+except ValueError as error:
+    print(error)
+```
+
+```text
+SWA evaluation view has no recorded averages yet.
+```
+
+## When averages advance
+
+The optimizer state of an averaging bundle is an `axft.AveragingState`, which wraps the ordinary state:
+
+```python docs-test:requires=meristax,equinox
+print(int(opt_state.step), int(opt_state.ema_count), int(opt_state.swa_count))
+```
+
+```text
+10 10 6
+```
+
+- **Only applied updates count.** `step` advances when an optimizer update is applied. With gradient accumulation the
+  withheld microsteps do not touch the averages, and neither does an update the nonfinite guard rejects.
+- **SWA starts late.** With `start_fraction=0.5` and ten updates, the first average is recorded at update 5, hence six
+  averages above. The fraction is measured against the schedule's `total_updates`, which equals `total_steps` unless the
+  schedule holds each value for `steps_per_interval` updates ([configuration](configuration.md)); `start_step` and
+  `frequency` also count updates. Set `start_step` to choose the update directly. A schedule without a length, such as
+  `"constant"` with no `total_steps`, starts SWA at the first update unless `start_step` is set.
+- **EMA starts at the initial parameters** and records every `update_every` updates from `start_step` on. With
+  `debias=True` it starts at zero instead and the view divides by `1 - decay ** ema_count`.
+- **Apply updates with deterministic rounding.** The wrappers reconstruct the updated parameters from the update with
+  round-to-nearest. `make_plan_update_step` does the same; in a hand-written loop use
+  `ax.apply_updates(trainable, updates, stochastic=False)` so that the averaged values and your parameters agree, and
+  always pass the current parameters to `optim.update`.
+
+## Average only some groups
+
+`EMAConfig(include_tags=..., exclude_tags=...)` restricts the EMA to plan groups. A tag matches a group when it equals
+the group's label, its role or one of its tags, ignoring case. A group is averaged when it matches an included tag (or
+no tag is included) and matches no excluded tag:
+
+```python docs-test:requires=meristax,equinox
+head_optim = axft.adamw_from_plan(
+    plan,
+    total_steps=10,
+    base_lr=3e-3,
+    ema=axft.EMAConfig(
+        enabled=True, decay=0.9, include_tags=("head",), exclude_tags=("bias",)
+    ),
+)
+head_trainable, head_state = fit(plan, head_optim)
+head_view = head_optim.eval_params(head_trainable, head_state, view="ema")
+
+assert not jnp.array_equal(
+    head_view.head.weight, head_trainable.head.weight
+)  # averaged
+assert jnp.array_equal(
+    head_view.head.bias, head_trainable.head.bias
+)  # excluded: current value
+assert jnp.array_equal(
+    head_view.norm.weight, head_trainable.norm.weight
+)  # not included: current value
+```
+
+Leaves outside the selection return the current training parameters, so the view always has the structure of the
+training tree. SWA has no tag filter.
+
+## Compare with Schedule-Free
+
+A Schedule-Free bundle has its own averaged view and needs no config:
+
+```python docs-test:requires=meristax,equinox
+sf = axft.schedule_free_adam_from_plan(plan, total_steps=10, base_lr=3e-3)
+sf_trainable, sf_state = fit(plan, sf)
+sf_model = plan.combine(
+    sf.eval_params(sf_trainable, sf_state)
+)  # default view: "schedule_free"
+
+sf_ema = axft.schedule_free_adam_from_plan(
+    plan, total_steps=10, ema=axft.EMAConfig(enabled=True)
+)
+print(sf.eval_views, sf_ema.eval_views, sf_ema.ema_config.source_view)
+```
+
+```text
+('optimizer', 'schedule_free') ('optimizer', 'schedule_free', 'ema') schedule_free_eval
+```
+
+EMA and SWA can be stacked on top, and `source_view` (an `axft.AveragingSourceView`) says which sequence they average.
+Left at `None`, it resolves to `"schedule_free_eval"` on a Schedule-Free bundle, so the EMA follows the Schedule-Free
+evaluation point, and to `"optimizer"` everywhere else. Pass `source_view="optimizer"` to average the training iterate
+of a Schedule-Free bundle. `"schedule_free_eval"` on any other bundle raises `ValueError`.
+
+## Bind a view to a checkpoint
+
+When an evaluated or exported model comes from a checkpoint, record which view it is. `axft.bind_evaluation_view`
+restores the optimizer state from an `OptimizerStateCheckpoint`, selects one view and returns it with its provenance:
+
+```python docs-test:requires=meristax,equinox
+model_checkpoint_id = "vit-update-10"  # your identifier for the saved model parameters
 checkpoint = axft.make_state_checkpoint(
     optim,
     opt_state,
     model_checkpoint_id=model_checkpoint_id,
-    model_state=model_state,
-    counters={"successful_update": applied_updates},
+    counters={"successful_update": 10},
 )
+
 evaluated = axft.bind_evaluation_view(
     optim,
     plan,
     trainable,
     checkpoint,
-    view="optimizer",
+    view="swa",
     model_checkpoint_id=model_checkpoint_id,
-    optimizer_checkpoint_id=optimizer_checkpoint_id,
-    applied_updates=applied_updates,
+    optimizer_checkpoint_id="optimizer-update-10",
+    applied_updates=10,
 )
+print(evaluated.view, evaluated.applied_updates, evaluated.average_updates)
 ```
 
-`evaluated.model` contains the selected trainable leaves combined with the plan's frozen leaves. Use it with
-`evaluated.model_state` for validation and export. The result also records the requested view, both checkpoint IDs,
-optimizer fingerprint, applied-update position and, for EMA/SWA, the number of recorded averages. Keep that result with
-the evaluated artifact so a different view has a distinct identity. The caller must load `plan` and `trainable` from
-`model_checkpoint_id`; Auxinax validates the optimizer checkpoint against that ID and checks stored counters when
-available. A plan with mutable model state requires a model-state snapshot in the checkpoint.
-
-EMA and SWA views raise `ValueError` until their first average is recorded. A view unavailable in the compiled bundle
-also raises `ValueError`. Select an averaged view outside `jax.jit`; optimizer updates remain JIT compatible.
-
-EMA/SWA state advances only when an optimizer step is actually applied. With gradient accumulation, withheld microsteps
-do not update the averages.
-
-These wrappers reconstruct the updated training parameters using deterministic rounding. Apply returned updates with
-`stochastic=False` so that the training parameters and the parameter values used for averaging agree.
-
-EMA can be restricted to plan groups by tag:
-
-```python
-optim = axft.adamw_from_plan(
-    plan,
-    total_steps=20_000,
-    ema=axft.EMAConfig(
-        enabled=True,
-        decay=0.9999,
-        include_tags=("head",),
-        exclude_tags=("bias",),
-    ),
-)
+```text
+swa 10 6
 ```
 
-Included leaves use the EMA average in `view="ema"`. Excluded leaves return the current optimizer parameters, so
-evaluation trees keep the same structure as the training tree.
+`view` has no default here: name it, and use `"optimizer"` for the ordinary training parameters even when EMA or SWA is
+enabled. You load `plan` and `trainable` from the artifact that `model_checkpoint_id` names; Auxinax checks the rest:
+
+- the checkpoint was written for that `model_checkpoint_id` and this bundle (`OptimizerStateRestoreError` otherwise);
+- `applied_updates` equals the checkpoint's `successful_update` counter, when it stored one, and the averaging step,
+  when EMA or SWA is enabled;
+- the view is one of `optim.eval_views`, and a plan with mutable model state has a model-state snapshot in the
+  checkpoint (pass `model_state=` to `make_state_checkpoint`).
+
+The result is an `axft.EvaluationView`. Validate and export `evaluated.model` together with `evaluated.model_state`, and
+keep the result with the evaluated artifact, so that a different view of the same checkpoint has a distinct identity:
+
+| Field                                            | Content                                                                           |
+| ------------------------------------------------ | --------------------------------------------------------------------------------- |
+| `model`                                          | The selected trainable leaves combined with the plan's frozen leaves              |
+| `model_state`                                    | The model-state snapshot stored in the checkpoint, or `None`                      |
+| `trainable`                                      | The selected trainable tree                                                       |
+| `view`                                           | The requested view                                                                |
+| `model_checkpoint_id`, `optimizer_checkpoint_id` | The two identifiers you passed                                                    |
+| `optimizer_fingerprint`                          | `optim.report.fingerprint`                                                        |
+| `applied_updates`                                | The applied-update position                                                       |
+| `average_updates`                                | Number of averages recorded in an `"ema"` or `"swa"` view; `None` for other views |
+
+[State and checkpoints](state_and_checkpoints.md) covers writing, storing and restoring the checkpoint itself.
+
+## What is not averaged
+
+The averages cover trainable parameters only. Model state, such as BatchNorm running statistics, is not averaged: an
+averaged view pairs averaged weights with whatever state you supply. Meristax records this as
+`mxft.StatePolicy(averaging="recalibrate")`, its default; recalibrate the statistics for an averaged view yourself
+before evaluating. Frozen leaves are not copied either: `plan.combine` supplies them.
+
+## Configuration reference
+
+| `EMAConfig` field | Default       | Meaning                                                                              |
+| ----------------- | ------------- | ------------------------------------------------------------------------------------ |
+| `enabled`         | `False`       | Maintain the average and expose `view="ema"`                                         |
+| `decay`           | `0.9999`      | `ema = decay * ema + (1 - decay) * params` at each recorded update; `0 <= decay < 1` |
+| `update_every`    | `1`           | Record every this many applied updates, counted from `start_step`                    |
+| `start_step`      | `0`           | Applied-update count from which the EMA records                                      |
+| `source_view`     | `None`        | `"optimizer"` or `"schedule_free_eval"`; `None` picks the bundle's default           |
+| `debias`          | `False`       | Start from zero and divide the view by `1 - decay ** count`                          |
+| `state_dtype`     | `jnp.float32` | Storage dtype of the average                                                         |
+| `include_tags`    | `()`          | Average only groups matching one of these tags; empty means all groups               |
+| `exclude_tags`    | `()`          | Never average groups matching one of these tags                                      |
+
+| `SWAConfig` field | Default       | Meaning                                                                    |
+| ----------------- | ------------- | -------------------------------------------------------------------------- |
+| `enabled`         | `False`       | Maintain the average and expose `view="swa"`                               |
+| `start_step`      | `None`        | Applied-update count of the first average; overrides `start_fraction`      |
+| `start_fraction`  | `0.75`        | Start at `int(total_updates * start_fraction)` when `start_step` is `None` |
+| `frequency`       | `1`           | Record every this many applied updates after the start                     |
+| `averaging`       | `"uniform"`   | Equal-weight running mean; the only value                                  |
+| `source_view`     | `None`        | As for EMA                                                                 |
+| `state_dtype`     | `jnp.float32` | Storage dtype of the average                                               |
+
+`axft.AveragingState` has the fields `inner_state` (the wrapped optimizer state), `step` (applied updates),
+`ema_params`, `ema_mask` (the tag selection, or `None`), `ema_count`, `swa_params` and `swa_count`. A recipe can carry
+both configs (`FineTuneOptimizerRecipe.ema` and `.swa`); an explicit `ema=` or `swa=` argument replaces the recipe's.
+
+## Related pages
+
+- [Training steps](training_steps.md): which steps apply updates, and `update_with_status`.
+- [State and checkpoints](state_and_checkpoints.md): saving the state that holds the averages.
+- [Schedules](../schedules.md): Schedule-Free optimizers and their evaluation sequence.
+- [Memory and diagnostics](memory.md): each enabled average stores one more copy of the trainable parameters.
+- Script: [`examples/finetuning/meristax_ema.py`](../../examples/finetuning/meristax_ema.py).

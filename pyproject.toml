@@ -1,7 +1,7 @@
 [project]
 name = "auxinax"
 version = "3.0.0"
-description = "JAX optimization primitives for experimental optimizers and schedulers."
+description = "Optax-compatible research optimizers, schedules and plan-aware fine-tuning for JAX."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
@@ -16,7 +16,11 @@ keywords = [
     "psgd",
     "deep-learning",
     "second-order-optimization",
-    "preconditioning"
+    "preconditioning",
+    "fine-tuning",
+    "lora",
+    "muon",
+    "mixed-precision"
 ]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
@@ -36,10 +40,16 @@ dependencies = [
 equinox = [
     "equinox>=0.13.6",
 ]
+# Enable once Meristax 3.0 is published on PyPI; until then the extra could not be resolved.
+# meristax = [
+#     "meristax>=3.0.0,<4.0.0",
+# ]
 
 [project.urls]
 Homepage = "https://github.com/RhizomeResearch/auxinax"
 Repository = "https://github.com/RhizomeResearch/auxinax"
+Documentation = "https://github.com/RhizomeResearch/auxinax/blob/main/docs/index.md"
+Changelog = "https://github.com/RhizomeResearch/auxinax/blob/main/CHANGELOG.md"
 Issues = "https://github.com/RhizomeResearch/auxinax/issues"
 
 [build-system]

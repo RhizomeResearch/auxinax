@@ -1,0 +1,304 @@
+# Adam family
+
+AdamW is the baseline every other optimizer in Auxinax falls back to, and the place to start when you have no reason to
+pick something else. This page covers `ax.adamw` and the options that change what it stores (`mu_dtype`, 8-bit moments),
+`ax.adafactor` for when even one moment per parameter is too much, and two modifiers that apply to Adam-style updates:
+Magma masking and cautious updates.
+
+## AdamW
+
+`ax.adamw` is Adam with decoupled weight decay. It differs from `optax.adamw` in one way that matters for low-precision
+training: both moments are updated and bias-corrected in FP32 whatever the parameter dtype, and are stored in FP32
+unless you ask otherwise.
+
+```python
+import jax
+import jax.numpy as jnp
+import jax.random as jr
+import optax
+
+import auxinax as ax
+
+w_key, x_key, init_key = jr.split(jr.key(0), 3)
+inputs = jr.normal(x_key, (64, 128))
+targets = inputs @ jr.normal(w_key, (256, 128)).T / 16
+params = {"w": 0.02 * jr.normal(init_key, (256, 128)), "b": jnp.zeros((256,))}
+
+
+def loss_fn(params):
+    predictions = inputs @ params["w"].T + params["b"]
+    return jnp.mean((predictions - targets) ** 2)
+
+
+def fit(optimizer, steps=20):
+    """Train `params` for a few steps. Returns the final loss and the optimizer state."""
+    opt_state = optimizer.init(params)
+
+    @jax.jit
+    def step(trained, opt_state):
+        grads = jax.grad(loss_fn)(trained)
+        updates, opt_state = optimizer.update(grads, opt_state, trained)
+        return ax.apply_updates(trained, updates, stochastic=False), opt_state
+
+    trained = params
+    for _ in range(steps):
+        trained, opt_state = step(trained, opt_state)
+    return float(loss_fn(trained)), opt_state
+
+
+start = float(loss_fn(params))
+loss, opt_state = fit(ax.adamw(learning_rate=1e-3, weight_decay=1e-2))
+print(f"AdamW: {start:.3f} -> {loss:.3f}")
+assert loss < start
+```
+
+The variants below are one constructor each:
+
+```python
+variants = {
+    "NAdamW": ax.adamw(1e-3, nesterov=True),
+    "decay on the matrix only": ax.adamw(
+        1e-3, weight_decay=1e-2, weight_decay_mask={"w": True, "b": False}
+    ),
+    "decay mask from a function": ax.adamw(
+        1e-3,
+        weight_decay=1e-2,
+        weight_decay_mask=lambda tree: jax.tree.map(lambda leaf: leaf.ndim > 1, tree),
+    ),
+}
+for name, optimizer in variants.items():
+    loss, _ = fit(optimizer)
+    assert loss < start, name
+```
+
+| Argument            | Default        | Meaning                                                                                                   |
+| ------------------- | -------------- | --------------------------------------------------------------------------------------------------------- |
+| `learning_rate`     | required       | Scalar or Optax schedule.                                                                                 |
+| `b1`, `b2`          | `0.9`, `0.999` | Decay rates of the first and second moments.                                                              |
+| `eps`               | `1e-8`         | Added to the denominator outside the square root.                                                         |
+| `weight_decay`      | `1e-4`         | Decoupled decay, scalar or schedule. It is multiplied by the learning rate, as in PyTorch.                |
+| `weight_decay_mask` | `None`         | Tree of booleans (or a prefix of one), or a function of the parameters returning it. `True` leaves decay. |
+| `mu_dtype`          | `None`         | Storage dtype of both moments. `None` stores FP32.                                                        |
+| `nesterov`          | `False`        | `True` gives NAdamW.                                                                                      |
+| `use_magma`         | `False`        | Enable [Magma](#magma), with `magma_p`, `magma_tau`.                                                      |
+| `axis_name`         | `None`         | Mapped axis that Magma reduces its alignment statistics over. Unused without Magma.                       |
+| `key`               | `None`         | PRNG key for BF16 moment rounding and Magma masks. `None` seeds the state from `42`.                      |
+
+`help(ax.adamw)` documents the remaining argument (`eps_root`) and the update equations.
+
+### Store the moments in BF16
+
+`mu_dtype=jnp.bfloat16` halves the moment memory. The arithmetic stays FP32: each update reads the stored moments, does
+the Adam step in FP32, and writes both moments back with stochastic rounding so that small increments are not lost. Any
+other `mu_dtype` is a plain cast.
+
+```python
+tree_state_nbytes = (
+    ax.optim.adam8.tree_state_nbytes
+)  # array bytes held by an optimizer state
+
+_, fp32_state = fit(ax.adamw(1e-3))
+loss, bf16_state = fit(ax.adamw(1e-3, mu_dtype=jnp.bfloat16))
+assert loss < start
+print(
+    bf16_state[0].mu["w"].dtype,
+    tree_state_nbytes(fp32_state),
+    tree_state_nbytes(bf16_state),
+)
+```
+
+```text
+bfloat16 264204 132108
+```
+
+[Low precision](../low-precision.md) explains what `mu_dtype` stores for every optimizer that accepts it, and how to
+round BF16 parameters.
+
+### Build your own chain with `scale_by_adam`
+
+`ax.scale_by_adam` is the direction without decay or learning rate, for use in `optax.chain`. It takes the same `b1`,
+`b2`, `eps`, `mu_dtype`, `nesterov` and Magma arguments as `ax.adamw`:
+
+```python
+custom = optax.chain(
+    optax.clip_by_global_norm(1.0),
+    ax.scale_by_adam(b2=0.95),
+    optax.add_decayed_weights(1e-2),
+    optax.scale_by_learning_rate(1e-3),
+)
+loss, _ = fit(custom)
+assert loss < start
+```
+
+`scale_by_adam` also has `weight_decay` and `weight_decay_mask`, which fold the decay into the direction before Magma
+masks it. `ax.adamw` uses them only when `use_magma=True`; in your own chain, prefer `optax.add_decayed_weights` as
+above unless you are combining decay with Magma.
+
+## AdamW with 8-bit moments
+
+`ax.adamw8` stores each large moment tensor as one byte per element. Try it when optimizer state, not activations, is
+what does not fit: on the example tree it stores about a quarter of what FP32 AdamW does.
+
+```python
+loss, state8 = fit(ax.adamw8(learning_rate=1e-3, weight_decay=1e-2))
+assert loss < start
+print(
+    type(state8[0].mu["w"]).__name__, state8[0].mu["b"].dtype, tree_state_nbytes(state8)
+)
+```
+
+```text
+QuantizedBlocks float32 67724
+```
+
+A leaf with at least `min_size` elements is flattened and cut into blocks of `block_size` elements. Each block stores
+8-bit codes into a fixed 256-entry codebook (a signed one for the first moment, an unsigned one for the second) and one
+scale, the block's largest magnitude.
+
+| What                                           | Precision                                                |
+| ---------------------------------------------- | -------------------------------------------------------- |
+| Moments of leaves with `size >= min_size`      | 8-bit codes plus one `scale_dtype` scale per block       |
+| Moments of smaller leaves                      | `fallback_dtype` (FP32 by default)                       |
+| Per-block scales                               | `scale_dtype` (FP32 by default)                          |
+| Moment update, bias correction, emitted update | FP32: moments are dequantized, updated, then requantized |
+
+| Argument                        | Default       | Meaning                                                                                               |
+| ------------------------------- | ------------- | ----------------------------------------------------------------------------------------------------- |
+| `block_size`                    | `2048`        | Elements per block. Each block has its own scale.                                                     |
+| `min_size`                      | `4096`        | Leaves with fewer elements keep unquantized moments.                                                  |
+| `stochastic_rounding`           | `False`       | Round to one of the two neighboring codes at random, weighted by distance, instead of to the nearest. |
+| `quantize`                      | `True`        | `False` keeps every moment in `fallback_dtype`.                                                       |
+| `scale_dtype`, `fallback_dtype` | `jnp.float32` | Dtypes of the block scales and of unquantized moments.                                                |
+
+`learning_rate`, `b1`, `b2`, `eps`, `eps_root`, `weight_decay`, `weight_decay_mask` and `nesterov` mean what they do on
+`ax.adamw`; `key` seeds the stochastic rounding, and `block_layout` is a label recorded with the state. `adamw8` has no
+`mu_dtype`, rejects complex parameters, and raises `NotImplementedError` for `use_magma=True`. For 8-bit state on a
+fine-tuning plan and for measuring what it saves, see [memory](../finetuning/memory.md).
+
+## Adafactor
+
+`ax.adafactor` keeps no first moment by default and replaces the second moment of a large matrix with one vector per
+side. Try it when the model is large enough that AdamW's two full-size moments are a real cost. For a matrix of shape
+`(m, n)` the factored statistics take `m + n` FP32 values:
+
+```python
+loss, factored_state = fit(ax.adafactor())
+assert loss < start
+print(
+    factored_state[0].v_row["w"].shape,
+    factored_state[0].v_col["w"].shape,
+    tree_state_nbytes(factored_state),
+)
+```
+
+```text
+(128,) (256,) 2580
+```
+
+Behavior that differs from AdamW:
+
+- **Relative step size.** With `learning_rate=None` the step is `min(0.01, 1 / sqrt(t))`, with `t` starting at one. Pass
+  a scalar or schedule to override it.
+- **Parameter scaling.** The step is multiplied by each tensor's RMS, floored at `parameter_scale_floor`. A tensor
+  initialized at zero therefore starts with steps scaled by the floor; set `multiply_by_parameter_scale=False` if that
+  is too slow. With scaling on, `update` requires `params`.
+- **Weight decay.** `weight_decay` is the fraction of the parameter subtracted each step, independent of the learning
+  rate.
+- **Precision.** Gradients are cast to FP32 and every statistic is FP32, so BF16 and FP16 parameters are safe. Complex
+  parameters are rejected.
+
+| Argument                      | Default | Meaning                                                                                  |
+| ----------------------------- | ------- | ---------------------------------------------------------------------------------------- |
+| `learning_rate`               | `None`  | `None` selects the relative step size.                                                   |
+| `factored`                    | `True`  | `False` stores dense second moments.                                                     |
+| `min_dim_size_to_factor`      | `128`   | A leaf is factored along its two largest axes when both have at least this many entries. |
+| `decay_rate`                  | `0.8`   | Controls Optax's second-moment decay schedule.                                           |
+| `clipping_threshold`          | `1.0`   | Clip each tensor's update RMS to this value. `None` disables it.                         |
+| `multiply_by_parameter_scale` | `True`  | Scale the step by the parameter RMS.                                                     |
+| `parameter_scale_floor`       | `1e-3`  | Lower bound of that RMS.                                                                 |
+| `momentum`                    | `None`  | A value in `[0, 1)` adds a dense FP32 first moment.                                      |
+| `weight_decay`                | `0.0`   | Per-step fraction of the parameter.                                                      |
+
+Adafactor takes no `mu_dtype`, `weight_decay_mask` or Magma arguments. The implementation is checked against Optax's
+Adafactor; see [research profiles](../finetuning/research_profiles.md#adafactor-and-the-dion-family) for the evidence
+and [references](references.md#adafactor) for the paper.
+
+## Magma
+
+Magma (momentum-aligned gradient masking) randomly drops whole-tensor updates and damps the ones it keeps. For each
+parameter tensor and each step it:
+
+1. computes the cosine between the raw gradient and the current first moment, divides it by `magma_tau`, applies a
+   sigmoid, and folds the result into a per-tensor score with an EMA of decay 0.9 (scores start at 0.5);
+1. draws one Bernoulli sample with keep probability `magma_p`;
+1. emits either zero or the complete proposed update multiplied by the score.
+
+Moments and scores advance on every step, including the dropped ones.
+
+```python
+loss, magma_state = fit(
+    ax.adamw(1e-3, weight_decay=1e-2, use_magma=True, key=jr.key(0))
+)
+assert loss < start
+scores = magma_state[0].magma_s
+assert scores["w"].shape == () and 0.5 < float(scores["w"]) < 1.0
+```
+
+| Argument    | Default | Meaning                                                                                                                                         |
+| ----------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| `use_magma` | `False` | Enable one mask and one FP32 alignment score per parameter tensor.                                                                              |
+| `magma_p`   | `0.5`   | Probability of keeping a tensor's update. At `0` weights stay fixed while moments advance; at `1` every update is kept and scaled by its score. |
+| `magma_tau` | `2.0`   | Positive, finite temperature of the alignment sigmoid.                                                                                          |
+| `key`       | `None`  | PRNG key for the mask draws. `None` seeds the state from `42`.                                                                                  |
+
+For a given gradient and state, the expected update is the proposed update times `magma_p * score`, so an optimizer with
+Magma moves less per step than the same optimizer without it. Choose the learning rate on the target workload; the
+paper's [learning-rate ablation](https://arxiv.org/html/2602.15322v1#A3.SS5) discusses this.
+
+These optimizers accept `use_magma`:
+
+| Optimizer                                                  | What is masked                                                    |
+| ---------------------------------------------------------- | ----------------------------------------------------------------- |
+| `ax.adamw`, `ax.scale_by_adam`                             | Every leaf.                                                       |
+| `ax.muon`, `ax.prism`, `ax.aurora`, `ax.riemannian_aurora` | Matrix leaves and AdamW fallback leaves, each with its own score. |
+| `ax.kron`                                                  | Every leaf.                                                       |
+
+The mask applies to the update after weight decay has been added, so a dropped step skips the decay too. The Hyperball
+wrappers of these optimizers take `use_magma` as well: the mask applies to the inner direction and the Hyperball
+projection runs after it. The `soda_*` wrappers build their base optimizer with Magma off. `ax.adamw8` raises
+`NotImplementedError` for `use_magma=True`, and the remaining optimizers have no such argument
+([argument support](index.md#argument-support)).
+
+On a fine-tuning plan, grouped AdamW supports Magma and derives a distinct mask stream for each group; see
+[fine-tuning optimizers](../finetuning/optimizers.md). The equations, the replayed reference trace and the compiled
+memory cost are in [research profiles](../finetuning/research_profiles.md#magma).
+
+## Cautious updates
+
+`ax.cautious_preconditioner` wraps a transform that produces a positive direction (one you still have to negate and
+scale), and zeroes the entries whose sign disagrees with the gradient. It then divides the tensor by the fraction of
+entries it kept, and emits zero when every entry disagrees. Chain weight decay and the negative learning rate *after*
+it, so that neither is masked:
+
+```python
+cautious_adamw = optax.chain(
+    ax.cautious_preconditioner(ax.scale_by_adam()),
+    optax.add_decayed_weights(1e-2),
+    optax.scale_by_learning_rate(1e-3),
+)
+loss, _ = fit(cautious_adamw)
+assert loss < start
+```
+
+The wrapped transform owns all the state. The comparison uses sign bits, so a signed zero counts. Complex parameters are
+rejected. For local shards inside a named map, pass the mesh axes that partition the tensor as `partition_axis_names` so
+the kept fraction is counted over the whole tensor ([multi-device training](../distributed.md)). `ax.soap(caution=True)`
+applies the same rule inside SOAP ([preconditioned optimizers](preconditioned.md)).
+
+## Related pages
+
+- [Choosing an optimizer](index.md): comparison table and the conventions shared by all optimizers.
+- [Low precision](../low-precision.md): `mu_dtype`, stochastic rounding and `ax.apply_updates`.
+- [Fine-tuning optimizers](../finetuning/optimizers.md): AdamW, 8-bit AdamW, Adafactor and Magma on a plan.
+- [Memory](../finetuning/memory.md): estimating and measuring optimizer state.
+- [References](references.md): papers for AdamW, Adafactor, Magma and cautious updates.

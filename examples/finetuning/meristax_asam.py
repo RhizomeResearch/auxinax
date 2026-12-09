@@ -1,4 +1,4 @@
-"""Configure Auxinax ASAM from an Meristax fine-tuning plan."""
+"""Configure Auxinax ASAM from a Meristax fine-tuning plan."""
 
 import equinox as eqx
 import jax

@@ -1,25 +1,25 @@
-# Choosing a research optimizer
+# Research Profiles
 
-Use `compile_optimizer(plan, method=...)` for a structural fine-tuning plan. The method object selects the algorithm and
-its numerical settings. With only a method supplied, the compiler uses FP32 moments and disables global gradient
-clipping. The learning rate is constant except for Adafactor's relative-step schedule. An explicit `OptimizerConfig`
-supplies the common hyperparameters as a complete set. Inspect `bundle.report.group_table()` for the effective learning
-rates and decay and `bundle.manifest()` for the configuration that travels with the optimizer state.
+Auxinax implements research optimizers, and "implements" needs a definition for each one. This page records, per method,
+which reference the implementation follows, which update equations are replayed against that reference in the test
+suite, and where Auxinax deliberately deviates. It is the evidence behind the `profile_fidelity`, `reference_validated`
+and `known_deviations` fields of a compiled bundle's `method_config`, and behind the warnings in
+`bundle.report.warnings`.
 
-```python
-import auxinax.finetune as ft
+A replay checks update equations on fixed inputs over a few steps. It says nothing about convergence, throughput or
+memory on your workload; the [stability policy](../stability.md#research-profile-maturity) separates API stability from
+this kind of scientific maturity.
 
-bundle = ft.compile_optimizer(
-    plan,
-    method=ft.SOAPConfig(max_precond_dim=2048, precondition_frequency=10),
-    precision=ft.bf16_mixed_precision(),
-)
-state = ft.init_finetune_step_state(bundle, plan.trainable)
-```
+To use a method, start from the guides:
 
-Choose the method based on the parameters you can train and the state you can afford. Full-parameter GaLore and APOLLO
-still update the original weights. LoRA methods update adapter factors. The forward parameterization and the optimizer's
-interpretation of its gradients must agree.
+| Topic                                | Guide                                                |
+| ------------------------------------ | ---------------------------------------------------- |
+| Selecting a method on a plan         | [Choosing and switching optimizers](optimizers.md)   |
+| Constructors, arguments and defaults | [Optimizer guides](../optimizers/index.md)           |
+| LoRA+, LoRA-FA, LoRA-Pro, AdaLoRA    | [Adapter fine-tuning](adapters.md)                   |
+| Convolution layouts                  | [Convolution kernels](../optimizers/convolutions.md) |
+| Memory estimates                     | [Memory and diagnostics](memory.md)                  |
+| Papers and BibTeX                    | [References](../optimizers/references.md)            |
 
 ## Tensor and projected optimizers
 
@@ -77,49 +77,12 @@ requested kernel RMS. Original PRISM appends the scaled innovation to the rows o
 step, then keeps its momentum rows. Use flatten mode for bidirectional PRISM, Contra variants, or alternative NorMuon
 normalization policies.
 
-```python
-import auxinax as ax
-import auxinax.finetune as ft
-
-# JAX HWIO with two feature groups. None delegates the bias to AdamW.
-routes = {"kernel": ax.ConvLayout(input_axis=2, output_axis=3, groups=2), "bias": None}
-tx = ax.muon(0.01, muon_weight_dimension_numbers=routes, adam_nesterov=False)
-bundle = ft.compile_optimizer(
-    plan, method=ft.NorMuonConfig(adam_nesterov=False), convolution_spec=routes
-)
-```
-
-Set `adam_nesterov=False` for standard AdamW on delegated parameters while the matrix branch uses Nesterov. The default
-`None` inherits the matrix setting.
-
-Equinox stores both regular and transposed kernels as output channels, input channels per group, then spatial axes. For
-an input-packed transposed kernel stored as `(I, O/groups, *spatial)`, pass
-`ConvLayout(input_axis=0, output_axis=1, packed_axis="input", groups=groups)`. A depth multiplier is represented by
-multiple outputs per group. `target_rms` controls the Fourier branch. Flatten mode uses the optimizer's normal matrix
-scaling on independent `(outputs_per_group, inputs_per_group * taps)` matrices.
-
-On an Equinox plan, pass `convolution_spec="fourier"`, `"flatten"`, or `"delegate"` to derive routes. Inspect
-`bundle.manifest()["method_config"]["convolution_routes"]` to see the layouts keyed by logical parameter ID. For a
-direct Optax composition, `partition_convolutions(factory, specs, fallback=..., key=...)` adapts a keyed matrix
-optimizer factory to a mixed tree. `grouped_convolution(factory, layout, key=...)` adapts a single flatten layout.
-GaLore's projection-size threshold applies to each group matrix. Pion and other factorized optimizers still allocate
-state according to their native matrix dimensions. Wide flattened kernels can have substantial factor storage. The
-benchmark reports persistent state, XLA temporaries and measured device peaks separately.
-[Convolution experiments](../../benchmarks/finetuning/README.md#cifar-10-convolution-comparisons)
-
-For example, apply Dion to each flattened group with its own random starting basis. The factory also handles ordinary
-rank-two weights in their native storage order.
-
-```python
-import jax
-
-tx = ax.partition_convolutions(
-    lambda key: ax.dion(learning_rate=0.01, key=key),
-    ax.equinox_convolution_spec(model, mode="flatten"),
-    fallback=ax.adamw(learning_rate=0.001),
-    key=jax.random.key(42),
-)
-```
+Layouts, the Equinox helper, `convolution_spec` on a plan and `partition_convolutions` for other matrix optimizers are
+described in the [convolution guide](../optimizers/convolutions.md). In flatten mode GaLore's projection-size threshold
+applies to each group matrix, and factorized optimizers such as Pion allocate state for their native matrix dimensions,
+so wide flattened kernels can carry substantial factor storage. The benchmark reports persistent state, XLA temporaries
+and measured device peaks separately; see the
+[convolution experiments](../../benchmarks/finetuning/README.md#cifar-10-convolution-comparisons).
 
 ### Adafactor and the Dion family
 
@@ -139,9 +102,9 @@ Four-step FP32 tests cover Optax's factored and dense paths, a changing LR, mome
 | Dion2            | Orthogonalize the largest L1 slices of accumulated momentum. Damp those slices and retain the other slices for later steps. | `fraction` defaults to 0.25. `ef_decay` controls feedback and `selection_axis` accepts `"shorter"`, `"rows"` and `"columns"`.                                                                  |
 | Dion3 (NorDion2) | Select output rows and use NorMuon normalization on those rows. This adds one FP32 variance value per row.                  | `mu` damps selected momentum. `muon_beta2` controls variance. `fraction` has the same meaning as in Dion2.                                                                                     |
 
-Use `ft.DionConfig`, `ft.Dion2Config`, `ft.Dion3Config` or `ft.AdafactorConfig` with `compile_optimizer`. Dion2 and
-Dion3 treat leading dimensions as independent matrices and use five FP32 Polar Express iterations. Vectors and scalars
-use AdamW. Original Dion also sends tensors with more than two axes to AdamW. The default spectral LR adjustment
+Use `axft.DionConfig`, `axft.Dion2Config`, `axft.Dion3Config` or `axft.AdafactorConfig` with `compile_optimizer`. Dion2
+and Dion3 treat leading dimensions as independent matrices and use five FP32 Polar Express iterations. Vectors and
+scalars use AdamW. Original Dion also sends tensors with more than two axes to AdamW. The default spectral LR adjustment
 multiplies a matrix's direction by `sqrt(rows / columns)`. Direct constructors accept an Optax schedule.
 [Dion paper](https://arxiv.org/abs/2504.05295), [Dion3 paper](https://arxiv.org/abs/2608.11612) and
 [Microsoft implementation](https://github.com/microsoft/dion/tree/7692479288f928a3d61d1cc58137b4dbe4f71000).
@@ -180,25 +143,15 @@ retained, with a zero update when all coordinates disagree. This optional rule f
 CPU outputs are replayed in FP32, BF16 and FP16. [Cautious Optimizers](https://arxiv.org/abs/2411.16085) and
 [HeavyBall implementation](https://github.com/HomebrewML/HeavyBall/blob/44b4bb46483da14d81f2417c2bb39e0c9da42fb3/heavyball/utils.py).
 
-The same rule composes with positive Optax directions. Keep weight decay and the negative learning-rate scale outside
-the wrapped preconditioner.
-
-```python
-import auxinax as ax
-import optax
-
-optimizer = optax.chain(
-    ax.cautious_preconditioner(ax.scale_by_adam()),
-    optax.add_decayed_weights(0.01),
-    optax.scale_by_learning_rate(1e-3),
-)
-```
+The same rule composes with positive Optax directions through `ax.cautious_preconditioner`
+([Adam family](../optimizers/adam.md)). Keep weight decay and the negative learning-rate scale outside the wrapped
+preconditioner.
 
 ## Adapter optimization and averaging
 
 | Method             | Selection and state                                                                                                                                                                                                                                                                                | Local reference evidence                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| LoRA+              | Pass `lora_plus=ft.LoRAPlusConfig(ratio_B_over_A=16, anchor="A")`. Choose `"B"` or `"geometric_mean"` to hold a different rate fixed. The multipliers compose with plan group rates. Explicit A/B decay applies to groups eligible for decay.                                                      | Tests check all three anchors and explicit recipe overrides. [LoRA+ paper](https://arxiv.org/abs/2402.12354).                                                                                                                                                                                                                                                                                                                                                                  |
+| LoRA+              | Pass `lora_plus=axft.LoRAPlusConfig(ratio_B_over_A=16, anchor="A")`. Choose `"B"` or `"geometric_mean"` to hold a different rate fixed. The multipliers compose with plan group rates. Explicit A/B decay applies to groups eligible for decay.                                                    | Tests check all three anchors and explicit recipe overrides. [LoRA+ paper](https://arxiv.org/abs/2402.12354).                                                                                                                                                                                                                                                                                                                                                                  |
 | LoRA-FA            | Freeze A and optimize B. Raw gradients receive the cached inverse-Gram correction and forward-scale adjustment once. For a producer that already corrects B gradients, select `gradient_input="corrected"`.                                                                                        | Four updates against Hugging Face PEFT cover raw and corrected inputs, non-unit scale and weight decay. [Paper](https://arxiv.org/abs/2308.03303) and [PEFT optimizer](https://github.com/huggingface/peft/blob/173dca9bd48a9252f56030a3e0e8763608b93b86/src/peft/optimizers/lorafa.py).                                                                                                                                                                                       |
 | LoRA-Pro           | Train both A and B. The full adjustment solves a rank-space Sylvester equation and keeps **two dense FP32 moments per adapted weight**, shaped output by input. Include that cost in the memory budget.                                                                                            | Four steps exercise the zero-B initialization and later coupled updates. The reference uses BF16 for a squared-gradient operand after the first step. Auxinax keeps it FP32. The fixture records this precision difference. [Paper](https://arxiv.org/abs/2407.18242) and [authors' implementation](https://github.com/mrflogs/LoRA-Pro/tree/fe2602725b21f6b1c689462d73553f3e50b3d565).                                                                                        |
 | AdaLoRA            | Initialize the controller with named `AdaLoRATriplet(P, singular, Q)` values. Pass the post-update factors and the gradients used for that update. Apply `rank_pattern` to the singular values when `mask_due` is true. Ties at the cutoff can leave fewer active ranks than the requested budget. | An eight-step author trace covers unequal ranks, cubic decay, masking and final allocation. An independent test checks the per-weight EMAs and skipped updates. The compact precomputed-score API remains available for custom policies. [Paper](https://arxiv.org/abs/2303.10512), [authors' allocator](https://github.com/QingruZhang/AdaLoRA/tree/d10f5ebee16c478fa2f41a44a237b38e8c9b0338) and [Meristax training example](../../examples/finetuning/meristax_adalora.py). |
@@ -210,18 +163,12 @@ budget and the number of active ranks can therefore differ. For example, with fi
 `t_final=0`, training ends before any mask is due. Set a positive final window or align the last update with the
 interval to apply the terminal allocation within training.
 
-Structural plans identify factors with `ft.AdapterPair(a=..., b=..., scale=...)`. The logical IDs must resolve uniquely.
-A has shape (rank, input), B has shape (output, rank), and scale is the multiplier in the forward pass. LoRA-Pro
-supports a weights-only warm start. When B already contains trained weights, the first update uses the coupled
+Structural plans identify factors with `axft.AdapterPair(a=..., b=..., scale=...)`. The logical IDs must resolve
+uniquely. A has shape (rank, input), B has shape (output, rank), and scale is the multiplier in the forward pass.
+LoRA-Pro supports a weights-only warm start. When B already contains trained weights, the first update uses the coupled
 adjustment for both factors. A zero B uses the initialization formula. Meristax can supply these bindings, including its
-custom-gradient mode.
-
-```python
-from auxinax.integrations.meristax import adapter_method_from_plan
-
-method = adapter_method_from_plan(plan, "lora_fa")
-bundle = ft.compile_optimizer(plan, method=method)
-```
+custom-gradient mode. `auxinax.integrations.meristax.adapter_method_from_plan(plan, "lora_fa")` builds the method config
+from a Meristax plan ([adapter fine-tuning](adapters.md)).
 
 ## Other optimizer families
 
@@ -239,7 +186,7 @@ finite updates. Cross-framework training trajectories for these profiles remain 
 NorMuon, ContraMuon and TrasMuon have separate normalization or trust-region policies. Hyperball, SODA, SAM/ASAM,
 EMA/SWA, 8-bit AdamW and the learning-rate schedules retain their family-specific tests. Combining these methods changes
 the experiment. Consult the algorithm's tests and the effective group and evaluation policies for the combination being
-trained. [Algorithm guide](../../README.md#algorithms),
+trained. [Optimizer guides](../optimizers/index.md),
 [NorMuon reference](https://github.com/zichongli5/NorMuon/tree/c6989a8354730695d9f5a9faa6c55eeb24865209) and
 [test coverage](../dev/testing_audit.md).
 

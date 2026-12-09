@@ -1,8 +1,8 @@
 # Stability and Support Policy
 
 Auxinax 3.x defines a software contract for a library of experimental optimization algorithms. Numerical parity,
-convergence and throughput have distinct qualification requirements.
-[Research profile evidence](finetuning/research_profiles.md).
+convergence and throughput have distinct qualification requirements;
+[research profiles](finetuning/research_profiles.md) records the evidence for each method.
 
 ## Stable Public Surface
 
@@ -55,8 +55,8 @@ sharding must be validated on the target accelerator; they are not implied by a 
 plan fingerprint, method metadata, state structure, and sharding policy. Raw Optax state created by a different Auxinax
 major version is not automatically portable.
 
-The 2.x compatibility rules distinguish exact continuation from a weights-only warm start.
-[Resuming a 2.x run](finetuning/compatibility.md#resuming-a-2x-run).
+The 2.x compatibility rules distinguish exact continuation from a weights-only warm start; see
+[resuming a 2.x run](finetuning/compatibility.md#resuming-a-2x-run).
 
 Auxinax was published as Rollfast until 1.7.1, the last Rollfast release. Auxinax rejects checkpoints written by
 Rollfast 1.x with an error that names the rename; restore them with Rollfast 1.x.

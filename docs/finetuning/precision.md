@@ -1,16 +1,131 @@
 # Low-Precision Fine-Tuning
 
-`PrecisionConfig` decides where parameter updates accumulate when trainable parameters are stored in BF16 or FP16. Every
-compiled bundle resolves the policy against the plan and reports the result in `bundle.report.precision`, which is also
-recorded in the manifest as `resolved_precision`:
+Training with BF16 or FP16 parameters halves the memory of the model, but a low-precision weight cannot absorb an update
+much smaller than its own spacing: with round-to-nearest the update is lost. `axft.PrecisionConfig` decides where
+updates accumulate so that they are not. This page covers the three presets, the step that honors them, loss scaling for
+FP16, and how to diagnose a run that stalls. For stochastic rounding outside a fine-tuning plan, see
+[low precision](../low-precision.md).
 
-```python
+## BF16 parameters with float32 masters
+
+The standard setup keeps a float32 "master" copy of every trainable parameter. Updates accumulate in the masters, and
+the BF16 parameters the model computes with are a rounded view of them. Auxinax never casts your model: build one plan
+from the float32 model and one from its BF16 copy, compile on the BF16 plan, and pass the float32 weights as the
+masters.
+
+```python docs-test:requires=meristax,equinox
+import equinox as eqx
+import jax
+import jax.numpy as jnp
+import jax.random as jr
+import optax
+
+import auxinax.finetune as axft
+import meristax.finetune as mxft
+import meristax.vision.models as mxvm
+
+model = mxvm.VisionTransformer(
+    img_size=16,
+    in_channels=3,
+    dim=32,
+    patch_size=8,
+    num_heads=2,
+    depths=[2],
+    num_classes=4,
+    key=jr.key(0),
+)
+labels = jnp.arange(16) % 4
+images = jr.normal(jr.key(1), (16, 3, 16, 16)) + labels[:, None, None, None]
+
+
+def to_bf16(tree):
+    return jax.tree.map(
+        lambda leaf: leaf.astype(jnp.bfloat16) if eqx.is_inexact_array(leaf) else leaf,
+        tree,
+    )
+
+
+spec = mxft.TrainableSpec(mode="full")
+fp32_plan = mxft.prepare_finetune(model, trainable=spec)
+plan = mxft.prepare_finetune(to_bf16(model), trainable=spec)
+
+
+def loss_fn(model, model_state, key, images, labels):
+    logits = jax.vmap(lambda image: model(image, inference=True))(
+        images.astype(jnp.bfloat16)
+    )
+    loss = optax.softmax_cross_entropy_with_integer_labels(
+        logits.astype(jnp.float32), labels
+    ).mean()
+    return loss, model_state
+
+
+def train(optim, steps=20):
+    masters = (
+        {"master_params": fp32_plan.trainable}
+        if optim.report.precision.master_params
+        else {}
+    )
+    state = axft.init_finetune_step_state(optim, plan.trainable, rng_seed=0, **masters)
+    step = eqx.filter_jit(axft.make_finetune_update_step(plan, loss_fn, optim))
+    trainable, losses = plan.trainable, []
+    for _ in range(steps):
+        trainable, state, info = step(trainable, state, images, labels)
+        losses.append(float(info.value))
+    return trainable, state, losses
+
+
 optim = axft.adamw_from_plan(
-    plan, total_steps=10_000, precision=axft.bf16_mixed_precision()
+    plan, total_steps=20, base_lr=3e-3, precision=axft.bf16_mixed_precision()
 )
 print(optim.report.precision)
-# master_mixed_precision: params=bfloat16 masters=float32 cast_back=nearest moments=float32 loss_scale=none
+
+trainable, state, losses = train(optim)
+print(
+    f"loss {losses[0]:.3f} -> {losses[-1]:.3f}",
+    {str(leaf.dtype) for leaf in jax.tree.leaves(trainable)},
+)
+assert losses[-1] < losses[0]
 ```
+
+```text
+master_mixed_precision: params=bfloat16 masters=float32 cast_back=nearest moments=float32 loss_scale=none
+```
+
+`make_finetune_update_step` is the step to use with any precision policy. It carries the masters, loss scale, RNG
+streams and counters in one `axft.FineTuneStepState`, and its loss function takes and returns the model state and a
+forward key: `loss_fn(model, model_state, key, *args) -> (loss, new_model_state)`. [Training steps](training_steps.md)
+describes it in full.
+
+Every compiled bundle resolves the policy against the plan and reports the result in `optim.report.precision` (an
+`axft.PrecisionReport`), which the manifest records as `resolved_precision`. Read it before training: it names the mode
+you actually got.
+
+## Switch to master-free stochastic rounding
+
+When the four bytes per parameter of the masters matter, drop them and round each update stochastically instead. The
+only change is the preset:
+
+```python docs-test:requires=meristax,equinox
+master_free = axft.adamw_from_plan(
+    plan, total_steps=20, base_lr=3e-3, precision=axft.bf16_master_free_precision()
+)
+print(master_free.report.precision)
+
+_, master_free_state, losses = train(master_free)
+print(
+    f"loss {losses[0]:.3f} -> {losses[-1]:.3f}", master_free_state.master_params is None
+)
+assert losses[-1] < losses[0]
+```
+
+```text
+master_free_stochastic: params=bfloat16 masters=none parameter_rounding=stochastic moments=bfloat16 (stochastic rounding) loss_scale=none
+```
+
+The rounding keys come from a checkpointed RNG stream in the step state that advances only with applied updates, so a
+resumed run continues exactly. `axft.fp16_mixed_precision()` is the third preset: FP16 parameters with float32 masters
+and dynamic [loss scaling](#loss-scaling).
 
 ## Modes
 
@@ -43,9 +158,9 @@ and therefore run under `jax.jit` and `jax.lax.scan`. Auxinax never casts the mo
 `fp32_plan`, then its BF16 copy as `plan`. Compile the bundle on `plan`, because `master_params="auto"` resolves against
 the dtypes of the plan it compiles, and pass the float32 partition as the masters:
 
-```python
+```python docs-test:requires=meristax,equinox
 optim = axft.adamw_from_plan(
-    plan, total_steps=10_000, precision=axft.bf16_mixed_precision()
+    plan, total_steps=20, precision=axft.bf16_mixed_precision()
 )
 state = axft.init_finetune_step_state(
     optim,
@@ -53,8 +168,9 @@ state = axft.init_finetune_step_state(
     master_params=fp32_plan.trainable,  # The original float32 weights, before the cast.
     rng_seed=0,
 )
-step = jax.jit(axft.make_finetune_update_step(plan, loss_fn, optim))
-trainable, state, info = step(plan.trainable, state, batch)
+step = eqx.filter_jit(axft.make_finetune_update_step(plan, loss_fn, optim))
+trainable, state, info = step(plan.trainable, state, images, labels)
+print(bool(info.update_applied), bool(info.grads_finite))
 ```
 
 `loss_fn(model, model_state, key, *args)` returns `(loss, new_model_state)`. Without `master_params`, the state builds
@@ -110,7 +226,8 @@ disabled. A nonfinite shard rejects the update for its whole parameter partition
 separate decisions when their local gradients have not been synchronized.
 
 Stochastic rounding folds the parameter partition index into the RNG key. Parameter shards draw independent noise, and
-replicas share the draw so replicated parameters stay identical.
+replicas share the draw so replicated parameters stay identical. [Multi-device training](../distributed.md) covers axis
+names and sharding policies.
 
 ## Checkpoints
 
@@ -160,3 +277,10 @@ problem and resumes a run from a step-state checkpoint.
 | `accumulation requires GradientPolicy(nonfinite='skip')`                  | The composite steps discard nonfinite windows through the finite guard.                                                         |
 | `PrecisionConfig.accumulation_dtype must match`                           | Set the accumulation dtype on `AccumulationConfig`, and the same value on `PrecisionConfig`.                                    |
 | FP16 loss scale stays at `min_loss_scale`                                 | Gradients overflow even unscaled. Lower the learning rate, clip gradients, or train in BF16.                                    |
+
+## Related pages
+
+- [Low precision](../low-precision.md): stochastic rounding with the core `ax.apply_updates`, outside a plan.
+- [Training steps](training_steps.md): every step factory and the `FineTuneStepState` fields.
+- [Memory and diagnostics](memory.md): measuring masters, moments and preconditioners.
+- [Optimizer state and checkpoints](state_and_checkpoints.md#composite-step-state): saving the whole step state.

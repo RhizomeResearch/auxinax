@@ -1,4 +1,4 @@
-"""Compile Auxinax Aurora/Adam for an Meristax fine-tuning plan."""
+"""Compile Auxinax Aurora/Adam for a Meristax fine-tuning plan."""
 
 import jax
 import meristax.finetune as mxft

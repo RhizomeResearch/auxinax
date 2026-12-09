@@ -1,4 +1,4 @@
-"""Run one Auxinax SAM step from an Meristax fine-tuning plan."""
+"""Run one Auxinax SAM step from a Meristax fine-tuning plan."""
 
 import equinox as eqx
 import jax

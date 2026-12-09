@@ -1,4 +1,4 @@
-"""Build grouped AdamW with EMA evaluation params for an Meristax plan."""
+"""Build grouped AdamW with EMA evaluation params for a Meristax plan."""
 
 import jax
 import jax.numpy as jnp

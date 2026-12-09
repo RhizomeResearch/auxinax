@@ -1,4 +1,4 @@
-"""Build grouped Schedule-Free Adam for an Meristax LoRA plan."""
+"""Build grouped Schedule-Free Adam for a Meristax LoRA plan."""
 
 import jax
 import jax.numpy as jnp

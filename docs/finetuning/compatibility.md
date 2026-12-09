@@ -1,10 +1,14 @@
 # Fine-Tuning Compatibility and Migration
 
-Auxinax accepts a structural fine-tuning plan: `trainable`, `frozen`, `labels`, `group_specs`, and `identities`. The
-trees must align, and trainable leaves need stable logical IDs. Compilation does not import Meristax; plan-aware update
-helpers additionally require `combine(trainable)`. Meristax is an optional integration dependency. The declared
-development range in `pyproject.toml` is an API range, not a claim that every release in it has been tested. Record the
-exact Python, Meristax, Equinox, JAX, jaxlib, Optax, and Auxinax versions used for each training run.
+This page is for code and checkpoints written against earlier releases: what to call now, which checkpoint reader to
+use, and what a 2.x run can carry into 3.0. New projects can skip it and start from the [overview](index.md).
+
+Auxinax accepts a structural fine-tuning plan: `trainable`, `frozen`, `labels`, `group_specs`, and `identities`
+([plans](plans.md)). The trees must align, and trainable leaves need stable logical IDs. Compilation does not import
+Meristax; plan-aware update helpers additionally require `combine(trainable)`. Meristax is an optional integration
+dependency. The declared development range in `pyproject.toml` is an API range, not a claim that every release in it has
+been tested. Record the exact Python, Meristax, Equinox, JAX, jaxlib, Optax, and Auxinax versions used for each training
+run.
 
 ## Moving to the current fine-tuning APIs
 
@@ -18,7 +22,8 @@ Choose an evaluation view explicitly. Ordinary training parameters use `view="op
 optimizer checkpoint, model-state snapshot, and applied-update count. Changing the view changes the evaluated parameter
 set. For accumulation, `bundle.update_with_status` distinguishes accumulating microsteps, applied updates, and discarded
 windows. Record a batch without training targets with `make_skip_attempt_step` instead of an update. See
-[configuration](configuration.md) and [averaging](averaging.md) for the supported policies.
+[configuration](configuration.md), [training steps](training_steps.md) and [averaging](averaging.md) for the supported
+policies.
 
 ## Choosing a checkpoint reader
 
@@ -58,4 +63,4 @@ formats remain at version 1. Checkpoint compatibility also depends on the update
 For a weights-only warm start, restore the model or adapter tensors with their producer, then initialize the 3.0 bundle,
 masters, counters, RNG streams and controller as a new training run. A 3.0 composite step checkpoint can include
 `adalora_state`. To restore a factor-level controller, initialize the template with the same rank groups and factor
-shapes. [State and checkpoints](state_and_checkpoints.md).
+shapes; see [state and checkpoints](state_and_checkpoints.md).

@@ -1,4 +1,4 @@
-"""Compile Auxinax AdamW for an Meristax linear-probe plan."""
+"""Compile Auxinax AdamW for a Meristax linear-probe plan."""
 
 import jax
 import jax.numpy as jnp

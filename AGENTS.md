@@ -53,8 +53,15 @@ XLA_FLAGS=--xla_force_host_platform_device_count=4 uv run pytest \
 uv run --no-project --isolated --with-editable . python -c "import auxinax" # minimal base-dependency import check
 uv run ruff check . && uv run ruff format --check . && uv run ty check      # lint, format, type check
 uv run mdformat --check --wrap 120 ./*.md benchmarks docs examples src tests
+uv run pytest tests/test_docs_snippets.py -q                                # run README/docs examples, check links
 ```
 
+- **Executable docs:** `tests/test_docs_snippets.py` runs every ```` ```python ```` fence of `README.md` and `docs/`
+  (except `docs/releases/`, `docs/dev/` and the migration guides), one namespace per page, and checks relative links and
+  heading anchors in all tracked Markdown. Tag Meristax- or Equinox-dependent fences
+  `docs-test:requires=meristax,equinox` and unrunnable fragments `docs-test:skip`; an untagged fence must not depend on
+  a tagged one. Renaming a heading breaks inbound anchors, which the link test reports. `ruff format` also reformats
+  Python fences in Markdown at 88 columns, so run it on edited pages before `mdformat`.
 - **Gitignored `uv.lock` & dual-version CI matrix:** `uv.lock` is gitignored, so CI resolves newest allowed dependencies
   while local runs use the local lock, and `.gitlab-ci.yml` (`test-minimum`) tests `jax==0.11.1` and `optax==0.2.8` with
   Meristax and four CPU devices. Code and `ty` annotations must work across both bounds. To reproduce CI's fresh

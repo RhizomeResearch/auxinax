@@ -1,4 +1,4 @@
-"""Build an Auxinax optimizer for an Meristax LoRA plan."""
+"""Build an Auxinax optimizer for a Meristax LoRA plan."""
 
 import jax
 import jax.numpy as jnp
