@@ -26,9 +26,13 @@ def offload_optimizer_state(
     *,
     policy: StateOffloadPolicy | None = None,
 ) -> Any:
-    """Move eligible optimizer-state array leaves according to ``policy``."""
+    """Move eligible optimizer-state array leaves according to ``policy``.
 
-    resolved = StateOffloadPolicy() if policy is None else policy
+    Without a policy every array leaf moves to host memory. A disabled policy
+    returns ``state`` unchanged.
+    """
+
+    resolved = StateOffloadPolicy(enabled=True) if policy is None else policy
     if not resolved.enabled:
         return state
     if resolved.target == "device":

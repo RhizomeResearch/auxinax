@@ -275,19 +275,19 @@ trainable, opt_state, loss = step(plan.trainable, opt_state, images, labels)
 {'schema_version': 1, 'enabled': True, 'target': 'host', 'min_bytes': 1024, 'preserve_sharding': True, 'eligible_leaves': 18, 'eligible_bytes': 245760}
 ```
 
-| Function                                                               | What it does                                                                                                                                                                                                                                     |
-| ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `offload_optimizer_state(state, policy=...)`                           | With an enabled `"host"` policy, fetches every array leaf of at least `min_bytes` with one `jax.device_get` and returns the same tree with NumPy leaves. With `policy=None` it returns `state` unchanged, because the default policy is disabled |
-| `restore_offloaded_optimizer_state(state, reference=None, policy=...)` | Puts the eligible leaves back with `jax.device_put`. With `reference=`, a tree of the same structure, each leaf goes to its reference leaf's sharding when `preserve_sharding` is true. `policy=None` restores every array leaf                  |
-| `state_offload_manifest(policy, state=None)`                           | Returns the policy as a dictionary, plus `eligible_leaves` and `eligible_bytes` when you pass a state                                                                                                                                            |
-| `with_state_offload(bundle, policy=None)`                              | Returns a copy of the bundle with `offload_policy` set (default `StateOffloadPolicy(enabled=True)`). It records the policy in `bundle.manifest()["state_offload"]` and moves nothing                                                             |
+| Function                                                               | What it does                                                                                                                                                                                                                                          |
+| ---------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `offload_optimizer_state(state, policy=...)`                           | With an enabled `"host"` policy, fetches every array leaf of at least `min_bytes` with one `jax.device_get` and returns the same tree with NumPy leaves. With `policy=None` it offloads every array leaf; a disabled policy returns `state` unchanged |
+| `restore_offloaded_optimizer_state(state, reference=None, policy=...)` | Puts the eligible leaves back with `jax.device_put`. With `reference=`, a tree of the same structure, each leaf goes to its reference leaf's sharding when `preserve_sharding` is true. `policy=None` restores every array leaf                       |
+| `state_offload_manifest(policy, state=None)`                           | Returns the policy as a dictionary, plus `eligible_leaves` and `eligible_bytes` when you pass a state                                                                                                                                                 |
+| `with_state_offload(bundle, policy=None)`                              | Returns a copy of the bundle with `offload_policy` set (default `StateOffloadPolicy(enabled=True)`). It records the policy in `bundle.manifest()["state_offload"]` and moves nothing                                                                  |
 
-| `StateOffloadPolicy` field | Default  | Meaning                                                                                     |
-| -------------------------- | -------- | ------------------------------------------------------------------------------------------- |
-| `enabled`                  | `False`  | A disabled policy makes both functions return the state unchanged                           |
-| `target`                   | `"host"` | For `offload_optimizer_state`: `"host"` fetches to NumPy, `"device"` calls `jax.device_put` |
-| `min_bytes`                | `0`      | Leaves smaller than this stay where they are                                                |
-| `preserve_sharding`        | `True`   | On restore, use the reference leaf's sharding; otherwise the default device                 |
+| `StateOffloadPolicy` field | Default  | Meaning                                                                                                                           |
+| -------------------------- | -------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `enabled`                  | `False`  | A disabled policy makes both functions return the state unchanged. Both functions default to an enabled policy when you pass none |
+| `target`                   | `"host"` | For `offload_optimizer_state`: `"host"` fetches to NumPy, `"device"` calls `jax.device_put`                                       |
+| `min_bytes`                | `0`      | Leaves smaller than this stay where they are                                                                                      |
+| `preserve_sharding`        | `True`   | On restore, use the reference leaf's sharding; otherwise the default device                                                       |
 
 Offloading copies; the device buffers are released only when nothing references the original state any more, which is
 why the example rebinds `opt_state`. On a mesh, pass a `reference` to the restore so that each leaf returns to its
@@ -295,9 +295,9 @@ sharding rather than to the default device.
 
 ## Pitfalls
 
-- **`offload_optimizer_state(state)` without a policy does nothing.** Its default policy is disabled, while
-  `with_state_offload` and `restore_offloaded_optimizer_state` default to enabled ones. Pass the same explicit policy to
-  both calls.
+- **A bare `StateOffloadPolicy()` is disabled.** `offload_optimizer_state(state)` and
+  `restore_offloaded_optimizer_state(state)` move every array leaf, but a policy you build yourself needs
+  `enabled=True`, or both calls return the state unchanged.
 - **`with_state_offload` is a record, not a switch.** It adds the policy to the bundle's manifest; you still call the
   two functions yourself.
 - **The report's integer is one number.** For AdamW and 8-bit AdamW it counts the moments only. Use

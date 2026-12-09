@@ -45,6 +45,10 @@ Detailed release notes are available in [`docs/releases/3.0.0.md`](./docs/releas
   `ScaleByNorMuonState.nu` is `None` when the normalization is off. Optimizer state saved with the buffer does not
   restore into the new structure.
 
+- Fix `offload_optimizer_state(state)` returning the state unchanged: without a policy it now moves every array leaf to
+  host memory, as `restore_offloaded_optimizer_state` and `with_state_offload` already assumed. An explicitly disabled
+  policy is still a no-op.
+
 - Fix NorMuon, ContraNorMuon, TrasMuon and Pion on parameter trees containing a tuple whose length equals the number of
   values the optimizer computes per leaf: two for NorMuon and ContraNorMuon, five for TrasMuon, four or five for Pion.
   NorMuon and ContraNorMuon could return a neighboring leaf's statistics as an update, and `NorMuonConfig` failed on

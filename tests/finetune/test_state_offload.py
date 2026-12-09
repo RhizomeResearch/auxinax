@@ -31,6 +31,25 @@ def test_state_offload_policy_round_trip_and_bundle_manifest():
     assert bundle.manifest()["state_offload"]["min_bytes"] == 16
 
 
+def test_offload_without_a_policy_moves_every_array_leaf_to_host():
+    state = {"m": jnp.ones((4,), dtype=jnp.float32), "count": jnp.zeros((), jnp.int32)}
+
+    offloaded = axft.offload_optimizer_state(state)
+
+    assert all(isinstance(leaf, np.ndarray) for leaf in offloaded.values())
+    restored = axft.restore_offloaded_optimizer_state(offloaded)
+    assert all(isinstance(leaf, jax.Array) for leaf in restored.values())
+    assert jnp.array_equal(restored["m"], state["m"])
+
+
+def test_offload_with_a_disabled_policy_returns_the_state_unchanged():
+    state = {"m": jnp.ones((4,), dtype=jnp.float32)}
+
+    offloaded = axft.offload_optimizer_state(state, policy=axft.StateOffloadPolicy())
+
+    assert offloaded is state
+
+
 def test_optimizer_state_offload_and_restore_thresholds():
     policy = axft.StateOffloadPolicy(enabled=True, target="host", min_bytes=8)
     state = {
