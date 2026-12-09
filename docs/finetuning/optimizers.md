@@ -124,6 +124,7 @@ Shared arguments:
 | `weight_decay`                 | `0.05`            | Decoupled decay for groups the plan decays; no-decay groups always get 0             |
 | `clip_global_norm`             | `1.0`             | Global-norm clipping; `None` disables it                                             |
 | `accumulation_steps`           | `1`               | Microbatches per applied update                                                      |
+| `accumulation`                 | `None`            | A full `axft.AccumulationConfig`; `accumulation_steps` is shorthand for its `steps`  |
 | `moment_dtype`                 | `None` (float32)  | Storage dtype of the moments                                                         |
 | `group_rules`                  | `()`              | `axft.GroupRule` overrides                                                           |
 | `ema`, `swa`                   | `None`            | Averaged evaluation views ([averaging](averaging.md))                                |

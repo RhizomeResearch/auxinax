@@ -183,6 +183,20 @@ def _resolve_builder_precision(
     return precision
 
 
+def _resolve_builder_accumulation(
+    accumulation: AccumulationConfig | None,
+    *,
+    accumulation_steps: int,
+) -> AccumulationConfig:
+    if accumulation is None:
+        return AccumulationConfig(steps=accumulation_steps)
+    if accumulation_steps != 1 and accumulation_steps != accumulation.steps:
+        raise ValueError(
+            "accumulation_steps conflicts with accumulation.steps; pass only one."
+        )
+    return accumulation
+
+
 # The builders' ``clip_global_norm`` default. A shorthand left at it defers to an
 # explicit ``gradient_policy``.
 _BUILDER_CLIP_GLOBAL_NORM = 1.0
@@ -979,6 +993,7 @@ def adamw_from_plan(
     clip_global_norm: float | None = 1.0,
     gradient_policy: GradientPolicy | None = None,
     accumulation_steps: int = 1,
+    accumulation: AccumulationConfig | None = None,
     moment_dtype: Any | None = None,
     lora_b_lr_ratio: float | None = None,
     axis_name: str | tuple[str, ...] | None = None,
@@ -1001,6 +1016,9 @@ def adamw_from_plan(
     nonfinite updates. ``clip_global_norm`` and ``axis_name`` are shorthands for
     its fields: left at their defaults they defer to ``gradient_policy``, and
     otherwise they must match it.
+    ``accumulation`` sets microbatch accumulation, including Flora;
+    ``accumulation_steps`` is shorthand for its ``steps`` and follows the same
+    rule.
     ``total_steps`` counts schedule intervals of
     ``ScheduleConfig.steps_per_interval`` updates.
     """
@@ -1023,7 +1041,9 @@ def adamw_from_plan(
         gradient_policy=_resolve_builder_gradient_policy(
             gradient_policy, clip_global_norm=clip_global_norm, axis_name=axis_name
         ),
-        accumulation=AccumulationConfig(steps=accumulation_steps),
+        accumulation=_resolve_builder_accumulation(
+            accumulation, accumulation_steps=accumulation_steps
+        ),
         precision=_resolve_builder_precision(precision, moment_dtype=moment_dtype),
         sharding=sharding,
         group_rules=group_rules,
@@ -1047,6 +1067,7 @@ def galore_adamw_from_plan(
     clip_global_norm: float | None = 1.0,
     gradient_policy: GradientPolicy | None = None,
     accumulation_steps: int = 1,
+    accumulation: AccumulationConfig | None = None,
     moment_dtype: Any | None = None,
     axis_name: str | tuple[str, ...] | None = None,
     group_rules: Iterable[GroupRule] = (),
@@ -1079,7 +1100,9 @@ def galore_adamw_from_plan(
         gradient_policy=_resolve_builder_gradient_policy(
             gradient_policy, clip_global_norm=clip_global_norm, axis_name=axis_name
         ),
-        accumulation=AccumulationConfig(steps=accumulation_steps),
+        accumulation=_resolve_builder_accumulation(
+            accumulation, accumulation_steps=accumulation_steps
+        ),
         precision=_resolve_builder_precision(precision, moment_dtype=moment_dtype),
         sharding=sharding,
         ema=ema,
@@ -1100,6 +1123,7 @@ def apollo_adamw_from_plan(
     clip_global_norm: float | None = 1.0,
     gradient_policy: GradientPolicy | None = None,
     accumulation_steps: int = 1,
+    accumulation: AccumulationConfig | None = None,
     moment_dtype: Any | None = None,
     axis_name: str | tuple[str, ...] | None = None,
     group_rules: Iterable[GroupRule] = (),
@@ -1131,7 +1155,9 @@ def apollo_adamw_from_plan(
         gradient_policy=_resolve_builder_gradient_policy(
             gradient_policy, clip_global_norm=clip_global_norm, axis_name=axis_name
         ),
-        accumulation=AccumulationConfig(steps=accumulation_steps),
+        accumulation=_resolve_builder_accumulation(
+            accumulation, accumulation_steps=accumulation_steps
+        ),
         precision=_resolve_builder_precision(precision, moment_dtype=moment_dtype),
         sharding=sharding,
         ema=ema,
@@ -1151,6 +1177,7 @@ def schedule_free_adam_from_plan(
     clip_global_norm: float | None = 1.0,
     gradient_policy: GradientPolicy | None = None,
     accumulation_steps: int = 1,
+    accumulation: AccumulationConfig | None = None,
     moment_dtype: Any | None = None,
     state_dtype: Any | None = None,
     lora_b_lr_ratio: float | None = None,
@@ -1221,7 +1248,9 @@ def schedule_free_adam_from_plan(
         gradient_policy=_resolve_builder_gradient_policy(
             gradient_policy, clip_global_norm=clip_global_norm, axis_name=axis_name
         ),
-        accumulation=AccumulationConfig(steps=accumulation_steps),
+        accumulation=_resolve_builder_accumulation(
+            accumulation, accumulation_steps=accumulation_steps
+        ),
         precision=_resolve_builder_precision(precision, moment_dtype=moment_dtype),
         group_rules=group_rules,
         ema=ema,
@@ -1243,6 +1272,7 @@ def adamw8_from_plan(
     clip_global_norm: float | None = 1.0,
     gradient_policy: GradientPolicy | None = None,
     accumulation_steps: int = 1,
+    accumulation: AccumulationConfig | None = None,
     lora_b_lr_ratio: float | None = None,
     axis_name: str | tuple[str, ...] | None = None,
     group_rules: Iterable[GroupRule] = (),
@@ -1284,7 +1314,9 @@ def adamw8_from_plan(
         gradient_policy=_resolve_builder_gradient_policy(
             gradient_policy, clip_global_norm=clip_global_norm, axis_name=axis_name
         ),
-        accumulation=AccumulationConfig(steps=accumulation_steps),
+        accumulation=_resolve_builder_accumulation(
+            accumulation, accumulation_steps=accumulation_steps
+        ),
         precision=PrecisionConfig(moment_dtype=quantization.fallback_dtype)
         if precision is None
         else precision,
@@ -1307,6 +1339,7 @@ def hybrid_aurora_adam_from_plan(
     clip_global_norm: float | None = 1.0,
     gradient_policy: GradientPolicy | None = None,
     accumulation_steps: int = 1,
+    accumulation: AccumulationConfig | None = None,
     moment_dtype: Any | None = None,
     axis_name: str | tuple[str, ...] | None = None,
     group_rules: Iterable[GroupRule] = (),
@@ -1333,6 +1366,7 @@ def hybrid_aurora_adam_from_plan(
         clip_global_norm=clip_global_norm,
         gradient_policy=gradient_policy,
         accumulation_steps=accumulation_steps,
+        accumulation=accumulation,
         moment_dtype=moment_dtype,
         precision=precision,
         axis_name=axis_name,
@@ -1356,6 +1390,7 @@ def hybrid_prism_adam_from_plan(
     clip_global_norm: float | None = 1.0,
     gradient_policy: GradientPolicy | None = None,
     accumulation_steps: int = 1,
+    accumulation: AccumulationConfig | None = None,
     moment_dtype: Any | None = None,
     axis_name: str | tuple[str, ...] | None = None,
     group_rules: Iterable[GroupRule] = (),
@@ -1382,6 +1417,7 @@ def hybrid_prism_adam_from_plan(
         clip_global_norm=clip_global_norm,
         gradient_policy=gradient_policy,
         accumulation_steps=accumulation_steps,
+        accumulation=accumulation,
         moment_dtype=moment_dtype,
         precision=precision,
         axis_name=axis_name,
@@ -1405,6 +1441,7 @@ def hybrid_kron_adam_from_plan(
     clip_global_norm: float | None = 1.0,
     gradient_policy: GradientPolicy | None = None,
     accumulation_steps: int = 1,
+    accumulation: AccumulationConfig | None = None,
     moment_dtype: Any | None = None,
     preconditioner_dtype: Any | None = None,
     axis_name: str | tuple[str, ...] | None = None,
@@ -1447,6 +1484,7 @@ def hybrid_kron_adam_from_plan(
         clip_global_norm=clip_global_norm,
         gradient_policy=gradient_policy,
         accumulation_steps=accumulation_steps,
+        accumulation=accumulation,
         moment_dtype=None,
         precision=resolved,
         axis_name=axis_name,
@@ -1471,6 +1509,7 @@ def muon_adam_from_plan(
     clip_global_norm: float | None = 1.0,
     gradient_policy: GradientPolicy | None = None,
     accumulation_steps: int = 1,
+    accumulation: AccumulationConfig | None = None,
     moment_dtype: Any | None = None,
     axis_name: str | tuple[str, ...] | None = None,
     group_rules: Iterable[GroupRule] = (),
@@ -1496,6 +1535,7 @@ def muon_adam_from_plan(
         clip_global_norm=clip_global_norm,
         gradient_policy=gradient_policy,
         accumulation_steps=accumulation_steps,
+        accumulation=accumulation,
         moment_dtype=moment_dtype,
         precision=precision,
         axis_name=axis_name,
@@ -1521,6 +1561,7 @@ def _hybrid_optimizer_from_plan(
     clip_global_norm: float | None,
     gradient_policy: GradientPolicy | None,
     accumulation_steps: int,
+    accumulation: AccumulationConfig | None,
     moment_dtype: Any | None,
     precision: PrecisionConfig | None,
     axis_name: str | tuple[str, ...] | None,
@@ -1548,7 +1589,9 @@ def _hybrid_optimizer_from_plan(
         gradient_policy=_resolve_builder_gradient_policy(
             gradient_policy, clip_global_norm=clip_global_norm, axis_name=axis_name
         ),
-        accumulation=AccumulationConfig(steps=accumulation_steps),
+        accumulation=_resolve_builder_accumulation(
+            accumulation, accumulation_steps=accumulation_steps
+        ),
         precision=_resolve_builder_precision(precision, moment_dtype=moment_dtype),
         group_rules=group_rules,
         ema=ema,

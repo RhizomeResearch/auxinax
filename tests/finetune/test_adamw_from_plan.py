@@ -412,6 +412,24 @@ def test_builder_shorthands_must_match_an_explicit_gradient_policy(family):
         _build_family(family, plan, gradient_policy=policy, axis_name="data")
 
 
+@pytest.mark.parametrize("family", _BUILDER_FAMILIES)
+def test_builders_take_an_accumulation_config(family):
+    plan = tiny_plan()
+    accumulation = axft.AccumulationConfig(steps=4, normalization="tokens")
+
+    bundle = _build_family(family, plan, accumulation=accumulation)
+    matching = _build_family(
+        family, plan, accumulation=accumulation, accumulation_steps=4
+    )
+    shorthand = _build_family(family, plan, accumulation_steps=4)
+
+    assert bundle.accumulation_config == accumulation
+    assert matching.accumulation_config == accumulation
+    assert shorthand.accumulation_config == axft.AccumulationConfig(steps=4)
+    with pytest.raises(ValueError, match="accumulation_steps conflicts"):
+        _build_family(family, plan, accumulation=accumulation, accumulation_steps=2)
+
+
 def test_adamw_from_plan_steps_cosine_annealing_once_per_epoch():
     plan = _one_leaf_plan()
     # b1 = b2 = 0 make each AdamW update -lr * g / (|g| + eps) = -lr / (1 + eps).

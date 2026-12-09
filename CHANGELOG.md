@@ -58,6 +58,9 @@ All notable changes to Auxinax, published as Rollfast until 1.7.1, are documente
   parameter: on a small ViT that overstated Muon's state by 63% and omitted Schedule-Free's averaged sequence.
   [Optimizer memory](docs/finetuning/memory.md#estimate-before-training).
 
+- Accept `accumulation=AccumulationConfig(...)` in every `*_from_plan` builder, next to the `accumulation_steps`
+  shorthand. It raised `TypeError`, so Flora and the other accumulation options needed `compile_optimizer`.
+
 - Reorganize the documentation around workflows: a landing-page README, a documentation index, guides for each optimizer
   family, and fine-tuning guides that start from a Meristax plan and switch method with one argument. The test suite now
   runs every Python example in the README and guides and checks relative links. [Documentation index](docs/index.md).

@@ -550,8 +550,8 @@ axft.validate_accumulation_complete(opt_state, accumulating.accumulation_config)
 ```
 
 The schedule, the moments and weight decay advance once per window, so `total_steps` counts windows.
-`accumulation_steps=k` is shorthand for `axft.AccumulationConfig(steps=k)`; `compile_optimizer` and recipes take the
-full config as `accumulation=`:
+`accumulation_steps=k` is shorthand for `axft.AccumulationConfig(steps=k)`. The builders, `compile_optimizer` and
+recipes take the full config as `accumulation=`; a builder given both raises `ValueError` unless they agree:
 
 | Field                       | Default            | Meaning                                                                                |
 | --------------------------- | ------------------ | -------------------------------------------------------------------------------------- |
