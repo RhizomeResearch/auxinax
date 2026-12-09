@@ -34,12 +34,9 @@ def factors(tree):
 
 
 def loss(params, x):
-    prediction = plan.combine(params)(x)
-    return jnp.mean(
-        prediction**2
-    ) + controller.config.orthogonal_reg_weight * axft.adalora_orthogonality_loss(
-        factors(params)
-    )
+    model = plan.combine(params)
+    penalty = mxft.adalora_orthogonality_loss(model)
+    return jnp.mean(model(x) ** 2) + controller.config.orthogonal_reg_weight * penalty
 
 
 params = plan.trainable

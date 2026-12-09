@@ -206,7 +206,6 @@
     "StatefulStepInfo",
     "StepCounters",
     "UpdateStatus",
-    "adalora_orthogonality_loss",
     "adalora_triplet_importance",
     "adamw8_from_plan",
     "adamw_from_plan",

@@ -71,6 +71,10 @@ Detailed release notes are available in [`docs/releases/3.0.0.md`](./docs/releas
   `auxinax.finetune`: nothing produced or read them. Remove the `enabled` field of `SAMConfig` and `ASAMConfig`, which
   the SAM steps never read; a step built from either config always perturbs.
 
+- Remove `auxinax.finetune.adalora_orthogonality_loss`. Losses belong to the model library: use
+  `meristax.finetune.adalora_orthogonality_loss(model)`, which sums squared Frobenius norms where the removed function
+  averaged unsquared ones.
+
 - Reorganize the documentation around workflows: a landing-page README, a documentation index, guides for each optimizer
   family, and fine-tuning guides that start from a Meristax plan and switch method with one argument. The test suite now
   runs every Python example in the README and guides and checks relative links. [Documentation index](docs/index.md).

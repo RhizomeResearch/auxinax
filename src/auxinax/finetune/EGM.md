@@ -97,8 +97,8 @@ single-file or multi-host array checkpoints.
   `LoRAProConfig` uses FP32 dense-equivalent Adam moments for each pair. The zero-B shortcut depends on the current
   factors, including when a fresh optimizer is initialized from trained adapters.
 
-- `AdaLoRATriplet` and `AdaLoRAFactorState` support per-weight importance and cadence on applied updates.
-  `adalora_orthogonality_loss` computes the mean Frobenius penalty. Composite checkpoints include optional rank state.
+- `AdaLoRATriplet` and `AdaLoRAFactorState` support per-weight importance and cadence on applied updates. The
+  orthogonality penalty is a model loss and lives in Meristax. Composite checkpoints include optional rank state.
 
 - `estimate_optimizer_state_memory` uses abstract initialization for every family in
   `[builders.py:_TRACED_STATE_FAMILIES]` (the Dion family, Adafactor, SOAP, Shampoo, Muon, NorMuon, Aurora, PRISM,

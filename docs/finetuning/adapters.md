@@ -239,9 +239,10 @@ def triplets(tree):
 
 
 def adalora_loss(trainable, images, labels):
-    penalty = axft.adalora_orthogonality_loss(triplets(trainable))
+    adapted = ada_plan.combine(trainable)
+    penalty = mxft.adalora_orthogonality_loss(adapted)
     return (
-        loss_fn(ada_plan.combine(trainable), images, labels)
+        loss_fn(adapted, images, labels)
         + controller.config.orthogonal_reg_weight * penalty
     )
 
@@ -292,9 +293,10 @@ assert sum(row["rank"] for row in controller.rank_report(rank_state)) <= 8
 - `final=True` installs a persistent mask at the end. `controller.rank_report(state)` lists the active rank per adapter
   and `controller.report()` the schedule and config. To resume, store `rank_state` in the checkpoint
   ([state and checkpoints](state_and_checkpoints.md)).
-- The orthogonality penalty is yours to add. `axft.adalora_orthogonality_loss(factors)` is the mean Frobenius norm of
-  `P.T @ P - I` and `Q @ Q.T - I`; `mxft.adalora_orthogonality_loss(model)` sums their squares, so the two need
-  different coefficients. The config's `orthogonal_reg_weight` is recorded, never applied.
+- The orthogonality penalty is yours to add, and Meristax computes it: `mxft.adalora_orthogonality_loss(model)` sums the
+  squared Frobenius norms of `P.T @ P - I` and `Q @ Q.T - I` over the adapters, as in the paper's equation. The authors'
+  code averages the unsquared norms instead, so its coefficients do not transfer. The config's `orthogonal_reg_weight`
+  is recorded, never applied.
 
 | `AdaLoRAControllerConfig` field        | Default        | Meaning                                                                                     |
 | -------------------------------------- | -------------- | ------------------------------------------------------------------------------------------- |

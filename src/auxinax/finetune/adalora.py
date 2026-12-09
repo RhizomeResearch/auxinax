@@ -53,24 +53,6 @@ class AdaLoRAFactorState(NamedTuple):
         return self.current_support.sum(axis=1)
 
 
-@jax.default_matmul_precision("highest")
-def adalora_orthogonality_loss(factors: Mapping[str, AdaLoRATriplet]):
-    """Mean Frobenius residual across the two orthogonality constraints per adapter."""
-    if not factors:
-        raise ValueError("AdaLoRA requires at least one triplet.")
-    total = jnp.zeros((), dtype=jnp.float32)
-    for p, _, q in factors.values():
-        p, q = p.astype(jnp.float32), q.astype(jnp.float32)
-        eye = jnp.eye(p.shape[1], dtype=jnp.float32)
-        for residual in (p.T @ p - eye, q @ q.T - eye):
-            # The Frobenius norm admits a zero subgradient at exact orthogonality.
-            squared = jnp.sum(residual**2)
-            total += jnp.where(
-                squared > 0, jnp.sqrt(jnp.where(squared > 0, squared, 1.0)), 0.0
-            )
-    return total / (2 * len(factors))
-
-
 @dataclass(frozen=True)
 class AdaLoRAController:
     """Fixed-group AdaLoRA controller.
@@ -504,7 +486,6 @@ __all__ = (
     "AdaLoRAFactorState",
     "AdaLoRAState",
     "AdaLoRATriplet",
-    "adalora_orthogonality_loss",
     "adalora_triplet_importance",
     "allocate_rank_mask",
     "make_adalora_controller",
