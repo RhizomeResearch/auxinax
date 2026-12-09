@@ -69,12 +69,6 @@ OptimizerName = Literal[
     "muon_adam",
     "normuon_adam",
 ]
-ProfileFidelity = Literal[
-    "safe_default",
-    "paper_exact",
-    "reference_implementation",
-    "experimental",
-]
 
 
 @dataclass(frozen=True)
@@ -354,18 +348,6 @@ class OptimizerConfig:
             magma_tau=data.get("magma_tau", 2.0),
             lora_b_lr_ratio=data.get("lora_b_lr_ratio"),
         )
-
-
-@dataclass(frozen=True)
-class OptimizerProfile:
-    """Declared exactness profile for an optimizer/controller method."""
-
-    id: str
-    method: str
-    fidelity: ProfileFidelity
-    reference_ids: tuple[str, ...]
-    config: Mapping[str, Any]
-    known_deviations: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -920,7 +902,6 @@ class SWAConfig:
 class SAMConfig:
     """Configuration for a plain sharpness-aware minimization two-pass step."""
 
-    enabled: bool = False
     rho: float = 0.05
     norm: SAMNorm = "global_l2"
     eps: float = 1e-12
@@ -958,7 +939,6 @@ class SAMConfig:
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema_version": SCHEMA_VERSION,
-            "enabled": self.enabled,
             "rho": self.rho,
             "norm": self.norm,
             "eps": self.eps,
@@ -972,7 +952,6 @@ class SAMConfig:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> SAMConfig:
         return cls(
-            enabled=data.get("enabled", False),
             rho=data.get("rho", 0.05),
             norm=data.get("norm", "global_l2"),
             eps=data.get("eps", 1e-12),
@@ -988,7 +967,6 @@ class SAMConfig:
 class ASAMConfig:
     """Configuration for adaptive sharpness-aware minimization."""
 
-    enabled: bool = False
     rho: float = 0.5
     eta: float = 0.01
     norm: SAMNorm = "global_l2"
@@ -1017,7 +995,6 @@ class ASAMConfig:
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema_version": SCHEMA_VERSION,
-            "enabled": self.enabled,
             "rho": self.rho,
             "eta": self.eta,
             "norm": self.norm,
@@ -1032,7 +1009,6 @@ class ASAMConfig:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ASAMConfig:
         return cls(
-            enabled=data.get("enabled", False),
             rho=data.get("rho", 0.5),
             eta=data.get("eta", 0.01),
             norm=data.get("norm", "global_l2"),
@@ -1133,57 +1109,6 @@ class LossBundle:
     new_model_state: Any | None
     aux_sums: Mapping[str, Any] = field(default_factory=dict)
     aux_normalizers: Mapping[str, Any] = field(default_factory=dict)
-
-
-@dataclass(frozen=True)
-class AuxLossRule:
-    """How Auxinax combines one Meristax-provided auxiliary loss."""
-
-    name: str
-    coefficient: float | ScheduleConfig
-    normalization: Literal["raw", "examples", "tokens", "parameters"]
-    counter: Literal["optimizer_step", "schedule_step"] = "optimizer_step"
-
-
-@dataclass(frozen=True)
-class NormalizedLeaf:
-    """Canonical Auxinax view of one trainable plan leaf."""
-
-    logical_id: str
-    physical_path: tuple[str | int, ...]
-    alias_group: str | None
-    role: str
-    depth: int | None
-    tags: frozenset[str]
-    shape: tuple[int, ...]
-    dtype: str
-    layout: str | None
-    sharding_fingerprint: str | None
-    source_label: str
-    lr_multiplier: float
-    weight_decay: bool
-
-
-@dataclass(frozen=True)
-class CompiledPolicyTrees:
-    """Factorized per-leaf optimization policies."""
-
-    optimizer_family: Any
-    lr_multiplier: Any
-    decay_coefficient: Any
-    state_precision: Any
-    clip_group: Any
-    logical_ids: Any
-
-
-@dataclass(frozen=True)
-class AlgorithmSemantics:
-    """Ownership declaration for optimizer LR and decay application."""
-
-    lr_application: Literal["inside", "post_transform", "tree_aware"]
-    weight_decay_owner: Literal["none", "algorithm", "external"]
-    supports_leaf_lr_multiplier: bool
-    supports_leaf_decay: bool
 
 
 @dataclass(frozen=True)
@@ -1984,11 +1909,8 @@ __all__ = (
     "AccumulationState",
     "AdaLoRAControllerConfig",
     "AdafactorConfig",
-    "AlgorithmSemantics",
-    "AuxLossRule",
     "AveragingSourceView",
     "CompiledGroup",
-    "CompiledPolicyTrees",
     "Dion2Config",
     "Dion3Config",
     "DionConfig",
@@ -2002,10 +1924,8 @@ __all__ = (
     "LossScaleState",
     "MuonConfig",
     "NorMuonConfig",
-    "NormalizedLeaf",
     "OptimizerBundle",
     "OptimizerConfig",
-    "OptimizerProfile",
     "OptimizerReport",
     "PlanGroup",
     "PrecisionConfig",

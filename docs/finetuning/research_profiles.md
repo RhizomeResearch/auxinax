@@ -195,9 +195,9 @@ trained. [Optimizer guides](../optimizers/index.md),
 For ASAM, the inclusion mask determines which leaves contribute to the perturbation. The independent `adaptive_mask`
 selects which included leaves use `abs(param) + eta` in the ascent norm and direction. An included leaf with a false
 adaptive mask uses a scale of one. To reproduce the authors' mixed weight/bias rule, include both with
-`ASAMConfig(enabled=True, perturb_bias=True)` and pass a PyTree that is true for weights and false for biases to the SAM
-step builder. Include normalization parameters explicitly when appropriate for the model. Omitting `adaptive_mask`
-scales all included leaves. [ASAM paper](https://proceedings.mlr.press/v139/kwon21b.html) and
+`ASAMConfig(perturb_bias=True)` and pass a PyTree that is true for weights and false for biases to the SAM step builder.
+Include normalization parameters explicitly when appropriate for the model. Omitting `adaptive_mask` scales all included
+leaves. [ASAM paper](https://proceedings.mlr.press/v139/kwon21b.html) and
 [reference ascent step, archived source](https://github.com/shi27feng/ASAM/blob/f156a680171db16d551c0d85cba2514fa3bff6a2/asam.py).
 
 ### DoRA with Meristax

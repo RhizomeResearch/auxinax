@@ -1036,7 +1036,7 @@ def make_sam_step(
     """
 
     _check_direct_precision(base_optimizer, "make_sam_step")
-    config = SAMConfig(enabled=True) if config is None else config
+    config = SAMConfig() if config is None else config
     adaptive = isinstance(config, ASAMConfig)
     eta = config.eta if adaptive else 0.0
     if base_optimizer.accumulation_config.steps != 1:
@@ -1263,7 +1263,7 @@ def _make_sam_core(
     model_state_aggregator: ModelStateAggregator | None,
     master_aware: bool,
 ) -> Callable[..., Any]:
-    config = SAMConfig(enabled=True) if config is None else config
+    config = SAMConfig() if config is None else config
     _check_state_policy(state_policy, model_state_aggregator)
     adaptive = isinstance(config, ASAMConfig)
     eta = config.eta if adaptive else 0.0
@@ -2464,7 +2464,7 @@ def sam_cost_report(
 ) -> dict[str, Any]:
     """Return static cost metadata for a SAM/ASAM fine-tuning step."""
 
-    config = SAMConfig(enabled=True) if config is None else config
+    config = SAMConfig() if config is None else config
     adaptive = isinstance(config, ASAMConfig)
     mask = _sam_perturb_mask(plan, config)
     perturbation_bytes = 0

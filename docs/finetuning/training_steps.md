@@ -386,10 +386,7 @@ memory without an accumulation window. Every array argument whose size along the
 sliced; other arguments are passed whole. Pass `microbatch_count` when the count cannot be inferred because the sizes
 disagree.
 
-`axft.AuxLossRule(name, coefficient, normalization, counter="optimizer_step")` is a declarative record of how an
-auxiliary loss is meant to be combined: `coefficient` is a float or a `ScheduleConfig`, `normalization` is one of
-`"raw"`, `"examples"`, `"tokens"`, `"parameters"`, and `counter` is `"optimizer_step"` or `"schedule_step"`. The step
-helpers do not read it; add weighted auxiliary terms to `loss_sum` in your loss and report them through `aux_sums`.
+To include an auxiliary loss, add its weighted term to `loss_sum` in your loss and report it through `aux_sums`.
 
 ### Accumulating across calls
 

@@ -305,7 +305,6 @@ the visible dtype and share one loss scale, and a nonfinite pass rejects the upd
 
 | Field                                                        | `SAMConfig`   | `ASAMConfig`  | Meaning                                                                                             |
 | ------------------------------------------------------------ | ------------- | ------------- | --------------------------------------------------------------------------------------------------- |
-| `enabled`                                                    | `False`       | `False`       | Recorded by `to_dict()` only; see the pitfall below                                                 |
 | `rho`                                                        | `0.05`        | `0.5`         | Size of the perturbation; must be positive                                                          |
 | `eta`                                                        | not a field   | `0.01`        | Added to `abs(w)` in the adaptive scale; non-negative                                               |
 | `norm`                                                       | `"global_l2"` | `"global_l2"` | One L2 norm over all included leaves; the only value                                                |
@@ -325,8 +324,6 @@ All three take `plan=`, `base_optimizer=`, `config=` (default: SAM with `rho=0.0
 
 ## Pitfalls
 
-- **`enabled` does nothing in a step.** The factories never read `SAMConfig.enabled` or `ASAMConfig.enabled`: a step
-  built with `enabled=False` still perturbs. To turn SAM off, build the ordinary step instead.
 - **The ASAM defaults skip groups, not leaves.** A group that mixes biases with other leaves is skipped or kept as a
   whole, depending on its label, role and tags. Check `perturbation_bytes`.
 

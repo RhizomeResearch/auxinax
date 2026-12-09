@@ -18,16 +18,15 @@ single-file or multi-host array checkpoints.
 
 - Configuration, Recipes & Schedules (`[config.py]`, `[recipes.py]`, `[schedules.py]`):
 
-  - `SCHEMA_VERSION`, `OptimizerConfig`, `OptimizerProfile`, `ScheduleConfig`, `SchedulePoint`, `GradientPolicy`,
-    `AccumulationConfig`, `PrecisionConfig`, `PrecisionReport`, `StateQuantizationConfig`, `GroupRule`, `PlanGroup`,
-    `CompiledGroup`, `EMAConfig`, `SWAConfig`, `SAMConfig`, `ASAMConfig`, `AdaLoRAControllerConfig`, `GaLoreConfig`,
-    `AdafactorConfig`, `DionConfig`, `Dion2Config`, `Dion3Config`, `APOLLOConfig`, `MuonConfig`, `NorMuonConfig`,
-    `AuroraConfig`, `PrismConfig`, `KronConfig`, `SOAPConfig`, `ShampooConfig`, `ScheduleFreeConfig`, `LoRAPlusConfig`,
-    `ShardingPolicy`, `StateOffloadPolicy`, `LossBundle`, `AuxLossRule`, `NormalizedLeaf`, `CompiledPolicyTrees`,
-    `AlgorithmSemantics`, `OptimizerReport`, `OptimizerBundle`, `AccumulationState`, `LossScaleState`, `StepCounters`,
-    `RNGStreams`, `FineTuneStepState`, `AveragingSourceView` (`[config.py:__all__]`, `[__init__.py:__all__]`), plus
-    module `Literal` type aliases `ScheduleKind`, `StepCounter`, `NonFinitePolicy`, `Normalization`, `SAMNorm`,
-    `ParameterRounding`, `PrecisionMode`, `OptimizerName`, and `ProfileFidelity` (`[config.py]`).
+  - `SCHEMA_VERSION`, `OptimizerConfig`, `ScheduleConfig`, `SchedulePoint`, `GradientPolicy`, `AccumulationConfig`,
+    `PrecisionConfig`, `PrecisionReport`, `StateQuantizationConfig`, `GroupRule`, `PlanGroup`, `CompiledGroup`,
+    `EMAConfig`, `SWAConfig`, `SAMConfig`, `ASAMConfig`, `AdaLoRAControllerConfig`, `GaLoreConfig`, `AdafactorConfig`,
+    `DionConfig`, `Dion2Config`, `Dion3Config`, `APOLLOConfig`, `MuonConfig`, `NorMuonConfig`, `AuroraConfig`,
+    `PrismConfig`, `KronConfig`, `SOAPConfig`, `ShampooConfig`, `ScheduleFreeConfig`, `LoRAPlusConfig`,
+    `ShardingPolicy`, `StateOffloadPolicy`, `LossBundle`, `OptimizerReport`, `OptimizerBundle`, `AccumulationState`,
+    `LossScaleState`, `StepCounters`, `RNGStreams`, `FineTuneStepState`, `AveragingSourceView` (`[config.py:__all__]`,
+    `[__init__.py:__all__]`), plus module `Literal` type aliases `ScheduleKind`, `StepCounter`, `NonFinitePolicy`,
+    `Normalization`, `SAMNorm`, `ParameterRounding`, `PrecisionMode`, and `OptimizerName` (`[config.py]`).
   - `DEFAULT_NO_DECAY_TAGS`, `FineTuneOptimizerRecipe`, `no_decay_rules`, `discriminative_adamw_rules`,
     `head_backbone_adamw`, `full_ft_adamw`, `partial_ft_adamw`, `linear_probe_adamw`, `lora_adamw`, `adapters_adamw`,
     `prompts_adamw`, `bitfit_adamw`, `bf16_mixed_precision`, `bf16_master_free_precision`, `fp16_mixed_precision`

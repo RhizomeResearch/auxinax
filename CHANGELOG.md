@@ -63,6 +63,10 @@ Detailed release notes are available in [`docs/releases/3.0.0.md`](./docs/releas
 - Accept `accumulation=AccumulationConfig(...)` in every `*_from_plan` builder, next to the `accumulation_steps`
   shorthand. It raised `TypeError`, so Flora and the other accumulation options needed `compile_optimizer`.
 
+- Remove `AlgorithmSemantics`, `AuxLossRule`, `CompiledPolicyTrees`, `NormalizedLeaf` and `OptimizerProfile` from
+  `auxinax.finetune`: nothing produced or read them. Remove the `enabled` field of `SAMConfig` and `ASAMConfig`, which
+  the SAM steps never read; a step built from either config always perturbs.
+
 - Reorganize the documentation around workflows: a landing-page README, a documentation index, guides for each optimizer
   family, and fine-tuning guides that start from a Meristax plan and switch method with one argument. The test suite now
   runs every Python example in the README and guides and checks relative links. [Documentation index](docs/index.md).
