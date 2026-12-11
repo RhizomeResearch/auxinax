@@ -18,7 +18,13 @@ def test_base_import_leaves_optional_modules_unloaded():
         [sys.executable, "-c", "import auxinax, sys\nprint(*sys.modules, sep='\\n')"],
         text=True,
     ).splitlines()
-    optional = {"equinox", "meristax", "auxinax.finetune", "auxinax.integrations"}
+    optional = {
+        "equinox",
+        "lignax",
+        "meristax",
+        "auxinax.finetune",
+        "auxinax.integrations",
+    }
     assert not optional.intersection(loaded)
 
 

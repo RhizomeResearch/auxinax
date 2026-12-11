@@ -186,8 +186,8 @@ def test_state_memory_estimate_predicts_kron_preconditioner_factors_before_init(
         == measured.by_category["preconditioner_aux"]
     )
     assert estimate.by_category["first_moment"] == measured.by_category["first_moment"]
-    assert "finite guards" in estimate.warnings[0]
-    assert estimate.total_bytes < measured.total_bytes
+    assert estimate.warnings == ()
+    assert estimate.total_bytes == measured.total_bytes
     assert estimate.to_dict()["preconditioner_bytes"] == measured.preconditioner_bytes
 
 
@@ -198,9 +198,7 @@ def test_state_memory_estimate_predicts_kron_preconditioner_factors_before_init(
         (axft.hybrid_aurora_adam_from_plan, True),
         (axft.hybrid_prism_adam_from_plan, True),
         (axft.schedule_free_adam_from_plan, True),
-        # The Kron estimator keeps its preconditioner_dtype argument and
-        # excludes wrapper state, which the kron test above covers.
-        (axft.hybrid_kron_adam_from_plan, False),
+        (axft.hybrid_kron_adam_from_plan, True),
     ),
     ids=("muon", "aurora", "prism", "schedule_free", "kron"),
 )
@@ -243,6 +241,28 @@ def test_state_memory_estimate_honors_kron_preconditioner_dtype():
 
     assert estimate.preconditioner_bytes == measured.preconditioner_bytes
     assert {factor.dtype for factor in estimate.preconditioner_factors} == {"bfloat16"}
+
+    # Analytic override works on plain single-step kron_adam when conflicting dtype is passed,
+    # and raises ValueError on mixed/frozen/Flora kron_adam bundles.
+    hypothetical = axft.estimate_optimizer_state_memory(
+        plan, bundle, preconditioner_dtype=jnp.float32
+    )
+    assert {factor.dtype for factor in hypothetical.preconditioner_factors} == {
+        "float32"
+    }
+
+    frozen_bundle = axft.hybrid_kron_adam_from_plan(
+        plan,
+        total_steps=10,
+        schedule="constant",
+        clip_global_norm=None,
+        preconditioner_dtype=jnp.bfloat16,
+        group_rules=(axft.GroupRule(label="head_decay", freeze_after_steps=5),),
+    )
+    with pytest.raises(ValueError, match="preconditioner_dtype"):
+        axft.estimate_optimizer_state_memory(
+            plan, frozen_bundle, preconditioner_dtype=jnp.float32
+        )
 
 
 def test_state_memory_estimate_reports_replicated_and_sharded_policy_bytes():

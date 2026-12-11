@@ -156,19 +156,19 @@ optimizer-state checkpoint compatibility mismatch for 'optimiz
 optimizer-state checkpoint applied update mismatch.
 ```
 
-| Check                                                                                                                                                 | Applies                    |
-| ----------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------- |
-| Format tag and `axft.SCHEMA_VERSION` (1); checkpoints written by Rollfast 1.x                                                                         | Always                     |
-| Every component the manifest lists is present, and the update-equation version matches                                                                | Always                     |
-| The state's tree, shapes and dtypes match the recorded `state_schema`, and `template=` when given                                                     | Always                     |
-| Plan fingerprint and its format version ([fingerprint format v1](#fingerprint-format-v1))                                                             | `strict=True`              |
-| `model_checkpoint_id`                                                                                                                                 | `strict=True`              |
-| Optimizer, schedule, gradient-policy, accumulation, precision, sharding, offload, quantization, method, EMA and SWA configs, and the evaluation views | `strict=True`              |
-| The effective group table, the logical-ID table and the model-state structure                                                                         | `strict=True`              |
-| The external accumulation window's config                                                                                                             | `strict=True`              |
-| Schedule-Free state is present when the bundle needs it                                                                                               | `strict=True`              |
-| `base_model_value_hash` equals the recorded digest                                                                                                    | `strict=True`, when passed |
-| `applied_updates` equals the recorded `counters["successful_update"]`                                                                                 | `strict=True`, when passed |
+| Check                                                                                                                                                                          | Applies                    |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------- |
+| Format tag and `axft.SCHEMA_VERSION` (1); checkpoints written by Rollfast 1.x                                                                                                  | Always                     |
+| Every component the manifest lists is present, and the update-equation version matches                                                                                         | Always                     |
+| The state's tree, shapes and dtypes match the recorded `state_schema`, and `template=` when given                                                                              | Always                     |
+| Plan fingerprint and its format version ([fingerprint format v1](#fingerprint-format-v1))                                                                                      | `strict=True`              |
+| `model_checkpoint_id`                                                                                                                                                          | `strict=True`              |
+| Optimizer, schedule, gradient-policy, accumulation, precision, sharding, offload, quantization, method, EMA and SWA configs, `has_project_params_fn`, and the evaluation views | `strict=True`              |
+| The effective group table (including `freeze_after_steps`), the logical-ID table and the model-state structure                                                                 | `strict=True`              |
+| The external accumulation window's config                                                                                                                                      | `strict=True`              |
+| Schedule-Free state is present when the bundle needs it                                                                                                                        | `strict=True`              |
+| `base_model_value_hash` equals the recorded digest                                                                                                                             | `strict=True`, when passed |
+| `applied_updates` equals the recorded `counters["successful_update"]`                                                                                                          | `strict=True`, when passed |
 
 Pass the training model's identity and successful-update count from an independently restored model artifact, not from
 the optimizer checkpoint itself. An evaluated EMA or SWA model is a distinct artifact from the training model.
@@ -391,8 +391,9 @@ print(int(resumed_step_state.counters.successful_update))
 
 The resumed step is bitwise identical to the uninterrupted one. Build the template from a fresh step state with the same
 optional components: pass `model_state=` when the run has one, and include the same AdaLoRA controller tree. Restoring
-these components preserves the stochastic-rounding stream used by `parameter_rounding="stochastic"`
-([precision policies](precision.md)).
+these components preserves all four `RNGStreams` (`forward`, `sam`, `stochastic_rounding`, and `quantization`),
+including stochastic parameter rounding ([precision policies](precision.md)) and stochastic quantization draws
+([training steps](training_steps.md#step-state)).
 
 Averaging, projection and Schedule-Free state is held inside the optimizer state and travels with it.
 `step_state_from_checkpoint` raises `OptimizerStateRestoreError` for a checkpoint that was not made from a step state.
@@ -551,17 +552,17 @@ zero. When source groups merge, their counts must agree to transfer the grouped 
 
 The report is an `axft.OptimizerMigrationReport`:
 
-| Field                                                                                                     | Content                                                                                                                                                                                            |
-| --------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `state_policy`, `counter_policy`, `schema_version`                                                        | The policies that were applied                                                                                                                                                                     |
-| `old_fingerprint`, `new_fingerprint`                                                                      | The two bundles' plan fingerprints                                                                                                                                                                 |
-| `preserved_param_leaves`, `initialized_param_leaves`, `dropped_param_leaves`                              | Parameters in both plans, only in the new one, only in the old one                                                                                                                                 |
-| `changed_group_leaves`                                                                                    | Shared parameters whose group label changed                                                                                                                                                        |
-| `reset_param_leaves`                                                                                      | Shared parameters whose optimizer state was reinitialized                                                                                                                                          |
-| `preserved_state_leaves`, `initialized_state_leaves`, `dropped_state_leaves`, `incompatible_state_leaves` | Which state buffers the new stage inherited, initialized, lost, or could not take                                                                                                                  |
-| `old_state_bytes`, `new_state_bytes`                                                                      | State sizes before and after                                                                                                                                                                       |
-| `schedule_counter_behavior`                                                                               | One sentence describing what happened to the clocks                                                                                                                                                |
-| `clock_behavior`                                                                                          | `preserved`, `reset` or `mixed` (across groups) for each of `optimizer_algorithm_schedule`, `finite_guard`, `accumulation` and `averaging`; for clocks absent from the target, the selected policy |
+| Field                                                                                                     | Content                                                                                                                                                                                                                                                                                                     |
+| --------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `state_policy`, `counter_policy`, `schema_version`                                                        | The policies that were applied                                                                                                                                                                                                                                                                              |
+| `old_fingerprint`, `new_fingerprint`                                                                      | The two bundles' plan fingerprints                                                                                                                                                                                                                                                                          |
+| `preserved_param_leaves`, `initialized_param_leaves`, `dropped_param_leaves`                              | Parameters in both plans, only in the new one, only in the old one                                                                                                                                                                                                                                          |
+| `changed_group_leaves`                                                                                    | Shared parameters whose group label changed                                                                                                                                                                                                                                                                 |
+| `reset_param_leaves`                                                                                      | Shared parameters whose optimizer state was reinitialized                                                                                                                                                                                                                                                   |
+| `preserved_state_leaves`, `initialized_state_leaves`, `dropped_state_leaves`, `incompatible_state_leaves` | Which state buffers the new stage inherited, initialized, lost, or could not take                                                                                                                                                                                                                           |
+| `old_state_bytes`, `new_state_bytes`                                                                      | State sizes before and after                                                                                                                                                                                                                                                                                |
+| `schedule_counter_behavior`                                                                               | One sentence describing what happened to the clocks                                                                                                                                                                                                                                                         |
+| `clock_behavior`                                                                                          | `preserved`, `reset` or `mixed` (across groups) for each of `optimizer_algorithm_schedule`, `finite_guard`, `accumulation` and `averaging` (plus `freeze_schedule` when a freeze horizon is present, preserved only under `"continue_global_step"`); for clocks absent from the target, the selected policy |
 
 `report.to_dict()` is JSON-friendly. `axft.transfer_optimizer_state` takes the same arguments and returns the report as
 an `axft.StateTransferReport` keyed by logical ID: `exact`, `preserved_ids`, `converted_ids`, `reset_ids`,
@@ -593,11 +594,11 @@ Raw parameter values are excluded. The same structural encoding is used for the 
 structure hashes.
 
 Static metadata uses tagged representations for `None`, booleans, integers, strings, finite floats (hexadecimal), plain
-NumPy dtypes (name and dtype string), named types, tuples/lists, sets/frozensets, dictionaries, dataclass types and
-named fields, and registered PyTrees with supported auxiliary data and leaves. Dictionary entries and unordered
-collections are sorted by their encoded JSON. Registered empty metadata such as Equinox's missing-field sentinel needs
-no special integration import. Static arrays, opaque objects, unsupported values, and cyclic or excessively deep
-metadata are refused rather than represented using `repr`.
+NumPy dtypes (name and dtype string), `enum.Enum` values (type name and encoded value), named types, tuples/lists,
+sets/frozensets, dictionaries, dataclass types and named fields, and registered PyTrees with supported auxiliary data
+and leaves. Dictionary entries and unordered collections are sorted by their encoded JSON. Registered empty metadata
+such as Equinox's missing-field sentinel needs no special integration import. Static arrays, opaque objects, unsupported
+values, and cyclic or excessively deep metadata are refused rather than represented using `repr`.
 
 Named functions and canonical function wrappers use module and qualified-name references that must resolve to the actual
 callable in an already-loaded module. Unwrapped functions must have no closure. Plain `functools.partial` values include

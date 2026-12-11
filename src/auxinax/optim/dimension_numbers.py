@@ -10,6 +10,8 @@ import jax
 import jax.numpy as jnp
 import optax
 
+from auxinax.utils import _is_aux_leaf
+
 from .convolution import ConvLayout
 
 
@@ -111,23 +113,143 @@ def _is_spec_function(spec, tree):
     )
 
 
+def _is_weight_attr_key(key: Any) -> bool:
+    return isinstance(key, jax.tree_util.GetAttrKey) and key.name == "weight"
+
+
+def _is_weight_slot_key(key: Any) -> bool:
+    return _is_weight_attr_key(key) or (
+        isinstance(key, jax.tree_util.DictKey) and key.key == "weight"
+    )
+
+
+def _is_weight_wrapper(node: Any, parent_key: Any) -> bool:
+    if (
+        _is_aux_leaf(node)
+        or _is_array_like_leaf(node)
+        or isinstance(node, (list, dict, tuple, MatrixDimensionNumbers, ConvLayout))
+    ):
+        return False
+    entries, _ = jax.tree_util.tree_flatten_with_path(
+        node, is_leaf=lambda x: x is not node
+    )
+    if not entries or any(len(path) != 1 for path, _ in entries):
+        return False
+    child_keys = [path[0] for path, _ in entries]
+    if not any(_is_weight_attr_key(k) for k in child_keys):
+        return False
+    if all(isinstance(k, jax.tree_util.GetAttrKey) for k in child_keys) and {
+        k.name for k in child_keys
+    } == {"weight", "quantizer"}:
+        return True
+    return _is_weight_slot_key(parent_key) and not callable(node)
+
+
+def _unwrap_weight_path(weight_obj: Any) -> tuple[Any, tuple[Any, ...]] | None:
+    weight_key = jax.tree_util.GetAttrKey("weight")
+    cur = weight_obj
+    path: list[Any] = [weight_key]
+    while _is_weight_wrapper(cur, weight_key):
+        entries, _ = jax.tree_util.tree_flatten_with_path(
+            cur, is_leaf=lambda x, _cur=cur: x is not _cur
+        )
+        found = False
+        next_cur = None
+        for child_path, child in entries:
+            if len(child_path) == 1 and _is_weight_attr_key(child_path[0]):
+                next_cur = child
+                found = True
+                break
+        if not found:
+            return None
+        cur = next_cur
+        path.append(weight_key)
+    if _is_aux_leaf(cur) or not hasattr(cur, "ndim"):
+        return None
+    return cur, tuple(path)
+
+
+def _fill_excluded(tree: Any, excluded_value: Any) -> Any:
+    return jax.tree.map(
+        lambda x: x if _is_aux_leaf(x) else excluded_value,
+        tree,
+        is_leaf=_is_aux_leaf,
+    )
+
+
+def _assign_layer_weight_spec(layer: Any, make_spec: Callable[[Any], Any]) -> Any:
+    unwrapped = _unwrap_weight_path(layer.weight)
+    if unwrapped is None:
+        target_path = None
+        target_spec = None
+    else:
+        inner, target_path = unwrapped
+        target_spec = make_spec(inner)
+
+    def _leaf_spec(path: tuple[Any, ...], leaf: Any) -> Any:
+        if _is_aux_leaf(leaf):
+            return leaf
+        if (
+            target_path is not None
+            and len(path) == len(target_path)
+            and all(_is_weight_attr_key(k) for k in path)
+        ):
+            return target_spec
+        return None
+
+    return jax.tree_util.tree_map_with_path(_leaf_spec, layer, is_leaf=_is_aux_leaf)
+
+
+def _map_default_matrix_leaf(
+    params: Any,
+    leaf_fn: Callable[[Any], Any],
+    *,
+    excluded_value: Any = None,
+    node_handler: Callable[[Any], Any] | None = None,
+) -> Any:
+    def _visit(node: Any, parent_key: Any) -> Any:
+        if _is_aux_leaf(node):
+            return node
+        if node_handler is not None:
+            handled = node_handler(node)
+            if handled is not None:
+                return handled
+        entries, treedef = jax.tree_util.tree_flatten_with_path(
+            node, is_leaf=lambda x: x is not node
+        )
+        if len(entries) == 1 and entries[0][0] == () and entries[0][1] is node:
+            return leaf_fn(node) if hasattr(node, "ndim") else excluded_value
+        if not entries:
+            return jax.tree_util.tree_unflatten(treedef, [])
+
+        if _is_weight_wrapper(node, parent_key):
+            mapped_children = []
+            for child_path, child in entries:
+                child_key = child_path[0] if child_path else None
+                if _is_weight_attr_key(child_key):
+                    mapped_children.append(_visit(child, child_key))
+                else:
+                    mapped_children.append(_fill_excluded(child, excluded_value))
+            return jax.tree_util.tree_unflatten(treedef, mapped_children)
+
+        mapped_children = []
+        for child_path, child in entries:
+            child_key = child_path[0] if child_path else None
+            mapped_children.append(_visit(child, child_key))
+        return jax.tree_util.tree_unflatten(treedef, mapped_children)
+
+    return _visit(params, None)
+
+
 def _get_dimension_numbers(
     weight_dimension_numbers: WeightDimNumOrFn | None, params: optax.Params
 ) -> optax.Params:
     """Resolve a dimension-number argument into a PyTree aligned with params."""
     if weight_dimension_numbers is None:
-
-        def _get_default_spec(x):
-            if isinstance(x, optax.MaskedNode) or x is None:
-                return None
-            return (
-                MatrixDimensionNumbers() if hasattr(x, "ndim") and x.ndim == 2 else None
-            )
-
-        return jax.tree.map(
-            _get_default_spec,
+        return _map_default_matrix_leaf(
             params,
-            is_leaf=lambda x: isinstance(x, optax.MaskedNode) or x is None,
+            lambda x: MatrixDimensionNumbers() if x.ndim == 2 else None,
+            excluded_value=None,
         )
 
     if _is_spec_function(weight_dimension_numbers, params):
@@ -293,31 +415,31 @@ def _make_equinox_matrix_spec(model: Any, *, skip_depthwise_conv: bool) -> DimNu
     layer_types = (eqx.nn.Linear, *conv_types)
 
     def _layer_to_spec(layer: Any):
+        if _is_aux_leaf(layer):
+            return layer
         if isinstance(layer, eqx.nn.Linear):
-            target_spec = MatrixDimensionNumbers(reduction_axis=1, output_axis=0)
-        elif isinstance(layer, conv_types) and not (
+            return _assign_layer_weight_spec(
+                layer,
+                lambda _: MatrixDimensionNumbers(reduction_axis=1, output_axis=0),
+            )
+        if isinstance(layer, conv_types) and not (
             skip_depthwise_conv
             and layer.groups > 1
             and layer.groups == layer.in_channels
         ):
-            target_spec = MatrixDimensionNumbers(
-                reduction_axis=tuple(range(1, layer.weight.ndim)),
-                output_axis=0,
+            return _assign_layer_weight_spec(
+                layer,
+                lambda inner: MatrixDimensionNumbers(
+                    reduction_axis=tuple(range(1, inner.ndim)),
+                    output_axis=0,
+                ),
             )
-        else:
-            return jax.tree.map(lambda _: None, layer)
-
-        specs = eqx.tree_at(lambda l: l.weight, layer, target_spec)
-        return jax.tree.map(
-            lambda x: x if isinstance(x, MatrixDimensionNumbers) else None,
-            specs,
-            is_leaf=lambda x: isinstance(x, MatrixDimensionNumbers),
-        )
+        return _fill_excluded(layer, None)
 
     return jax.tree.map(
         _layer_to_spec,
         model,
-        is_leaf=lambda x: isinstance(x, layer_types),
+        is_leaf=lambda x: _is_aux_leaf(x) or isinstance(x, layer_types),
     )
 
 

@@ -11,6 +11,7 @@ import optax
 from auxinax.utils import (
     _is_aux_leaf,
     _reject_complex_tree,
+    _require_trainable_tree,
     _resolve_scalar,
     _run_if,
     _safe_increment,
@@ -164,6 +165,7 @@ def shampoo(
         return _regions(layout, block_size)
 
     def init(params):
+        _require_trainable_tree(params, caller="shampoo")
         _reject_complex_tree(params, "Shampoo")
         leaves, _ = flatten_parameters(params)
         states = []

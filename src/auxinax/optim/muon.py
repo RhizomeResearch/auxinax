@@ -49,6 +49,7 @@ from auxinax.utils import (
     _init_magma_state,
     _is_aux_leaf,
     _prepare_first_moment_runtime,
+    _require_trainable_tree,
     _resolve_mask,
     _resolve_scalar,
     _tree_momentum_lookahead,
@@ -241,6 +242,7 @@ def scale_by_muon(
     )
 
     def init_fn(params):
+        _require_trainable_tree(params, caller="scale_by_muon")
         state_key = _fresh_prng_key(key)
         return MuonState(
             count=jnp.zeros([], jnp.int32),

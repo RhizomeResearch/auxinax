@@ -268,20 +268,22 @@ builder defaults in the table above, including warmup-cosine and clipping.
 
 ### What each method requires
 
-| Constraint                                                                 | Applies to                                                                                          |
-| -------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| Moments must be FP32 (`precision.moment_dtype`)                            | SOAP, Shampoo, Dion, Dion2, Dion3, Adafactor, LoRA-FA, LoRA-Pro                                     |
-| Every group uses the method (no `GroupRule(optimizer=...)` mix)            | SOAP, Shampoo, Dion, Dion2, Dion3, Adafactor, LoRA-FA, LoRA-Pro, Muon, NorMuon, Aurora, PRISM, Kron |
-| `OptimizerConfig` `nesterov`, `eps_root` and `use_magma` must stay default | SOAP, Shampoo, Dion, Dion2, Dion3, Adafactor, LoRA-FA, LoRA-Pro                                     |
-| No Magma                                                                   | The above, plus Muon, NorMuon, Aurora, PRISM, Kron, Schedule-Free                                   |
-| `ScheduleConfig(step_counter="optimizer")` only                            | SOAP, Shampoo, Dion, Dion2, Dion3, Adafactor, LoRA-FA, LoRA-Pro, GaLore, APOLLO, Schedule-Free      |
-| Real-valued parameters only                                                | Every method except AdamW and the matrix hybrids (Muon, NorMuon, Aurora, PRISM, Kron)               |
-| 8-bit state (`state_quantization`)                                         | AdamW only                                                                                          |
+| Constraint                                                                 | Applies to                                                                                                                                    |
+| -------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| Moments must be FP32 (`precision.moment_dtype`)                            | SOAP, Shampoo, Dion, Dion2, Dion3, Adafactor, LoRA-FA, LoRA-Pro                                                                               |
+| Mixed `GroupRule(optimizer=...)` allows only the method and `"adamw"`      | Every method except AdamW (`"adamw8"` also allowed when 8-bit state is enabled); paired LoRA-FA/LoRA-Pro factors stay on their adapter method |
+| `OptimizerConfig` `nesterov`, `eps_root` and `use_magma` must stay default | SOAP, Shampoo, Dion, Dion2, Dion3, Adafactor, LoRA-FA, LoRA-Pro                                                                               |
+| No Magma                                                                   | The above, plus Muon, NorMuon, Aurora, PRISM, Kron, Schedule-Free                                                                             |
+| `ScheduleConfig(step_counter="optimizer")` only                            | SOAP, Shampoo, Dion, Dion2, Dion3, Adafactor, LoRA-FA, LoRA-Pro, GaLore, APOLLO, Schedule-Free                                                |
+| Real-valued parameters only                                                | Every method except AdamW and the matrix hybrids (Muon, NorMuon, Aurora, PRISM, Kron)                                                         |
+| 8-bit state (`state_quantization`)                                         | AdamW only                                                                                                                                    |
 
 A violated constraint raises when the bundle is compiled, not during training.
 
-GaLore and APOLLO do accept mixed groups. Assign groups you want on plain AdamW with a rule, and read the result in the
-report:
+Every compiler family accepts `"adamw"` groups alongside its native optimizer (quantizer-parameter groups tagged
+`"quant.scale"` or `"quant.zero_point"` route to zero-decay FP32 AdamW automatically; paired `LoRA-FA` and `LoRA-Pro`
+adapter factors cannot be routed to `"adamw"`). Assign any other group you want on plain AdamW with a rule, and read the
+result in the report:
 
 ```python docs-test:requires=meristax,equinox
 mixed = axft.compile_optimizer(

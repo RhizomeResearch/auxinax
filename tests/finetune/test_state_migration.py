@@ -896,3 +896,395 @@ def test_adapter_moments_follow_factor_ids_when_flattened_positions_shift(freeze
     actual, _ = target.update(extra.trainable | grads, migrated, new.trainable)
     for k in ("b",) if freeze_a else ("a", "b"):
         assert jnp.array_equal(actual[k], expected[k])
+
+
+def test_freeze_groups_migration_roundtrip_with_averaging_and_multisteps():
+    from auxinax.finetune.builders import _FactorizedAdamWState
+    from auxinax.finetune.transforms import FreezeGroupsState
+
+    plan = tiny_plan()
+    common = {
+        "schedule": axft.ScheduleConfig(kind="constant", total_steps=10),
+        "accumulation": axft.AccumulationConfig(steps=2),
+        "ema": axft.EMAConfig(enabled=True, decay=0.5),
+        "swa": axft.SWAConfig(enabled=True, start_step=1),
+    }
+    plain_bundle = axft.compile_optimizer(plan, **common)
+    frozen_bundle = axft.compile_optimizer(
+        plan,
+        **common,
+        group_rules=(axft.GroupRule(label="head_decay", freeze_after_steps=5),),
+    )
+
+    state = plain_bundle.init(plan.trainable)
+    assert any(
+        isinstance(x, _FactorizedAdamWState)
+        for x in jax.tree.leaves(
+            state, is_leaf=lambda x: isinstance(x, _FactorizedAdamWState)
+        )
+    )
+    # Run 4 microsteps (2 completed windows) with distinct gradients per leaf.
+    grads_a = jax.tree.map(
+        lambda x: None if x is None else jnp.ones_like(x),
+        plan.trainable,
+        is_leaf=lambda x: x is None,
+    )
+    grads_b = jax.tree.map(
+        lambda x: None if x is None else 2.0 * jnp.ones_like(x),
+        plan.trainable,
+        is_leaf=lambda x: x is None,
+    )
+    params = plan.trainable
+    for g in (grads_a, grads_b, grads_a, grads_b):
+        u, state = plain_bundle.update(g, state, params)
+        params = plain_bundle.apply_updates(params, u, stochastic=False)
+
+    # Non-freeze migration omits freeze_schedule from clock_behavior (4-key contract).
+    _, _, non_freeze_rep = axft.reconfigure_optimizer(
+        old_plan=plan,
+        old_bundle=plain_bundle,
+        old_state=state,
+        new_plan=plan,
+        new_bundle=plain_bundle,
+        counter_policy="continue_global_step",
+    )
+    assert "freeze_schedule" not in non_freeze_rep.clock_behavior
+
+    # Stage 1 -> Stage 2: add freeze_after_steps (_FactorizedAdamWState -> FreezeGroupsState + MultiTransformState).
+    _, stage2_state, rep_add = axft.reconfigure_optimizer(
+        old_plan=plan,
+        old_bundle=plain_bundle,
+        old_state=state,
+        new_plan=plan,
+        new_bundle=frozen_bundle,
+        counter_policy="continue_global_step",
+    )
+    assert rep_add.clock_behavior["freeze_schedule"] == "preserved"
+    fg = next(
+        x
+        for x in jax.tree.leaves(
+            stage2_state, is_leaf=lambda x: isinstance(x, FreezeGroupsState)
+        )
+        if isinstance(x, FreezeGroupsState)
+    )
+    assert int(fg.freeze_count) == 2
+    assert jnp.allclose(
+        stage2_state.ema_params["head"]["w"], state.ema_params["head"]["w"]
+    )
+    assert jnp.allclose(
+        stage2_state.swa_params["head"]["w"], state.swa_params["head"]["w"]
+    )
+    assert int(stage2_state.ema_count) == int(state.ema_count) == 2
+    assert int(stage2_state.swa_count) == int(state.swa_count) == 2
+
+    # Under continue_optimizer_step_with_new_schedule, freeze_count resets to 0.
+    _, stage2_reset, rep_reset = axft.reconfigure_optimizer(
+        old_plan=plan,
+        old_bundle=plain_bundle,
+        old_state=state,
+        new_plan=plan,
+        new_bundle=frozen_bundle,
+        counter_policy="continue_optimizer_step_with_new_schedule",
+    )
+    assert rep_reset.clock_behavior["freeze_schedule"] == "reset"
+    fg_reset = next(
+        x
+        for x in jax.tree.leaves(
+            stage2_reset, is_leaf=lambda x: isinstance(x, FreezeGroupsState)
+        )
+        if isinstance(x, FreezeGroupsState)
+    )
+    assert int(fg_reset.freeze_count) == 0
+
+    # Stage 2 -> Stage 3: remove freeze_after_steps (MultiTransformState -> _FactorizedAdamWState).
+    _, stage3_state, rep_rem = axft.reconfigure_optimizer(
+        old_plan=plan,
+        old_bundle=frozen_bundle,
+        old_state=stage2_state,
+        new_plan=plan,
+        new_bundle=plain_bundle,
+        counter_policy="continue_global_step",
+    )
+    assert "freeze_schedule" not in rep_rem.clock_behavior
+    assert jnp.allclose(
+        stage3_state.ema_params["head"]["w"], state.ema_params["head"]["w"]
+    )
+    # Qualify with next update on two same-shaped parameters receiving distinct gradients.
+    distinct_grads = {
+        "embed": None,
+        "blocks": (
+            {"w": jnp.full((2, 2), 0.3), "b": jnp.full((2,), 0.1)},
+            {"w": jnp.full((2, 2), -0.7), "b": jnp.full((2,), -0.2)},
+        ),
+        "head": {"w": jnp.full((2, 1), 0.5)},
+    }
+    _, s_orig = plain_bundle.update(distinct_grads, state, params)
+    u_orig, _ = plain_bundle.update(distinct_grads, s_orig, params)
+    _, s_mig = plain_bundle.update(distinct_grads, stage3_state, params)
+    u_mig, _ = plain_bundle.update(distinct_grads, s_mig, params)
+    assert jnp.allclose(u_mig["blocks"][0]["w"], u_orig["blocks"][0]["w"], atol=1e-6)
+    assert jnp.allclose(u_mig["blocks"][1]["w"], u_orig["blocks"][1]["w"], atol=1e-6)
+    assert not jnp.allclose(u_mig["blocks"][0]["w"], u_mig["blocks"][1]["w"])
+
+
+def test_schedule_free_averaging_mask_non_same_layout_transfer_preserves_coordinates():
+    from auxinax.schedules.schedulefree import ScheduleFreeState
+
+    old_plan = TinyPlan(
+        trainable={
+            "w1": jnp.ones((2, 2), dtype=jnp.float32),
+            "w2": jnp.ones((2, 2), dtype=jnp.float32) * 2.0,
+            "scale": jnp.ones((2, 1), dtype=jnp.float32),
+        },
+        labels={"w1": "backbone_decay", "w2": "backbone_decay", "scale": "quant_scale"},
+        group_specs={
+            "backbone_decay": TinyGroup("backbone_decay", "backbone", 0, 1.0, True, ()),
+            "quant_scale": TinyGroup(
+                "quant_scale", "quant.scale", 0, 1.0, True, ("quant.scale",)
+            ),
+        },
+    )
+    new_plan = TinyPlan(
+        trainable={
+            **old_plan.trainable,
+            "w3": jnp.ones((2, 2), dtype=jnp.float32) * 0.5,
+        },
+        labels={**old_plan.labels, "w3": "backbone_decay"},
+        group_specs=old_plan.group_specs,
+    )
+    old_bundle = axft.compile_optimizer(
+        old_plan,
+        method=axft.ScheduleFreeConfig(),
+        schedule=axft.ScheduleConfig(kind="constant", total_steps=10),
+    )
+    new_bundle = axft.compile_optimizer(
+        new_plan,
+        method=axft.ScheduleFreeConfig(),
+        schedule=axft.ScheduleConfig(kind="constant", total_steps=10),
+    )
+    st = old_bundle.init(old_plan.trainable)
+    g1 = {
+        "w1": jnp.full((2, 2), 0.25, dtype=jnp.float32),
+        "w2": jnp.full((2, 2), -0.9, dtype=jnp.float32),
+        "scale": jnp.full((2, 1), 0.1, dtype=jnp.float32),
+    }
+    p = old_plan.trainable
+    for _ in range(2):
+        u, st = old_bundle.update(g1, st, p)
+        p = old_bundle.apply_updates(p, u, stochastic=False)
+
+    _, migrated, transfer = axft.transfer_optimizer_state(
+        old_plan=old_plan,
+        old_bundle=old_bundle,
+        old_state=st,
+        new_plan=new_plan,
+        new_bundle=new_bundle,
+        counter_policy="continue_global_step",
+    )
+    assert transfer.reset_ids == ()
+    sf_old = next(
+        x
+        for x in jax.tree.leaves(st, is_leaf=lambda x: isinstance(x, ScheduleFreeState))
+        if isinstance(x, ScheduleFreeState)
+    )
+    sf_new = next(
+        x
+        for x in jax.tree.leaves(
+            migrated, is_leaf=lambda x: isinstance(x, ScheduleFreeState)
+        )
+        if isinstance(x, ScheduleFreeState)
+    )
+    assert jnp.array_equal(sf_new.z["w1"], sf_old.z["w1"])
+    assert jnp.array_equal(sf_new.z["w2"], sf_old.z["w2"])
+    assert sf_new.z["scale"] is None
+
+    # Qualify with next update on both same-shaped parameters w1 and w2 with distinct gradients.
+    g_next_old = {
+        "w1": jnp.full((2, 2), 0.4, dtype=jnp.float32),
+        "w2": jnp.full((2, 2), -0.3, dtype=jnp.float32),
+        "scale": jnp.full((2, 1), 0.2, dtype=jnp.float32),
+    }
+    u_ref, _ = old_bundle.update(g_next_old, st, p)
+    p_new = {**p, "w3": new_plan.trainable["w3"]}
+    u_mig, _ = new_bundle.update(
+        {**g_next_old, "w3": jnp.zeros((2, 2), dtype=jnp.float32)},
+        migrated,
+        p_new,
+    )
+    assert jnp.allclose(u_mig["w1"], u_ref["w1"], atol=1e-6)
+    assert jnp.allclose(u_mig["w2"], u_ref["w2"], atol=1e-6)
+    assert jnp.allclose(u_mig["scale"], u_ref["scale"], atol=1e-6)
+    assert not jnp.allclose(u_mig["w1"], u_mig["w2"])
+
+
+def test_factorized_adamw_to_freeze_groups_seeds_optimizer_clock_after_rejected_attempt():
+    plan = tiny_plan()
+    old_bundle = axft.compile_optimizer(
+        plan,
+        optimizer=axft.OptimizerConfig(name="adamw", base_lr=1e-3),
+        schedule=axft.ScheduleConfig(total_steps=20, step_counter="attempt"),
+        gradient_policy=axft.GradientPolicy(nonfinite="skip"),
+    )
+    old_state = old_bundle.init(plan.trainable)
+    ones = jax.tree.map(
+        lambda x: None if x is None else jnp.ones_like(x),
+        plan.trainable,
+        is_leaf=lambda x: x is None,
+    )
+    nans = jax.tree.map(
+        lambda x: None if x is None else jnp.full_like(x, jnp.nan),
+        plan.trainable,
+        is_leaf=lambda x: x is None,
+    )
+    for _ in range(3):
+        _, old_state = old_bundle.update(ones, old_state, plan.trainable)
+    _, old_state = old_bundle.update(nans, old_state, plan.trainable)
+
+    _, migrated, report = axft.reconfigure_optimizer(
+        old_plan=plan,
+        old_bundle=old_bundle,
+        old_state=old_state,
+        new_plan=plan,
+        counter_policy="continue_global_step",
+        optimizer=axft.OptimizerConfig(name="adamw", base_lr=1e-3),
+        schedule=axft.ScheduleConfig(total_steps=20, step_counter="optimizer"),
+        group_rules=(axft.GroupRule(role="backbone", freeze_after_steps=5),),
+    )
+    assert int(migrated.freeze_count) == 3
+    assert report.clock_behavior["freeze_schedule"] == "preserved"
+
+
+def test_hybrid_qat_to_adamw_e2eqp_preserves_adam_clock_and_resets_mismatched_clocks():
+    from auxinax.optim.adam import ScaleByAdamState
+
+    qat_plan = TinyPlan(
+        trainable={
+            "w": jnp.ones((4, 4), dtype=jnp.float32),
+            "scale": jnp.ones((4, 1), dtype=jnp.float32),
+            "zp": jnp.ones((4, 1), dtype=jnp.float32),
+        },
+        labels={"w": "latent_decay", "scale": "quant_scale", "zp": "quant_zp"},
+        group_specs={
+            "latent_decay": TinyGroup(
+                "latent_decay", "block", 0, 1.0, True, ("quant.latent",)
+            ),
+            "quant_scale": TinyGroup(
+                "quant_scale", "quant.scale", 0, 1.0, False, ("quant.scale",)
+            ),
+            "quant_zp": TinyGroup(
+                "quant_zp", "quant.zero_point", 0, 1.0, False, ("quant.zero_point",)
+            ),
+        },
+    )
+    e2e_plan = TinyPlan(
+        trainable={
+            "w": None,
+            "scale": jnp.ones((4, 1), dtype=jnp.float32),
+            "zp": jnp.ones((4, 1), dtype=jnp.float32),
+        },
+        frozen={"w": jnp.ones((4, 4), dtype=jnp.float32), "scale": None, "zp": None},
+        labels={"w": None, "scale": "quant_scale", "zp": "quant_zp"},
+        group_specs={
+            "quant_scale": TinyGroup(
+                "quant_scale", "quant.scale", 0, 1.0, False, ("quant.scale",)
+            ),
+            "quant_zp": TinyGroup(
+                "quant_zp", "quant.zero_point", 0, 1.0, False, ("quant.zero_point",)
+            ),
+        },
+    )
+    opt_cfg = axft.OptimizerConfig(
+        name="muon_adam", base_lr=1e-2, b1=0.9, b2=0.999, eps=1e-8, weight_decay=0.0
+    )
+    muon_b = axft.compile_optimizer(
+        qat_plan,
+        method=axft.MuonConfig(ns_iters=2),
+        optimizer=opt_cfg,
+        schedule=axft.ScheduleConfig(kind="constant", total_steps=20),
+    )
+    st = muon_b.init(qat_plan.trainable)
+    g = {
+        "w": jnp.ones((4, 4), dtype=jnp.float32),
+        "scale": jnp.full((4, 1), 0.5, dtype=jnp.float32),
+        "zp": jnp.full((4, 1), -0.3, dtype=jnp.float32),
+    }
+    p = qat_plan.trainable
+    for _ in range(5):
+        u, st = muon_b.update(g, st, p)
+        p = muon_b.apply_updates(p, u, stochastic=False)
+
+    e2e_b, e2e_st, rep = axft.reconfigure_optimizer(
+        old_plan=qat_plan,
+        old_bundle=muon_b,
+        old_state=st,
+        new_plan=e2e_plan,
+        counter_policy="continue_global_step",
+        optimizer=axft.OptimizerConfig(
+            name="adamw", base_lr=1e-2, b1=0.9, b2=0.999, eps=1e-8, weight_decay=0.0
+        ),
+        gradient_policy=axft.GradientPolicy(clip_global_norm=None),
+        schedule=axft.ScheduleConfig(kind="constant", total_steps=20),
+    )
+    adam_st = next(
+        x
+        for x in jax.tree.leaves(
+            e2e_st, is_leaf=lambda x: isinstance(x, ScaleByAdamState)
+        )
+        if isinstance(x, ScaleByAdamState)
+    )
+    assert int(adam_st.count) == 5
+    assert rep.clock_behavior["optimizer_algorithm_schedule"] == "preserved"
+
+    # Qualify with the next update on both same-shaped parameters with distinct gradients.
+    g_next = {
+        "w": None,
+        "scale": jnp.full((4, 1), 0.7, dtype=jnp.float32),
+        "zp": jnp.full((4, 1), -0.2, dtype=jnp.float32),
+    }
+    p_e2e = {"w": None, "scale": p["scale"], "zp": p["zp"]}
+    u_ref, _ = muon_b.update(
+        {"w": jnp.zeros((4, 4)), "scale": g_next["scale"], "zp": g_next["zp"]}, st, p
+    )
+    u_mig, _ = e2e_b.update(g_next, e2e_st, p_e2e)
+    assert jnp.allclose(u_mig["scale"], u_ref["scale"], rtol=1e-6, atol=1e-7)
+    assert jnp.allclose(u_mig["zp"], u_ref["zp"], rtol=1e-6, atol=1e-7)
+    assert not jnp.allclose(u_mig["scale"], u_mig["zp"])
+
+    # When source adamw groups have mismatched counts (e.g. quant_scale froze earlier),
+    # transitioning to factorized AdamW resets moments and count cleanly rather than
+    # pairing warm moments with count=0.
+    frozen_muon_b = axft.compile_optimizer(
+        qat_plan,
+        method=axft.MuonConfig(ns_iters=2),
+        optimizer=opt_cfg,
+        schedule=axft.ScheduleConfig(kind="constant", total_steps=20),
+        group_rules=(axft.GroupRule(tag="quant.scale", freeze_after_steps=2),),
+    )
+    st_f = frozen_muon_b.init(qat_plan.trainable)
+    pf = qat_plan.trainable
+    for _ in range(5):
+        uf, st_f = frozen_muon_b.update(g, st_f, pf)
+        pf = frozen_muon_b.apply_updates(pf, uf, stochastic=False)
+    _, e2e_st_reset, rep_reset = axft.reconfigure_optimizer(
+        old_plan=qat_plan,
+        old_bundle=frozen_muon_b,
+        old_state=st_f,
+        new_plan=e2e_plan,
+        counter_policy="continue_global_step",
+        optimizer=axft.OptimizerConfig(
+            name="adamw", base_lr=1e-2, b1=0.9, b2=0.999, eps=1e-8, weight_decay=0.0
+        ),
+        gradient_policy=axft.GradientPolicy(clip_global_norm=None),
+        schedule=axft.ScheduleConfig(kind="constant", total_steps=20),
+    )
+    adam_reset = next(
+        x
+        for x in jax.tree.leaves(
+            e2e_st_reset, is_leaf=lambda x: isinstance(x, ScaleByAdamState)
+        )
+        if isinstance(x, ScaleByAdamState)
+    )
+    assert int(adam_reset.count) == 0
+    assert jnp.all(adam_reset.mu["scale"] == 0.0)
+    assert jnp.all(adam_reset.mu["zp"] == 0.0)
+    assert rep_reset.clock_behavior["optimizer_algorithm_schedule"] == "reset"

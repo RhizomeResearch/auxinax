@@ -48,6 +48,7 @@ from auxinax.utils import (
     MomentumAccumulator,
     _fresh_prng_key,
     _has_nonzero_or_scheduled,
+    _require_trainable_tree,
 )
 
 _DEFAULT_NS_COEFFS = MUON_NS_COEFFS
@@ -532,6 +533,7 @@ def scale_by_prism(
     )
 
     def init_fn(params):
+        _require_trainable_tree(params, caller="scale_by_prism")
         state_key = _fresh_prng_key(key)
         return ScaleByPrismState(
             count=jnp.zeros([], jnp.int32),

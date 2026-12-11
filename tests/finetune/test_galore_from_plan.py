@@ -8,6 +8,7 @@ import pytest
 
 import auxinax.finetune as axft
 from auxinax import apply_updates
+from auxinax.optim.adam8 import tree_state_nbytes
 from auxinax.optim.galore import GaLoreLeafState, galore_adamw
 
 from .helpers import ones_like_trainable, tiny_plan
@@ -42,8 +43,27 @@ def test_galore_from_plan_updates_and_reports_projected_state():
     groups = {group.source_label: group for group in bundle.report.groups}
     projected_states = [leaf for leaf in _galore_leaf_states(state) if leaf.projected]
 
+    projected_leaf_bytes = sum(
+        tree_state_nbytes(leaf) for leaf in _galore_leaf_states(state)
+    )
+    fallback_bundle = axft.galore_adamw_from_plan(
+        plan,
+        galore=axft.GaLoreConfig(rank=1, min_matrix_size=5),
+        total_steps=10,
+        schedule="constant",
+        clip_global_norm=None,
+    )
     assert groups["block_00_decay"].optimizer == "galore_adamw"
-    assert bundle.report.estimated_state_bytes < 14 * 4 * 2
+    assert projected_leaf_bytes < 14 * 4 * 2
+    assert bundle.report.estimated_state_bytes == tree_state_nbytes(state)
+    assert (
+        bundle.report.estimated_state_bytes
+        == axft.estimate_optimizer_state_memory(plan, bundle).total_bytes
+    )
+    assert (
+        bundle.report.estimated_state_bytes
+        < fallback_bundle.report.estimated_state_bytes
+    )
     assert bundle.report.state_policies["block_00_decay"] == "galore_projected_moments"
     assert not jnp.allclose(params["blocks"][0]["w"], plan.trainable["blocks"][0]["w"])
     assert projected_states
@@ -101,7 +121,13 @@ def test_galore_min_matrix_size_falls_back_to_full_moments():
     state = bundle.init(plan.trainable)
     leaf_states = _galore_leaf_states(state)
 
-    assert bundle.report.estimated_state_bytes == 14 * 4 * 2
+    leaf_bytes = sum(tree_state_nbytes(leaf) for leaf in leaf_states)
+    assert leaf_bytes == 14 * 4 * 2
+    assert bundle.report.estimated_state_bytes == tree_state_nbytes(state)
+    assert (
+        bundle.report.estimated_state_bytes
+        == axft.estimate_optimizer_state_memory(plan, bundle).total_bytes
+    )
     assert leaf_states
     assert all(not leaf.projected for leaf in leaf_states)
 

@@ -42,9 +42,10 @@ require workload-specific validation.
 
 ## Supported Runtime
 
-Auxinax 3.0 requires Python 3.12+, JAX 0.11.1+ and Optax `>=0.2.8,<0.3.0`. CI runs the optimizer and Meristax
-integration suites on both the minimum JAX/Optax pair and the current resolver. A separate import check installs only
-the base dependencies.
+Auxinax 3.0 requires Python 3.12+, JAX 0.11.1+ and Optax `>=0.2.8,<0.3.0`. Base `import auxinax` loads only `jax` and
+`optax`—optional packages (`equinox`, `meristax`, `lignax`) and `auxinax.finetune` / `auxinax.integrations` are never
+imported eagerly. CI runs the optimizer and Meristax integration suites on both the minimum JAX/Optax pair and the
+current resolver. A separate import check installs only the base dependencies.
 
 Collective behavior is tested with multiple CPU devices. GPU-specific kernels, performance, memory use, and production
 sharding must be validated on the target accelerator; they are not implied by a green CPU test suite.

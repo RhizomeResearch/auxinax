@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import fnmatch
+import math
 import warnings
-from collections.abc import Callable
-from dataclasses import replace
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from numbers import Integral, Real
 from typing import Any, Literal, NamedTuple, cast
 
 import jax
@@ -14,8 +17,8 @@ import optax
 from auxinax.optim.sam import add_perturbation, global_l2_norm, sam_perturbation
 from auxinax.utils import (
     _run_if,
-    apply_updates,
     astype_preserving_sharding,
+    with_reference_sharding,
     zeros_like_preserving_sharding,
 )
 
@@ -37,8 +40,10 @@ from .config import (
     StepCounter,
     StepCounters,
 )
+from .groups import QUANT_PARAM_TERMS
 from .transforms import _all_partitions_finite, zeros_like_accumulator
 from .update_status import UpdateStatus, _pending_microsteps, _update_status
+from .validation import _path_to_string
 
 
 class SAMStepInfo(NamedTuple):
@@ -67,6 +72,7 @@ class StatefulStepInfo(NamedTuple):
     forward_key: Any | None
     grads_finite: Any = None
     update_applied: Any = None
+    quantization_key: Any | None = None
 
 
 class StatefulSAMStepInfo(NamedTuple):
@@ -84,6 +90,7 @@ class StatefulSAMStepInfo(NamedTuple):
     failed_pass: Any
     sam_key: Any | None
     update_applied: Any = None
+    quantization_key: Any | None = None
 
 
 class AccumulatingLossBundleInfo(NamedTuple):
@@ -95,6 +102,309 @@ class AccumulatingLossBundleInfo(NamedTuple):
 
 
 ModelStateAggregator = Callable[[Any | None, Any | None], Any | None]
+
+WindowStateReduction = Literal["mean", "max", "min", "latest", "keep"]
+StepStateReduction = (
+    Literal["replace", "max", "min", "keep"] | tuple[Literal["ema"], float]
+)
+LeafStateReduction = (
+    Literal["latest", "mean", "max", "window_max", "min", "window_min", "keep"]
+    | tuple[Literal["ema"], float]
+    | tuple[WindowStateReduction, StepStateReduction]
+)
+
+_WINDOW_REDUCTIONS = frozenset({"mean", "max", "min", "latest", "keep"})
+_STEP_REDUCTIONS = frozenset({"replace", "max", "min", "keep"})
+_LEAF_REDUCTION_SHORTHANDS: dict[str, tuple[str, str]] = {
+    "latest": ("latest", "replace"),
+    "mean": ("mean", "replace"),
+    "max": ("max", "max"),
+    "window_max": ("max", "replace"),
+    "min": ("min", "min"),
+    "window_min": ("min", "replace"),
+    "keep": ("keep", "keep"),
+}
+
+
+def _validate_ema_decay(decay: Any) -> float:
+    if isinstance(decay, bool) or not isinstance(decay, Real):
+        raise ValueError(
+            f"EMA decay must be a finite float in [0.0, 1.0), got {decay!r}."
+        )
+    value = float(decay)
+    if not math.isfinite(value) or value < 0.0 or value >= 1.0:
+        raise ValueError(
+            f"EMA decay must be a finite float in [0.0, 1.0), got {decay!r}."
+        )
+    return value
+
+
+def _normalize_step_reduction(spec: Any) -> str | tuple[str, float]:
+    if isinstance(spec, str) and spec in _STEP_REDUCTIONS:
+        return spec
+    if isinstance(spec, tuple) and len(spec) == 2 and spec[0] == "ema":
+        return ("ema", _validate_ema_decay(spec[1]))
+    raise ValueError(f"Unsupported step state reduction: {spec!r}.")
+
+
+def _normalize_leaf_state_reduction(
+    spec: Any,
+) -> tuple[str, str | tuple[str, float]]:
+    if isinstance(spec, str):
+        resolved = _LEAF_REDUCTION_SHORTHANDS.get(spec)
+        if resolved is None:
+            raise ValueError(f"Unsupported leaf state reduction: {spec!r}.")
+        return resolved
+    if isinstance(spec, tuple) and len(spec) == 2:
+        if spec[0] == "ema":
+            return ("mean", ("ema", _validate_ema_decay(spec[1])))
+        window_reduce, step_update = spec
+        if (
+            not isinstance(window_reduce, str)
+            or window_reduce not in _WINDOW_REDUCTIONS
+        ):
+            raise ValueError(f"Unsupported window state reduction: {window_reduce!r}.")
+        return (window_reduce, _normalize_step_reduction(step_update))
+    raise ValueError(f"Unsupported leaf state reduction: {spec!r}.")
+
+
+def _validate_state_pattern(pattern: str) -> tuple[str, ...]:
+    if not pattern:
+        raise ValueError("Leaf state aggregator pattern must be non-empty.")
+    segments = tuple(pattern.split("."))
+    if any(segment == "" for segment in segments):
+        raise ValueError(
+            f"Leaf state aggregator pattern must not contain empty segments: {pattern!r}."
+        )
+    return segments
+
+
+def _match_state_segments(
+    pattern_segments: tuple[str, ...], path_segments: tuple[str, ...]
+) -> bool:
+    s_len = len(path_segments)
+    dp = [False] * (s_len + 1)
+    dp[0] = True
+    for pat in pattern_segments:
+        if pat == "**":
+            new_dp = [False] * (s_len + 1)
+            seen = False
+            for idx in range(s_len + 1):
+                seen = seen or dp[idx]
+                new_dp[idx] = seen
+            dp = new_dp
+        else:
+            new_dp = [False] * (s_len + 1)
+            for idx in range(1, s_len + 1):
+                if dp[idx - 1] and fnmatch.fnmatchcase(path_segments[idx - 1], pat):
+                    new_dp[idx] = True
+            dp = new_dp
+    return dp[s_len]
+
+
+def _require_inexact_state_leaf(
+    path: tuple[Any, ...], leaf: Any, reduction: str
+) -> None:
+    if not hasattr(leaf, "dtype") or not jnp.issubdtype(
+        jnp.asarray(leaf).dtype, jnp.inexact
+    ):
+        dtype_name = getattr(leaf, "dtype", type(leaf).__name__)
+        raise ValueError(
+            f"Leaf state reduction {reduction!r} requires an inexact array leaf at "
+            f"{_path_to_string(path)!r}, got {dtype_name}."
+        )
+
+
+@dataclass(frozen=True)
+class _LeafStateAggregator:
+    """Two-stage per-leaf model-state aggregator (intra-window + inter-step)."""
+
+    default: tuple[str, str | tuple[str, float]]
+    rules: tuple[
+        tuple[
+            tuple[str, ...] | Callable[[tuple[Any, ...], Any], bool],
+            tuple[str, str | tuple[str, float]],
+        ],
+        ...,
+    ]
+
+    @property
+    def has_non_replace_step_update(self) -> bool:
+        if self.default[1] != "replace":
+            return True
+        return any(spec[1] != "replace" for _, spec in self.rules)
+
+    def _resolve(
+        self, path: tuple[Any, ...], leaf: Any
+    ) -> tuple[str, str | tuple[str, float]]:
+        path_str = _path_to_string(path)
+        path_segments = () if not path_str else tuple(path_str.split("."))
+        for matcher, spec in self.rules:
+            if isinstance(matcher, tuple):
+                if _match_state_segments(matcher, path_segments):
+                    return spec
+            elif bool(matcher(path, leaf)):
+                return spec
+        return self.default
+
+    def seed_window(self, old_state: Any, proposed: Any) -> Any:
+        def _seed(path: tuple[Any, ...], old_leaf: Any, prop_leaf: Any) -> Any:
+            if old_leaf is None:
+                return None
+            if prop_leaf is None:
+                return old_leaf
+            window_reduce, step_update = self._resolve(path, old_leaf)
+            if window_reduce == "mean":
+                _require_inexact_state_leaf(path, old_leaf, "mean")
+                _require_inexact_state_leaf(path, prop_leaf, "mean")
+            if isinstance(step_update, tuple):
+                _require_inexact_state_leaf(path, old_leaf, "ema")
+                _require_inexact_state_leaf(path, prop_leaf, "ema")
+            if window_reduce == "keep":
+                return old_leaf
+            return with_reference_sharding(prop_leaf, old_leaf)
+
+        return jax.tree_util.tree_map_with_path(
+            _seed, old_state, proposed, is_leaf=lambda x: x is None
+        )
+
+    def reduce_window(self, pending: Any, proposed: Any, window_count: Any) -> Any:
+        def _reduce(path: tuple[Any, ...], pend_leaf: Any, prop_leaf: Any) -> Any:
+            if pend_leaf is None:
+                return None
+            if prop_leaf is None:
+                return pend_leaf
+            window_reduce, _ = self._resolve(path, pend_leaf)
+            if window_reduce == "keep":
+                return pend_leaf
+            if window_reduce == "latest":
+                return with_reference_sharding(prop_leaf, pend_leaf)
+            if window_reduce == "max":
+                return with_reference_sharding(
+                    jnp.maximum(pend_leaf, prop_leaf), pend_leaf
+                )
+            if window_reduce == "min":
+                return with_reference_sharding(
+                    jnp.minimum(pend_leaf, prop_leaf), pend_leaf
+                )
+            if window_reduce == "mean":
+                _require_inexact_state_leaf(path, pend_leaf, "mean")
+                _require_inexact_state_leaf(path, prop_leaf, "mean")
+                compute_dtype = jnp.result_type(pend_leaf.dtype, jnp.float32)
+                pend_hi = pend_leaf.astype(compute_dtype)
+                prop_hi = prop_leaf.astype(compute_dtype)
+                denom = jnp.maximum(jnp.asarray(window_count, dtype=jnp.float32), 1.0)
+                mean_hi = pend_hi + (prop_hi - pend_hi) / denom
+                return astype_preserving_sharding(mean_hi, pend_leaf.dtype, pend_leaf)
+            raise ValueError(f"Unsupported window state reduction: {window_reduce!r}.")
+
+        return jax.tree_util.tree_map_with_path(
+            _reduce, pending, proposed, is_leaf=lambda x: x is None
+        )
+
+    def commit_step(self, old_state: Any, window_value: Any) -> Any:
+        def _commit(path: tuple[Any, ...], old_leaf: Any, win_leaf: Any) -> Any:
+            if old_leaf is None:
+                return None
+            if win_leaf is None:
+                return old_leaf
+            window_reduce, step_update = self._resolve(path, old_leaf)
+            if window_reduce == "mean":
+                _require_inexact_state_leaf(path, old_leaf, "mean")
+                _require_inexact_state_leaf(path, win_leaf, "mean")
+            if step_update == "keep":
+                return old_leaf
+            if step_update == "replace":
+                return with_reference_sharding(win_leaf, old_leaf)
+            if step_update == "max":
+                return with_reference_sharding(
+                    jnp.maximum(old_leaf, win_leaf), old_leaf
+                )
+            if step_update == "min":
+                return with_reference_sharding(
+                    jnp.minimum(old_leaf, win_leaf), old_leaf
+                )
+            if isinstance(step_update, tuple) and step_update[0] == "ema":
+                _require_inexact_state_leaf(path, old_leaf, "ema")
+                _require_inexact_state_leaf(path, win_leaf, "ema")
+                decay = step_update[1]
+                compute_dtype = jnp.result_type(old_leaf.dtype, jnp.float32)
+                decay_f32 = jnp.asarray(decay, dtype=jnp.float32)
+                ema_hi = decay_f32 * old_leaf.astype(compute_dtype) + (
+                    jnp.asarray(1.0, dtype=jnp.float32) - decay_f32
+                ) * win_leaf.astype(compute_dtype)
+                return astype_preserving_sharding(ema_hi, old_leaf.dtype, old_leaf)
+            raise ValueError(f"Unsupported step state reduction: {step_update!r}.")
+
+        return jax.tree_util.tree_map_with_path(
+            _commit, old_state, window_value, is_leaf=lambda x: x is None
+        )
+
+    def __call__(self, old: Any | None, new: Any | None) -> Any | None:
+        if old is None:
+            return new
+        if new is None:
+            return old
+        return self.commit_step(old, new)
+
+
+def make_leaf_state_aggregator(
+    default: LeafStateReduction = "latest",
+    *,
+    rules: (
+        Mapping[str | Callable[[tuple[Any, ...], Any], bool], LeafStateReduction]
+        | Sequence[
+            tuple[str | Callable[[tuple[Any, ...], Any], bool], LeafStateReduction]
+        ]
+    ) = (),
+) -> ModelStateAggregator:
+    """Build a two-stage per-leaf ``model_state`` aggregator.
+
+    Each leaf resolves to a ``(window_reduce, step_update)`` pair matched with
+    first-match-wins precedence over ``rules`` (defaulting to ``default``).
+    String rule keys match dotted PyTree paths using segment-aware ``*`` and
+    ``**`` globs; callable rule keys receive ``(path, leaf)``.
+    """
+
+    resolved_default = _normalize_leaf_state_reduction(default)
+    if isinstance(rules, Mapping):
+        raw_rules: Sequence[Any] = tuple(rules.items())
+    elif isinstance(rules, Sequence) and not isinstance(rules, (str, bytes)):
+        raw_rules = rules
+    else:
+        raise ValueError(
+            "rules must be a mapping or sequence of (matcher, reduction) pairs."
+        )
+
+    compiled_rules: list[
+        tuple[
+            tuple[str, ...] | Callable[[tuple[Any, ...], Any], bool],
+            tuple[str, str | tuple[str, float]],
+        ]
+    ] = []
+    for entry in raw_rules:
+        if not isinstance(entry, tuple | list) or len(entry) != 2:
+            raise ValueError(
+                f"Each leaf state aggregator rule must be a (matcher, reduction) pair, got {entry!r}."
+            )
+        matcher, spec = entry
+        if isinstance(matcher, str):
+            compiled_matcher: (
+                tuple[str, ...] | Callable[[tuple[Any, ...], Any], bool]
+            ) = _validate_state_pattern(matcher)
+        elif callable(matcher):
+            compiled_matcher = matcher
+        else:
+            raise ValueError(
+                f"Leaf state aggregator rule key must be a path pattern string or callable, got {matcher!r}."
+            )
+        compiled_rules.append((compiled_matcher, _normalize_leaf_state_reduction(spec)))
+
+    return _LeafStateAggregator(
+        default=resolved_default,
+        rules=tuple(compiled_rules),
+    )
+
 
 _RNG_STEPS = (
     "make_finetune_update_step, make_finetune_sam_step, "
@@ -153,7 +463,7 @@ def _direct_update_step(
             optimizer, grads, _primary_loss(value, has_aux=has_aux)
         )
         updates, opt_state = optimizer.update(grads, opt_state, trainable)
-        trainable = apply_updates(trainable, updates, stochastic=False)
+        trainable = optimizer.apply_updates(trainable, updates, stochastic=False)
         return trainable, opt_state, value
 
     return step
@@ -164,25 +474,26 @@ def init_rng_streams(seed: int | Any) -> RNGStreams:
 
     root = jax.random.PRNGKey(seed) if isinstance(seed, int) else seed
     forward, sam, stochastic_rounding = jax.random.split(root, 3)
+    quantization = jax.random.fold_in(root, 0x5155414E)
     return RNGStreams(
         forward=forward,
         sam=sam,
         stochastic_rounding=stochastic_rounding,
+        quantization=quantization,
     )
 
 
 def init_step_counters() -> StepCounters:
     """Return zeroed canonical fine-tuning step counters."""
 
-    zero = jnp.asarray(0, dtype=jnp.int32)
     return StepCounters(
-        microstep=zero,
-        attempted_update=zero,
-        successful_update=zero,
-        schedule_step=zero,
-        rank_step=zero,
-        average_step=zero,
-        loss_scale_growth_step=zero,
+        microstep=jnp.asarray(0, dtype=jnp.int32),
+        attempted_update=jnp.asarray(0, dtype=jnp.int32),
+        successful_update=jnp.asarray(0, dtype=jnp.int32),
+        schedule_step=jnp.asarray(0, dtype=jnp.int32),
+        rank_step=jnp.asarray(0, dtype=jnp.int32),
+        average_step=jnp.asarray(0, dtype=jnp.int32),
+        loss_scale_growth_step=jnp.asarray(0, dtype=jnp.int32),
     )
 
 
@@ -191,13 +502,24 @@ def init_accumulation_state(
     accumulation: AccumulationConfig,
     *,
     pending_model_state: Any | None = None,
+    bundle: OptimizerBundle | None = None,
+    exclude_mask: Any | None = None,
 ) -> AccumulationState:
     """Return an empty accumulation state matching a trainable PyTree."""
 
+    if bundle is not None and exclude_mask is not None:
+        raise ValueError(
+            "Pass at most one of bundle or exclude_mask to init_accumulation_state."
+        )
+    resolved_exclude_mask = (
+        bundle.flora_exclude_mask if bundle is not None else exclude_mask
+    )
     zero = jnp.asarray(0, dtype=jnp.int32)
     return AccumulationState(
         config=accumulation,
-        grad_numerator=flora.init_buffer(trainable, accumulation)
+        grad_numerator=flora.init_buffer(
+            trainable, accumulation, exclude_mask=resolved_exclude_mask
+        )
         if accumulation.flora_rank is not None
         else zeros_like_accumulator(
             trainable,
@@ -229,6 +551,13 @@ def init_finetune_step_state(
     rng_seed: int | Any = 0,
     counters: StepCounters | None = None,
     adalora_state: Any | None = None,
+    state_policy: Literal[
+        "frozen",
+        "microbatch_sequential",
+        "optimizer_step_aggregate",
+        "external",
+    ]
+    | None = None,
 ) -> FineTuneStepState:
     """Initialize the canonical composite fine-tuning step state.
 
@@ -239,9 +568,19 @@ def init_finetune_step_state(
     are rejected when the policy keeps none. The optimizer
     state is initialized from the masters when they exist. The default
     ``accumulation`` record tracks the window position only; the optimizer
-    state accumulates gradients.
+    state accumulates gradients. When ``bundle.accumulation_config.steps > 1``
+    and ``model_state`` is provided, ``pending_model_state`` is initialized
+    unless ``state_policy`` explicitly opts out (``"frozen"``,
+    ``"microbatch_sequential"``, or ``"external"``).
     """
 
+    if state_policy is not None and state_policy not in {
+        "frozen",
+        "microbatch_sequential",
+        "optimizer_step_aggregate",
+        "external",
+    }:
+        raise ValueError(f"unknown model state policy: {state_policy!r}.")
     if master_params is None:
         master_params = make_master_params(trainable, bundle.precision_config)
     else:
@@ -250,7 +589,19 @@ def init_finetune_step_state(
     if optimizer_state is None:
         optimizer_state = bundle.init(optimizer_params)
     if accumulation is None:
-        accumulation = _window_accumulation_state(bundle.accumulation_config)
+        pending_template = (
+            _zero_model_state_template(model_state)
+            if (
+                bundle.accumulation_config.steps > 1
+                and model_state is not None
+                and state_policy in (None, "optimizer_step_aggregate")
+            )
+            else None
+        )
+        accumulation = _window_accumulation_state(
+            bundle.accumulation_config,
+            pending_model_state=pending_template,
+        )
     if loss_scale is None:
         loss_scale = init_loss_scale_state(bundle.precision_config)
     return FineTuneStepState(
@@ -282,8 +633,13 @@ def make_master_params(
         lambda leaf: (
             None
             if leaf is None
-            else astype_preserving_sharding(
-                leaf, master_leaf_dtype(leaf.dtype, precision.master_param_dtype)
+            else with_reference_sharding(
+                jnp.array(
+                    leaf,
+                    dtype=master_leaf_dtype(leaf.dtype, precision.master_param_dtype),
+                    copy=True,
+                ),
+                leaf,
             )
         ),
         trainable,
@@ -338,7 +694,7 @@ def make_master_update_step(
             optimizer, grads, _primary_loss(value, has_aux=has_aux)
         )
         updates, opt_state = optimizer.update(grads, opt_state, params)
-        params = apply_updates(params, updates, stochastic=False)
+        params = optimizer.apply_updates(params, updates, stochastic=False)
         visible_params = _cast_tree_like(params, visible_params)
         master_params = None if master_params is None else params
         return visible_params, master_params, opt_state, value
@@ -511,6 +867,7 @@ def make_stateful_loss_scaled_master_update_step(
     ] = "frozen",
     has_aux: bool = False,
     model_state_aggregator: ModelStateAggregator | None = None,
+    pass_quantization_key: bool = False,
 ) -> Callable[..., Any]:
     """Return a model-state/RNG-aware master step with loss scaling.
 
@@ -522,6 +879,15 @@ def make_stateful_loss_scaled_master_update_step(
     ``rng.stochastic_rounding``, which advances only when parameters change.
     """
 
+    if (
+        optimizer.accumulation_config.steps > 1
+        and state_policy == "optimizer_step_aggregate"
+    ):
+        raise ValueError(
+            "make_stateful_loss_scaled_master_update_step does not support "
+            "state_policy='optimizer_step_aggregate' with accumulation.steps > 1; "
+            "use make_finetune_update_step instead."
+        )
     step = _make_stateful_master_step(
         plan,
         loss_fn,
@@ -530,6 +896,8 @@ def make_stateful_loss_scaled_master_update_step(
         has_aux=has_aux,
         model_state_aggregator=model_state_aggregator,
         helper="make_stateful_loss_scaled_master_update_step",
+        pass_quantization_key=pass_quantization_key,
+        manage_model_state=True,
     )
 
     def public_step(*args, **kwargs):
@@ -548,6 +916,8 @@ def _make_stateful_master_step(
     has_aux: bool,
     model_state_aggregator: ModelStateAggregator | None,
     helper: str,
+    pass_quantization_key: bool = False,
+    manage_model_state: bool = True,
 ) -> Callable[..., Any]:
     _check_state_policy(state_policy, model_state_aggregator)
     _check_accumulation_guard(optimizer, helper)
@@ -557,18 +927,24 @@ def _make_stateful_master_step(
         visible_template,
         model_state,
         forward_key,
+        quantization_key,
         loss_scale,
         *args,
         **kwargs,
     ):
         visible = _cast_tree_like(master, visible_template)
+        call_kwargs = (
+            {**kwargs, "quantization_key": quantization_key}
+            if pass_quantization_key
+            else kwargs
+        )
         return _scale_stateful_loss_value(
             loss_fn(
                 plan.combine(visible),
                 _clone_model_state(model_state),
                 forward_key,
                 *args,
-                **kwargs,
+                **call_kwargs,
             ),
             loss_scale,
             has_aux=has_aux,
@@ -589,11 +965,19 @@ def _make_stateful_master_step(
         *args,
         **kwargs,
     ):
+        if pass_quantization_key and "quantization_key" in kwargs:
+            raise TypeError(
+                "got multiple values for keyword argument 'quantization_key' "
+                "when pass_quantization_key=True."
+            )
         precision = optimizer.precision_config
         master_params = _resolve_master_params(visible_params, master_params, precision)
         if loss_scale_state is None:
             loss_scale_state = init_loss_scale_state(precision)
         candidate_rng, forward_key = _next_forward_key(rng)
+        candidate_rng, quant_key = _next_quantization_key(
+            candidate_rng, enabled=pass_quantization_key
+        )
         candidate_rng, sr_key = _next_rounding_key(candidate_rng, precision)
         scale = _current_loss_scale(loss_scale_state, precision)
         (_, (value, proposed_model_state)), scaled_grads = scaled_value_and_grad(
@@ -601,6 +985,7 @@ def _make_stateful_master_step(
             visible_params,
             model_state,
             forward_key,
+            quant_key,
             scale,
             *args,
             **kwargs,
@@ -617,18 +1002,22 @@ def _make_stateful_master_step(
             grads_finite,
             sr_key=sr_key,
         )
-        committed = jnp.logical_and(grads_finite, commit.accepted)
-        model_state = _commit_model_state(
-            state_policy,
-            model_state,
-            proposed_model_state,
-            committed,
-            model_state_aggregator=model_state_aggregator,
-        )
+        grad_committed = jnp.logical_and(grads_finite, commit.accepted)
+        if manage_model_state:
+            model_state, all_finite = _commit_single_step_model_state(
+                state_policy,
+                model_state,
+                proposed_model_state,
+                grad_committed,
+                optimizer=optimizer,
+                model_state_aggregator=model_state_aggregator,
+            )
+        else:
+            all_finite = grad_committed
         rng = _commit_rng(
             rng,
             candidate_rng,
-            committed=committed,
+            committed=grad_committed,
             update_applied=commit.status.update_applied,
         )
         loss_scale_state = _updated_loss_scale_state(
@@ -640,10 +1029,11 @@ def _make_stateful_master_step(
         info = StatefulStepInfo(
             value=value,
             proposed_model_state=proposed_model_state,
-            all_finite=committed,
+            all_finite=all_finite,
             forward_key=forward_key,
             grads_finite=grads_finite,
             update_applied=commit.status.update_applied,
+            quantization_key=quant_key,
         )
         return (
             commit.visible,
@@ -672,6 +1062,8 @@ def make_finetune_update_step(
     ] = "frozen",
     has_aux: bool = False,
     model_state_aggregator: ModelStateAggregator | None = None,
+    pass_quantization_key: bool = False,
+    freeze_model_state_after_steps: int | None = None,
 ) -> Callable[..., Any]:
     """Return a step over visible params plus ``FineTuneStepState``.
 
@@ -683,6 +1075,9 @@ def make_finetune_update_step(
     PyTree, so the step runs under ``jax.jit`` and ``jax.lax.scan``.
     """
 
+    freeze_after = _validate_freeze_model_state_after_steps(
+        freeze_model_state_after_steps
+    )
     inner_step = _make_stateful_master_step(
         plan,
         loss_fn,
@@ -691,6 +1086,8 @@ def make_finetune_update_step(
         has_aux=has_aux,
         model_state_aggregator=model_state_aggregator,
         helper="make_finetune_update_step",
+        pass_quantization_key=pass_quantization_key,
+        manage_model_state=False,
     )
 
     def step(visible_params, step_state: FineTuneStepState, *args, **kwargs):
@@ -699,7 +1096,7 @@ def make_finetune_update_step(
             visible_params,
             master_params,
             opt_state,
-            model_state,
+            _,
             loss_scale_state,
             rng,
             info,
@@ -714,17 +1111,21 @@ def make_finetune_update_step(
             *args,
             **kwargs,
         )
-        step_state = _advance_step_state(
+        step_state, combined_all_finite = _commit_finetune_model_state_and_advance(
             step_state,
             optimizer,
+            state_policy=state_policy,
+            model_state_aggregator=model_state_aggregator,
+            freeze_model_state_after_steps=freeze_after,
             status=status,
-            committed=info.all_finite,
+            grad_committed=info.all_finite,
+            proposed_model_state=info.proposed_model_state,
             optimizer_state=opt_state,
-            model_state=model_state,
             master_params=master_params,
             loss_scale=loss_scale_state,
             rng=rng,
         )
+        info = info._replace(all_finite=combined_all_finite)
         return visible_params, step_state, info
 
     return step
@@ -857,7 +1258,7 @@ def _direct_loss_bundle_step(
         grads = _tree_divide(grads, bundle.normalizer)
         grads = _guard_objective(optimizer, grads, (bundle.loss_sum, bundle.normalizer))
         updates, opt_state = optimizer.update(grads, opt_state, trainable)
-        trainable = apply_updates(trainable, updates, stochastic=False)
+        trainable = optimizer.apply_updates(trainable, updates, stochastic=False)
         return trainable, opt_state, _normalized_loss_bundle(bundle)
 
     return step
@@ -883,6 +1284,15 @@ def make_accumulating_loss_bundle_update_step(
         )
     if accumulation.steps <= 1:
         raise ValueError("stateful accumulation requires accumulation.steps > 1.")
+    if (
+        isinstance(model_state_aggregator, _LeafStateAggregator)
+        and model_state_aggregator.has_non_replace_step_update
+    ):
+        raise ValueError(
+            "make_accumulating_loss_bundle_update_step only supports leaf state "
+            "aggregators whose step_update is 'replace'; use "
+            "make_finetune_update_step for inter-step reductions."
+        )
     value_and_grad = jax.value_and_grad(_loss_bundle_sum, has_aux=True)
 
     def step(trainable, opt_state, accumulation_state, *args, **kwargs):
@@ -893,7 +1303,9 @@ def make_accumulating_loss_bundle_update_step(
         if not isinstance(bundle, LossBundle):
             raise TypeError("loss_fn must return a LossBundle.")
         grads = _cast_gradient_tree(grads, accumulation.accumulate_dtype)
-        all_finite = _tree_all_finite((bundle.loss_sum, bundle.normalizer, grads))
+        all_finite = _tree_all_finite(
+            (bundle.loss_sum, bundle.normalizer, grads, bundle.new_model_state)
+        )
         safe_grads = _select_tree(all_finite, grads, _tree_zeros_like(grads))
         next_accumulation = _accumulate_loss_bundle_state(
             accumulation_state,
@@ -903,6 +1315,7 @@ def make_accumulating_loss_bundle_update_step(
             all_finite=all_finite,
             accumulate_dtype=accumulation.accumulate_dtype,
             model_state_aggregator=model_state_aggregator,
+            exclude_mask=optimizer.flora_exclude_mask,
         )
         accumulated_bundle = _loss_bundle_from_accumulation(next_accumulation)
         boundary = next_accumulation.microsteps_in_window >= accumulation.steps
@@ -927,20 +1340,31 @@ def make_accumulating_loss_bundle_update_step(
             numerator = next_accumulation.grad_numerator
             if accumulation.flora_rank is not None:
                 numerator = flora.reconstruct(
-                    numerator, current_trainable, accumulation
+                    numerator,
+                    current_trainable,
+                    accumulation,
+                    exclude_mask=optimizer.flora_exclude_mask,
                 )
             averaged_grads = _tree_divide(numerator, next_accumulation.normalizer)
             finite = _agree_across_axes(_tree_all_finite(averaged_grads), optimizer)
 
-            def apply_finite(pair):
-                weights, state = pair
-                updates, state = optimizer.update(averaged_grads, state, weights)
-                return apply_updates(weights, updates, stochastic=False), state
+            def apply_finite(triple):
+                weights, state, _ = triple
+                updates, next_state = optimizer.update(averaged_grads, state, weights)
+                candidate = optimizer.apply_updates(weights, updates, stochastic=False)
+                cand_finite = _agree_across_axes(_tree_all_finite(candidate), optimizer)
+                return (
+                    _select_tree(cand_finite, candidate, weights),
+                    _select_tree(cand_finite, next_state, state),
+                    cand_finite,
+                )
 
-            weights, state = _run_if(
-                finite, apply_finite, (current_trainable, current_opt_state)
+            weights, state, cand_finite = _run_if(
+                finite,
+                apply_finite,
+                (current_trainable, current_opt_state, jnp.asarray(False)),
             )
-            return weights, state, finite
+            return weights, state, jnp.logical_and(finite, cand_finite)
 
         # Reconstruct sketches and run the optimizer only at finite boundaries.
         previous_opt_state = opt_state
@@ -959,7 +1383,9 @@ def make_accumulating_loss_bundle_update_step(
             opt_state = _advance_schedule_clocks(
                 opt_state, jnp.logical_and(boundary, jnp.logical_not(attempt_update))
             )
-        reset_accumulation = init_accumulation_state(trainable, accumulation)
+        reset_accumulation = init_accumulation_state(
+            trainable, accumulation, bundle=optimizer
+        )
         if accumulation.flora_rank is not None:
             reset_accumulation = replace(
                 reset_accumulation,
@@ -1104,7 +1530,7 @@ def make_sam_step(
             opt_state,
             trainable,
         )
-        trainable = apply_updates(trainable, updates, stochastic=False)
+        trainable = base_optimizer.apply_updates(trainable, updates, stochastic=False)
         info = SAMStepInfo(
             loss=loss,
             perturbed_loss=perturbed_loss,
@@ -1138,6 +1564,7 @@ def make_stateful_sam_step(
     ] = "microbatch_sequential",
     has_aux: bool = False,
     model_state_aggregator: ModelStateAggregator | None = None,
+    pass_quantization_key: bool = False,
 ) -> Callable[..., Any]:
     """Return a state/RNG-aware SAM/ASAM update step.
 
@@ -1162,6 +1589,8 @@ def make_stateful_sam_step(
         has_aux=has_aux,
         model_state_aggregator=model_state_aggregator,
         master_aware=False,
+        pass_quantization_key=pass_quantization_key,
+        manage_model_state=True,
     )
 
     def step(trainable, opt_state, model_state, rng, *args, **kwargs):
@@ -1188,6 +1617,8 @@ def make_finetune_sam_step(
     ] = "microbatch_sequential",
     has_aux: bool = False,
     model_state_aggregator: ModelStateAggregator | None = None,
+    pass_quantization_key: bool = False,
+    freeze_model_state_after_steps: int | None = None,
 ) -> Callable[..., Any]:
     """Return a SAM/ASAM step over visible params plus ``FineTuneStepState``.
 
@@ -1198,6 +1629,9 @@ def make_finetune_sam_step(
     rejects the update and lowers a dynamic loss scale.
     """
 
+    freeze_after = _validate_freeze_model_state_after_steps(
+        freeze_model_state_after_steps
+    )
     core = _make_sam_core(
         plan=plan,
         base_optimizer=base_optimizer,
@@ -1208,6 +1642,8 @@ def make_finetune_sam_step(
         has_aux=has_aux,
         model_state_aggregator=model_state_aggregator,
         master_aware=True,
+        pass_quantization_key=pass_quantization_key,
+        manage_model_state=False,
     )
 
     def step(visible_params, step_state: FineTuneStepState, *args, **kwargs):
@@ -1216,7 +1652,7 @@ def make_finetune_sam_step(
             visible_params,
             master_params,
             opt_state,
-            model_state,
+            _,
             loss_scale_state,
             rng,
             info,
@@ -1231,17 +1667,21 @@ def make_finetune_sam_step(
             *args,
             **kwargs,
         )
-        step_state = _advance_step_state(
+        step_state, combined_all_finite = _commit_finetune_model_state_and_advance(
             step_state,
             base_optimizer,
+            state_policy=state_policy,
+            model_state_aggregator=model_state_aggregator,
+            freeze_model_state_after_steps=freeze_after,
             status=status,
-            committed=info.all_finite,
+            grad_committed=info.all_finite,
+            proposed_model_state=info.proposed_model_state,
             optimizer_state=opt_state,
-            model_state=model_state,
             master_params=master_params,
             loss_scale=loss_scale_state,
             rng=rng,
         )
+        info = info._replace(all_finite=combined_all_finite)
         return visible_params, step_state, info
 
     return step
@@ -1258,6 +1698,8 @@ def _make_sam_core(
     has_aux: bool,
     model_state_aggregator: ModelStateAggregator | None,
     master_aware: bool,
+    pass_quantization_key: bool = False,
+    manage_model_state: bool = True,
 ) -> Callable[..., Any]:
     config = SAMConfig() if config is None else config
     _check_state_policy(state_policy, model_state_aggregator)
@@ -1271,15 +1713,27 @@ def _make_sam_core(
     precision = base_optimizer.precision_config
 
     def stateful_loss(
-        params, visible_template, model_state, sam_key, scale, *args, **kwargs
+        params,
+        visible_template,
+        model_state,
+        sam_key,
+        quantization_key,
+        scale,
+        *args,
+        **kwargs,
     ):
+        call_kwargs = (
+            {**kwargs, "quantization_key": quantization_key}
+            if pass_quantization_key
+            else kwargs
+        )
         return _scale_stateful_loss_value(
             loss_fn(
                 plan.combine(_cast_tree_like(params, visible_template)),
                 _clone_model_state(model_state),
                 sam_key,
                 *args,
-                **kwargs,
+                **call_kwargs,
             ),
             scale,
             has_aux=has_aux,
@@ -1297,6 +1751,11 @@ def _make_sam_core(
         *args,
         **kwargs,
     ):
+        if pass_quantization_key and "quantization_key" in kwargs:
+            raise TypeError(
+                "got multiple values for keyword argument 'quantization_key' "
+                "when pass_quantization_key=True."
+            )
         if master_aware:
             master_params = _resolve_master_params(
                 visible_params, master_params, precision
@@ -1317,12 +1776,16 @@ def _make_sam_core(
 
         params = visible_params if master_params is None else master_params
         candidate_rng, sam_key = _next_sam_key(rng)
+        candidate_rng, quant_key = _next_quantization_key(
+            candidate_rng, enabled=pass_quantization_key
+        )
         candidate_rng, sr_key = _next_rounding_key(candidate_rng, precision)
         (_, (value, proposed_model_state)), scaled_grads = value_and_grad(
             params,
             visible_params,
             model_state,
             sam_key,
+            quant_key,
             scale,
             *args,
             **kwargs,
@@ -1350,6 +1813,7 @@ def _make_sam_core(
                 visible_params,
                 model_state,
                 sam_key,
+                quant_key,
                 scale,
                 *args,
                 **kwargs,
@@ -1372,18 +1836,22 @@ def _make_sam_core(
             grads_finite,
             sr_key=sr_key,
         )
-        committed = jnp.logical_and(grads_finite, commit.accepted)
-        model_state = _commit_model_state(
-            state_policy,
-            model_state,
-            proposed_model_state,
-            committed,
-            model_state_aggregator=model_state_aggregator,
-        )
+        grad_committed = jnp.logical_and(grads_finite, commit.accepted)
+        if manage_model_state:
+            model_state, all_finite = _commit_single_step_model_state(
+                state_policy,
+                model_state,
+                proposed_model_state,
+                grad_committed,
+                optimizer=base_optimizer,
+                model_state_aggregator=model_state_aggregator,
+            )
+        else:
+            all_finite = grad_committed
         rng = _commit_rng(
             rng,
             candidate_rng,
-            committed=committed,
+            committed=grad_committed,
             update_applied=commit.status.update_applied,
         )
         if master_aware:
@@ -1407,7 +1875,7 @@ def _make_sam_core(
                 replicated_axis_names=config.replicated_axis_names,
             ),
             perturbation_norm=perturbation_norm,
-            all_finite=committed,
+            all_finite=all_finite,
             failed_pass=jnp.where(
                 first_finite,
                 jnp.where(second_finite, 0, 2),
@@ -1415,6 +1883,7 @@ def _make_sam_core(
             ),
             sam_key=sam_key,
             update_applied=commit.status.update_applied,
+            quantization_key=quant_key,
         )
         return (
             commit.visible,
@@ -1588,11 +2057,15 @@ def _accumulate_loss_bundle_state(
     accumulation: AccumulationConfig,
     accumulate_dtype: Any,
     model_state_aggregator: ModelStateAggregator | None = None,
+    exclude_mask: Any | None = None,
 ) -> AccumulationState:
     bundle = _promote_loss_bundle(bundle, accumulate_dtype)
+    next_microsteps = state.microsteps_in_window + jnp.asarray(1, dtype=jnp.int32)
     return replace(
         state,
-        grad_numerator=flora.accumulate(state.grad_numerator, grads, accumulation)
+        grad_numerator=flora.accumulate(
+            state.grad_numerator, grads, accumulation, exclude_mask=exclude_mask
+        )
         if accumulation.flora_rank is not None
         else _tree_add(state.grad_numerator, grads),
         loss_sum=state.loss_sum + bundle.loss_sum,
@@ -1607,14 +2080,14 @@ def _accumulate_loss_bundle_state(
             state.aux_normalizers,
             bundle.aux_normalizers,
         ),
-        microsteps_in_window=state.microsteps_in_window
-        + jnp.asarray(1, dtype=jnp.int32),
+        microsteps_in_window=next_microsteps,
         all_finite=jnp.logical_and(state.all_finite, all_finite),
         pending_model_state=_merge_pending_model_state(
             state.pending_model_state,
             bundle.new_model_state,
             model_state_aggregator,
             current_state_valid=state.pending_model_state_valid,
+            window_count=next_microsteps,
         ),
         pending_model_state_valid=(
             state.pending_model_state_valid
@@ -1642,13 +2115,29 @@ def _merge_pending_model_state(
     model_state_aggregator: ModelStateAggregator | None,
     *,
     current_state_valid: Any,
+    window_count: Any,
 ) -> Any | None:
     if model_state_aggregator is None:
         return new_state
     if new_state is None:
         return current_state
     if current_state is None:
+        if isinstance(model_state_aggregator, _LeafStateAggregator):
+            return model_state_aggregator.seed_window(new_state, new_state)
         return new_state
+    if isinstance(model_state_aggregator, _LeafStateAggregator):
+        merged_state = model_state_aggregator.reduce_window(
+            current_state, new_state, window_count
+        )
+        seeded_state = jax.tree.map(
+            lambda seeded, ref: (
+                None if seeded is None else with_reference_sharding(seeded, ref)
+            ),
+            model_state_aggregator.seed_window(new_state, new_state),
+            current_state,
+            is_leaf=lambda x: x is None,
+        )
+        return _select_tree(current_state_valid, merged_state, seeded_state)
     merged_state = model_state_aggregator(current_state, new_state)
     return _select_tree(current_state_valid, merged_state, new_state)
 
@@ -2090,7 +2579,7 @@ def _apply_parameter_updates(
     key: jax.Array | None,
 ) -> Any:
     if optimizer.precision_config.parameter_rounding != "stochastic":
-        return apply_updates(params, updates, stochastic=False)
+        return optimizer.apply_updates(params, updates, stochastic=False)
     partition_axes = optimizer.gradient_policy.partition_axis_names
     if partition_axes is not None:
         # Parameter shards need independent noise; replicas share the key so
@@ -2098,7 +2587,7 @@ def _apply_parameter_updates(
         key = jax.random.fold_in(
             cast(jax.Array, key), jax.lax.axis_index(partition_axes)
         )
-    return apply_updates(params, updates, key, stochastic=True)
+    return optimizer.apply_updates(params, updates, key=key, stochastic=True)
 
 
 def _guard_objective(optimizer, grads, objective):
@@ -2208,19 +2697,25 @@ def _advance_step_state(
     master_params: Any | None,
     loss_scale: LossScaleState | None,
     rng: RNGStreams | None,
+    accumulation: AccumulationState | None = None,
 ) -> FineTuneStepState:
-    return replace(
-        step_state,
-        optimizer_state=optimizer_state,
-        model_state=model_state,
-        master_params=master_params,
-        accumulation=replace(
+    next_accumulation = (
+        replace(
             step_state.accumulation,
             microsteps_in_window=jnp.asarray(
                 status.microsteps_in_window,
                 dtype=jnp.asarray(step_state.accumulation.microsteps_in_window).dtype,
             ),
-        ),
+        )
+        if accumulation is None
+        else accumulation
+    )
+    return replace(
+        step_state,
+        optimizer_state=optimizer_state,
+        model_state=model_state,
+        master_params=master_params,
+        accumulation=next_accumulation,
         loss_scale=loss_scale,
         counters=_advance_step_counters(
             step_state.counters,
@@ -2233,25 +2728,253 @@ def _advance_step_state(
     )
 
 
-def _window_accumulation_state(accumulation: AccumulationConfig) -> AccumulationState:
+def _validate_freeze_model_state_after_steps(value: int | None) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, Integral) or int(value) < 0:
+        raise ValueError(
+            "freeze_model_state_after_steps must be None or a non-negative integer."
+        )
+    return int(value)
+
+
+def _zero_model_state_template(model_state: Any) -> Any:
+    """Allocate a distinct zeroed template matching ``model_state`` for donation safety."""
+
+    return jax.tree.map(
+        lambda leaf: (
+            leaf
+            if leaf is None or not hasattr(leaf, "dtype")
+            else zeros_like_preserving_sharding(leaf)
+        ),
+        model_state,
+        is_leaf=lambda x: x is None,
+    )
+
+
+def _model_state_is_finite(
+    state_policy: str,
+    model_state: Any | None,
+    optimizer: OptimizerBundle,
+) -> jax.Array:
+    if (
+        state_policy not in ("microbatch_sequential", "optimizer_step_aggregate")
+        or model_state is None
+    ):
+        return jnp.asarray(True)
+    return _agree_across_axes(_tree_all_finite(model_state), optimizer)
+
+
+def _commit_single_step_model_state(
+    state_policy: str,
+    old_state: Any | None,
+    proposed_state: Any | None,
+    grad_committed: Any,
+    *,
+    optimizer: OptimizerBundle,
+    model_state_aggregator: ModelStateAggregator | None = None,
+    unfrozen: Any | None = None,
+) -> tuple[Any | None, Any]:
+    if state_policy in {"frozen", "external"} or proposed_state is None:
+        return old_state, grad_committed
+    if old_state is None:
+        return None, grad_committed
+    proposed_finite = _model_state_is_finite(state_policy, proposed_state, optimizer)
+    if state_policy == "optimizer_step_aggregate":
+        if model_state_aggregator is None:
+            raise NotImplementedError(
+                "optimizer_step_aggregate requires a model-provided state "
+                "aggregation hook."
+            )
+        merged = (
+            model_state_aggregator.commit_step(old_state, proposed_state)
+            if isinstance(model_state_aggregator, _LeafStateAggregator)
+            else model_state_aggregator(old_state, proposed_state)
+        )
+        state_finite = jnp.logical_and(
+            proposed_finite,
+            _agree_across_axes(_tree_all_finite(merged), optimizer),
+        )
+    else:
+        merged = proposed_state
+        state_finite = proposed_finite
+    combined_finite = jnp.logical_and(grad_committed, state_finite)
+    should_update = (
+        combined_finite
+        if unfrozen is None
+        else jnp.logical_and(combined_finite, unfrozen)
+    )
+    next_state = _select_tree(should_update, merged, old_state)
+    return next_state, combined_finite
+
+
+def _commit_finetune_model_state_and_advance(
+    step_state: FineTuneStepState,
+    optimizer: OptimizerBundle,
+    *,
+    state_policy: str,
+    model_state_aggregator: ModelStateAggregator | None,
+    freeze_model_state_after_steps: int | None,
+    status: UpdateStatus,
+    grad_committed: Any,
+    proposed_model_state: Any | None,
+    optimizer_state: Any,
+    master_params: Any | None,
+    loss_scale: LossScaleState | None,
+    rng: RNGStreams | None,
+) -> tuple[FineTuneStepState, Any]:
+    old_model_state = step_state.model_state
+    acc = step_state.accumulation
+    accumulates = optimizer.accumulation_config.steps > 1
+    unfrozen = (
+        None
+        if freeze_model_state_after_steps is None
+        else step_state.counters.successful_update < freeze_model_state_after_steps
+    )
+    next_accumulation: AccumulationState | None = None
+
+    if (
+        state_policy != "optimizer_step_aggregate"
+        or not accumulates
+        or old_model_state is None
+        or proposed_model_state is None
+    ):
+        next_model_state, combined_all_finite = _commit_single_step_model_state(
+            state_policy,
+            old_model_state,
+            proposed_model_state,
+            grad_committed,
+            optimizer=optimizer,
+            model_state_aggregator=model_state_aggregator,
+            unfrozen=unfrozen,
+        )
+    else:
+        if model_state_aggregator is None:
+            raise NotImplementedError(
+                "optimizer_step_aggregate requires a model-provided state aggregation hook."
+            )
+        if acc.pending_model_state is None:
+            raise ValueError(
+                "make_finetune_update_step with state_policy='optimizer_step_aggregate' "
+                "and accumulation.steps > 1 requires FineTuneStepState.accumulation."
+                "pending_model_state to be initialized; build step_state with "
+                "init_finetune_step_state(bundle, trainable, model_state=..., "
+                "state_policy='optimizer_step_aggregate') or omit state_policy."
+            )
+
+        proposed_finite = _model_state_is_finite(
+            state_policy, proposed_model_state, optimizer
+        )
+        next_microsteps = jnp.asarray(
+            status.microsteps_in_window,
+            dtype=jnp.asarray(acc.microsteps_in_window).dtype,
+        )
+        window_count = acc.microsteps_in_window + jnp.asarray(1, dtype=jnp.int32)
+        boundary = jnp.logical_not(status.accumulating)
+        window_closed = jnp.logical_and(boundary, next_microsteps == 0)
+        boundary_rolled_back = jnp.logical_and(boundary, jnp.logical_not(window_closed))
+        window_model_state_finite = jnp.logical_and(acc.all_finite, proposed_finite)
+
+        if isinstance(model_state_aggregator, _LeafStateAggregator):
+            seeded = model_state_aggregator.seed_window(
+                old_model_state, proposed_model_state
+            )
+            reduced = model_state_aggregator.reduce_window(
+                acc.pending_model_state, proposed_model_state, window_count
+            )
+            candidate_pending = _select_tree(
+                acc.pending_model_state_valid, reduced, seeded
+            )
+            committed_state = model_state_aggregator.commit_step(
+                old_model_state, candidate_pending
+            )
+        else:
+            base = _select_tree(
+                acc.pending_model_state_valid,
+                acc.pending_model_state,
+                old_model_state,
+            )
+            candidate_pending = model_state_aggregator(base, proposed_model_state)
+            committed_state = candidate_pending
+
+        step_ok = jnp.logical_and(grad_committed, window_model_state_finite)
+        next_pending_in_window = _select_tree(
+            step_ok, candidate_pending, acc.pending_model_state
+        )
+        next_valid_in_window = jnp.where(
+            step_ok, jnp.asarray(True), acc.pending_model_state_valid
+        )
+        committed_finite = jnp.logical_and(
+            step_ok,
+            _agree_across_axes(_tree_all_finite(committed_state), optimizer),
+        )
+        boundary_commit = jnp.logical_and(status.update_applied, committed_finite)
+        should_update = (
+            boundary_commit
+            if unfrozen is None
+            else jnp.logical_and(boundary_commit, unfrozen)
+        )
+        next_model_state = _select_tree(should_update, committed_state, old_model_state)
+
+        # Reset pending_model_state to a fresh zeroed template when the window
+        # closes so donated FineTuneStepState arguments never alias model_state
+        # buffers. If a boundary candidate overflowed and rolled back optimizer
+        # state (next_microsteps > 0), keep the pending window aligned with it.
+        reset_pending = _zero_model_state_template(old_model_state)
+        next_accumulation = replace(
+            acc,
+            microsteps_in_window=next_microsteps,
+            all_finite=jnp.where(
+                window_closed,
+                jnp.asarray(True),
+                jnp.where(boundary_rolled_back, acc.all_finite, step_ok),
+            ),
+            pending_model_state=_select_tree(
+                window_closed, reset_pending, next_pending_in_window
+            ),
+            pending_model_state_valid=jnp.where(
+                window_closed, jnp.asarray(False), next_valid_in_window
+            ),
+        )
+        combined_all_finite = jnp.where(boundary, committed_finite, step_ok)
+
+    next_step_state = _advance_step_state(
+        step_state,
+        optimizer,
+        status=status,
+        committed=grad_committed,
+        optimizer_state=optimizer_state,
+        model_state=next_model_state,
+        master_params=master_params,
+        loss_scale=loss_scale,
+        rng=rng,
+        accumulation=next_accumulation,
+    )
+    return next_step_state, combined_all_finite
+
+
+def _window_accumulation_state(
+    accumulation: AccumulationConfig,
+    *,
+    pending_model_state: Any | None = None,
+) -> AccumulationState:
     """Return an accumulation record that tracks the window position only.
 
     Composite steps accumulate gradients in the optimizer state, so the record
     holds no gradient-sized buffer.
     """
 
-    zero = jnp.asarray(0, dtype=accumulation.accumulate_dtype)
     return AccumulationState(
         grad_numerator=None,
-        loss_sum=zero,
-        normalizer=zero,
+        loss_sum=jnp.asarray(0, dtype=accumulation.accumulate_dtype),
+        normalizer=jnp.asarray(0, dtype=accumulation.accumulate_dtype),
         metric_sums={},
         metric_normalizers={},
         aux_sums={},
         aux_normalizers={},
         microsteps_in_window=jnp.asarray(0, dtype=jnp.int32),
         all_finite=jnp.asarray(True),
-        pending_model_state=None,
+        pending_model_state=pending_model_state,
         pending_model_state_valid=jnp.asarray(False),
     )
 
@@ -2352,10 +3075,6 @@ def _check_state_policy(
     state_policy: str,
     model_state_aggregator: ModelStateAggregator | None = None,
 ) -> None:
-    if state_policy == "optimizer_step_aggregate" and model_state_aggregator is None:
-        raise NotImplementedError(
-            "optimizer_step_aggregate requires a model-provided state aggregation hook."
-        )
     if state_policy not in {
         "frozen",
         "microbatch_sequential",
@@ -2363,6 +3082,18 @@ def _check_state_policy(
         "external",
     }:
         raise ValueError(f"unknown model state policy: {state_policy!r}.")
+    if state_policy == "optimizer_step_aggregate" and model_state_aggregator is None:
+        raise NotImplementedError(
+            "optimizer_step_aggregate requires a model-provided state aggregation hook."
+        )
+    if (
+        model_state_aggregator is not None
+        and state_policy != "optimizer_step_aggregate"
+    ):
+        raise ValueError(
+            "model_state_aggregator is only supported with "
+            "state_policy='optimizer_step_aggregate'."
+        )
 
 
 def _next_forward_key(rng: RNGStreams | None) -> tuple[RNGStreams | None, Any | None]:
@@ -2379,26 +3110,18 @@ def _next_sam_key(rng: RNGStreams | None) -> tuple[RNGStreams | None, Any | None
     return replace(rng, sam=sam), sam_key
 
 
-def _commit_model_state(
-    state_policy: str,
-    old_state: Any | None,
-    proposed_state: Any | None,
-    all_finite: Any,
-    *,
-    model_state_aggregator: ModelStateAggregator | None = None,
-) -> Any | None:
-    if state_policy in {"frozen", "external"} or proposed_state is None:
-        return old_state
-    if old_state is None:
-        return None
-    if state_policy == "optimizer_step_aggregate":
-        if model_state_aggregator is None:
-            raise NotImplementedError(
-                "optimizer_step_aggregate requires a model-provided state "
-                "aggregation hook."
-            )
-        proposed_state = model_state_aggregator(old_state, proposed_state)
-    return _select_tree(all_finite, proposed_state, old_state)
+def _next_quantization_key(
+    rng: RNGStreams | None, *, enabled: bool
+) -> tuple[RNGStreams | None, Any | None]:
+    if not enabled:
+        return rng, None
+    if rng is None:
+        raise ValueError(
+            "pass_quantization_key=True draws keys from "
+            "RNGStreams.quantization; pass rng from init_rng_streams."
+        )
+    stream, key = jax.random.split(rng.quantization)
+    return replace(rng, quantization=stream), key
 
 
 def _next_rounding_key(
@@ -2435,6 +3158,7 @@ def _commit_rng(
         forward=pick(committed, "forward"),
         sam=pick(committed, "sam"),
         stochastic_rounding=pick(update_applied, "stochastic_rounding"),
+        quantization=pick(committed, "quantization"),
     )
 
 
@@ -2496,11 +3220,14 @@ def _perturb_label(label: str, group: Any, config: SAMConfig | ASAMConfig) -> bo
         terms.update(str(tag).lower() for tag in getattr(group, "tags", ()))
     if not config.perturb_bias and any("bias" in term for term in terms):
         return False
-    return not (not config.perturb_norm and any("norm" in term for term in terms))
+    if not config.perturb_norm and any("norm" in term for term in terms):
+        return False
+    return not (not config.perturb_quant_params and bool(terms & QUANT_PARAM_TERMS))
 
 
 __all__ = (
     "AccumulatingLossBundleInfo",
+    "LeafStateReduction",
     "ModelStateAggregator",
     "SAMStepInfo",
     "StatefulSAMStepInfo",
@@ -2512,6 +3239,7 @@ __all__ = (
     "make_accumulating_loss_bundle_update_step",
     "make_finetune_sam_step",
     "make_finetune_update_step",
+    "make_leaf_state_aggregator",
     "make_loss_bundle_update_step",
     "make_loss_scaled_master_update_step",
     "make_master_params",

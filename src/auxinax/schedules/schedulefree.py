@@ -33,11 +33,17 @@ from auxinax.optim.psgd import (
 )
 from auxinax.schedules.wsd import _make_wsd_schedule_pair, wsd_schedule
 from auxinax.utils import (
+    _apply_validated_projection,
     _fresh_prng_key,
+    _is_aux_leaf,
+    _is_mask_callable,
     _reject_complex_tree,
+    _require_trainable_tree,
     _safe_increment,
     _stochastic_round_bf16,
     _validate_nonnegative_static_scalar,
+    astype_preserving_sharding,
+    with_reference_sharding,
 )
 
 
@@ -142,11 +148,11 @@ def _make_dual_schedule_fn(
         return jax.tree.map(
             lambda label: (
                 None
-                if label is None
+                if _is_aux_leaf(label)
                 else (matrix_lr if label == matrix_label else adam_lr)
             ),
             labels,
-            is_leaf=lambda x: x is None,
+            is_leaf=_is_aux_leaf,
         )
 
     return dual_schedule_fn
@@ -191,6 +197,8 @@ def schedule_free(
     lr_max_init: float = 1e-8,
     adamc_weight_decay: float = 0.0,
     adamc_weight_decay_mask: Any | Callable[[optax.Params], Any] | None = None,
+    averaging_mask: Any | Callable[[optax.Params], Any] | None = None,
+    project_fn: Callable[[Any], Any] | None = None,
 ) -> optax.GradientTransformationExtraArgs:
     """Schedule-Free wrapper with optional ScheduleFree+ components.
 
@@ -224,32 +232,70 @@ def schedule_free(
 
     wrapper_extra_arg_names = frozenset(("function_value", "loss", "value"))
 
-    def _tree_scalar_like_params(value, params):
+    def _tree_scalar_like_params(value, params, active_mask=None):
+        if active_mask is None:
+            return jax.tree.map(
+                lambda x: (
+                    None if _is_aux_leaf(x) else jnp.asarray(value, dtype=jnp.float32)
+                ),
+                params,
+                is_leaf=_is_aux_leaf,
+            )
         return jax.tree.map(
-            lambda x: jnp.asarray(value, dtype=jnp.float32) if x is not None else None,
+            lambda x, active: (
+                jnp.asarray(value, dtype=jnp.float32)
+                if (not _is_aux_leaf(x) and active)
+                else None
+            ),
             params,
-            is_leaf=lambda x: x is None,
+            active_mask,
+            is_leaf=_is_aux_leaf,
         )
 
     def _broadcast_to_params(tree_or_scalar, params):
-        params_structure = jax.tree.structure(params, is_leaf=lambda x: x is None)
+        params_structure = jax.tree.structure(params, is_leaf=_is_aux_leaf)
         try:
-            tree_structure = jax.tree.structure(
-                tree_or_scalar, is_leaf=lambda x: x is None
-            )
+            tree_structure = jax.tree.structure(tree_or_scalar, is_leaf=_is_aux_leaf)
         except TypeError:
             tree_structure = None
         if tree_structure != params_structure:
             tree_or_scalar = jax.tree.map(
-                lambda _: tree_or_scalar, params, is_leaf=lambda x: x is None
+                lambda x: None if _is_aux_leaf(x) else tree_or_scalar,
+                params,
+                is_leaf=_is_aux_leaf,
             )
         return tree_or_scalar
 
+    def _resolve_averaging_mask(params):
+        if averaging_mask is None:
+            return jax.tree.map(
+                lambda x: not _is_aux_leaf(x),
+                params,
+                is_leaf=_is_aux_leaf,
+            )
+        raw_mask = (
+            averaging_mask(params)
+            if _is_mask_callable(averaging_mask)
+            else averaging_mask
+        )
+        resolved = _broadcast_to_params(raw_mask, params)
+
+        def _normalize_leaf(p, m):
+            if _is_aux_leaf(p) or _is_aux_leaf(m):
+                return False
+            if getattr(m, "ndim", 0) != 0:
+                raise ValueError(
+                    "schedule_free averaging_mask leaves must be scalar booleans or None."
+                )
+            return bool(m)
+
+        return jax.tree.map(_normalize_leaf, params, resolved, is_leaf=_is_aux_leaf)
+
     def _as_float32_tree(tree):
         return jax.tree.map(
-            lambda x: jnp.asarray(x, dtype=jnp.float32) if x is not None else None,
+            lambda x: None if _is_aux_leaf(x) else jnp.asarray(x, dtype=jnp.float32),
             tree,
-            is_leaf=lambda x: x is None,
+            is_leaf=_is_aux_leaf,
         )
 
     def _resolve_learning_rate(count, params):
@@ -261,15 +307,24 @@ def schedule_free(
         lr_tree = _broadcast_to_params(lr_tree, params)
         return _as_float32_tree(lr_tree)
 
-    def _sum_abs_tree(tree):
-        leaves = [
-            x
-            for x in jax.tree.leaves(tree, is_leaf=lambda x: x is None)
-            if x is not None
-        ]
+    def _sum_abs_tree(tree, z):
+        leaves = jax.tree.leaves(
+            jax.tree.map(
+                lambda x, zi: (
+                    jnp.sum(jnp.abs(x.astype(jnp.float32)))
+                    if (not _is_aux_leaf(x) and not _is_aux_leaf(zi))
+                    else None
+                ),
+                tree,
+                z,
+                is_leaf=_is_aux_leaf,
+            ),
+            is_leaf=_is_aux_leaf,
+        )
         total = jnp.asarray(0.0, dtype=jnp.float32)
         for leaf in leaves:
-            total = total + jnp.sum(jnp.abs(leaf.astype(jnp.float32)))
+            if not _is_aux_leaf(leaf):
+                total = total + leaf
         return total
 
     def _inner_product_correction(updates, params, z, beta_ratio):
@@ -283,18 +338,22 @@ def schedule_free(
                         g.astype(jnp.float32)
                         * (zi.astype(jnp.float32) - y.astype(jnp.float32))
                     )
-                    if (g is not None and y is not None and zi is not None)
+                    if (
+                        not _is_aux_leaf(g)
+                        and not _is_aux_leaf(y)
+                        and not _is_aux_leaf(zi)
+                    )
                     else None
                 ),
                 updates,
                 params,
                 z,
-                is_leaf=lambda x: x is None,
+                is_leaf=_is_aux_leaf,
             ),
-            is_leaf=lambda x: x is None,
+            is_leaf=_is_aux_leaf,
         )
         total = sum(
-            (leaf for leaf in leaves if leaf is not None),
+            (leaf for leaf in leaves if not _is_aux_leaf(leaf)),
             jnp.asarray(0.0, dtype=jnp.float32),
         )
         return beta_ratio * total
@@ -315,13 +374,13 @@ def schedule_free(
     def _weight_decay_mask_tree(params):
         if adamc_weight_decay_mask is None:
             return jax.tree.map(
-                lambda x: True if x is not None else None,
+                lambda x: None if _is_aux_leaf(x) else True,
                 params,
-                is_leaf=lambda x: x is None,
+                is_leaf=_is_aux_leaf,
             )
         mask = (
             adamc_weight_decay_mask(params)
-            if callable(adamc_weight_decay_mask)
+            if _is_mask_callable(adamc_weight_decay_mask)
             else adamc_weight_decay_mask
         )
         return _broadcast_to_params(mask, params)
@@ -329,25 +388,30 @@ def schedule_free(
     base_optimizer = optax.with_extra_args_support(base_optimizer)
 
     def init_fn(params):
+        _require_trainable_tree(params, caller="schedule_free")
         _reject_complex_tree(params, "Schedule-Free")
         state_key = _fresh_prng_key(key)
+        active_mask = _resolve_averaging_mask(params)
         z = jax.tree.map(
-            lambda t: (
-                jnp.array(t, dtype=state_dtype, copy=True) if t is not None else None
+            lambda t, active: (
+                with_reference_sharding(jnp.array(t, dtype=state_dtype, copy=True), t)
+                if (not _is_aux_leaf(t) and active)
+                else None
             ),
             params,
-            is_leaf=lambda x: x is None,
+            active_mask,
+            is_leaf=_is_aux_leaf,
         )
 
         return ScheduleFreeState(
             b1=jnp.asarray(b1, dtype=jnp.float32),
-            weight_sum=_tree_scalar_like_params(0.0, params),
+            weight_sum=_tree_scalar_like_params(0.0, params, active_mask),
             step_count=jnp.zeros([], dtype=jnp.int32),
             base_state=base_optimizer.init(params),
             z=z,
             key=state_key,
-            lr_max=_tree_scalar_like_params(lr_max_init, params),
-            scheduled_lr=_tree_scalar_like_params(0.0, params),
+            lr_max=_tree_scalar_like_params(lr_max_init, params, active_mask),
+            scheduled_lr=_tree_scalar_like_params(0.0, params, active_mask),
             grad_l1_ema=jnp.asarray(0.0, dtype=jnp.float32),
             grad_l1_ema_corr=jnp.asarray(0.0, dtype=jnp.float32),
             polyak_lr=jnp.asarray(1.0, dtype=jnp.float32),
@@ -368,8 +432,8 @@ def schedule_free(
 
         next_state_key, sr_key = jax.random.split(state.key, 2)
         lr_tree = _resolve_learning_rate(state.step_count, params)
-        lr_leaves = jax.tree.leaves(lr_tree, is_leaf=lambda x: x is None)
-        if any(x is not None and x.shape != () for x in lr_leaves):
+        lr_leaves = jax.tree.leaves(lr_tree, is_leaf=_is_aux_leaf)
+        if any(not _is_aux_leaf(x) and x.shape != () for x in lr_leaves):
             raise ValueError(
                 "schedule_free learning-rate leaves must be scalar values. "
                 "Return one scalar or a PyTree of scalar leaves from callable "
@@ -415,7 +479,7 @@ def schedule_free(
         )
 
         if polyak:
-            grad_l1 = _sum_abs_tree(updates)
+            grad_l1 = _sum_abs_tree(updates, state.z)
             ip_term = _inner_product_correction(updates, params, state.z, beta_ratio)
             f_value = jnp.asarray(function_value, dtype=jnp.float32)
             if polyak_axis_name is not None:
@@ -442,22 +506,36 @@ def schedule_free(
             polyak_lr = jnp.asarray(1.0, dtype=jnp.float32)
 
         effective_lr_tree = jax.tree.map(
-            lambda lr: lr * polyak_lr if lr is not None else None,
+            lambda lr, zi: (
+                None if (_is_aux_leaf(zi) or _is_aux_leaf(lr)) else lr * polyak_lr
+            ),
             lr_tree,
-            is_leaf=lambda x: x is None,
+            state.z,
+            is_leaf=_is_aux_leaf,
         )
         current_lr_max = (
             state.lr_max
             if state.lr_max is not None
-            else _tree_scalar_like_params(lr_max_init, params)
+            else jax.tree.map(
+                lambda x, zi: (
+                    None
+                    if (_is_aux_leaf(x) or _is_aux_leaf(zi))
+                    else jnp.asarray(lr_max_init, dtype=jnp.float32)
+                ),
+                params,
+                state.z,
+                is_leaf=_is_aux_leaf,
+            )
         )
         lr_max = jax.tree.map(
             lambda old, lr: (
-                jnp.maximum(old, lr) if old is not None and lr is not None else old
+                jnp.maximum(old, lr)
+                if (not _is_aux_leaf(old) and not _is_aux_leaf(lr))
+                else old
             ),
             current_lr_max,
             effective_lr_tree,
-            is_leaf=lambda x: x is None,
+            is_leaf=_is_aux_leaf,
         )
 
         lr_for_weight_tree = lr_max if use_lr_max else effective_lr_tree
@@ -466,35 +544,35 @@ def schedule_free(
         elif weighting_mode in (WeightingMode.PRACTICAL, WeightingMode.POWER):
             base_weight_tree = jax.tree.map(
                 lambda x: (
-                    jnp.power(x, float(weight_lr_power)) if x is not None else None
+                    None if _is_aux_leaf(x) else jnp.power(x, float(weight_lr_power))
                 ),
                 lr_for_weight_tree,
-                is_leaf=lambda x: x is None,
+                is_leaf=_is_aux_leaf,
             )
         else:  # THEORETICAL
             base_weight_tree = jax.tree.map(
-                lambda x: jnp.ones_like(x) if x is not None else None,
+                lambda x: None if _is_aux_leaf(x) else jnp.ones_like(x),
                 lr_for_weight_tree,
-                is_leaf=lambda x: x is None,
+                is_leaf=_is_aux_leaf,
             )
 
         step_weight = jnp.power(state.step_count.astype(jnp.float32) + 1.0, float(r))
         weight_tree = jax.tree.map(
-            lambda w: w * step_weight if w is not None else None,
+            lambda w: None if _is_aux_leaf(w) else w * step_weight,
             base_weight_tree,
-            is_leaf=lambda x: x is None,
+            is_leaf=_is_aux_leaf,
         )
 
         in_c_warmup = state.step_count < int(c_warmup)
         new_weight_sum = jax.tree.map(
             lambda acc, w: (
                 jnp.where(in_c_warmup, acc, acc + w)
-                if (acc is not None and w is not None)
+                if (not _is_aux_leaf(acc) and not _is_aux_leaf(w))
                 else acc
             ),
             state.weight_sum,
             weight_tree,
-            is_leaf=lambda x: x is None,
+            is_leaf=_is_aux_leaf,
         )
         ck_tree = jax.tree.map(
             lambda w, sum_w: (
@@ -503,30 +581,35 @@ def schedule_free(
                     1.0,
                     jnp.where(sum_w > 0.0, w / jnp.maximum(sum_w, 1e-30), 0.0),
                 )
-                if (w is not None and sum_w is not None)
+                if (not _is_aux_leaf(w) and not _is_aux_leaf(sum_w))
                 else None
             ),
             weight_tree,
             new_weight_sum,
-            is_leaf=lambda x: x is None,
+            is_leaf=_is_aux_leaf,
         )
 
         scaled_base_updates = jax.tree.map(
-            lambda u: u.astype(jnp.float32) * polyak_lr if u is not None else None,
+            lambda u, zi: (
+                None
+                if (_is_aux_leaf(u) or _is_aux_leaf(zi))
+                else u.astype(jnp.float32) * polyak_lr
+            ),
             base_updates,
-            is_leaf=lambda x: x is None,
+            state.z,
+            is_leaf=_is_aux_leaf,
         )
 
         if adamc_weight_decay != 0.0:
             mask_tree = _weight_decay_mask_tree(params)
 
             def _adamc_decay_update(y, lr, mask):
-                if y is None or lr is None:
+                if _is_aux_leaf(y) or _is_aux_leaf(lr):
                     return None
                 decay = (
                     -jnp.square(lr) * float(adamc_weight_decay) * y.astype(jnp.float32)
                 )
-                if mask is None:
+                if _is_aux_leaf(mask):
                     return jnp.zeros_like(decay)
                 if isinstance(mask, bool):
                     return decay if mask else jnp.zeros_like(decay)
@@ -537,32 +620,37 @@ def schedule_free(
                 params,
                 effective_lr_tree,
                 mask_tree,
-                is_leaf=lambda x: x is None,
+                is_leaf=_is_aux_leaf,
             )
         else:
             adamc_decay_updates = jax.tree.map(
-                lambda x: None if x is None else jnp.zeros_like(x, dtype=jnp.float32),
+                lambda x, zi: (
+                    None
+                    if (_is_aux_leaf(x) or _is_aux_leaf(zi))
+                    else jnp.zeros_like(x, dtype=jnp.float32)
+                ),
                 params,
-                is_leaf=lambda x: x is None,
+                state.z,
+                is_leaf=_is_aux_leaf,
             )
 
         z_updates = jax.tree.map(
             lambda u, d: (
                 None
-                if u is None and d is None
-                else ((0.0 if u is None else u) + (0.0 if d is None else d))
+                if (_is_aux_leaf(u) and _is_aux_leaf(d))
+                else ((0.0 if _is_aux_leaf(u) else u) + (0.0 if _is_aux_leaf(d) else d))
             ),
             scaled_base_updates,
             adamc_decay_updates,
-            is_leaf=lambda x: x is None,
+            is_leaf=_is_aux_leaf,
         )
 
-        leaves, treedef = jax.tree.flatten(state.z, is_leaf=lambda x: x is None)
+        leaves, treedef = jax.tree.flatten(state.z, is_leaf=_is_aux_leaf)
         subkeys = jax.random.split(sr_key, len(leaves))
         keys_tree = jax.tree.unflatten(treedef, list(subkeys))
 
         def _safe_z_update(z_old, u, k):
-            if z_old is None or u is None:
+            if _is_aux_leaf(z_old) or _is_aux_leaf(u):
                 return z_old
             sum_f32 = z_old.astype(jnp.float32) + u.astype(jnp.float32)
             if getattr(z_old, "dtype", None) == jnp.bfloat16:
@@ -574,16 +662,48 @@ def schedule_free(
             state.z,
             z_updates,
             keys_tree,
-            is_leaf=lambda x: x is None,
+            is_leaf=_is_aux_leaf,
         )
 
+        if project_fn is not None:
+
+            def _candidate_leaf(p, z_new, base_u):
+                if _is_aux_leaf(p):
+                    return p
+                if not _is_aux_leaf(z_new):
+                    return z_new
+                if _is_aux_leaf(base_u):
+                    return p
+                return (p.astype(jnp.float32) + base_u.astype(jnp.float32)).astype(
+                    p.dtype
+                )
+
+            candidate_tree = jax.tree.map(
+                _candidate_leaf,
+                params,
+                z_next,
+                base_updates,
+                is_leaf=_is_aux_leaf,
+            )
+            projected_tree = _apply_validated_projection(
+                project_fn, candidate_tree, caller="schedule_free"
+            )
+            z_next = jax.tree.map(
+                lambda z_new, proj: z_new if _is_aux_leaf(z_new) else proj,
+                z_next,
+                projected_tree,
+                is_leaf=_is_aux_leaf,
+            )
+        else:
+            projected_tree = None
+
         def _sf_interpolate_y(y, z_old, z_new, ck):
-            if y is None or z_old is None or z_new is None:
+            if _is_aux_leaf(y) or _is_aux_leaf(z_old) or _is_aux_leaf(z_new):
                 return None
             y_f32 = y.astype(jnp.float32)
             z_old_f32 = z_old.astype(jnp.float32)
             z_new_f32 = z_new.astype(jnp.float32)
-            if ck is None:
+            if _is_aux_leaf(ck):
                 return y_f32
 
             # y_t = b_prev*x_t + (1-b_prev)*z_t, but y_{t+1} may use an
@@ -600,19 +720,53 @@ def schedule_free(
             state.z,
             z_next,
             ck_tree,
-            is_leaf=lambda x: x is None,
+            is_leaf=_is_aux_leaf,
         )
 
-        final_updates = jax.tree.map(
-            lambda y_n, p: (
-                (y_n - p.astype(jnp.float32)).astype(p.dtype)
-                if y_n is not None and hasattr(p, "astype")
-                else None
-            ),
-            y_next,
-            params,
-            is_leaf=lambda x: x is None,
-        )
+        if projected_tree is None:
+
+            def _final_update_leaf(y_n, p, base_u, z_new):
+                if _is_aux_leaf(p):
+                    return p
+                if not _is_aux_leaf(z_new):
+                    if _is_aux_leaf(y_n) or not hasattr(p, "astype"):
+                        return None
+                    return (y_n - p.astype(jnp.float32)).astype(p.dtype)
+                return base_u
+
+            final_updates = jax.tree.map(
+                _final_update_leaf,
+                y_next,
+                params,
+                base_updates,
+                z_next,
+                is_leaf=_is_aux_leaf,
+            )
+        else:
+
+            def _final_projected_leaf(y_n, p, base_u, proj, z_new):
+                if _is_aux_leaf(p):
+                    return p
+                if not _is_aux_leaf(z_new):
+                    if _is_aux_leaf(y_n) or not hasattr(p, "astype"):
+                        return None
+                    return (y_n - p.astype(jnp.float32)).astype(p.dtype)
+                if _is_aux_leaf(base_u):
+                    return base_u
+                out_dtype = jnp.result_type(base_u, jnp.float32)
+                return (proj.astype(jnp.float32) - p.astype(jnp.float32)).astype(
+                    out_dtype
+                )
+
+            final_updates = jax.tree.map(
+                _final_projected_leaf,
+                y_next,
+                params,
+                base_updates,
+                projected_tree,
+                z_next,
+                is_leaf=_is_aux_leaf,
+            )
 
         new_state = ScheduleFreeState(
             b1=b1_next,
@@ -1278,29 +1432,59 @@ def schedule_free_aurora(
     )
 
 
-def schedule_free_eval_params(state: optax.OptState, params: optax.Params):
+def schedule_free_eval_params(
+    state: optax.OptState,
+    params: optax.Params,
+    *,
+    project_fn: Callable[[Any], Any] | None = None,
+):
     """Params for evaluation from Auxinax's Schedule-Free state.
 
     Args:
         state: The optimizer state (must be a ScheduleFreeState).
         params: The current parameters (the 'y' sequence).
+        project_fn: Optional feasibility projection applied to reconstructed
+            evaluation parameters before restoring non-participating leaves.
 
     Returns:
         The parameters to use for evaluation (the 'x' sequence).
     """
-    b1 = getattr(state, "b1", None)
-    z = getattr(state, "z", None)
-    if b1 is None or z is None:
+    if (
+        not (
+            isinstance(state, ScheduleFreeState)
+            or (hasattr(state, "b1") and hasattr(state, "z"))
+        )
+        or getattr(state, "b1", None) is None
+    ):
         raise ValueError(
             "schedule_free_eval_params requires a ScheduleFreeState as input."
         )
+    sf_state = cast(Any, state)
+    b1 = sf_state.b1
+    z = sf_state.z
     b1_safe = jnp.maximum(b1, 1e-8)
-    return jax.tree.map(
-        lambda yi, zi: (yi - (1.0 - b1_safe) * zi) / b1_safe if zi is not None else yi,
-        params,
-        z,
-        is_leaf=lambda x: x is None,
-    )
+
+    def _eval_leaf(yi, zi):
+        if _is_aux_leaf(yi) or _is_aux_leaf(zi):
+            return yi
+        x_f32 = (
+            yi.astype(jnp.float32) - (1.0 - b1_safe) * zi.astype(jnp.float32)
+        ) / b1_safe
+        return astype_preserving_sharding(x_f32, yi.dtype, yi)
+
+    eval_tree = jax.tree.map(_eval_leaf, params, z, is_leaf=_is_aux_leaf)
+    if project_fn is not None:
+        projected = _apply_validated_projection(
+            project_fn, eval_tree, caller="schedule_free_eval_params"
+        )
+        eval_tree = jax.tree.map(
+            lambda proj, yi, zi: yi if _is_aux_leaf(zi) else proj,
+            projected,
+            params,
+            z,
+            is_leaf=_is_aux_leaf,
+        )
+    return eval_tree
 
 
 __all__ = [

@@ -16,6 +16,7 @@ from auxinax.utils import (
     _has_nonzero_or_scheduled,
     _init_magma_state,
     _is_aux_leaf,
+    _require_trainable_tree,
     _resolve_mask,
     _resolve_scalar,
     _safe_bias_correction,
@@ -110,6 +111,7 @@ def scale_by_adam(
     )
 
     def init_fn(params):
+        _require_trainable_tree(params, caller="scale_by_adam")
         state_key = _fresh_prng_key(key)
         mu = _zeros_like_tree(params, canonical_mu_dtype)  # First moment
         nu = jax.tree.map(

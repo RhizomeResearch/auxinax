@@ -42,6 +42,7 @@ from auxinax.utils import (
     _has_nonzero_or_scheduled,
     _is_aux_leaf,
     _prepare_first_moment_runtime,
+    _require_trainable_tree,
     _unzip_leaf_tuple_tree,
     _validate_beta_static_scalar,
     _validate_nonnegative_static_scalar,
@@ -283,6 +284,7 @@ def scale_by_trasmuon(
         return _get_dimension_numbers(weight_dimension_numbers, params_or_updates)
 
     def init_fn(params):
+        _require_trainable_tree(params, caller="scale_by_trasmuon")
         state_key = _fresh_prng_key(key)
         dim_nums = resolve_dim_nums(params)
         return ScaleByTrasMuonState(

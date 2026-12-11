@@ -103,12 +103,24 @@ momentum-masked (`magma`) optimizers.
 
 ## Invariants
 
-- Matrix routing (`[dimension_numbers.py:_get_dimension_numbers]`, `[dimension_numbers.py:_make_matrix_labels]`).
-  Dimension-number wrappers select real rank-2 leaves by default. A bare `MatrixDimensionNumbers` or `ConvLayout`
-  applies to a single array. For a PyTree, pass a matching spec tree or a resolver callable. The callable requires
-  parameters at update time. An explicit matrix spec selects disjoint reduction and output axes and treats the remaining
-  axes as independent batches. Direct matrix transforms require real operands. Complex parameters can use the Adam
-  fallback in partitioned matrix wrappers. AdamW8, APOLLO, GaLore, Hyperball and SODA reject complex trees.
+- Matrix routing, `.weight`-wrapper discovery, and standalone trainable-tree guards
+  (`[dimension_numbers.py:_is_weight_wrapper]`, `[dimension_numbers.py:_unwrap_weight_path]`,
+  `[dimension_numbers.py:_assign_layer_weight_spec]`, `[dimension_numbers.py:_map_default_matrix_leaf]`,
+  `[dimension_numbers.py:_get_dimension_numbers]`, `[dimension_numbers.py:_make_matrix_labels]`,
+  `[convolution.py:equinox_convolution_spec]`, `[hyperball.py:_default_rank2_hyperball_mask]`, `[dion.py:dion]`):
+  Dimension-number wrappers select real rank-2 leaves by default. Duck-typed `.weight`-wrapper detection
+  (`{GetAttrKey("weight"), GetAttrKey("quantizer")}` anywhere, or non-callable containers under a `.weight` slot)
+  unwraps wrapped weights and excludes sibling quantizer leaves across `_get_dimension_numbers`,
+  `equinox_convolution_spec`, `get_equinox_prism_spec`, `get_equinox_aurora_spec`, `_default_rank2_hyperball_mask`, and
+  `dion`/`dion2`/`dion3` default routing—while preserving `None`/`optax.MaskedNode` (including scale-only `weight=None`
+  wrappers) and traversing composite callable modules normally without importing `lignax`. Every standalone optimizer
+  and wrapper `init` boundary calls `_require_trainable_tree` before state allocation to reject active non-inexact
+  leaves (`TypeError`) and active `"quant.frozen"` leaves when `lignax` is loaded (`ValueError`). A bare
+  `MatrixDimensionNumbers` or `ConvLayout` applies to a single array. For a PyTree, pass a matching spec tree or a
+  resolver callable. The callable requires parameters at update time. An explicit matrix spec selects disjoint reduction
+  and output axes and treats the remaining axes as independent batches. Direct matrix transforms require real operands.
+  Complex parameters can use the Adam fallback in partitioned matrix wrappers. AdamW8, APOLLO, GaLore, Hyperball and
+  SODA reject complex trees.
 
 - Derived state placement (`[_tensor_factors.py:factor_sharding]`, `[_tensor_factors.py:auto_partition_matrix_update]`).
   Factors inherit the mesh axes of the parameter dimensions they index. The helpers read placement from concrete arrays

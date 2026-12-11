@@ -45,7 +45,11 @@ from auxinax.optim.psgd import (
 )
 from auxinax.optim.rmnp import rmnp
 from auxinax.schedules.wsd import _make_wsd_schedule_pair
-from auxinax.utils import MomentumAccumulator, _reject_complex_tree
+from auxinax.utils import (
+    MomentumAccumulator,
+    _reject_complex_tree,
+    _require_trainable_tree,
+)
 
 
 class SodaState(NamedTuple):
@@ -74,6 +78,7 @@ def soda(
     base_optimizer = optax.with_extra_args_support(base_optimizer)
 
     def init_fn(params):
+        _require_trainable_tree(params, caller="soda")
         _reject_complex_tree(params, "SODA")
         z0 = jax.tree.map(
             lambda x: (

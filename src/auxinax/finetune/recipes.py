@@ -73,8 +73,11 @@ class FineTuneOptimizerRecipe:
     sharding: ShardingPolicy | None = None
 
 
-# Mirrors meristax.core.parameters.DEFAULT_NO_DECAY_TAGS, which Meristax plans
-# already apply; these rules matter for plans from other producers.
+# Mirrors meristax.core.parameters.DEFAULT_NO_DECAY_TAGS except "quant.scale"
+# and "quant.zero_point" (which default to zero decay via specificity-gated
+# routing in compile_groups rather than priority=1 no_decay_rules, so priority=0
+# quantizer-specific user rules are not shadowed). Meristax plans already apply
+# these tags; these rules matter for plans from other producers.
 DEFAULT_NO_DECAY_TAGS = (
     "bias",
     "norm",

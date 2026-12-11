@@ -394,3 +394,37 @@ def test_factorized_adamw_evaluates_each_group_schedule_once(monkeypatch):
     calls.clear()
     jax.make_jaxpr(bundle.update)(plan.trainable, state, plan.trainable)
     assert calls == [True]
+
+
+def test_single_step_projected_finetune_and_freeze_groups_trace_no_while_or_cond():
+    plan = TinyPlan(
+        trainable={"w": jnp.ones((4, 4)), "scale": jnp.ones((4, 1))},
+        labels={"w": "backbone", "scale": "quant_scale"},
+        group_specs={
+            "backbone": TinyGroup("backbone", "backbone", 0, 1.0, True, ()),
+            "quant_scale": TinyGroup(
+                "quant_scale", "backbone", 0, 1.0, False, ("quant.scale",)
+            ),
+        },
+    )
+    bundle = axft.compile_optimizer(
+        plan,
+        schedule=axft.ScheduleConfig(kind="constant", total_steps=4),
+        group_rules=(axft.GroupRule(tag="quant.scale", freeze_after_steps=1),),
+        project_params_fn=lambda p: jax.tree.map(lambda x: jnp.clip(x, -2.0, 2.0), p),
+    )
+    agg = axft.make_leaf_state_aggregator(rules={"s": ("ema", 0.9)})
+    step = axft.make_finetune_update_step(
+        plan,
+        lambda m, ms, k: (jnp.sum(m["w"] ** 2), {"s": ms["s"] + 1.0}),
+        bundle,
+        state_policy="optimizer_step_aggregate",
+        model_state_aggregator=agg,
+        freeze_model_state_after_steps=2,
+    )
+    st = axft.init_finetune_step_state(
+        bundle, plan.trainable, model_state={"s": jnp.asarray(0.0)}
+    )
+    graph = jax.make_jaxpr(step)(plan.trainable, st).jaxpr
+    for eqn in graph.eqns:
+        assert eqn.primitive.name not in ("cond", "while")

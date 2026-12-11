@@ -98,7 +98,11 @@ def equinox_convolution_spec(
     """Select actual Conv/ConvTranspose weights, ordinary matrices and fallback leaves."""
     import equinox as eqx
 
-    from .dimension_numbers import MatrixDimensionNumbers
+    from .dimension_numbers import (
+        MatrixDimensionNumbers,
+        _assign_layer_weight_spec,
+        _map_default_matrix_leaf,
+    )
 
     if mode not in ("fourier", "flatten", "delegate") or pointwise not in (
         "fourier",
@@ -110,29 +114,25 @@ def equinox_convolution_spec(
         )
     modules = (eqx.nn.Conv, eqx.nn.ConvTranspose, eqx.nn.Linear)
 
-    def spec(node):
+    def _module_spec(node: Any) -> Any:
         if not isinstance(node, modules):
-            return (
-                MatrixDimensionNumbers() if getattr(node, "ndim", None) == 2 else None
+            return None
+        if isinstance(node, eqx.nn.Linear):
+            return _assign_layer_weight_spec(
+                node, lambda _: MatrixDimensionNumbers(1, 0)
             )
-        layout = None
-        if node.weight is not None:
-            if isinstance(node, eqx.nn.Linear):
-                layout = MatrixDimensionNumbers(1, 0)
-            else:
-                selected = pointwise if math.prod(node.kernel_size) == 1 else mode
-                if selected != "delegate":
-                    layout = ConvLayout(
-                        groups=node.groups, mode=selected, target_rms=target_rms
-                    )
-        return jax.tree.map_with_path(
-            lambda path, _: (
-                layout if path == (jax.tree_util.GetAttrKey("weight"),) else None
-            ),
-            node,
-        )
+        selected = pointwise if math.prod(node.kernel_size) == 1 else mode
+        if selected == "delegate":
+            return _assign_layer_weight_spec(node, lambda _: None)
+        layout = ConvLayout(groups=node.groups, mode=selected, target_rms=target_rms)
+        return _assign_layer_weight_spec(node, lambda _: layout)
 
-    return jax.tree.map(spec, model, is_leaf=lambda x: isinstance(x, modules))
+    return _map_default_matrix_leaf(
+        model,
+        lambda x: MatrixDimensionNumbers() if x.ndim == 2 else None,
+        excluded_value=None,
+        node_handler=_module_spec,
+    )
 
 
 def grouped_convolution(

@@ -45,6 +45,7 @@ from auxinax.utils import (
     _cast_state_tree,
     _fresh_prng_key,
     _momentum_grad_scale,
+    _require_trainable_tree,
     _resolve_scalar,
     _run_if,
     _safe_increment,
@@ -258,6 +259,7 @@ def scale_by_pion(
     )
 
     def init_fn(params):
+        _require_trainable_tree(params, caller="scale_by_pion")
         state_key = _fresh_prng_key(key)
         dim_nums = _get_dimension_numbers(weight_dimension_numbers, params)
         states = jax.tree.map(

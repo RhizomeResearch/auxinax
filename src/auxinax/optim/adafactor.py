@@ -7,7 +7,7 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 
-from auxinax.utils import _add_decayed_weights
+from auxinax.utils import _add_decayed_weights, _require_trainable_tree
 
 from ._tensor_factors import factor_sharding, validate_dimension
 
@@ -60,6 +60,7 @@ def adafactor(
     )
 
     def init(params):
+        _require_trainable_tree(params, caller="adafactor")
         leaves, tree = jax.tree.flatten(params)
         rows, cols, dense = [], [], []
         for p in leaves:

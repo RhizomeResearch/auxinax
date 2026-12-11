@@ -1,3 +1,4 @@
+import sys
 from collections.abc import Callable
 from typing import Any, Literal, NamedTuple, cast
 
@@ -33,6 +34,147 @@ def _reject_complex_tree(tree: Any, family: str) -> None:
 
 def _is_aux_leaf(x: Any) -> bool:
     return x is None or isinstance(x, optax.MaskedNode)
+
+
+def _check_lignax_frozen_leaves(tree: Any, caller: str) -> None:
+    lignax_mod = sys.modules.get("lignax")
+    if lignax_mod is None:
+        return
+    roles_fn = getattr(lignax_mod, "roles", None)
+    if not callable(roles_fn):
+        return
+
+    leaves_with_path, _ = jax.tree_util.tree_flatten_with_path(
+        tree, is_leaf=_is_aux_leaf
+    )
+    has_masked = any(isinstance(leaf, optax.MaskedNode) for _, leaf in leaves_with_path)
+    if has_masked:
+        clean_tree = jax.tree.map(
+            lambda x: None if isinstance(x, optax.MaskedNode) else x,
+            tree,
+            is_leaf=_is_aux_leaf,
+        )
+    else:
+        clean_tree = tree
+
+    roles_tree = roles_fn(clean_tree)
+    clean_entries, _ = jax.tree_util.tree_flatten_with_path(
+        clean_tree, is_leaf=lambda x: x is None
+    )
+    role_leaves, _ = jax.tree_util.tree_flatten(roles_tree, is_leaf=lambda x: x is None)
+    for (path, leaf), role in zip(clean_entries, role_leaves, strict=True):
+        if leaf is None:
+            continue
+        if role == "quant.frozen":
+            raise ValueError(
+                f"{caller} received an active frozen quantization leaf at "
+                f"{jax.tree_util.keystr(path)} (role='quant.frozen'). "
+                "Partition frozen leaves (e.g., via lignax.trainable_mask or "
+                "equinox.partition) before optimizer initialization."
+            )
+
+
+def _is_inexact_array_leaf(leaf: Any) -> bool:
+    return (
+        hasattr(leaf, "dtype")
+        and hasattr(leaf, "shape")
+        and leaf.dtype is not None
+        and bool(jnp.issubdtype(leaf.dtype, jnp.inexact))
+    )
+
+
+def _is_inexact_leaf(leaf: Any) -> bool:
+    if isinstance(leaf, (bool, int)):
+        return False
+    if hasattr(leaf, "dtype"):
+        return leaf.dtype is not None and bool(jnp.issubdtype(leaf.dtype, jnp.inexact))
+    return isinstance(leaf, (float, complex))
+
+
+def _require_trainable_tree(
+    tree: Any,
+    caller: str,
+    *,
+    check_lignax: bool = True,
+) -> None:
+    for path, leaf in jax.tree_util.tree_flatten_with_path(tree, is_leaf=_is_aux_leaf)[
+        0
+    ]:
+        if _is_aux_leaf(leaf):
+            continue
+        if not _is_inexact_array_leaf(leaf):
+            dtype_desc = getattr(leaf, "dtype", type(leaf).__name__)
+            raise TypeError(
+                f"{caller} requires floating-point or complex trainable leaves; "
+                f"found non-inexact leaf at {jax.tree_util.keystr(path)} "
+                f"(dtype={dtype_desc}). Partition frozen leaves (e.g., via "
+                "lignax.trainable_mask or equinox.partition) before optimizer "
+                "initialization."
+            )
+    if check_lignax:
+        _check_lignax_frozen_leaves(tree, caller)
+
+
+def _apply_validated_projection(
+    project_fn: Callable[[Any], Any],
+    candidate: Any,
+    *,
+    caller: str,
+) -> Any:
+    projected = project_fn(candidate)
+    raw_entries, raw_def = jax.tree_util.tree_flatten_with_path(
+        candidate, is_leaf=_is_aux_leaf
+    )
+    proj_leaves, proj_def = jax.tree_util.tree_flatten(projected, is_leaf=_is_aux_leaf)
+    if raw_def != proj_def:
+        raise ValueError(
+            f"{caller}: project_params_fn changed PyTree structure "
+            f"(expected {raw_def}, got {proj_def})."
+        )
+
+    merged_leaves: list[Any] = []
+    for (path, raw_leaf), proj_leaf in zip(raw_entries, proj_leaves, strict=True):
+        if raw_leaf is None:
+            if proj_leaf is not None:
+                raise ValueError(
+                    f"{caller}: project_params_fn changed None leaf at "
+                    f"{jax.tree_util.keystr(path)} to {type(proj_leaf).__name__}."
+                )
+            merged_leaves.append(raw_leaf)
+            continue
+        if isinstance(raw_leaf, optax.MaskedNode):
+            if not isinstance(proj_leaf, optax.MaskedNode):
+                raise ValueError(
+                    f"{caller}: project_params_fn changed MaskedNode leaf at "
+                    f"{jax.tree_util.keystr(path)} to {type(proj_leaf).__name__}."
+                )
+            merged_leaves.append(raw_leaf)
+            continue
+        if _is_aux_leaf(proj_leaf):
+            raise ValueError(
+                f"{caller}: project_params_fn replaced active leaf at "
+                f"{jax.tree_util.keystr(path)} with {type(proj_leaf).__name__}."
+            )
+        if not hasattr(proj_leaf, "shape") or not hasattr(proj_leaf, "dtype"):
+            raise ValueError(
+                f"{caller}: project_params_fn returned non-array leaf at "
+                f"{jax.tree_util.keystr(path)} ({type(proj_leaf).__name__})."
+            )
+        raw_arr = jnp.asarray(raw_leaf)
+        proj_arr = jnp.asarray(proj_leaf)
+        if proj_arr.shape != raw_arr.shape:
+            raise ValueError(
+                f"{caller}: project_params_fn changed shape at "
+                f"{jax.tree_util.keystr(path)} from {raw_arr.shape} to {proj_arr.shape}."
+            )
+        if proj_arr.dtype != raw_arr.dtype:
+            raise ValueError(
+                f"{caller}: project_params_fn changed dtype at "
+                f"{jax.tree_util.keystr(path)} from {raw_arr.dtype} to {proj_arr.dtype}."
+            )
+        merged = jnp.where(jnp.isfinite(raw_arr), proj_arr, raw_arr)
+        merged_leaves.append(with_reference_sharding(merged, raw_leaf))
+    return jax.tree_util.tree_unflatten(raw_def, merged_leaves)
 
 
 def _map_non_aux(fn: Callable[[jax.Array], jax.Array], tree: Any) -> Any:
@@ -739,9 +881,25 @@ def _prepare_first_moment_runtime(
     )
 
 
-def _apply_update_leaf(p: Any, u: Any, k: jax.Array | None, *, stochastic: bool) -> Any:
+def _apply_update_leaf(
+    path: tuple[Any, ...],
+    p: Any,
+    u: Any,
+    k: jax.Array | None,
+    *,
+    stochastic: bool,
+    caller: str = "apply_updates",
+) -> Any:
     if _is_aux_leaf(p) or _is_aux_leaf(u):
         return p
+
+    if not _is_inexact_leaf(p):
+        dtype_desc = getattr(p, "dtype", type(p).__name__)
+        raise TypeError(
+            f"{caller} requires floating-point or complex parameter leaves; "
+            f"found non-inexact leaf at {jax.tree_util.keystr(path)} "
+            f"(dtype={dtype_desc})."
+        )
 
     p_arr = jnp.asarray(p)
     u_arr = jnp.asarray(u)
@@ -794,8 +952,10 @@ def apply_updates(
     else:
         keys_tree = jax.tree.unflatten(treedef, [None] * len(leaves))
 
-    return jax.tree.map(
-        lambda p, u, k: _apply_update_leaf(p, u, k, stochastic=stochastic),
+    return jax.tree_util.tree_map_with_path(
+        lambda path, p, u, k: _apply_update_leaf(
+            path, p, u, k, stochastic=stochastic, caller="apply_updates"
+        ),
         params,
         updates,
         keys_tree,
@@ -843,8 +1003,10 @@ def apply_updates_prefix(
     else:
         keys_tree = jax.tree.unflatten(update_treedef, [None] * len(update_leaves))
 
-    return jax.tree.map(
-        lambda u, p, k: _apply_update_leaf(p, u, k, stochastic=stochastic),
+    return jax.tree_util.tree_map_with_path(
+        lambda path, u, p, k: _apply_update_leaf(
+            path, p, u, k, stochastic=stochastic, caller="apply_updates_prefix"
+        ),
         updates,
         model,
         keys_tree,

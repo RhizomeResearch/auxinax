@@ -144,7 +144,12 @@ applies to BF16 parameters only; FP16 parameters need masters and loss scaling. 
 warning because small updates are lost; it suits short runs whose updates stay well above the BF16 spacing.
 
 `master_params="auto"` creates masters when any trainable leaf is BF16 or FP16. A master leaf never has less precision
-than its model leaf, and complex leaves keep complex masters.
+than its model leaf, and complex leaves keep complex masters. Groups matching `"quant.scale"` or `"quant.zero_point"`
+always store optimizer moments in float32 (reported as `"adamw_fp32_moments"` in `group_table()`) even when
+`PrecisionConfig(moment_dtype=jnp.bfloat16)` or `bf16_master_free_precision()` is used. When a bundle carries a
+`project_params_fn` ([feasibility projection](training_steps.md#feasibility-projection)), guarded master steps project
+FP32 masters before casting down to the visible parameters and preserve nonfinite overflows elementwise so saturating
+projections never hide an overflow from rollback.
 
 SOAP, Shampoo, GaLore, APOLLO, LoRA-FA and LoRA-Pro return FP32 parameter deltas for BF16 and FP16 gradients. A
 learning-rate-scaled update can be smaller than the smallest representable FP16 value. Pass the delta directly to the
@@ -247,18 +252,18 @@ policy keeps masters but the checkpoint omits them, and requires the RNG streams
 
 ## Field semantics
 
-| Field                          | Effect                                                                                               |
-| ------------------------------ | ---------------------------------------------------------------------------------------------------- |
-| `expected_model_compute_dtype` | Recorded metadata. Auxinax never casts the model; the trainable tree's dtypes define the model copy. |
-| `gradient_dtype`               | Gradients are cast to this dtype after unscaling, before the optimizer.                              |
-| `accumulation_dtype`           | Must equal `AccumulationConfig.accumulate_dtype`.                                                    |
-| `master_params`                | `"auto"`, `"always"`, or `"never"`.                                                                  |
-| `master_param_dtype`           | At least float32 when masters are kept.                                                              |
-| `moment_dtype`                 | Moment storage. `report.precision.moment_rounding` states whether BF16 moments round stochastically. |
-| `preconditioner_dtype`         | Kron preconditioner storage; other optimizers reject a non-float32 value.                            |
-| `update_compute_dtype`         | Float32 only; Auxinax optimizers compute updates in float32.                                         |
-| `cast_back`                    | `"nearest"` only.                                                                                    |
-| `parameter_rounding`           | `"nearest"` or `"stochastic"`; `"stochastic"` requires `master_params="never"` and BF16 parameters.  |
+| Field                          | Effect                                                                                                                                                                     |
+| ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `expected_model_compute_dtype` | Recorded metadata. Auxinax never casts the model; the trainable tree's dtypes define the model copy.                                                                       |
+| `gradient_dtype`               | Gradients are cast to this dtype after unscaling, before the optimizer.                                                                                                    |
+| `accumulation_dtype`           | Must equal `AccumulationConfig.accumulate_dtype`.                                                                                                                          |
+| `master_params`                | `"auto"`, `"always"`, or `"never"`.                                                                                                                                        |
+| `master_param_dtype`           | At least float32 when masters are kept.                                                                                                                                    |
+| `moment_dtype`                 | Moment storage (overridden to FP32 on `"quant.scale"` / `"quant.zero_point"` groups). `report.precision.moment_rounding` states whether BF16 moments round stochastically. |
+| `preconditioner_dtype`         | Kron preconditioner storage; other optimizers reject a non-float32 value.                                                                                                  |
+| `update_compute_dtype`         | Float32 only; Auxinax optimizers compute updates in float32.                                                                                                               |
+| `cast_back`                    | `"nearest"` only.                                                                                                                                                          |
+| `parameter_rounding`           | `"nearest"` or `"stochastic"`; `"stochastic"` requires `master_params="never"` and BF16 parameters.                                                                        |
 
 Builders accept a full `precision=PrecisionConfig(...)`. Their `moment_dtype` and `preconditioner_dtype` arguments are
 shorthands for the same fields and must agree with `precision` when both are given.

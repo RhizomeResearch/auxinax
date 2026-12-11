@@ -1,13 +1,17 @@
+from dataclasses import dataclass
 from typing import Any, cast
 
+import equinox as eqx
 import jax
 import jax.numpy as jnp
+import optax
 import pytest
 from optax.transforms import _masking
 
 import auxinax
 from auxinax.optim.aurora import (
     AuroraDimensionNumbers,
+    get_equinox_aurora_spec,
     scale_by_aurora,
     scale_by_riemannian_aurora,
 )
@@ -15,11 +19,19 @@ from auxinax.optim.dimension_numbers import (
     MatrixDimensionNumbers,
     _compute_matrix_reshape,
     _get_dimension_numbers,
+    _is_weight_wrapper,
     _make_matrix_partition_fns,
+    _map_default_matrix_leaf,
     _mask_dimension_numbers,
+    _unwrap_weight_path,
 )
+from auxinax.optim.hyperball import _default_rank2_hyperball_mask, apply_hyperball
 from auxinax.optim.muon import scale_by_muon
-from auxinax.optim.prism import PrismDimensionNumbers, scale_by_prism
+from auxinax.optim.prism import (
+    PrismDimensionNumbers,
+    get_equinox_prism_spec,
+    scale_by_prism,
+)
 
 
 def test_prism_dimension_numbers_is_compatibility_alias():
@@ -213,3 +225,271 @@ def test_callable_dimension_specs_require_params_at_update(registered):
 
     with pytest.raises(ValueError, match=r"params.*scale_by_muon"):
         tx.update(grads, tx.init(params))
+
+
+@jax.tree_util.register_pytree_with_keys_class
+@dataclass(frozen=True)
+class _SyntheticQuantizer:
+    base_scale: Any
+    raw_scale: Any
+    raw_zero_point: Any
+
+    def tree_flatten_with_keys(self):
+        return (
+            (
+                (jax.tree_util.GetAttrKey("base_scale"), self.base_scale),
+                (jax.tree_util.GetAttrKey("raw_scale"), self.raw_scale),
+                (jax.tree_util.GetAttrKey("raw_zero_point"), self.raw_zero_point),
+            ),
+            None,
+        )
+
+    @classmethod
+    def tree_unflatten(cls, _aux, children):
+        return cls(*children)
+
+
+@jax.tree_util.register_pytree_with_keys_class
+@dataclass(frozen=True)
+class _SyntheticFakeQuantized:
+    weight: Any
+    quantizer: Any
+
+    def tree_flatten_with_keys(self):
+        return (
+            (
+                (jax.tree_util.GetAttrKey("weight"), self.weight),
+                (jax.tree_util.GetAttrKey("quantizer"), self.quantizer),
+            ),
+            None,
+        )
+
+    @classmethod
+    def tree_unflatten(cls, _aux, children):
+        return cls(*children)
+
+
+@jax.tree_util.register_pytree_with_keys_class
+@dataclass(frozen=True)
+class _CustomWeightWrapper:
+    weight: Any
+    scale: Any
+
+    def tree_flatten_with_keys(self):
+        return (
+            (
+                (jax.tree_util.GetAttrKey("weight"), self.weight),
+                (jax.tree_util.GetAttrKey("scale"), self.scale),
+            ),
+            None,
+        )
+
+    @classmethod
+    def tree_unflatten(cls, _aux, children):
+        return cls(*children)
+
+
+class _CustomWrappedModule(eqx.Module):
+    weight: Any
+    w1: Any
+
+    def __call__(self, x):
+        return x
+
+
+class _CompositeLoRALinear(eqx.Module):
+    base: eqx.nn.Linear
+    lora_a: jax.Array
+    lora_b: jax.Array
+
+    def __call__(self, x):
+        return self.base(x) + (x @ self.lora_a.T) @ self.lora_b.T
+
+
+class _CompositeBlock(eqx.Module):
+    proj: eqx.nn.Linear
+    aux_w: jax.Array
+
+    def __call__(self, x):
+        return self.proj(x)
+
+
+def test_weight_wrapper_discovery_and_sibling_exclusion():
+    quant = _SyntheticQuantizer(
+        base_scale=None,
+        raw_scale=jnp.ones((4, 2), dtype=jnp.float32),
+        raw_zero_point=jnp.zeros((4, 2), dtype=jnp.float32),
+    )
+    fq = _SyntheticFakeQuantized(
+        weight=jnp.ones((4, 8), dtype=jnp.float32),
+        quantizer=quant,
+    )
+    custom = _CustomWeightWrapper(
+        weight=jnp.ones((4, 8), dtype=jnp.float32),
+        scale=jnp.ones((4, 1), dtype=jnp.float32),
+    )
+    nested = _CustomWeightWrapper(weight=fq, scale=jnp.ones((4, 1), dtype=jnp.float32))
+    scale_only = _SyntheticFakeQuantized(weight=None, quantizer=quant)
+
+    assert _is_weight_wrapper(fq, jax.tree_util.GetAttrKey("w1"))
+    assert _is_weight_wrapper(fq, None)
+    assert _is_weight_wrapper(scale_only, jax.tree_util.GetAttrKey("weight"))
+    assert _is_weight_wrapper(custom, jax.tree_util.GetAttrKey("weight"))
+    assert _is_weight_wrapper(custom, jax.tree_util.DictKey("weight"))
+    assert not _is_weight_wrapper(custom, jax.tree_util.GetAttrKey("w1"))
+
+    inner, path = _unwrap_weight_path(nested)
+    assert inner is fq.weight
+    assert path == (
+        jax.tree_util.GetAttrKey("weight"),
+        jax.tree_util.GetAttrKey("weight"),
+        jax.tree_util.GetAttrKey("weight"),
+    )
+    assert _unwrap_weight_path(scale_only) is None
+
+    module = _CustomWrappedModule(weight=custom, w1=fq)
+    assert not _is_weight_wrapper(module, jax.tree_util.GetAttrKey("weight"))
+
+    specs = _get_dimension_numbers(None, module)
+    assert specs.weight.weight == MatrixDimensionNumbers()
+    assert specs.weight.scale is None
+    assert specs.w1.weight == MatrixDimensionNumbers()
+    assert specs.w1.quantizer.base_scale is None
+    assert specs.w1.quantizer.raw_scale is None
+    assert specs.w1.quantizer.raw_zero_point is None
+
+    hb_mask = _default_rank2_hyperball_mask(module)
+    assert hb_mask.weight.weight is True
+    assert hb_mask.weight.scale is False
+    assert hb_mask.w1.weight is True
+    assert hb_mask.w1.quantizer.base_scale is None
+    assert hb_mask.w1.quantizer.raw_scale is False
+    assert hb_mask.w1.quantizer.raw_zero_point is False
+
+
+def test_equinox_prism_and_aurora_specs_unwrap_wrapped_layers():
+    key = jax.random.key(0)
+    linear = eqx.nn.Linear(8, 4, key=key)
+    quant_lin = _SyntheticQuantizer(
+        base_scale=None,
+        raw_scale=jnp.ones((4, 1), dtype=jnp.float32),
+        raw_zero_point=None,
+    )
+    wrapped_linear = eqx.tree_at(
+        lambda l: l.weight,
+        linear,
+        _SyntheticFakeQuantized(weight=linear.weight, quantizer=quant_lin),
+    )
+
+    conv = eqx.nn.Conv2d(4, 6, 3, key=key)
+    quant_conv = _SyntheticQuantizer(
+        base_scale=None,
+        raw_scale=jnp.ones((6, 1, 1, 1), dtype=jnp.float32),
+        raw_zero_point=None,
+    )
+    wrapped_conv = eqx.tree_at(
+        lambda c: c.weight,
+        conv,
+        _SyntheticFakeQuantized(weight=conv.weight, quantizer=quant_conv),
+    )
+
+    scale_only_linear = eqx.tree_at(
+        lambda l: l.weight,
+        linear,
+        _SyntheticFakeQuantized(weight=None, quantizer=quant_lin),
+    )
+
+    for get_spec in (get_equinox_prism_spec, get_equinox_aurora_spec):
+        lin_spec = get_spec(wrapped_linear)
+        assert lin_spec.weight.weight == MatrixDimensionNumbers(
+            reduction_axis=1, output_axis=0
+        )
+        assert lin_spec.weight.quantizer.raw_scale is None
+        assert lin_spec.weight.quantizer.base_scale is None
+        assert lin_spec.bias is None
+
+        conv_spec = get_spec(wrapped_conv)
+        assert conv_spec.weight.weight == MatrixDimensionNumbers(
+            reduction_axis=(1, 2, 3), output_axis=0
+        )
+        assert conv_spec.weight.quantizer.raw_scale is None
+        assert conv_spec.bias is None
+
+        so_spec = get_spec(scale_only_linear)
+        assert so_spec.weight.weight is None
+        assert so_spec.weight.quantizer.raw_scale is None
+        assert so_spec.bias is None
+
+
+def test_scale_only_wrapper_and_composite_modules_with_dion_and_hyperball():
+    key = jax.random.key(1)
+    linear = eqx.nn.Linear(8, 4, key=key)
+    quant = _SyntheticQuantizer(
+        base_scale=None,
+        raw_scale=jnp.ones((4, 2), dtype=jnp.float32),
+        raw_zero_point=optax.MaskedNode(),
+    )
+    wrapped_linear = eqx.tree_at(
+        lambda l: l.weight,
+        linear,
+        _SyntheticFakeQuantized(weight=linear.weight, quantizer=quant),
+    )
+    lora = _CompositeLoRALinear(
+        base=wrapped_linear,
+        lora_a=jnp.ones((2, 8), dtype=jnp.float32),
+        lora_b=jnp.ones((4, 2), dtype=jnp.float32),
+    )
+    block = _CompositeBlock(
+        proj=wrapped_linear,
+        aux_w=jnp.ones((4, 4), dtype=jnp.float32),
+    )
+
+    lora_specs = _get_dimension_numbers(None, lora)
+    assert lora_specs.base.weight.weight == MatrixDimensionNumbers()
+    assert lora_specs.base.weight.quantizer.raw_scale is None
+    assert isinstance(
+        lora_specs.base.weight.quantizer.raw_zero_point, _masking.MaskedNode
+    )
+    assert lora_specs.lora_a == MatrixDimensionNumbers()
+    assert lora_specs.lora_b == MatrixDimensionNumbers()
+
+    block_mask = _default_rank2_hyperball_mask(block)
+    assert block_mask.proj.weight.weight is True
+    assert block_mask.proj.weight.quantizer.raw_scale is False
+    assert isinstance(
+        block_mask.proj.weight.quantizer.raw_zero_point, _masking.MaskedNode
+    )
+    assert block_mask.aux_w is True
+
+    # Scale-only wrapper (weight=None, 2D raw_scale) routes cleanly through dion & hyperball.
+    scale_only = _SyntheticFakeQuantized(weight=None, quantizer=quant)
+    for opt in (
+        auxinax.dion(1e-2, key=jax.random.key(2)),
+        auxinax.dion2(1e-2),
+        auxinax.dion3(1e-2),
+        apply_hyperball(1e-2),
+    ):
+        state = opt.init(scale_only)
+        grads = _SyntheticFakeQuantized(
+            weight=None,
+            quantizer=_SyntheticQuantizer(
+                base_scale=None,
+                raw_scale=jnp.full((4, 2), 0.1, dtype=jnp.float32),
+                raw_zero_point=optax.MaskedNode(),
+            ),
+        )
+        updates, _ = opt.update(grads, state, scale_only)
+        assert updates.weight is None
+        assert updates.quantizer.base_scale is None
+        assert isinstance(updates.quantizer.raw_zero_point, _masking.MaskedNode)
+        assert updates.quantizer.raw_scale.shape == (4, 2)
+        assert bool(jnp.all(jnp.isfinite(updates.quantizer.raw_scale)))
+
+    # Verify _map_default_matrix_leaf on root wrapper preserves aux leaves.
+    mapped = _map_default_matrix_leaf(
+        scale_only, lambda x: x.ndim, excluded_value="excluded"
+    )
+    assert mapped.weight is None
+    assert mapped.quantizer.base_scale is None
+    assert mapped.quantizer.raw_scale == "excluded"
+    assert isinstance(mapped.quantizer.raw_zero_point, _masking.MaskedNode)

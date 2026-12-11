@@ -121,21 +121,23 @@ The head trains ten times faster and block 0 decays at `0.1`. `block_00_no_decay
 zero: rules tune the decay of groups the plan decays and can never enable decay on a group the plan marks as no-decay
 (biases, norms, layer scales, vectors, embeddings). The third rule matched nothing and is reported as a warning.
 
-| Field                | Default | Meaning                                                                        |
-| -------------------- | ------- | ------------------------------------------------------------------------------ |
-| `label`              | `None`  | Match the group whose label equals this value                                  |
-| `label_prefix`       | `None`  | Match groups whose label starts with this value                                |
-| `role`               | `None`  | Match groups whose role equals this value                                      |
-| `tag`                | `None`  | Match groups whose tags contain this value                                     |
-| `min_depth`          | `None`  | Match groups whose depth is at least this value                                |
-| `max_depth`          | `None`  | Match groups whose depth is at most this value                                 |
-| `lr_multiplier`      | `1.0`   | Multiplied into the group's learning rate; must be positive                    |
-| `weight_decay`       | `None`  | `True` selects the optimizer's global coefficient, `False` selects zero        |
-| `weight_decay_value` | `None`  | An explicit non-negative coefficient; mutually exclusive with `weight_decay`   |
-| `optimizer`          | `None`  | Optimizer family for the group, where the bundle supports the mix              |
-| `priority`           | `0`     | Tie-breaker among matching rules that set decay or optimizer; the highest wins |
-| `name`               | `""`    | Shown in `matched_rules`; a named rule that matches nothing produces a warning |
-| `required`           | `False` | Raise `ValueError` at compile time when no group with trainable leaves matches |
+| Field                   | Default | Meaning                                                                                                    |
+| ----------------------- | ------- | ---------------------------------------------------------------------------------------------------------- |
+| `label`                 | `None`  | Match the group whose label equals this value                                                              |
+| `label_prefix`          | `None`  | Match groups whose label starts with this value                                                            |
+| `role`                  | `None`  | Match groups whose role equals this value                                                                  |
+| `tag`                   | `None`  | Match groups whose tags contain this value                                                                 |
+| `min_depth`             | `None`  | Match groups whose depth is at least this value                                                            |
+| `max_depth`             | `None`  | Match groups whose depth is at most this value                                                             |
+| `lr_multiplier`         | `1.0`   | Multiplied into the group's learning rate; must be positive                                                |
+| `weight_decay`          | `None`  | `True` selects the optimizer's global coefficient, `False` selects zero                                    |
+| `weight_decay_value`    | `None`  | An explicit non-negative coefficient; mutually exclusive with `weight_decay`                               |
+| `optimizer`             | `None`  | Optimizer family for the group, where the bundle supports the mix                                          |
+| `freeze_after_steps`    | `None`  | Non-negative integer update count after which this group's updates and moments freeze (mutually exclusive) |
+| `freeze_after_fraction` | `None`  | Fraction of `schedule.total_updates` in `[0.0, 1.0]` resolved via `round(fraction * total_updates)`        |
+| `priority`              | `0`     | Tie-breaker among matching rules that set decay, optimizer, or freeze horizon; the highest wins            |
+| `name`                  | `""`    | Shown in `matched_rules`; a named rule that matches nothing produces a warning                             |
+| `required`              | `False` | Raise `ValueError` at compile time when no group with trainable leaves matches                             |
 
 - **Matching.** A rule matches a group when every selector it sets matches; a rule with no selector matches every group.
   A depth bound never matches a group without a depth (head, embeddings, final norm). Rules see groups, not leaves, so
@@ -144,16 +146,19 @@ zero: rules tune the decay of groups the plan decays and can never enable decay 
   and MLP weights and reports the role `attention.qkv`. Match such groups by `label`, `label_prefix` or a shared tag,
   and compare `plan.report.parameters` with `policy_table()` when the exact parameters matter.
 - **Learning rate.** Every matching rule's `lr_multiplier` multiplies in, whatever its priority.
-- **Weight decay and optimizer.** Among matching rules that set the field, the highest `priority` wins. Rules that tie
-  must agree, otherwise compilation raises `ValueError` naming them. The report shows the resolved coefficient as
-  `weight_decay`. Schedule-Free Adam with AdamC supports a single nonzero coefficient across groups.
+- **Weight decay, optimizer and freeze horizon.** Among matching rules that set the field, the highest `priority` wins.
+  Rules that tie must agree (for `freeze_after_fraction`, after resolving against `schedule.total_updates`), otherwise
+  compilation raises `ValueError` naming them. The report shows the resolved values as `weight_decay`, `optimizer`, and
+  `freeze_after_steps` (and `preview_groups` emits `"freeze_after_steps"` on every row). Schedule-Free Adam with AdamC
+  supports a single nonzero coefficient across Schedule-Free groups.
 - **Required and unmatched rules.** `GroupRule(required=True, name="...")` rejects compilation when the selector is
   absent or matches only an empty group. Optional named rules that match nothing are listed in `optim.report.warnings`;
   unnamed ones stay silent.
 
-The `optimizer` field keeps a group on another optimizer family. GaLore and APOLLO bundles accept `optimizer="adamw"`,
-for example for the head; AdamW bundles accept `"adamw"` and, with 8-bit state enabled, `"adamw8"`. The other families
-need one optimizer for every group and raise at compile time otherwise.
+The `optimizer` field keeps a group on another optimizer family. All 18 compiler families accept `optimizer="adamw"`
+groups alongside their native optimizer (for example for heads or quantizer scales); AdamW bundles also accept
+`"adamw8"` when 8-bit state is enabled. Paired `LoRA-FA` and `LoRA-Pro` adapter factors cannot be routed to `"adamw"` or
+given mismatched `LoRA-Pro` freeze horizons (`ValueError`).
 
 ```python docs-test:requires=meristax,equinox
 mixed = axft.compile_optimizer(
@@ -239,7 +244,10 @@ Both also add `axft.no_decay_rules(tags=axft.DEFAULT_NO_DECAY_TAGS, *, priority=
 `no_decay:<tag>`. The default tags are `bias`, `norm`, `block.layer_scale`, `ssm`, `vector`, `embedding.position`,
 `embedding.class_token`, `embedding.register_token`, `embedding.distillation_token` and `embedding.mask_token`. Meristax
 plans already place these leaves in `*_no_decay` groups, so the rules matter for plans from other producers; on a
-Meristax plan, tags the model does not have show up as harmless unmatched-rule warnings.
+Meristax plan, tags the model does not have show up as harmless unmatched-rule warnings. Quantizer tags (`"quant.scale"`
+and `"quant.zero_point"`) are intentionally omitted from `DEFAULT_NO_DECAY_TAGS` because they already default to zero
+decay through specificity-gated routing below rather than `priority=1` rules, keeping `priority=0` quantizer-specific
+overrides unshadowed.
 
 Passing `group_rules=` together with a recipe replaces the recipe's rules. To add rules, concatenate:
 
@@ -252,6 +260,103 @@ extra = (
 combined = axft.compile_optimizer(
     plan, recipe=recipe, group_rules=(*recipe.group_rules, *extra)
 )
+```
+
+## Quantization-aware parameter routing and freeze horizons
+
+Learned quantizer scales and zero-points routinely have 2D blockwise shapes such as `(out_features, in_features // 32)`,
+which rank-based heuristics would otherwise orthogonalize, decay toward zero, compress into BF16/8-bit moments, sketch
+with Flora, or perturb during SAM. Whenever a plan group's exact `role` or `tags` match `"quant.scale"` or
+`"quant.zero_point"`, Auxinax protects it automatically across all 18 optimizer families:
+
+- **Specificity-gated defaults:** The group defaults to `optimizer="adamw"` and `weight_decay=0.0` (using `adam_b1` on
+  hybrids and non-averaging `"adamw"` under `ScheduleFreeConfig`). Broad rules such as
+  `GroupRule(role="backbone", optimizer="muon_adam", weight_decay_value=0.05)` still contribute `lr_multiplier` and
+  freeze horizons, but are ignored for `optimizer` and `weight_decay` unless a quantizer-specific rule explicitly
+  targets `"quant.scale"`, `"quant.zero_point"`, or the exact group `label`. `validate_plan` rejects any group that
+  mixes quantizer parameters with `"quant.latent"` / `"latent_weight"`.
+- **Forced FP32 moments:** Even under `PrecisionConfig(moment_dtype=jnp.bfloat16)` or `adamw8`, quantizer-parameter
+  groups keep FP32 moments (`state_policy="adamw_fp32_moments"` in `group_table()`), while non-quantized groups keep
+  their configured precision.
+- **Per-group freeze horizons:** Set `freeze_after_steps` or `freeze_after_fraction` on a `GroupRule` to freeze
+  quantizer scales during cooldown while latent weights finish settling. When any group sets a freeze horizon, Auxinax
+  inserts one pure-`jnp.where` outer freeze layer upstream of gradient clipping and the nonfinite guard—keeping
+  single-graph compilation intact and isolating frozen-group gradients from clipping. Its clock follows
+  `ScheduleConfig.step_counter` (`"optimizer"` or `"attempt"`).
+
+```python
+from types import SimpleNamespace
+
+import jax
+import jax.numpy as jnp
+
+import auxinax.finetune as axft
+
+qat_groups = {
+    "latent_decay": axft.PlanGroup(
+        "latent_decay",
+        role="backbone",
+        depth=0,
+        lr_multiplier=1.0,
+        weight_decay=True,
+        tags=("backbone", "quant.latent"),
+    ),
+    "scale_no_decay": axft.PlanGroup(
+        "scale_no_decay",
+        role="quant.scale",
+        depth=0,
+        lr_multiplier=1.0,
+        weight_decay=False,
+        tags=("backbone", "quant.scale"),
+    ),
+}
+qat_plan = SimpleNamespace(
+    trainable={
+        "w": jnp.ones((8, 8), dtype=jnp.float32),
+        "scale": jnp.ones((8, 2), dtype=jnp.float32),
+    },
+    frozen={"w": None, "scale": None},
+    labels={"w": "latent_decay", "scale": "scale_no_decay"},
+    group_specs=qat_groups,
+    identities={
+        "w": SimpleNamespace(logical_id="layer.weight"),
+        "scale": SimpleNamespace(logical_id="layer.quantizer.raw_scale"),
+    },
+)
+qat_optim = axft.compile_optimizer(
+    qat_plan,
+    recipe=axft.full_ft_adamw(total_steps=4, base_lr=1e-3),
+    method=axft.MuonConfig(ns_iters=2),
+    precision=axft.PrecisionConfig(moment_dtype=jnp.bfloat16),
+    group_rules=(
+        axft.GroupRule(
+            tag="quant.scale", freeze_after_fraction=0.5, name="freeze_scales"
+        ),
+    ),
+)
+for row in qat_optim.report.group_table():
+    print(
+        row["label"],
+        row["optimizer"],
+        row["weight_decay"],
+        row["state_policy"],
+        row["freeze_after_steps"],
+    )
+
+qat_params = qat_plan.trainable
+qat_state = qat_optim.init(qat_params)
+ones = jax.tree.map(jnp.ones_like, qat_params)
+for step_idx in range(3):
+    updates, qat_state = qat_optim.update(ones, qat_state, qat_params)
+    if step_idx >= 2:
+        assert bool(jnp.all(updates["scale"] == 0.0))
+        assert bool(jnp.any(updates["w"] != 0.0))
+    qat_params = qat_optim.apply_updates(qat_params, updates, stochastic=False)
+```
+
+```text
+latent_decay muon_adam 0.05 bfloat16_moments None
+scale_no_decay adamw 0.0 adamw_fp32_moments 2
 ```
 
 ## Schedules
@@ -610,10 +715,12 @@ tiny; the default is 128.
 Flora accumulates a one-sided Gaussian sketch of each eligible matrix in float32 and regenerates its projection at the
 update boundary, where the dense gradient is reconstructed for the optimizer. Rank `r` stores `r × max(rows, columns)`
 float32 elements per eligible matrix. A leaf is eligible when it is a real 2D matrix whose shorter side is at least
-`flora_min_dim` and larger than the rank, with an aspect ratio of at most 16; vectors, complex leaves, small matrices
-and very elongated matrices keep dense buffers. `flora_seed` starts the projection sequence, and the window stores the
-key of its projection, so a checkpoint taken mid-window reproduces it on resume. A successful or discarded window starts
-a fresh projection. Flora requires float32 accumulation.
+`flora_min_dim` and larger than the rank, with an aspect ratio of at most 16; vectors, complex leaves, small matrices,
+very elongated matrices, and `"quant.scale"` / `"quant.zero_point"` leaves (tracked on
+`OptimizerBundle.flora_exclude_mask`) keep dense FP32 buffers. For `LossBundle` accumulation, pass `bundle=optim` to
+`axft.init_accumulation_state` so the same exclusion mask applies. `flora_seed` starts the projection sequence, and the
+window stores the key of its projection, so a checkpoint taken mid-window reproduces it on resume. A successful or
+discarded window starts a fresh projection. Flora requires float32 accumulation.
 
 Reconstruction is approximate, and it costs memory at the boundary. In the two-GPU model-sharded
 [benchmark](../../benchmarks/finetuning/README.md) (eight 2,048 by 2,048 float32 weights, four calls per update),

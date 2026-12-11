@@ -15,6 +15,7 @@ from optax._src import utils
 from auxinax.utils import (
     _is_aux_leaf,
     _reject_complex_tree,
+    _require_trainable_tree,
     _resolve_mask,
     _resolve_scalar,
     _run_if,
@@ -139,6 +140,7 @@ def apollo_adamw(
     decay_requires_params = callable(weight_decay) or weight_decay != 0.0
 
     def init_fn(params):
+        _require_trainable_tree(params, caller="apollo_adamw")
         _reject_complex_tree(params, "APOLLO")
         flat, tree = jax.tree.flatten(params, is_leaf=_is_aux_leaf)
         shapes = {

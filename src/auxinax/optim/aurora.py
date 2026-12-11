@@ -48,6 +48,7 @@ from auxinax.utils import (
     _fresh_prng_key,
     _has_nonzero_or_scheduled,
     _is_aux_leaf,
+    _require_trainable_tree,
 )
 
 AuroraDimensionNumbers = MatrixDimensionNumbers
@@ -481,6 +482,7 @@ def _scale_by_aurora_impl(
     )
 
     def init_fn(params):
+        _require_trainable_tree(params, caller="scale_by_aurora")
         state_key = _fresh_prng_key(key)
         return ScaleByAuroraState(
             count=jnp.zeros([], jnp.int32),

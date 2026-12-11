@@ -37,7 +37,9 @@ while organizing plan-based fine-tuning and third-party adapters into dedicated 
   - `add_tiny`, `with_reference_sharding`, `astype_preserving_sharding`, `zeros_like_preserving_sharding`,
     `dist_reduce`, `resolve_partition_norm_axis_name` (`[utils.py:add_tiny]`, `[utils.py:with_reference_sharding]`,
     `[utils.py:astype_preserving_sharding]`, `[utils.py:zeros_like_preserving_sharding]`, `[utils.py:dist_reduce]`,
-    `[utils.py:resolve_partition_norm_axis_name]`).
+    `[utils.py:resolve_partition_norm_axis_name]`), plus internal trainable-tree and projection validators
+    `[utils.py:_check_lignax_frozen_leaves]`, `[utils.py:_require_trainable_tree]`, and
+    `[utils.py:_apply_validated_projection]`.
 - Subpackages:
   - [`finetune`](./finetune/EGM.md): Plan validation, parameter-group rules, recipes, optimizer/step compilation, paired
     adapter methods, AdaLoRA, Flora microbatch accumulation, evaluation views, diagnostics, host offload, state
@@ -52,9 +54,21 @@ while organizing plan-based fine-tuning and third-party adapters into dedicated 
 
 ## Invariants
 
-- Base dependencies (`[__init__.py:__all__]`). JAX and Optax are the two direct runtime requirements. The root imports
-  `.optim`, `.schedules` and `.utils`. Equinox loads when a caller requests an Equinox layer spec. Fine-tuning and
-  Meristax integrations have separate entry points.
+- Base dependencies (`[__init__.py:__all__]`): JAX and Optax are the two direct runtime requirements. The root imports
+  `.optim`, `.schedules` and `.utils`. Equinox loads when a caller requests an Equinox layer spec. Optional third-party
+  packages (`lignax`, `equinox`, `meristax`, `auxinax.finetune`, `auxinax.integrations`) remain absent from
+  `sys.modules` after `import auxinax`. Fine-tuning and Meristax integrations have separate entry points.
+- Trainable-tree validation, passive `"quant.frozen"` guard, and overflow-preserving projection
+  (`[utils.py:_require_trainable_tree]`, `[utils.py:_check_lignax_frozen_leaves]`,
+  `[utils.py:_apply_validated_projection]`, `[utils.py:apply_updates]`, `[utils.py:apply_updates_prefix]`):
+  `_require_trainable_tree` rejects all active non-inexact leaves uniformly (integer/boolean arrays, JAX extended PRNG
+  key dtypes, and non-array Python leaves) with `TypeError` naming caller, PyTree path, and dtype/type, and passively
+  inspects `sys.modules.get("lignax")` (never importing `lignax`) to reject active `"quant.frozen"` leaves with
+  `ValueError` while allowing `"quant.scale"` / `"quant.zero_point"`. `apply_updates` and `apply_updates_prefix` reject
+  active non-inexact leaves on updated positions while leaving `None`/`MaskedNode`-updated frozen integer leaves and
+  subtrees untouched. `_apply_validated_projection` enforces trace-time PyTreeDef, active-leaf position, shape, and
+  dtype invariants (`ValueError`) and preserves pre-projection non-finite values elementwise
+  (`jnp.where(jnp.isfinite(raw), projected, raw)`) so saturating projections never mask `+/-inf` or `NaN` overflows.
 - Explicit stochastic-rounding PRNG ownership (`[utils.py:apply_updates]`, `[utils.py:apply_updates_prefix]`,
   `[utils.py:_stochastic_round_bf16]`): `apply_updates` and `apply_updates_prefix` raise `ValueError` when
   `stochastic=True` and `key is None`, skip `jax.random.split` when `stochastic=False`, accumulate `bfloat16` parameter

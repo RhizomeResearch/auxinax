@@ -958,3 +958,154 @@ def test_restore_maps_legacy_kron_beta_and_preconditioner_dtype():
     other = axft.compile_optimizer(plan, method=axft.KronConfig(beta=0.9))
     with pytest.raises(axft.OptimizerStateRestoreError, match="compatibility mismatch"):
         axft.restore_state_checkpoint(other, legacy, model_checkpoint_id="kron")
+
+
+def test_quant_routing_serialization_roundtrip_legacy_compat_and_rng_schema(tmp_path):
+    from dataclasses import dataclass
+
+    from .helpers import TinyGroup, TinyPlan
+
+    q_plan = TinyPlan(
+        trainable={
+            "w": jnp.ones((4, 4), dtype=jnp.float32),
+            "scale": jnp.ones((4, 1), dtype=jnp.float32),
+        },
+        labels={"w": "backbone_decay", "scale": "quant_scale"},
+        group_specs={
+            "backbone_decay": TinyGroup("backbone_decay", "backbone", 0, 1.0, True, ()),
+            "quant_scale": TinyGroup(
+                "quant_scale", "backbone", 0, 1.0, False, ("quant.scale",)
+            ),
+        },
+    )
+
+    # 1. SAMConfig / ASAMConfig perturb_quant_params to_dict/from_dict + legacy absence default False.
+    for cfg_cls in (axft.SAMConfig, axft.ASAMConfig):
+        cfg = cfg_cls(rho=0.1, perturb_quant_params=True)
+        d = cfg.to_dict()
+        assert d["perturb_quant_params"] is True
+        assert cfg_cls.from_dict(d).perturb_quant_params is True
+        legacy_d = {k: v for k, v in d.items() if k != "perturb_quant_params"}
+        assert cfg_cls.from_dict(legacy_d).perturb_quant_params is False
+
+    # 2. Pickle round-trip for 4-field RNGStreams, FreezeGroupsState, single-outer Schedule-Free,
+    # and mixed-adamw kron_adam.
+    for name, method in (
+        ("sf_freeze", axft.ScheduleFreeConfig()),
+        ("kron_mixed", axft.KronConfig(beta=0.85)),
+    ):
+        proj = lambda p: jax.tree.map(lambda x: jnp.clip(x, -2.0, 2.0), p)
+        bundle = axft.compile_optimizer(
+            q_plan,
+            method=method,
+            optimizer=axft.OptimizerConfig(base_lr=1e-3, b1=0.88),
+            schedule=axft.ScheduleConfig(kind="constant", total_steps=6),
+            group_rules=(axft.GroupRule(tag="quant.scale", freeze_after_steps=2),),
+            project_params_fn=proj,
+        )
+        step_state = axft.init_finetune_step_state(
+            bundle, q_plan.trainable, rng_seed=11
+        )
+        ckpt = axft.make_step_state_checkpoint(
+            bundle, step_state, model_checkpoint_id=f"ckpt-{name}"
+        )
+        path = tmp_path / f"{name}.axopt"
+        axft.save_state_checkpoint(
+            path,
+            bundle,
+            step_state.optimizer_state,
+            model_checkpoint_id=f"ckpt-{name}",
+            master_params=step_state.master_params,
+            accumulation=step_state.accumulation,
+            model_state=step_state.model_state,
+            loss_scale=step_state.loss_scale,
+            rng=step_state.rng,
+            counters=step_state.counters,
+        )
+        restored = axft.load_state_checkpoint(
+            path, bundle, model_checkpoint_id=f"ckpt-{name}", trusted=True
+        )
+        assert restored is not None
+        loaded = axft.load_state_checkpoint(path, trusted=True)
+        assert jnp.array_equal(loaded.rng.quantization, step_state.rng.quantization)
+        # has_project_params_fn mismatch is rejected.
+        bundle_no_proj = axft.compile_optimizer(
+            q_plan,
+            method=method,
+            optimizer=axft.OptimizerConfig(base_lr=1e-3, b1=0.88),
+            schedule=axft.ScheduleConfig(kind="constant", total_steps=6),
+            group_rules=(axft.GroupRule(tag="quant.scale", freeze_after_steps=2),),
+        )
+        with pytest.raises(
+            axft.OptimizerStateRestoreError, match="has_project_params_fn"
+        ):
+            axft.restore_state_checkpoint(
+                bundle_no_proj, ckpt, model_checkpoint_id=f"ckpt-{name}"
+            )
+        if name == "kron_mixed":
+            assert ckpt.manifest["method_config"]["adam_b1"] == pytest.approx(0.88)
+            other_b1 = axft.compile_optimizer(
+                q_plan,
+                method=method,
+                optimizer=axft.OptimizerConfig(base_lr=1e-3, b1=0.77),
+                schedule=axft.ScheduleConfig(kind="constant", total_steps=6),
+                group_rules=(axft.GroupRule(tag="quant.scale", freeze_after_steps=2),),
+                project_params_fn=proj,
+            )
+            with pytest.raises(
+                axft.OptimizerStateRestoreError, match="compatibility mismatch"
+            ):
+                axft.restore_state_checkpoint(
+                    other_b1, ckpt, model_checkpoint_id=f"ckpt-{name}"
+                )
+
+    # 3. Legacy 2.x group_table (without freeze_after_steps) and missing has_project_params_fn
+    # restore cleanly WITHOUT mutating checkpoint.manifest in place.
+    plain_plan = tiny_plan()
+    plain_bundle = axft.adamw_from_plan(plain_plan, total_steps=5, schedule="constant")
+    plain_ckpt = axft.make_state_checkpoint(
+        plain_bundle, plain_bundle.init(plain_plan.trainable), model_checkpoint_id="m1"
+    )
+    legacy_rows = [
+        {k: v for k, v in row.items() if k != "freeze_after_steps"}
+        for row in plain_ckpt.manifest["group_table"]
+    ]
+    legacy_manifest = {
+        k: v for k, v in plain_ckpt.manifest.items() if k != "has_project_params_fn"
+    }
+    legacy_manifest["group_table"] = legacy_rows
+    legacy_ckpt = replace(plain_ckpt, manifest=legacy_manifest)
+    restored_plain = axft.restore_state_checkpoint(
+        plain_bundle, legacy_ckpt, model_checkpoint_id="m1"
+    )
+    assert restored_plain is plain_ckpt.state
+    # Verify legacy_ckpt.manifest was NOT mutated in place!
+    assert "has_project_params_fn" not in legacy_ckpt.manifest
+    assert all(
+        "freeze_after_steps" not in row for row in legacy_ckpt.manifest["group_table"]
+    )
+
+    # 4. A 3-field RNGStreams payload is rejected by strict schema matching.
+    @dataclass(frozen=True)
+    class _Legacy3RNG:
+        forward: object
+        sam: object
+        stochastic_rounding: object
+
+    ss_ref = axft.init_finetune_step_state(
+        plain_bundle, plain_plan.trainable, rng_seed=3
+    )
+    ckpt_ref = axft.make_step_state_checkpoint(
+        plain_bundle, ss_ref, model_checkpoint_id="m-rng"
+    )
+    rng_3 = _Legacy3RNG(
+        ss_ref.rng.forward, ss_ref.rng.sam, ss_ref.rng.stochastic_rounding
+    )
+    bad_rng_ckpt = replace(ckpt_ref, rng=rng_3)
+    with pytest.raises(axft.OptimizerStateRestoreError):
+        axft.restore_state_checkpoint(
+            plain_bundle,
+            bad_rng_ckpt,
+            template=ckpt_ref,
+            model_checkpoint_id="m-rng",
+        )

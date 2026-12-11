@@ -8,6 +8,7 @@ from optax.transforms import _masking
 
 import auxinax
 from auxinax.utils import (
+    _apply_validated_projection,
     _map_non_aux,
     _unzip_leaf_tuple_tree,
     apply_updates,
@@ -213,3 +214,126 @@ def test_matrix_updates_do_not_depend_on_tuple_container_width(factory, width):
         assert from_tuple.shape == (4, 3)
         assert jnp.array_equal(from_tuple, from_list)
         assert jnp.any(from_tuple != 0.0)
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    (jnp.int8, jnp.uint8, jnp.int32, jnp.bool_),
+)
+def test_apply_updates_rejects_active_non_inexact_leaves(dtype):
+    params = {
+        "ok": jnp.ones((2,), dtype=jnp.float32),
+        "bad": jnp.ones((2,), dtype=dtype),
+    }
+    updates = {
+        "ok": jnp.ones((2,), dtype=jnp.float32),
+        "bad": jnp.ones((2,), dtype=jnp.float32),
+    }
+    with pytest.raises(
+        TypeError, match=rf"apply_updates.*\['bad'\].*{jnp.dtype(dtype)}"
+    ):
+        apply_updates(params, updates, stochastic=False)
+
+
+def test_apply_updates_and_trainable_guard_reject_typed_prng_keys_and_non_arrays():
+    from auxinax.utils import _require_trainable_tree
+
+    key_params = {"ok": jnp.ones((2,), dtype=jnp.float32), "k": jax.random.key(0)}
+    key_updates = {"ok": jnp.ones((2,), dtype=jnp.float32), "k": jnp.ones(())}
+    with pytest.raises(TypeError, match=r"apply_updates.*\['k'\]"):
+        apply_updates(key_params, key_updates, stochastic=False)
+    with pytest.raises(TypeError, match=r"test_caller.*\['k'\]"):
+        _require_trainable_tree(key_params, caller="test_caller", check_lignax=False)
+    with pytest.raises(TypeError, match=r"test_caller.*\['label'\].*str"):
+        _require_trainable_tree(
+            {"label": "not_an_array"}, caller="test_caller", check_lignax=False
+        )
+    for scalar_val, type_name in ((1.0, "float"), (1.0 + 2.0j, "complex")):
+        with pytest.raises(TypeError, match=rf"scale_by_adam.*\['x'\].*{type_name}"):
+            auxinax.adamw(1e-3).init({"x": scalar_val})
+
+
+def test_apply_updates_prefix_allows_frozen_int_and_rejects_updated_int():
+    model = {
+        "lora": jnp.ones((2,), dtype=jnp.float32),
+        "q_values": jnp.ones((2, 2), dtype=jnp.int8),
+        "meta": {"label": "frozen"},
+    }
+    ok_updates = {
+        "lora": jnp.full((2,), 0.5, dtype=jnp.float32),
+        "q_values": None,
+        "meta": None,
+    }
+    updated = cast(
+        dict[str, object], apply_updates_prefix(model, ok_updates, stochastic=False)
+    )
+    assert jnp.allclose(cast(jax.Array, updated["lora"]), 1.5)
+    assert jnp.array_equal(cast(jax.Array, updated["q_values"]), model["q_values"])
+    assert updated["meta"] == model["meta"]
+
+    bad_updates = {
+        "lora": jnp.full((2,), 0.5, dtype=jnp.float32),
+        "q_values": jnp.ones((2, 2), dtype=jnp.float32),
+        "meta": None,
+    }
+    with pytest.raises(TypeError, match=r"apply_updates_prefix.*\['q_values'\].*int8"):
+        apply_updates_prefix(model, bad_updates, stochastic=False)
+
+
+def test_apply_validated_projection_validates_and_preserves_nonfinite():
+    masked = _masking.MaskedNode()
+    candidate = {
+        "w": jnp.array([-jnp.inf, -2.0, 0.5, jnp.inf, jnp.nan], dtype=jnp.float32),
+        "none": None,
+        "masked": masked,
+    }
+
+    def clip_tree(tree):
+        return jax.tree.map(
+            lambda x: (
+                x
+                if x is None or isinstance(x, optax.MaskedNode)
+                else jnp.clip(x, -1.0, 1.0)
+            ),
+            tree,
+            is_leaf=lambda x: x is None or isinstance(x, optax.MaskedNode),
+        )
+
+    projected = _apply_validated_projection(clip_tree, candidate, caller="test")
+    assert projected["none"] is None
+    assert isinstance(projected["masked"], _masking.MaskedNode)
+    w = projected["w"]
+    assert jnp.isneginf(w[0])
+    assert float(w[1]) == -1.0
+    assert float(w[2]) == 0.5
+    assert jnp.isposinf(w[3])
+    assert jnp.isnan(w[4])
+
+    with pytest.raises(ValueError, match="PyTree structure"):
+        _apply_validated_projection(
+            lambda _: {"only": candidate["w"]}, candidate, caller="test"
+        )
+    with pytest.raises(ValueError, match="shape"):
+        _apply_validated_projection(
+            lambda t: {**t, "w": jnp.zeros((2,), dtype=jnp.float32)},
+            candidate,
+            caller="test",
+        )
+    with pytest.raises(ValueError, match="dtype"):
+        _apply_validated_projection(
+            lambda t: {**t, "w": t["w"].astype(jnp.bfloat16)},
+            candidate,
+            caller="test",
+        )
+    with pytest.raises(ValueError, match="None leaf"):
+        _apply_validated_projection(
+            lambda t: {**t, "none": jnp.zeros((1,), dtype=jnp.float32)},
+            candidate,
+            caller="test",
+        )
+    with pytest.raises(ValueError, match="MaskedNode leaf"):
+        _apply_validated_projection(
+            lambda t: {**t, "masked": None},
+            candidate,
+            caller="test",
+        )

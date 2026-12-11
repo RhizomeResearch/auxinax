@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from functools import partial
-from typing import NamedTuple
+from numbers import Integral
+from typing import Any, Literal, NamedTuple
 
 import jax
 import jax.numpy as jnp
 import optax
 
+from auxinax.schedules.schedulefree import ScheduleFreeState
 from auxinax.utils import (
     AxisName,
+    _is_aux_leaf,
     _run_if,
     _safe_increment,
     _squared_magnitude_f32,
@@ -21,6 +25,8 @@ from auxinax.utils import (
 )
 
 from ._precision import gradient_leaf_dtype
+from .adapter_optim import AdapterState
+from .update_status import _last_finite
 
 
 def zeros_like_accumulator(params, dtype):
@@ -46,6 +52,13 @@ class AlwaysSkipNonFiniteState(NamedTuple):
     total_nonfinite: jax.Array
     last_finite: jax.Array
     threshold_reached: jax.Array
+
+
+class FreezeGroupsState(NamedTuple):
+    """State for per-group freeze horizons."""
+
+    freeze_count: jax.Array
+    inner_state: optax.OptState
 
 
 def _all_partitions_finite(flag, axis_name):
@@ -151,6 +164,251 @@ def _preserved_state_leaf(old, new):
     return astype_preserving_sharding(old, new.dtype)
 
 
+def _zero_frozen_groups(
+    tree: Any,
+    labels: Any,
+    active_by_label: Mapping[str, jax.Array],
+) -> Any:
+    def _zero_leaf(leaf: Any, label: Any) -> Any:
+        if _is_aux_leaf(leaf) or _is_aux_leaf(label):
+            return leaf
+        active = active_by_label.get(str(label))
+        if active is None:
+            return leaf
+        return jnp.where(active, leaf, zeros_like_preserving_sharding(leaf))
+
+    return jax.tree.map(_zero_leaf, tree, labels, is_leaf=_is_aux_leaf)
+
+
+def _any_label_active(
+    group_labels: set[str], active_by_label: Mapping[str, jax.Array]
+) -> jax.Array:
+    if not group_labels:
+        return jnp.asarray(False)
+    if not group_labels.issubset(active_by_label):
+        return jnp.asarray(True)
+    active = jnp.asarray(False)
+    for lbl in group_labels:
+        active = jnp.logical_or(active, active_by_label[lbl])
+    return active
+
+
+def _select_state_tree(active: jax.Array, new_tree: Any, old_tree: Any) -> Any:
+    def _select_leaf(old_leaf: Any, new_leaf: Any) -> Any:
+        if _is_aux_leaf(old_leaf) or _is_aux_leaf(new_leaf):
+            return new_leaf
+        if not hasattr(old_leaf, "dtype") or not hasattr(new_leaf, "dtype"):
+            return new_leaf
+        return jnp.where(active, new_leaf, _preserved_state_leaf(old_leaf, new_leaf))
+
+    return jax.tree.map(_select_leaf, old_tree, new_tree, is_leaf=_is_aux_leaf)
+
+
+def _preserve_frozen_state(
+    old_state: Any,
+    new_state: Any,
+    *,
+    labels: Any,
+    flat_labels: list[Any],
+    active_by_label: Mapping[str, jax.Array],
+    any_group_active: jax.Array,
+) -> Any:
+    if isinstance(old_state, AlwaysSkipNonFiniteState) and isinstance(
+        new_state, AlwaysSkipNonFiniteState
+    ):
+        return new_state._replace(
+            inner_state=_preserve_frozen_state(
+                old_state.inner_state,
+                new_state.inner_state,
+                labels=labels,
+                flat_labels=flat_labels,
+                active_by_label=active_by_label,
+                any_group_active=any_group_active,
+            )
+        )
+
+    if (
+        type(old_state) is tuple
+        and type(new_state) is tuple
+        and len(old_state) == len(new_state)
+    ):
+        return tuple(
+            _preserve_frozen_state(
+                o,
+                n,
+                labels=labels,
+                flat_labels=flat_labels,
+                active_by_label=active_by_label,
+                any_group_active=any_group_active,
+            )
+            for o, n in zip(old_state, new_state, strict=True)
+        )
+
+    if isinstance(old_state, optax.MultiTransformState) and isinstance(
+        new_state, optax.MultiTransformState
+    ):
+        preserved_inner: dict[Any, Any] = {}
+        for label, old_sub in old_state.inner_states.items():
+            new_sub = new_state.inner_states[label]
+            active = active_by_label.get(str(label))
+            if active is None:
+                preserved_inner[label] = new_sub
+            else:
+                preserved_inner[label] = _select_state_tree(active, new_sub, old_sub)
+        return optax.MultiTransformState(preserved_inner)
+
+    if isinstance(old_state, ScheduleFreeState) and isinstance(
+        new_state, ScheduleFreeState
+    ):
+        sf_labels: set[str] = set()
+        z_leaves = jax.tree.leaves(old_state.z, is_leaf=_is_aux_leaf)
+        label_leaves = jax.tree.leaves(labels, is_leaf=_is_aux_leaf)
+        for z_leaf, lbl in zip(z_leaves, label_leaves, strict=True):
+            if not _is_aux_leaf(z_leaf) and not _is_aux_leaf(lbl):
+                sf_labels.add(str(lbl))
+        any_sf_active = _any_label_active(sf_labels, active_by_label)
+
+        def _preserve_sf_tree(old_tree: Any, new_tree: Any) -> Any:
+            if old_tree is None or new_tree is None:
+                return new_tree
+
+            def _sel(o: Any, n: Any, lbl: Any) -> Any:
+                if _is_aux_leaf(o) or _is_aux_leaf(n) or _is_aux_leaf(lbl):
+                    return n
+                active = active_by_label.get(str(lbl))
+                if active is None:
+                    return n
+                return jnp.where(active, n, _preserved_state_leaf(o, n))
+
+            return jax.tree.map(_sel, old_tree, new_tree, labels, is_leaf=_is_aux_leaf)
+
+        preserved_base = _preserve_frozen_state(
+            old_state.base_state,
+            new_state.base_state,
+            labels=labels,
+            flat_labels=flat_labels,
+            active_by_label=active_by_label,
+            any_group_active=any_group_active,
+        )
+        updated_sf = new_state._replace(
+            base_state=None,
+            z=_preserve_sf_tree(old_state.z, new_state.z),
+            weight_sum=_preserve_sf_tree(old_state.weight_sum, new_state.weight_sum),
+            lr_max=_preserve_sf_tree(old_state.lr_max, new_state.lr_max),
+            scheduled_lr=_preserve_sf_tree(
+                old_state.scheduled_lr, new_state.scheduled_lr
+            ),
+        )
+        preserved_sf = _select_state_tree(
+            any_sf_active,
+            updated_sf,
+            old_state._replace(base_state=None),
+        )
+        return preserved_sf._replace(base_state=preserved_base)
+
+    if isinstance(old_state, AdapterState) and isinstance(new_state, AdapterState):
+        preserved_mu = []
+        preserved_nu = []
+        for o_mu, n_mu, o_nu, n_nu, lbl in zip(
+            old_state.mu,
+            new_state.mu,
+            old_state.nu,
+            new_state.nu,
+            flat_labels,
+            strict=True,
+        ):
+            active = None if _is_aux_leaf(lbl) else active_by_label.get(str(lbl))
+            if active is None:
+                preserved_mu.append(n_mu)
+                preserved_nu.append(n_nu)
+            else:
+                preserved_mu.append(_select_state_tree(active, n_mu, o_mu))
+                preserved_nu.append(_select_state_tree(active, n_nu, o_nu))
+        preserved_count = jnp.where(
+            any_group_active,
+            new_state.count,
+            _preserved_state_leaf(old_state.count, new_state.count),
+        )
+        return AdapterState(
+            count=preserved_count,
+            mu=tuple(preserved_mu),
+            nu=tuple(preserved_nu),
+            corrections=new_state.corrections,
+        )
+
+    return _select_state_tree(any_group_active, new_state, old_state)
+
+
+def freeze_groups(
+    inner: optax.GradientTransformation,
+    *,
+    labels: Any,
+    group_freeze_steps: Mapping[str, int],
+    step_counter: Literal["optimizer", "attempt"] = "optimizer",
+) -> optax.GradientTransformationExtraArgs:
+    """Freeze selected parameter groups after per-group step horizons using ``jnp.where``."""
+
+    if step_counter not in ("optimizer", "attempt"):
+        raise ValueError(
+            f"step_counter must be 'optimizer' or 'attempt', got {step_counter!r}."
+        )
+    normalized_steps: dict[str, int] = {}
+    for label, step in group_freeze_steps.items():
+        if isinstance(step, bool) or not isinstance(step, Integral) or int(step) < 0:
+            raise ValueError(
+                f"freeze_after_steps for group {label!r} must be a non-negative integer, got {step!r}."
+            )
+        normalized_steps[str(label)] = int(step)
+
+    inner_tx = optax.with_extra_args_support(inner)
+    flat_labels = jax.tree.leaves(labels, is_leaf=lambda x: x is None)
+    all_active_labels = {str(lbl) for lbl in flat_labels if not _is_aux_leaf(lbl)}
+
+    def init_fn(params):
+        return FreezeGroupsState(
+            freeze_count=jnp.zeros([], dtype=jnp.int32),
+            inner_state=inner_tx.init(params),
+        )
+
+    def update_fn(updates, state, params=None, **extra_args):
+        active_by_label = {
+            label: state.freeze_count
+            < jnp.asarray(step, dtype=state.freeze_count.dtype)
+            for label, step in normalized_steps.items()
+        }
+        any_group_active = _any_label_active(all_active_labels, active_by_label)
+
+        filtered_updates = _zero_frozen_groups(updates, labels, active_by_label)
+        inner_updates, next_inner_state = inner_tx.update(
+            filtered_updates,
+            state.inner_state,
+            params,
+            **extra_args,
+        )
+        out_updates = _zero_frozen_groups(inner_updates, labels, active_by_label)
+        preserved_inner = _preserve_frozen_state(
+            state.inner_state,
+            next_inner_state,
+            labels=labels,
+            flat_labels=flat_labels,
+            active_by_label=active_by_label,
+            any_group_active=any_group_active,
+        )
+        if step_counter == "optimizer":
+            accepted = _last_finite(next_inner_state)
+            next_freeze_count = jnp.where(
+                accepted, _safe_increment(state.freeze_count), state.freeze_count
+            )
+        else:
+            next_freeze_count = _safe_increment(state.freeze_count)
+        return out_updates, FreezeGroupsState(
+            freeze_count=next_freeze_count,
+            inner_state=preserved_inner,
+        )
+
+    return optax.GradientTransformationExtraArgs(init_fn, update_fn)
+
+
 @partial(jax.custom_jvp, nondiff_argnums=(0,))
 def _apply_once(fn, boundary, operand, *constants):
     return _run_if(boundary, lambda x: fn(x, *constants), operand)
@@ -184,10 +442,9 @@ def accumulate_gradients(inner, config, *, has_collectives):
     inner = optax.with_extra_args_support(inner)
 
     def init(params):
-        zero = jnp.zeros((), jnp.int32)
         return optax.MultiStepsState(
-            zero,
-            zero,
+            jnp.zeros((), jnp.int32),
+            jnp.zeros((), jnp.int32),
             inner.init(params),
             zeros_like_accumulator(params, config.accumulate_dtype),
         )
@@ -313,6 +570,8 @@ def _scale_leaf(leaf, scale):
 
 __all__ = (
     "AlwaysSkipNonFiniteState",
+    "FreezeGroupsState",
     "always_skip_nonfinite",
     "clip_by_global_norm",
+    "freeze_groups",
 )

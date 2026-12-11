@@ -13,8 +13,10 @@ single-file or multi-host array checkpoints.
 
   - `PyTree`, `GroupSpecProtocol`, `FineTunePlanProtocol`, `CombinableFineTunePlanProtocol` (`[_protocols.py:__all__]`).
   - `NormalizedPlan`, `validate_plan`, `plan_fingerprint` (`[validation.py:__all__]`). `[_fingerprint.py]` encodes
-    static PyTree metadata and key paths for reproducible plan fingerprints.
-  - `compile_groups`, `matches_rule`, `preview_groups`, `unmatched_rule_warnings` (`[groups.py:__all__]`).
+    static PyTree metadata (including `enum.Enum` values) and key paths for reproducible plan fingerprints.
+  - `compile_groups`, `matches_rule`, `preview_groups`, `unmatched_rule_warnings` (`[groups.py:__all__]`), plus
+    quantization routing terms `[groups.py:QUANT_PARAM_TERMS]` (`"quant.scale"`, `"quant.zero_point"`) and
+    `[groups.py:QUANT_LATENT_TERMS]` (`"quant.latent"`, `"latent_weight"`).
 
 - Configuration, Recipes & Schedules (`[config.py]`, `[recipes.py]`, `[schedules.py]`):
 
@@ -38,9 +40,12 @@ single-file or multi-host array checkpoints.
   counters select the committed result. A nonfinite primary objective invalidates a guarded window even when its
   derivative is finite.
 
-- `AccumulationConfig.flora_rank` enables a one-sided FP32 sketch for eligible real matrices. Other leaves accumulate
-  densely. A window stores a key used to regenerate its projections at the update boundary. Both compiled accumulation
-  and the weighted loss-bundle step use this representation (`[flora.py]`).
+- `AccumulationConfig.flora_rank` enables a one-sided FP32 sketch for eligible real matrices. Other leaves (and any leaf
+  marked `True` in `exclude_mask`, including `"quant.scale"` / `"quant.zero_point"` leaves via
+  `OptimizerBundle.flora_exclude_mask`) accumulate densely in FP32 while preserving `None` leaves. A window stores a key
+  used to regenerate its projections at the update boundary. `flora_multisteps` returns
+  `GradientTransformationExtraArgs` forwarding `**extra_args`, and both compiled accumulation and the weighted
+  loss-bundle step use this representation (`[flora.py]`).
 
 - Optimizer Compilation, Transforms & Step Builders (`[builders.py]`, `[transforms.py]`, `[step.py]`,
   `[update_status.py]`):
@@ -48,16 +53,22 @@ single-file or multi-host array checkpoints.
   - `compile_optimizer`, `optimizer_from_plan`, `adamw_from_plan`, `adamw8_from_plan`, `galore_adamw_from_plan`,
     `apollo_adamw_from_plan`, `schedule_free_adam_from_plan`, `hybrid_aurora_adam_from_plan`,
     `hybrid_prism_adam_from_plan`, `hybrid_kron_adam_from_plan`, `muon_adam_from_plan`, `estimate_optimizer_state`
-    (`[builders.py:__all__]`).
-  - `AlwaysSkipNonFiniteState`, `always_skip_nonfinite`, `clip_by_global_norm` (`[transforms.py:__all__]`).
-  - `init_finetune_step_state`, `init_accumulation_state`, `init_loss_scale_state` (`[step.py:init_loss_scale_state]`,
-    re-exported in `[__init__.py:__all__]`), `init_rng_streams`, `init_step_counters`, `make_master_params`,
-    `make_update_step`, `make_plan_update_step`, `make_master_update_step`, `make_plan_master_update_step`,
+    (`[builders.py:__all__]`). `compile_optimizer(..., project_params_fn=...)` binds an idempotent
+    `Trainable -> Trainable` feasibility projector on `OptimizerBundle.project_params_fn` (recorded via
+    `"has_project_params_fn"` in `bundle.manifest()`) and exposes `OptimizerBundle.apply_updates` as the canonical
+    projected parameter-update helper across custom loops and all 14 parameter-updating step builders.
+  - `AlwaysSkipNonFiniteState`, `FreezeGroupsState`, `always_skip_nonfinite`, `clip_by_global_norm`, `freeze_groups`
+    (`[transforms.py:__all__]`).
+  - `init_finetune_step_state` (with optional `state_policy`), `init_accumulation_state` (with optional `bundle` or
+    `exclude_mask`), `init_loss_scale_state` (`[step.py:init_loss_scale_state]`, re-exported in
+    `[__init__.py:__all__]`), `init_rng_streams`, `init_step_counters`, `make_master_params`, `make_update_step`,
+    `make_plan_update_step`, `make_master_update_step`, `make_plan_master_update_step`,
     `make_loss_scaled_master_update_step`, `make_plan_loss_scaled_master_update_step`,
     `make_stateful_loss_scaled_master_update_step`, `make_finetune_update_step`, `make_skip_attempt_step`,
     `make_loss_bundle_update_step`, `make_plan_loss_bundle_update_step`, `make_accumulating_loss_bundle_update_step`,
-    `make_sam_step`, `make_stateful_sam_step`, `make_finetune_sam_step`, `sam_cost_report`, `ModelStateAggregator`,
-    `SAMStepInfo`, `StatefulStepInfo`, `StatefulSAMStepInfo`, `AccumulatingLossBundleInfo` (`[step.py:__all__]`).
+    `make_sam_step`, `make_stateful_sam_step`, `make_finetune_sam_step`, `make_leaf_state_aggregator`,
+    `sam_cost_report`, `LeafStateReduction`, `ModelStateAggregator`, `SAMStepInfo`, `StatefulStepInfo`,
+    `StatefulSAMStepInfo`, `AccumulatingLossBundleInfo` (`[step.py:__all__]`).
   - `UpdateStatus`, `validate_accumulation_complete` (`[update_status.py:__all__]`).
 
 - Controllers, Evaluation, Diagnostics, Offload & Checkpoints (`[adalora.py]`, `[averaging.py]`, `[evaluation.py]`,
@@ -106,68 +117,105 @@ single-file or multi-host array checkpoints.
 - `AdaLoRATriplet` and `AdaLoRAFactorState` support per-weight importance and cadence on applied updates. The
   orthogonality penalty is a model loss and lives in Meristax. Composite checkpoints include optional rank state.
 
-- `estimate_optimizer_state_memory` uses abstract initialization for every family in
-  `[builders.py:_TRACED_STATE_FAMILIES]` (the Dion family, Adafactor, SOAP, Shampoo, Muon, NorMuon, Aurora, PRISM,
-  Schedule-Free, projected and paired-adapter methods) and for bundles with multi-step accumulation or explicit
-  convolution routes. Single-step AdamW, AdamW8 and Kron use per-leaf models. A hypothetical Kron factor dtype also uses
-  the per-leaf model; AdamW8 estimates use the same group and size eligibility rules as the optimizer
-  (`[state_estimation.py]`). `OptimizerReport.estimated_state_bytes` counts the complete wrapped state for accumulation
-  and convolution routes. For single-step plain AdamW and AdamW8 it counts moments, for GaLore and APOLLO it counts
-  projected storage, and for research transforms it counts the inner state. Complex Adam stores a real squared
-  magnitude. Measured reports count shard bytes on each addressable device, including replicas. Diagnostics and
-  migration share state traversal and path encoding in `[_state_tree.py]`.
+- `estimate_optimizer_state_memory` and `compile_optimizer` share `[builders.py:_uses_traced_state_estimate]` so both
+  use abstract initialization on the final wrapped `tx.init` (summed via `tree_state_nbytes`) for
+  `[builders.py:_TRACED_STATE_FAMILIES]`, `kron_adam`, multi-step/Flora accumulation, explicit convolution routes, mixed
+  group optimizers, forced-FP32 quantizer overrides over non-FP32 `precision.moment_dtype`, and groups with
+  `freeze_after_steps`. Single-step plain unmixed AdamW and AdamW8 use per-leaf models (`[state_estimation.py]`,
+  honoring `group_forces_fp32_moments` without changing `fallback_dtype` on `keep_fp32_tags`); a conflicting
+  hypothetical `kron_adam` `preconditioner_dtype` uses analytic estimation on plain `kron_adam` and raises `ValueError`
+  on mixed/frozen/Flora/convolution `kron_adam`. `FreezeGroupsState.freeze_count` categorizes as `"counter"` in
+  `[diagnostics.py:_is_counter_path]`. Complex Adam stores a real squared magnitude. Measured reports count shard bytes
+  on each addressable device, including replicas. Diagnostics and migration share state traversal and path encoding in
+  `[_state_tree.py]`.
 
 ## Invariants
 
-- Plan alignment and group-spec rules (`[validation.py:validate_plan]`, `[groups.py:compile_groups]`,
-  `[builders.py:_validate_complex_plan_compatibility]`): `trainable`, `frozen`, `labels`, and `identities` must share an
-  identical PyTree structure (`None` as leaf); every active trainable leaf must be `jnp.inexact` with `frozen is None`,
-  a non-`"frozen"` group label in `group_specs`, and a unique `logical_id`; `*_no_decay` specs require
-  `weight_decay == False` (`GroupRule` cannot re-enable decay on undecayed plan groups). The compiler permits complex
-  trainable leaves for plain AdamW and the Aurora, PRISM, Muon, NorMuon and Kron hybrids. The matrix/Adam hybrids
-  delegate complex leaves to Adam. Other compiler families reject complex trainable parameters during validation.
+- Plan alignment, quantization routing, and group-spec rules (`[validation.py:validate_plan]`,
+  `[groups.py:compile_groups]`, `[state_estimation.py:group_forces_fp32_moments]`,
+  `[builders.py:_validate_complex_plan_compatibility]`, `[adapter_optim.py:adapter_transform]`): `trainable`, `frozen`,
+  `labels`, and `identities` must share an identical PyTree structure (`None` as leaf); every active trainable leaf must
+  be `jnp.inexact` (errors report path and dtype) with `frozen is None`, no active `"quant.frozen"` leaves when `lignax`
+  is loaded, a non-`"frozen"` group label in `group_specs`, and a unique `logical_id`; no group may match both
+  `QUANT_PARAM_TERMS` and `QUANT_LATENT_TERMS` (`ValueError`); `*_no_decay` specs require `weight_decay == False`
+  (`GroupRule` cannot re-enable decay on undecayed plan groups); `DEFAULT_NO_DECAY_TAGS` intentionally omits
+  `"quant.scale"` and `"quant.zero_point"` so specificity-gated defaults in `compile_groups` do not shadow `priority=0`
+  quantizer-specific user overrides. Groups matching `QUANT_PARAM_TERMS` (`"quant.scale"`, `"quant.zero_point"`) default
+  to zero-decay FP32-moment `"adamw"` across all 18 optimizer families (ignoring broad rules for
+  `optimizer`/`weight_decay` while honoring quantizer-specific rules, using `adam_b1` / `adam_nesterov` on hybrids and
+  single-outer `averaging_mask` on `schedule_free_adam`, excluding them from Flora sketching and from SAM/ASAM
+  perturbation unless `perturb_quant_params=True`, and reporting `"adamw_fp32_moments"` in
+  `OptimizerReport.state_policies` when overriding non-FP32/quantized/non-AdamW configs). `GroupRule.freeze_after_steps`
+  and `freeze_after_fraction` resolve against `total_updates` and insert one outer `freeze_groups` wrapper (pure
+  `jnp.where` upstream of clipping and `always_skip_nonfinite`, preserving `MultiTransformState`, `ScheduleFreeState`,
+  and `AdapterState`) only when at least one group freezes; paired `LoRA-FA`/`LoRA-Pro` factors cannot route to
+  `"adamw"` or carry mismatched `LoRA-Pro` freeze horizons (`ValueError`). The compiler permits complex trainable leaves
+  for plain AdamW and the Aurora, PRISM, Muon, NorMuon and Kron hybrids; matrix/Adam hybrids delegate complex leaves to
+  Adam; other compiler families reject complex trainable parameters during validation.
 
-- Schedule clocks, fail-closed config variants, and evaluation views (`[config.py:ScheduleConfig]`,
-  `[builders.py:_SCHEDULE_CLOCK_STATES]`, `[builders.py:_require_optimizer_schedule_clock]`,
-  `[builders.py:_apply_gradient_policy]`, `[averaging.py:_require_initialized]`): `ScheduleConfig.total_steps` counts
-  intervals of `steps_per_interval` updates while `total_updates` (`total_steps * steps_per_interval`) drives
-  `OptimizerReport.total_steps`, SWA start steps, and default previews; `step_counter="attempt"` advances only
-  `ScaleByScheduleState` and `_FactorizedAdamWState` counts on rejected/skipped attempts and is forbidden
-  (`NotImplementedError`) for Schedule-Free Adam, GaLore, APOLLO, Adafactor, Dion/Dion2/Dion3, SOAP, Shampoo, LoRA-FA
-  and LoRA-Pro, whose learning-rate counts also drive optimizer state. Several `Literal`-typed config options fail
-  closed (`ScheduleConfig(step_counter="micro")`, `GradientPolicy(nonfinite="raise")`, non-default `AccumulationConfig`
+- Schedule clocks, fail-closed config variants, projected updates, and evaluation views (`[config.py:ScheduleConfig]`,
+  `[config.py:OptimizerBundle]`, `[builders.py:_SCHEDULE_CLOCK_STATES]`,
+  `[builders.py:_require_optimizer_schedule_clock]`, `[builders.py:_apply_gradient_policy]`,
+  `[averaging.py:wrap_with_averaging]`, `[averaging.py:make_averaging_eval_fn]`, `[averaging.py:_require_initialized]`):
+  `ScheduleConfig.total_steps` counts intervals of `steps_per_interval` updates while `total_updates`
+  (`total_steps * steps_per_interval`) drives `OptimizerReport.total_steps`, SWA start steps, `freeze_after_fraction`
+  resolution, and default previews; `step_counter="attempt"` advances `ScaleByScheduleState`, `_FactorizedAdamWState`,
+  and `FreezeGroupsState.freeze_count` on rejected/skipped attempts and is forbidden (`NotImplementedError`) for
+  Schedule-Free Adam, GaLore, APOLLO, Adafactor, Dion/Dion2/Dion3, SOAP, Shampoo, LoRA-FA and LoRA-Pro, whose
+  learning-rate counts also drive optimizer state. Several `Literal`-typed config options fail closed
+  (`ScheduleConfig(step_counter="micro")`, `GradientPolicy(nonfinite="raise")`, non-default `AccumulationConfig`
   remainder/reduction/finite policies, `PrecisionConfig` with `update_compute_dtype != float32` or
   `cast_back != "nearest"`, `GaLoreConfig(basis_method != "svd")`, and non-`"adamw"` `fallback_optimizer` on
-  `APOLLOConfig`/`MuonConfig`). `MuonConfig` and `NorMuonConfig` use `beta1` and `ns_iters`. `MuonConfig.from_dict` also
-  reads the earlier field names. Enabled EMA/SWA wrappers require current parameters on `update`, and resolving `"ema"`
-  or `"swa"` views via `eval_params` requires host execution outside `jax.jit` (`TypeError` on tracers) with `count > 0`
-  (`ValueError`).
+  `APOLLOConfig`/`MuonConfig`). `MuonConfig` and `NorMuonConfig` use `beta1` and `ns_iters`; `MuonConfig.from_dict` also
+  reads the earlier field names. `OptimizerBundle` never retains `plan.frozen`; `OptimizerBundle.apply_updates` resolves
+  default `stochastic` from `precision_config.parameter_rounding` and applies `_apply_validated_projection` when
+  `project_params_fn` is set and Schedule-Free is not active. Enabled EMA/SWA wrappers require current parameters on
+  `update`, project iterates at most once for `source_view in {None, "optimizer"}` when Schedule-Free is inactive, and
+  project resolved `"ema"`/`"swa"` views in `eval_params` (which requires host execution outside `jax.jit` with
+  `count > 0`); `eval_params(..., view="optimizer")` returns `params` verbatim.
 
-- Precision, accumulation, and CUDA-graph-safe step commits (`[_precision.py:validate_precision]`,
-  `[transforms.py:always_skip_nonfinite]`, `[step.py:_check_accumulation_guard]`, `[step.py:_commit_optimizer_result]`,
+- Precision, accumulation, quantization PRNG, window-atomic `model_state`, and CUDA-graph-safe step commits
+  (`[_precision.py:validate_precision]`, `[transforms.py:always_skip_nonfinite]`, `[transforms.py:freeze_groups]`,
+  `[step.py:init_rng_streams]`, `[step.py:make_leaf_state_aggregator]`, `[step.py:_check_accumulation_guard]`,
+  `[step.py:_commit_optimizer_result]`, `[step.py:_commit_finetune_model_state_and_advance]`,
   `[step.py:_make_sam_core]`): `PrecisionConfig.accumulation_dtype` must equal `AccumulationConfig.accumulate_dtype`;
   `parameter_rounding="stochastic"` requires `master_params="never"`, at least one BF16 trainable leaf, and an owned
-  rounding stream in the step. Wider trainable leaves may coexist with BF16. FP16 leaves require a different policy.
-  Loss-scaled and stateful master step builders (`make_loss_scaled_master_update_step`,
-  `make_plan_loss_scaled_master_update_step`, `make_stateful_loss_scaled_master_update_step`,
-  `make_finetune_update_step`) require `gradient_policy.nonfinite="skip"` when `accumulation.steps > 1`
-  (`NotImplementedError`); SAM builders, `make_skip_attempt_step`, and `make_accumulating_loss_bundle_update_step`
-  require `optimizer.accumulation_config.steps == 1` (with `make_accumulating_loss_bundle_update_step` taking its own
-  `accumulation.steps > 1` config). Step commits, `always_skip_nonfinite`, and EMA/SWA updates select via `jnp.where`
-  without `jax.lax.cond`. Finiteness and acceptance require agreement across the declared parameter-partition axes. The
-  weighted step gates reconstruction and the optimizer update on a complete finite window
-  (`[step.py:_agree_across_axes]`).
+  rounding stream in the step. Wider trainable leaves may coexist with BF16; FP16 leaves require a different policy.
+  `RNGStreams` carries four required streams `(forward, sam, stochastic_rounding, quantization)` with `quantization`
+  derived via `fold_in(root, 0x5155414E)` so the other three remain bit-identical; `pass_quantization_key=True` passes
+  `quantization_key` by keyword without `inspect.signature` reflection, replays it identically across SAM Pass 1 and
+  Pass 2, advances `rng.quantization` on finite committed microbatches, and never pre-folds `axis_index`. Loss-scaled
+  and stateful master step builders require `gradient_policy.nonfinite="skip"` when `accumulation.steps > 1`
+  (`NotImplementedError`), and unpacked `make_stateful_loss_scaled_master_update_step` rejects `accumulation.steps > 1`
+  with `state_policy="optimizer_step_aggregate"` (`ValueError`); `model_state_aggregator` requires
+  `state_policy="optimizer_step_aggregate"` (`ValueError`); `make_accumulating_loss_bundle_update_step` rejects
+  `_LeafStateAggregator` configs with `step_update != "replace"` (`ValueError`) and rolls back non-finite projected
+  candidates (`cand_finite`) even under `nonfinite="none"`. `init_finetune_step_state` allocates distinct zeroed
+  `pending_model_state` templates (when `accumulation.steps > 1`, `model_state is not None`, and
+  `state_policy in (None, "optimizer_step_aggregate")`) and distinct zero counters/masters so `FineTuneStepState` is
+  safely donatable via `donate_argnums`; window-atomic commits taint `acc.all_finite` on any rejected mid-window
+  microbatch (rolling back both gradient overflows—including frozen-group non-finite gradients—and observer-only
+  non-finite `proposed_model_state` without halving dynamic loss scale or desynchronizing
+  `counters.loss_scale_growth_step`), reset window-pending state only when the window actually closes
+  (`next_microsteps == 0`) to stay aligned with `optimizer_state` on boundary candidate-overflow rollback, and honor
+  `freeze_model_state_after_steps`. Step commits, `always_skip_nonfinite`, `freeze_groups`, `_LeafStateAggregator`, and
+  EMA/SWA updates select via `jnp.where` without top-level `jax.lax.cond` (and with zero `while` loops on
+  `accumulation.steps == 1` projected steps). Finiteness and acceptance require agreement across declared
+  parameter-partition axes (`[step.py:_agree_across_axes]`).
 
 - Checkpoint trust boundaries and schema compatibility (`[serialization.py:load_state_checkpoint]`,
   `[serialization.py:make_step_state_checkpoint]`, `[serialization.py:_compatibility_view]`,
   `[_checkpoint_tree.py:_FIELD_SCHEMA_DATACLASSES]`, `[array_storage.py:_prepare_array_load]`,
   `[array_storage.py:_reject_symlinked_parents]`, `[array_storage.py:_open_checkpoint_file]`): `load_state_checkpoint`
   refuses to unpickle unless `trusted=True` (`OptimizerStateRestoreError`); `make_step_state_checkpoint` stores optional
-  `adalora_state`; `RNGStreams` and `StepCounters` retain `"dataclass"` schema kind in `_FIELD_SCHEMA_DATACLASSES`;
-  strict manifest restore backfills `_PRECISION_FIELDS_ADDED_IN_1_3` and `_SCHEDULE_FIELDS_ADDED_AFTER_1_4`; array
-  checkpoint I/O rejects symlinked parent directories (`_reject_symlinked_parents`) and opens checkpoint files with
-  `O_NOFOLLOW` + `S_ISREG`, enforces `ArrayCheckpointLimits` and SHA-256 checksums before NPY header parsing, requires
-  gapless shard grids, and enforces cross-process generation agreement. Restoring to a concrete uncommitted
+  `adalora_state`; `RNGStreams` (4 required fields, rejecting legacy 3-field payloads via `match_tree_schema`) and
+  `StepCounters` retain `"dataclass"` schema kind in `_FIELD_SCHEMA_DATACLASSES`; strict manifest restore validates
+  `"has_project_params_fn"` (defaulting `False` when absent on legacy `2.x` manifests), normalizes absent
+  `"freeze_after_steps"` on legacy `group_table` rows via non-mutating copies, preserves `kron_adam` `"adam_b1"` when
+  mixed `"adamw"` groups exist, and backfills `_PRECISION_FIELDS_ADDED_IN_1_3` and `_SCHEDULE_FIELDS_ADDED_AFTER_1_4`;
+  array checkpoint I/O rejects symlinked parent directories (`_reject_symlinked_parents`) and opens checkpoint files
+  with `O_NOFOLLOW` + `S_ISREG`, enforces `ArrayCheckpointLimits` and SHA-256 checksums before NPY header parsing,
+  requires gapless shard grids, and enforces cross-process generation agreement. Restoring to a concrete uncommitted
   single-device template keeps the leaf movable for the next sharded JIT call. Array checkpoints index typed PRNG keys
   by logical key coordinates. The trailing key-word dimension belongs to each shard's payload. Both concrete and
   shape-only templates supply the typed key dtype for reconstruction.
@@ -183,9 +231,15 @@ single-file or multi-host array checkpoints.
   recorded `external_accumulation_config` against the template and checks legacy pending counts after reading the
   arrays.
 
-- Staged transfers resolve indexed and parameter-shaped storage via logical IDs. Projected moments and their coordinates
-  transfer together. Clock reports distinguish groups that restart from groups that keep their counts. The finite guard
-  shares the step helpers' parameter-partition agreement rule.
+- Staged transfers resolve indexed and parameter-shaped storage via logical IDs, including `ScheduleFreeState` per-leaf
+  trees (`z`, `weight_sum`, `lr_max`, `scheduled_lr`). Projected moments and their coordinates transfer together.
+  `state_migration.py` unwraps nested `FreezeGroupsState` (and normalizes plain AdamW
+  `_FactorizedAdamWState <-> MultiTransformState` transitions, including cross-family migrations from `"adamw"` source
+  groups such as hybrid QAT -> AdamW E2E-QP, resetting mismatched clocks cleanly) so `same_layout`, `EMA`/`SWA` buffers,
+  and `AlwaysSkipNonFiniteState` survive adding/removing `freeze_after_steps`, emitting `"freeze_schedule"` in
+  `report.clock_behavior` only when freeze horizons are observed and seeding newly added `freeze_count` via
+  `_extract_global_step_counter` under `"continue_global_step"`. Clock reports distinguish groups that restart from
+  groups that keep their counts. The finite guard shares the step helpers' parameter-partition agreement rule.
 
 ## Side Effects
 

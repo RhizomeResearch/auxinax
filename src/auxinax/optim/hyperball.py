@@ -35,6 +35,7 @@ from auxinax.optim.dimension_numbers import (
     _get_dimension_numbers,
     _make_dimension_numbers_mask,
     _make_matrix_partition_fns,
+    _map_default_matrix_leaf,
     _normalize_axes,
 )
 from auxinax.optim.normuon import scale_by_normuon
@@ -56,6 +57,7 @@ from auxinax.utils import (
     _has_nonzero_or_scheduled,
     _is_aux_leaf,
     _reject_complex_tree,
+    _require_trainable_tree,
     _resolve_mask,
     _resolve_scalar,
     _safe_increment,
@@ -146,14 +148,10 @@ def _all_true_mask(params: optax.Params) -> optax.Params:
 
 def _default_rank2_hyperball_mask(params: optax.Params) -> optax.Params:
     """Default HeavyBall-style routing: Hyperball for rank >= 2 leaves."""
-    return jax.tree.map(
-        lambda p: (
-            False
-            if _is_aux_leaf(p) or not _is_array_like(p)
-            else bool(getattr(p, "ndim", 0) >= 2)
-        ),
+    return _map_default_matrix_leaf(
         params,
-        is_leaf=_is_aux_leaf,
+        lambda p: bool(p.ndim >= 2),
+        excluded_value=False,
     )
 
 
@@ -333,6 +331,7 @@ def apply_hyperball(
         return layouts, mask
 
     def init_fn(params: optax.Params) -> HyperballState:
+        _require_trainable_tree(params, caller="apply_hyperball")
         _reject_complex_tree(params, "Hyperball")
         layouts, mask = routes(params)
         return HyperballState(

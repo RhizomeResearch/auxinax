@@ -21,6 +21,7 @@ from auxinax.utils import (
     _has_nonzero_or_scheduled,
     _init_magma_state,
     _is_aux_leaf,
+    _require_trainable_tree,
     _resolve_mask,
     _resolve_scalar,
     _run_if,
@@ -972,6 +973,7 @@ def scale_by_kron(
             return fn(*args)
 
     def init_fn(params):
+        _require_trainable_tree(params, caller="scale_by_kron")
         state_key = _fresh_prng_key(key)
         _is_psgd_leaf = lambda x: isinstance(x, optax.MaskedNode) or x is None
 

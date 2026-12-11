@@ -155,6 +155,38 @@ frozen `A` stay out of the optimizer, and pass `weight_decay_mask=meristax.core.
 optimizers that decay weights. [Getting started](getting-started.md#train-an-equinox-or-meristax-model) has that step in
 float32; cast the model and its inputs to BF16 and pass a rounding key to make it a BF16 step.
 
+### Wrapped weights and quantized-payload guards
+
+Standalone optimizers and update helpers protect quantized models against silent corruption without adding any optional
+imports:
+
+- **Fail-fast trainability guards:** Every standalone optimizer `init` and active leaf of `ax.apply_updates` /
+  `ax.apply_updates_prefix` rejects non-inexact active leaves (such as unpartitioned `int8`/`uint8` quantized weight
+  payloads, boolean arrays, or typed PRNG keys) with `TypeError` naming the exact PyTree path and dtype. Frozen
+  `None`/`optax.MaskedNode`-updated integer leaves and static subtrees in `ax.apply_updates_prefix` pass through
+  untouched, so QLoRA prefix updates work directly. When `lignax` is already imported in the process, optimizer `init`
+  also rejects active `"quant.frozen"` float buffers with `ValueError` while allowing `"quant.scale"` and
+  `"quant.zero_point"` leaves.
+- **Wrapped `.weight` discovery:** `ax.equinox_convolution_spec`, `ax.get_equinox_prism_spec`,
+  `ax.get_equinox_aurora_spec`, and the default matrix, Hyperball, and Dion partitioners automatically unwrap
+  `.weight`-wrapping PyTree containers (such as QAT fake-quantized weights) and exclude sibling quantizer scale leaves
+  from matrix orthogonalization or sphere constraints.
+
+```python
+qlora_model = {
+    "lora_b": jnp.zeros((4, 2), dtype=jnp.float32),
+    "q_base": jnp.ones((4, 4), dtype=jnp.int8),
+}
+delta = {"lora_b": jnp.full((4, 2), 0.1), "q_base": None}
+updated_qlora = ax.apply_updates_prefix(qlora_model, delta, stochastic=False)
+assert jnp.array_equal(updated_qlora["q_base"], qlora_model["q_base"])
+
+try:
+    ax.adamw(1e-3).init(qlora_model)
+except TypeError as exc:
+    assert "q_base" in str(exc) and "int8" in str(exc)
+```
+
 ## Reference
 
 Both functions share one signature and one rule per leaf:

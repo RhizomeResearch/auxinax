@@ -10,14 +10,17 @@ import jax.numpy as jnp
 import optax
 from jax.core import Tracer
 
+from auxinax.schedules.schedulefree import ScheduleFreeState
 from auxinax.utils import (
+    _apply_validated_projection,
     apply_updates,
     astype_preserving_sharding,
+    with_reference_sharding,
     zeros_like_preserving_sharding,
 )
 
 from .config import AveragingSourceView, EMAConfig, SWAConfig
-from .update_status import _update_status
+from .update_status import _update_status, _wrapped_states
 
 
 class AveragingState(NamedTuple):
@@ -53,6 +56,7 @@ def _build_averaging(
     inner_eval_fn: EvalFn | None = None,
     inner_views: tuple[str, ...] = ("optimizer",),
     inner_default: str = "optimizer",
+    project_params_fn: Callable[[Any], Any] | None = None,
 ) -> _AveragingSetup:
     """Assemble parameter averaging and its matching evaluation views."""
     return _AveragingSetup(
@@ -64,8 +68,14 @@ def _build_averaging(
             labels=labels,
             groups=groups,
             source_eval_fn=inner_eval_fn,
+            project_params_fn=project_params_fn,
         ),
-        eval_fn=make_averaging_eval_fn(ema=ema, swa=swa, inner_eval_fn=inner_eval_fn),
+        eval_fn=make_averaging_eval_fn(
+            ema=ema,
+            swa=swa,
+            inner_eval_fn=inner_eval_fn,
+            project_params_fn=project_params_fn,
+        ),
         eval_views=eval_views(ema=ema, swa=swa, inner_views=inner_views),
         default_eval_view=default_eval_view(
             ema=ema, swa=swa, inner_default=inner_default
@@ -88,6 +98,7 @@ def wrap_with_averaging(
     labels: Any | None = None,
     groups: tuple[Any, ...] = (),
     source_eval_fn: EvalFn | None = None,
+    project_params_fn: Callable[[Any], Any] | None = None,
 ) -> optax.GradientTransformationExtraArgs:
     """Wrap an optimizer and maintain EMA/SWA params after applied updates."""
 
@@ -106,7 +117,7 @@ def wrap_with_averaging(
 
     def init_fn(params):
         ema_params = _init_ema_params(params, ema)
-        swa_params = _cast_tree(params, swa.state_dtype) if swa.enabled else None
+        swa_params = _copy_cast_tree(params, swa.state_dtype) if swa.enabled else None
         return AveragingState(
             inner_state=tx.init(params),
             step=jnp.zeros([], dtype=jnp.int32),
@@ -133,37 +144,75 @@ def wrap_with_averaging(
         next_params = apply_updates(params, base_updates, stochastic=False)
         applied = _update_status(state.inner_state, inner_state).update_applied
         next_step = state.step + applied.astype(jnp.int32)
-        ema_source_params = _averaging_source_params(
-            ema.source_view,
-            next_params,
-            inner_state,
-            source_eval_fn,
+
+        schedule_free_active = any(
+            isinstance(node, ScheduleFreeState) for node in _wrapped_states(inner_state)
         )
-        swa_source_params = _averaging_source_params(
-            swa.source_view,
-            next_params,
-            inner_state,
-            source_eval_fn,
+        needs_projected_next = (
+            project_params_fn is not None
+            and not schedule_free_active
+            and (
+                (ema.enabled and ema.source_view in {None, "optimizer"})
+                or (swa.enabled and swa.source_view in {None, "optimizer"})
+            )
+        )
+        projected_next_params = (
+            _apply_validated_projection(
+                project_params_fn, next_params, caller="wrap_with_averaging"
+            )
+            if needs_projected_next
+            else None
         )
 
-        ema_params, ema_count = _update_ema(
-            state.ema_params,
-            state.ema_count,
-            ema_source_params,
-            ema,
-            next_step,
-            applied,
-            mask=state.ema_mask,
-        )
-        swa_params, swa_count = _update_swa(
-            state.swa_params,
-            state.swa_count,
-            swa_source_params,
-            swa,
-            next_step,
-            applied,
-            swa_start_step=swa_start_step,
-        )
+        if ema.enabled:
+            ema_input = (
+                projected_next_params
+                if projected_next_params is not None
+                and ema.source_view in {None, "optimizer"}
+                else next_params
+            )
+            ema_source_params = _averaging_source_params(
+                ema.source_view,
+                ema_input,
+                inner_state,
+                source_eval_fn,
+            )
+            ema_params, ema_count = _update_ema(
+                state.ema_params,
+                state.ema_count,
+                ema_source_params,
+                ema,
+                next_step,
+                applied,
+                mask=state.ema_mask,
+            )
+        else:
+            ema_params, ema_count = state.ema_params, state.ema_count
+
+        if swa.enabled:
+            swa_input = (
+                projected_next_params
+                if projected_next_params is not None
+                and swa.source_view in {None, "optimizer"}
+                else next_params
+            )
+            swa_source_params = _averaging_source_params(
+                swa.source_view,
+                swa_input,
+                inner_state,
+                source_eval_fn,
+            )
+            swa_params, swa_count = _update_swa(
+                state.swa_params,
+                state.swa_count,
+                swa_source_params,
+                swa,
+                next_step,
+                applied,
+                swa_start_step=swa_start_step,
+            )
+        else:
+            swa_params, swa_count = state.swa_params, state.swa_count
         return base_updates, AveragingState(
             inner_state=inner_state,
             step=next_step,
@@ -199,6 +248,7 @@ def make_averaging_eval_fn(
     ema: EMAConfig,
     swa: SWAConfig,
     inner_eval_fn: EvalFn | None = None,
+    project_params_fn: Callable[[Any], Any] | None = None,
 ) -> EvalFn | None:
     """Build an eval-parameter resolver for optimizer, EMA, and SWA views."""
 
@@ -215,11 +265,21 @@ def make_averaging_eval_fn(
         if view == "ema":
             if not ema.enabled or averaging_state is None:
                 raise ValueError("EMA eval params are not enabled for this bundle.")
-            return _eval_ema(params, averaging_state, ema)
+            resolved = _eval_ema(params, averaging_state, ema)
+            if project_params_fn is not None:
+                return _apply_validated_projection(
+                    project_params_fn, resolved, caller="make_averaging_eval_fn"
+                )
+            return resolved
         if view == "swa":
             if not swa.enabled or averaging_state is None:
                 raise ValueError("SWA eval params are not enabled for this bundle.")
-            return _eval_swa(params, averaging_state)
+            resolved = _eval_swa(params, averaging_state)
+            if project_params_fn is not None:
+                return _apply_validated_projection(
+                    project_params_fn, resolved, caller="make_averaging_eval_fn"
+                )
+            return resolved
         if inner_eval_fn is not None:
             return inner_eval_fn(params, inner_state, view)
         raise ValueError(f"unknown eval params view: {view!r}.")
@@ -267,7 +327,7 @@ def _init_ema_params(params: Any, ema: EMAConfig) -> Any:
             params,
             is_leaf=lambda x: x is None,
         )
-    return _cast_tree(params, ema.state_dtype)
+    return _copy_cast_tree(params, ema.state_dtype)
 
 
 def _update_ema(
@@ -372,6 +432,19 @@ def _require_initialized(count: jax.Array, name: str) -> None:
         raise TypeError(f"{name} evaluation view must be selected outside jax.jit.")
     if int(jax.device_get(count)) == 0:
         raise ValueError(f"{name} evaluation view has no recorded averages yet.")
+
+
+def _copy_cast_tree(tree: Any, dtype: Any) -> Any:
+    """Copy and cast array leaves so initial averages never alias donated params."""
+    return jax.tree.map(
+        lambda x: (
+            with_reference_sharding(jnp.array(x, dtype=dtype, copy=True), x)
+            if x is not None and hasattr(x, "astype")
+            else x
+        ),
+        tree,
+        is_leaf=lambda x: x is None,
+    )
 
 
 def _cast_tree(tree: Any, dtype: Any) -> Any:

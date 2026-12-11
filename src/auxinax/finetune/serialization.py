@@ -6,7 +6,7 @@ import os
 import pickle
 import tempfile
 import warnings
-from collections.abc import Generator, Mapping
+from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -63,6 +63,9 @@ _COMPATIBILITY_ALIASES = {
     "sharding_config": "sharding",
     "offload_policy": "state_offload",
     "quantization_metadata": "state_quantization",
+}
+_OPTIONAL_COMPATIBILITY_DEFAULTS: dict[str, Any] = {
+    "has_project_params_fn": False,
 }
 
 
@@ -337,6 +340,15 @@ def _validate_state_checkpoint(
         group_table = checkpoint.manifest.get(
             "group_table", checkpoint.manifest.get("groups")
         )
+        if isinstance(group_table, Sequence) and not isinstance(
+            group_table, (str, bytes)
+        ):
+            group_table = [
+                {**row, "freeze_after_steps": row.get("freeze_after_steps", None)}
+                if isinstance(row, Mapping)
+                else row
+                for row in group_table
+            ]
         if _normalize_json(group_table) != _normalize_json(bundle.report.group_table()):
             raise OptimizerStateRestoreError(
                 "optimizer-state checkpoint effective group table mismatch."
@@ -574,7 +586,7 @@ def _validate_manifest_compatibility(
 ) -> None:
     expected_view = _compatibility_view(bundle.manifest())
     saved_view = _compatibility_view(saved_manifest)
-    for key in _COMPATIBILITY_FIELDS:
+    for key in (*_COMPATIBILITY_FIELDS, *_OPTIONAL_COMPATIBILITY_DEFAULTS):
         expected = expected_view[key]
         saved = saved_view[key]
         if _normalize_json(saved) == _normalize_json(expected):
@@ -604,6 +616,8 @@ def _compatibility_view(manifest: Mapping[str, Any]) -> dict[str, Any]:
         raise OptimizerStateRestoreError(
             f"checkpoint manifest is missing compatibility field {key!r}."
         )
+    for key, default in _OPTIONAL_COMPATIBILITY_DEFAULTS.items():
+        view[key] = manifest.get(key, default)
     view["precision_config"] = {
         **_PRECISION_FIELDS_ADDED_IN_1_3,
         **view["precision_config"],
@@ -614,13 +628,22 @@ def _compatibility_view(manifest: Mapping[str, Any]) -> dict[str, Any]:
     }
     method = view["method_config"]
     if method.get("method") == "kron":
-        # Kron has no Adam fallback. 2.x stored beta in the generic b1 field.
         method = dict(method)
         method.setdefault("beta", view["optimizer_config"]["b1"])
         if method.get("precond_dtype") is None:
             method["precond_dtype"] = view["precision_config"]["preconditioner_dtype"]
         view["method_config"] = method
-        view["optimizer_config"] = {**view["optimizer_config"], "b1": method["beta"]}
+        if "adam_b1" in method:
+            view["optimizer_config"] = {
+                **view["optimizer_config"],
+                "b1": method["adam_b1"],
+            }
+        else:
+            # Kron has no Adam fallback. 2.x stored beta in the generic b1 field.
+            view["optimizer_config"] = {
+                **view["optimizer_config"],
+                "b1": method["beta"],
+            }
     return view
 
 

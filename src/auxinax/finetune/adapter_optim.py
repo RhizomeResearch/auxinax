@@ -168,6 +168,26 @@ def adapter_transform(plan, config, optimizer, groups, schedule):
         else ()
     )
     group_map = {g.source_label: g for g in groups}
+    for ia, ib, _ in pairs:
+        if labels[ib] is not None and group_map[labels[ib]].optimizer == "adamw":
+            raise ValueError(
+                f"Paired adapter factor in group {labels[ib]!r} cannot use optimizer='adamw'."
+            )
+        if not fa:
+            if labels[ia] is not None and group_map[labels[ia]].optimizer == "adamw":
+                raise ValueError(
+                    f"Paired adapter factor in group {labels[ia]!r} cannot use optimizer='adamw'."
+                )
+            if (
+                labels[ia] is not None
+                and labels[ib] is not None
+                and group_map[labels[ia]].freeze_after_steps
+                != group_map[labels[ib]].freeze_after_steps
+            ):
+                raise ValueError(
+                    "LoRA-Pro adapter factors in a pair must share the same "
+                    "freeze_after_steps horizon."
+                )
 
     @jax.default_matmul_precision("highest")
     def init(params):

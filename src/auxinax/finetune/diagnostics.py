@@ -16,12 +16,16 @@ from auxinax.optim.adam8 import (
 
 from ._precision import master_leaf_dtype, uses_master_params
 from ._state_tree import _format_tokens, _is_masked_node, _path_leaves, _path_tokens
-from .builders import _TRACED_STATE_FAMILIES
+from .builders import _uses_traced_state_estimate
 from .config import (
     SCHEMA_VERSION,
     OptimizerBundle,
 )
-from .state_estimation import adam_moment_dtypes, estimate_adamw8_moment_leaves
+from .state_estimation import (
+    adam_moment_dtypes,
+    estimate_adamw8_moment_leaves,
+    group_forces_fp32_moments,
+)
 from .validation import validate_plan
 
 
@@ -245,18 +249,36 @@ def estimate_optimizer_state_memory(
         normalized.trainable, bundle.precision_config
     )
     leaves = []
-    traced = (
-        bundle.accumulation_config.flora_rank is not None
-        or (
-            bundle.accumulation_config.steps > 1
-            and (
-                bundle.optimizer_config.name != "kron_adam"
-                or preconditioner_dtype is None
-            )
-        )
-        or "convolution_routes" in bundle.method_config
-        or bundle.optimizer_config.name in _TRACED_STATE_FAMILIES
+    has_convolution_spec = "convolution_routes" in bundle.method_config
+    conflicting_kron_precond = (
+        bundle.optimizer_config.name == "kron_adam"
+        and preconditioner_dtype is not None
+        and jnp.dtype(preconditioner_dtype)
+        != jnp.dtype(bundle.precision_config.preconditioner_dtype)
     )
+    if conflicting_kron_precond:
+        is_plain_kron = (
+            bundle.accumulation_config.steps == 1
+            and bundle.accumulation_config.flora_rank is None
+            and not has_convolution_spec
+            and all(group.optimizer == "kron_adam" for group in bundle.report.groups)
+            and all(group.freeze_after_steps is None for group in bundle.report.groups)
+        )
+        if not is_plain_kron:
+            raise ValueError(
+                "conflicting preconditioner_dtype override is only supported for "
+                "plain single-step unmixed kron_adam bundles without freeze rules, "
+                "Flora, or convolution_spec."
+            )
+        traced = False
+    else:
+        traced = _uses_traced_state_estimate(
+            optimizer=bundle.optimizer_config,
+            groups=bundle.report.groups,
+            precision=bundle.precision_config,
+            accumulation=bundle.accumulation_config,
+            has_convolution_spec=has_convolution_spec,
+        )
     if traced:
         abstract_state = jax.eval_shape(bundle.init, normalized.trainable)
         leaves.extend(
@@ -540,7 +562,13 @@ def _estimate_moment_leaves(
     label: str,
     bundle: OptimizerBundle,
 ) -> tuple[StateLeafSummary, ...]:
-    dtype = jnp.dtype(bundle.precision_config.moment_dtype)
+    groups_by_label = {group.source_label: group for group in bundle.report.groups}
+    group = groups_by_label.get(label)
+    dtype = (
+        jnp.dtype(jnp.float32)
+        if group is not None and group_forces_fp32_moments(group)
+        else jnp.dtype(bundle.precision_config.moment_dtype)
+    )
     path_text = _format_tokens(_path_tokens(path))
     shape = tuple(int(dim) for dim in leaf.shape)
     leaf_bytes = int(leaf.size * dtype.itemsize)
@@ -752,6 +780,7 @@ def _group_from_tokens(tokens: tuple[str, ...]) -> str | None:
 def _is_counter_path(tokens: tuple[str, ...]) -> bool:
     return bool(tokens) and tokens[-1] in {
         "attr:count",
+        "attr:freeze_count",
         "attr:notfinite_count",
         "attr:total_notfinite",
     }

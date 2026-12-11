@@ -140,6 +140,113 @@ def test_finetune_update_paths_keep_conds_out_of_cuda_graphs():
         assert not _conds_outside_loops(graph.jaxpr)
 
 
+def test_quant_routing_projection_and_leaf_aggregator_keep_cuda_graphs_unsplit():
+    import auxinax.finetune as axft
+    from tests.finetune.helpers import TinyGroup, TinyPlan
+
+    plan = TinyPlan(
+        trainable={
+            "w": jnp.ones((4, 4), dtype=jnp.float32),
+            "scale": jnp.ones((4, 1), dtype=jnp.float32),
+        },
+        labels={"w": "backbone_decay", "scale": "quant_scale"},
+        group_specs={
+            "backbone_decay": TinyGroup("backbone_decay", "backbone", 0, 1.0, True, ()),
+            "quant_scale": TinyGroup(
+                "quant_scale", "backbone", 0, 1.0, False, ("quant.scale",)
+            ),
+        },
+    )
+    project = lambda p: jax.tree.map(lambda x: jnp.clip(x, -1.0, 1.0), p)
+
+    frozen_bundle = axft.compile_optimizer(
+        plan,
+        schedule=axft.ScheduleConfig(kind="constant", total_steps=6),
+        group_rules=(axft.GroupRule(tag="quant.scale", freeze_after_steps=2),),
+        project_params_fn=project,
+    )
+    sf_bundle = axft.compile_optimizer(
+        plan,
+        method=axft.ScheduleFreeConfig(),
+        schedule=axft.ScheduleConfig(kind="constant", total_steps=6),
+        group_rules=(axft.GroupRule(tag="quant.scale", freeze_after_steps=2),),
+        project_params_fn=project,
+    )
+    agg = axft.make_leaf_state_aggregator(
+        default="latest",
+        rules={"amax": "window_max", "running": ("ema", 0.9)},
+    )
+
+    def stateful_loss(model, model_state, key, *, quantization_key):
+        del key, quantization_key
+        loss = jnp.sum(model["w"] ** 2) + jnp.sum(model["scale"] ** 2)
+        return loss, {
+            "amax": jnp.max(jnp.abs(model["w"])),
+            "running": model_state["running"] + 0.1,
+        }
+
+    step_single = axft.make_finetune_update_step(
+        plan,
+        stateful_loss,
+        frozen_bundle,
+        state_policy="optimizer_step_aggregate",
+        model_state_aggregator=agg,
+        pass_quantization_key=True,
+        freeze_model_state_after_steps=3,
+    )
+    params = plan.trainable
+    model_state = {"amax": jnp.asarray(1.0), "running": jnp.asarray(0.5)}
+    step_state = axft.init_finetune_step_state(
+        frozen_bundle, params, model_state=model_state
+    )
+
+    def _has_while(jaxpr):
+        for eqn in jaxpr.eqns:
+            if eqn.primitive.name == "while":
+                return True
+            for sub in _nested_jaxprs(eqn.params):
+                if _has_while(sub):
+                    return True
+        return False
+
+    frozen_state = frozen_bundle.init(params)
+    sf_state = sf_bundle.init(params)
+    graphs_no_while = [
+        jax.make_jaxpr(frozen_bundle.update)(params, frozen_state, params),
+        jax.make_jaxpr(
+            lambda p, u: frozen_bundle.apply_updates(p, u, stochastic=False)
+        )(params, params),
+        jax.make_jaxpr(sf_bundle.update)(params, sf_state, params),
+        jax.make_jaxpr(step_single)(params, step_state),
+    ]
+    for graph in graphs_no_while:
+        assert not _conds_outside_loops(graph.jaxpr)
+        assert not _has_while(graph.jaxpr)
+
+    # Multi-microbatch window aggregation also keeps zero top-level conds.
+    acc_bundle = axft.compile_optimizer(
+        plan,
+        schedule=axft.ScheduleConfig(kind="constant", total_steps=6),
+        accumulation=axft.AccumulationConfig(steps=2),
+        group_rules=(axft.GroupRule(tag="quant.scale", freeze_after_steps=2),),
+        project_params_fn=project,
+    )
+    step_acc = axft.make_finetune_update_step(
+        plan,
+        stateful_loss,
+        acc_bundle,
+        state_policy="optimizer_step_aggregate",
+        model_state_aggregator=agg,
+        pass_quantization_key=True,
+        freeze_model_state_after_steps=3,
+    )
+    acc_step_state = axft.init_finetune_step_state(
+        acc_bundle, params, model_state=model_state
+    )
+    acc_graph = jax.make_jaxpr(step_acc)(params, acc_step_state)
+    assert not _conds_outside_loops(acc_graph.jaxpr)
+
+
 def test_kron_skips_only_the_preconditioner_update_without_a_cond():
     params = jnp.ones((2, 3), dtype=jnp.float32)
     tx = scale_by_kron(preconditioner_update_probability=0.5)

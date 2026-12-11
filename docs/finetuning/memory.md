@@ -64,21 +64,23 @@ static estimates exclude wrapper counters, finite guards, RNG keys, schedule-fre
 
 There are two estimates, and they answer different questions:
 
-- `optim.report.estimated_state_bytes` is one integer in the compile report. With multiple accumulation steps it counts
-  the full initialized state, including the window. For single-step AdamW it is two moments per trainable parameter in
-  the configured moment dtype, and for 8-bit AdamW the two quantized moments. Single-step GaLore and APOLLO count
-  projected storage, and the Dion, Adafactor, SOAP, Shampoo and paired-adapter reports count their inner optimizer
-  state. These figures can exclude outer guards and counters.
-- `axft.estimate_optimizer_state_memory(plan, optim)` returns an `OptimizerStateMemoryEstimate` with a breakdown by
-  category, by plan group and by placement, and one row per state leaf. It raises `ValueError` when `plan` is not the
-  plan the bundle was compiled from.
+- `optim.report.estimated_state_bytes` is one integer in the compile report. For single-step, unmixed, unfrozen AdamW
+  (without forced-FP32 quantizer-scale overrides over non-FP32 moments) and 8-bit AdamW it counts the two moments per
+  trainable parameter analytically. For all other bundles—Kron, Muon/NorMuon/Aurora/PRISM, Schedule-Free, GaLore,
+  APOLLO, Dion, Adafactor, SOAP, Shampoo, paired adapters, or any bundle using accumulation, Flora, convolution routes,
+  mixed group optimizers, `freeze_after_steps`, or forced-FP32 quantizer-scale moments over non-FP32 `moment_dtype`—it
+  traces the final wrapped initializer with `jax.eval_shape`, counting every state leaf including outer guards and
+  counters.
+- `axft.estimate_optimizer_state_memory(plan, optim)` shares that exact analytic-vs-traced rule and returns an
+  `OptimizerStateMemoryEstimate` with a breakdown by category, by plan group and by placement, and one row per state
+  leaf. It raises `ValueError` when `plan` is not the plan the bundle was compiled from.
 
-For AdamW, 8-bit AdamW and Kron the estimate is a per-leaf model, and its `warnings` field says what the model leaves
-out. For every other family, and for bundles with multiple accumulation steps or convolution routes, the estimate traces
-the bundle's real initializer with `jax.eval_shape`, so it counts every leaf, counters included, without allocating.
-That matters where the state is not two moments per parameter: Muon, Aurora and PRISM keep no second moment for their
-matrix leaves, and Schedule-Free keeps one more copy of the parameters. Read `warnings` every time: it is where the
-estimate states its own limits.
+Only plain single-step AdamW and 8-bit AdamW (and hypothetical conflicting `preconditioner_dtype` overrides on plain
+Kron) use the per-leaf model, and their `warnings` field says what the model leaves out. For every traced bundle,
+`optim.report.estimated_state_bytes` matches `estimate.total_bytes` and `measured.total_bytes`, without allocating
+arrays. That matters where the state is not two moments per parameter: Muon, Aurora and PRISM keep no second moment for
+their matrix leaves, Kron keeps preconditioner factors, and Schedule-Free keeps one more copy of the parameters. Read
+`warnings` every time: it is where the estimate states its own limits.
 
 ## Measure an initialized state
 
@@ -135,24 +137,24 @@ for name, bundle in bundles.items():
 AdamW                  256800  256800  256830
 AdamW, BF16 moments    128400  128400  128430
 AdamW, 8-bit moments   110112  110112  110270
-Kron                   181667  181533  181667
-GaLore, rank 4         144160  144210  144210
+Kron                   181667  181667  181667
+GaLore, rank 4         144210  144210  144210
 ```
 
 The columns are the report's integer, the estimate and the measurement, in bytes, for 128,400 bytes of trainable
 parameters. Three things to read from it:
 
-- The measurement exceeds a static estimate by the counters, guards and keys the warning lists. A traced estimate
-  (GaLore here) matches the measurement.
-- For Kron the report's integer is the size of the traced state, and the estimate is the per-leaf model: one moment plus
-  the factors. `preconditioner_bytes` is 52,900 and `preconditioner_aux_bytes` 233, and `preconditioner_factors` lists
-  each factor with its shape and storage kind.
+- The measurement exceeds a static estimate by the counters, guards and keys the warning lists. A traced estimate (Kron
+  and GaLore here) matches both the compile report and the measurement.
+- For Kron, `preconditioner_bytes` is 52,900 and `preconditioner_aux_bytes` 209, and `preconditioner_factors` lists each
+  factor with its shape and storage kind.
 - The ranking on this toy model does not transfer. Factor and projection sizes depend on each layer's shape, so run the
   comparison on your own plan.
 
 Two keywords adjust the estimate. `preconditioner_dtype=jnp.bfloat16` prices the preconditioner factors in another dtype
-(it halves Kron's 52,900 bytes). This hypothetical Kron estimate uses the per-leaf model even with accumulation; without
-it they are priced in FP32. `include_master_params=True` adds a `"master_params"` category when the bundle's
+(it halves Kron's 52,900 bytes to 26,450 using the per-leaf model on plain single-step unmixed Kron bundles without
+accumulation, Flora, freeze rules, or `convolution_spec`; combining a conflicting override with those features raises
+`ValueError`). `include_master_params=True` adds a `"master_params"` category when the bundle's
 [precision policy](precision.md) keeps FP32 masters; when it does and you leave the keyword off, `warnings` says that
 masters are excluded. For a measured state, pass `master_params=` to the summary.
 

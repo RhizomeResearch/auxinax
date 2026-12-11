@@ -10,6 +10,7 @@ import optax
 from auxinax.utils import (
     _is_aux_leaf,
     _reject_complex_tree,
+    _require_trainable_tree,
     _resolve_scalar,
     _run_if,
     _safe_increment,
@@ -86,6 +87,7 @@ def soap(
         return merged_shape(p.shape, max_precond_dim) if merge_dims else p.shape
 
     def init(params):
+        _require_trainable_tree(params, caller="soap")
         _reject_complex_tree(params, "SOAP")
         leaves, _ = flatten_parameters(params)
         states = []

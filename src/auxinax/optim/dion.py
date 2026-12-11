@@ -7,7 +7,11 @@ import jax
 import jax.numpy as jnp
 import optax
 
-from auxinax.utils import _add_decayed_weights, _fresh_prng_key
+from auxinax.utils import (
+    _add_decayed_weights,
+    _fresh_prng_key,
+    _require_trainable_tree,
+)
 
 from ._dion_polar import PolarDType, dion_polar
 from ._tensor_factors import (
@@ -18,6 +22,7 @@ from ._tensor_factors import (
     validate_dimension,
 )
 from .adam import scale_by_adam
+from .dimension_numbers import _map_default_matrix_leaf
 
 
 class _LowRankState(NamedTuple):
@@ -159,6 +164,9 @@ def _dion(
         )
 
     def init(params):
+        _require_trainable_tree(
+            params, caller=f"dion{variant}" if variant > 1 else "dion"
+        )
         leaves, tree = jax.tree.flatten(params)
         bases = []
         if variant == 1:
@@ -233,11 +241,12 @@ def _dion(
         return tree.unflatten(out), tree.unflatten(states)
 
     def labels(p):
-        return jax.tree.map(
+        return _map_default_matrix_leaf(
+            p,
             lambda x: (
                 "matrix" if (x.ndim == 2 or (variant != 1 and x.ndim > 2)) else "adam"
             ),
-            p,
+            excluded_value="adam",
         )
 
     adam = scale_by_adam(b1=adam_b1, b2=adam_b2, eps=eps, mu_dtype=jnp.float32)

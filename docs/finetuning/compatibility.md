@@ -50,9 +50,11 @@ against actual saved artifacts and compare the next update and random state befo
 
 Keep the original model and optimizer checkpoints together. Rebuild the 3.0 bundle with the same plan, precision policy,
 schedule, group settings and model checkpoint ID. Load with a template and strict validation. The logical and array
-formats remain at version 1. Checkpoint compatibility also depends on the update equations and saved settings. A 2.x
-checkpoint that stores `RNGStreams`, as every step-state checkpoint does, holds five streams where 3.0 has three and
-fails the schema check: resume it from the optimizer state with new streams, or finish on 2.x.
+formats remain at version 1 (absent `has_project_params_fn` defaults to `False` and absent `freeze_after_steps`
+normalizes to `None` on legacy 2.x manifests). Checkpoint compatibility also depends on the update equations and saved
+settings. A 2.x checkpoint that stores `RNGStreams`, as every step-state checkpoint does, holds five streams where 3.0
+has four (`forward`, `sam`, `stochastic_rounding`, `quantization`) and fails the schema check: resume it from the
+optimizer state with new streams, or finish on 2.x.
 
 | 2.x state                                          | 3.0 behavior                                                                                                                                                                                                                                                                                                                                                                                           |
 | -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |

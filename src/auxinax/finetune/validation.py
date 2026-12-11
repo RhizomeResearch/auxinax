@@ -11,6 +11,8 @@ from typing import Any
 import jax.numpy as jnp
 import jax.tree_util as jtu
 
+from auxinax.utils import _check_lignax_frozen_leaves
+
 from ._fingerprint import (
     FINGERPRINT_VERSION,
     encode_path,
@@ -19,6 +21,7 @@ from ._fingerprint import (
 )
 from ._protocols import FineTunePlanProtocol, GroupSpecProtocol
 from .config import PlanGroup
+from .groups import QUANT_LATENT_TERMS, QUANT_PARAM_TERMS, _group_matches_terms
 
 
 @dataclass(frozen=True)
@@ -92,9 +95,11 @@ def validate_plan(
         if frozen_leaf is not None:
             raise ValueError("trainable and frozen leaves must not both be non-None.")
         if not _is_inexact_array(leaf):
+            dtype_desc = getattr(leaf, "dtype", type(leaf).__name__)
             raise ValueError(
                 "fine-tuning optimizer leaves must be inexact JAX/NumPy arrays; "
-                f"got {type(leaf).__name__}."
+                f"found non-inexact leaf at {_path_to_string(path)!r} "
+                f"(dtype={dtype_desc}, got {type(leaf).__name__})."
             )
         if label is None:
             raise ValueError("every trainable array leaf must have a non-None label.")
@@ -133,6 +138,8 @@ def validate_plan(
         stats["bytes"] += int(arr.size * arr.dtype.itemsize)
         stats["leaves"] += 1
 
+    _check_lignax_frozen_leaves(plan.trainable, caller="validate_plan")
+
     if not labels_seen:
         warnings.append("plan has no trainable array leaves.")
 
@@ -145,6 +152,15 @@ def validate_plan(
         for label, spec in sorted(raw_groups.items())
         if allow_empty_groups or label in labels_seen
     }
+    for group in groups.values():
+        if _group_matches_terms(group, QUANT_PARAM_TERMS) and _group_matches_terms(
+            group, QUANT_LATENT_TERMS
+        ):
+            raise ValueError(
+                f"group {group.label!r} mixes quantizer parameters "
+                f"({sorted(QUANT_PARAM_TERMS)}) and latent weights "
+                f"({sorted(QUANT_LATENT_TERMS)}); keep them in separate groups."
+            )
     fingerprint = plan_fingerprint(
         plan.trainable,
         plan.labels,

@@ -13,11 +13,32 @@ from .config import (
     PlanGroup,
 )
 
+QUANT_PARAM_TERMS = frozenset({"quant.scale", "quant.zero_point"})
+QUANT_LATENT_TERMS = frozenset({"quant.latent", "latent_weight"})
+
+
+def _group_matches_terms(
+    group: PlanGroup | CompiledGroup, terms: frozenset[str]
+) -> bool:
+    if group.role.lower() in terms:
+        return True
+    return any(tag.lower() in terms for tag in group.tags)
+
+
+def _is_quantizer_specific_rule(group: PlanGroup, rule: GroupRule) -> bool:
+    if rule.label is not None and rule.label == group.label:
+        return True
+    if rule.role is not None and rule.role.lower() in QUANT_PARAM_TERMS:
+        return True
+    return rule.tag is not None and rule.tag.lower() in QUANT_PARAM_TERMS
+
 
 def compile_groups(
     groups: dict[str, PlanGroup],
     optimizer: OptimizerConfig,
     rules: Iterable[GroupRule] = (),
+    *,
+    total_updates: int | None = None,
 ) -> tuple[CompiledGroup, ...]:
     """Resolve plan groups into optimizer groups."""
 
@@ -35,13 +56,44 @@ def compile_groups(
     compiled = []
     for label, group in sorted(groups.items()):
         matched = tuple(rule for rule in rules if matches_rule(group, rule))
+        is_quant_param = _group_matches_terms(group, QUANT_PARAM_TERMS)
+        if is_quant_param:
+            opt_wd_rules = tuple(
+                rule for rule in matched if _is_quantizer_specific_rule(group, rule)
+            )
+            effective_matched = tuple(
+                rule
+                for rule in matched
+                if (
+                    _is_quantizer_specific_rule(group, rule)
+                    or rule.lr_multiplier != 1.0
+                    or rule.freeze_after_steps is not None
+                    or rule.freeze_after_fraction is not None
+                )
+            )
+            default_optimizer: OptimizerName = "adamw"
+            default_weight_decay = 0.0
+        else:
+            opt_wd_rules = matched
+            effective_matched = matched
+            default_optimizer = optimizer.name
+            default_weight_decay = optimizer.weight_decay
+
         matched_rule_names = tuple(
-            dict.fromkeys(rule.name for rule in matched if rule.name)
+            dict.fromkeys(rule.name for rule in effective_matched if rule.name)
         )
         rule_lr = _rule_lr_multiplier(group, optimizer, matched)
-        weight_decay_value = _resolve_weight_decay_value(group, optimizer, matched)
+        weight_decay_value = _resolve_weight_decay_value(
+            group,
+            optimizer,
+            opt_wd_rules,
+            default_weight_decay=default_weight_decay,
+        )
         weight_decay = weight_decay_value != 0.0
-        optimizer_name = _resolve_optimizer(optimizer.name, matched)
+        optimizer_name = _resolve_optimizer(default_optimizer, opt_wd_rules)
+        freeze_after_steps = _resolve_freeze_after_steps(
+            matched, total_updates=total_updates
+        )
         effective_lr = optimizer.base_lr * group.lr_multiplier * rule_lr
         compiled.append(
             CompiledGroup(
@@ -60,6 +112,7 @@ def compile_groups(
                 byte_count=group.byte_count,
                 leaf_count=group.leaf_count,
                 matched_rule_names=matched_rule_names,
+                freeze_after_steps=freeze_after_steps,
             )
         )
     return tuple(compiled)
@@ -126,6 +179,7 @@ def preview_groups(groups: tuple[CompiledGroup, ...]) -> tuple[dict[str, object]
             "depth": group.depth,
             "tags": tuple(sorted(group.tags)),
             "matched_rules": group.matched_rule_names,
+            "freeze_after_steps": group.freeze_after_steps,
         }
         for group in groups
     )
@@ -164,6 +218,8 @@ def _resolve_weight_decay_value(
     group: PlanGroup,
     optimizer: OptimizerConfig,
     rules: tuple[GroupRule, ...],
+    *,
+    default_weight_decay: float | None = None,
 ) -> float:
     # The plan's no-decay groups (biases, norms, buffers, embeddings) stay
     # undecayed: rules only tune the decay of groups the plan decays.
@@ -175,7 +231,11 @@ def _resolve_weight_decay_value(
         if rule.weight_decay is not None or rule.weight_decay_value is not None
     ]
     if not selected:
-        return optimizer.weight_decay
+        return (
+            optimizer.weight_decay
+            if default_weight_decay is None
+            else default_weight_decay
+        )
     max_priority = max(rule.priority for rule in selected)
     highest = [rule for rule in selected if rule.priority == max_priority]
     values = {_rule_weight_decay_value(rule, optimizer) for rule in highest}
@@ -185,6 +245,43 @@ def _resolve_weight_decay_value(
             f"conflicting weight_decay rules at priority {max_priority}: {names}"
         )
     return _rule_weight_decay_value(highest[-1], optimizer)
+
+
+def _resolve_freeze_after_steps(
+    rules: tuple[GroupRule, ...],
+    *,
+    total_updates: int | None,
+) -> int | None:
+    selected = [
+        rule
+        for rule in rules
+        if rule.freeze_after_steps is not None or rule.freeze_after_fraction is not None
+    ]
+    if not selected:
+        return None
+    for rule in selected:
+        if rule.freeze_after_fraction is not None and total_updates is None:
+            raise ValueError(
+                "freeze_after_fraction requires schedule total_updates "
+                "(set total_steps on the schedule or compiler)."
+            )
+    max_priority = max(rule.priority for rule in selected)
+    highest = [rule for rule in selected if rule.priority == max_priority]
+
+    def _rule_freeze_steps(rule: GroupRule) -> int:
+        if rule.freeze_after_steps is not None:
+            return int(rule.freeze_after_steps)
+        assert rule.freeze_after_fraction is not None
+        assert total_updates is not None
+        return round(float(rule.freeze_after_fraction) * total_updates)
+
+    values = {_rule_freeze_steps(rule) for rule in highest}
+    if len(values) > 1:
+        names = tuple(rule.name or repr(rule) for rule in highest)
+        raise ValueError(
+            f"conflicting freeze_after_steps rules at priority {max_priority}: {names}"
+        )
+    return next(iter(values))
 
 
 def _rule_weight_decay_value(rule: GroupRule, optimizer: OptimizerConfig) -> float:

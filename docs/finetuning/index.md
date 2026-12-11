@@ -197,6 +197,7 @@ Three things to know before comparing methods:
 | `optim.init(trainable)`                             | Create optimizer state for the trainable tree                                                 |
 | `optim.update(grads, opt_state, trainable)`         | The Optax update, for a hand-written loop                                                     |
 | `optim.update_with_status(...)`                     | The same, plus an `UpdateStatus` saying whether the update was applied, skipped or rejected   |
+| `optim.apply_updates(trainable, updates, ...)`      | Apply parameter updates honoring `precision_config` rounding and `project_params_fn`          |
 | `optim.eval_params(trainable, opt_state, view=...)` | Parameters to evaluate: the trained ones, or an EMA, SWA or Schedule-Free average             |
 | `optim.report`                                      | Groups, effective rates, state-size estimate, warnings; `report.group_table()` for rows       |
 | `optim.manifest()`                                  | A JSON-ready record of the resolved optimizer, schedule, clipping and precision, for run logs |
@@ -207,20 +208,20 @@ Three things to know before comparing methods:
 Start with the [tutorial](tutorial.md): a LoRA fine-tune from plan to resumed checkpoint, then the same run on other
 methods.
 
-| Topic                         | Guide                                                                                                        |
-| ----------------------------- | ------------------------------------------------------------------------------------------------------------ |
-| Plans                         | [Plans and the plan contract](plans.md): what Auxinax reads, validation, writing a plan without Meristax     |
-| Optimizers                    | [Choosing and switching optimizers](optimizers.md): builders, recipes, every `method=` config                |
-| Adapters                      | [Adapter fine-tuning](adapters.md): LoRA+, LoRA-FA, LoRA-Pro, AdaLoRA, DoRA                                  |
-| Rates, schedules, clipping    | [Groups, schedules and gradient policy](configuration.md): group rules, schedules, accumulation              |
-| The training step             | [Training steps](training_steps.md): which step factory to use, update status, loss bundles, stateful models |
-| Generalization                | [SAM and ASAM](sam.md), [EMA, SWA and evaluation views](averaging.md)                                        |
-| BF16 and FP16                 | [Precision policies](precision.md): master parameters, loss scaling, stochastic rounding                     |
-| Saving and resuming           | [Optimizer state and checkpoints](state_and_checkpoints.md): checkpoints, stage transitions such as LP-FT    |
-| Memory                        | [Memory and diagnostics](memory.md): estimates before training, 8-bit state, host offload                    |
-| Segmentation and query models | [Query models and stateful updates](query_models.md)                                                         |
-| Evidence                      | [Research profiles](research_profiles.md): equations, pinned upstream code and known deviations per method   |
-| Upgrading                     | [Compatibility and migration](compatibility.md): moving to the current APIs, resuming 2.x runs               |
+| Topic                         | Guide                                                                                                                                  |
+| ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| Plans                         | [Plans and the plan contract](plans.md): what Auxinax reads, validation, writing a plan without Meristax                               |
+| Optimizers                    | [Choosing and switching optimizers](optimizers.md): builders, recipes, every `method=` config                                          |
+| Adapters                      | [Adapter fine-tuning](adapters.md): LoRA+, LoRA-FA, LoRA-Pro, AdaLoRA, DoRA                                                            |
+| Rates, schedules, clipping    | [Groups, schedules and gradient policy](configuration.md): group rules, quantization routing, freeze horizons, schedules, accumulation |
+| The training step             | [Training steps](training_steps.md): step factories, feasibility projection, quantization RNG, per-leaf model-state aggregation        |
+| Generalization                | [SAM and ASAM](sam.md), [EMA, SWA and evaluation views](averaging.md)                                                                  |
+| BF16 and FP16                 | [Precision policies](precision.md): master parameters, loss scaling, stochastic rounding                                               |
+| Saving and resuming           | [Optimizer state and checkpoints](state_and_checkpoints.md): checkpoints, stage transitions such as LP-FT                              |
+| Memory                        | [Memory and diagnostics](memory.md): estimates before training, 8-bit state, host offload                                              |
+| Segmentation and query models | [Query models and stateful updates](query_models.md)                                                                                   |
+| Evidence                      | [Research profiles](research_profiles.md): equations, pinned upstream code and known deviations per method                             |
+| Upgrading                     | [Compatibility and migration](compatibility.md): moving to the current APIs, resuming 2.x runs                                         |
 
 Runnable scripts for these workflows are in [`examples/finetuning/`](../../examples/README.md). Meristax documents the
 model side of each method (selectors, PEFT wrappers, heads, deltas) in its own fine-tuning guides.

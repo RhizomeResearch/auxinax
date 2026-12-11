@@ -11,6 +11,12 @@ import jax.numpy as jnp
 from auxinax.optim.adam8 import estimate_quantized_moment_bytes
 
 from .config import CompiledGroup, StateQuantizationConfig
+from .groups import QUANT_PARAM_TERMS, _group_matches_terms
+
+
+def group_forces_fp32_moments(group: CompiledGroup) -> bool:
+    """Return whether a compiled group forces FP32 optimizer moments."""
+    return _group_matches_terms(group, QUANT_PARAM_TERMS)
 
 
 def adam_moment_dtypes(
@@ -77,7 +83,11 @@ def estimate_adamw8_moment_leaves(
                 )
             )
         else:
-            dtype = jnp.dtype(quantization.fallback_dtype)
+            dtype = (
+                jnp.dtype(jnp.float32)
+                if group_forces_fp32_moments(group)
+                else jnp.dtype(quantization.fallback_dtype)
+            )
             estimates.append(
                 AdamW8MomentEstimate(
                     path=path,
@@ -98,6 +108,8 @@ def quantize_group_state(
     """Return whether a compiled group permits AdamW8 moment quantization."""
 
     if not quantization.enabled:
+        return False
+    if group_forces_fp32_moments(group):
         return False
     keep_tags = {tag.lower() for tag in quantization.keep_fp32_tags}
     group_terms = {tag.lower() for tag in group.tags}

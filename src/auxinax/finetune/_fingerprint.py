@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import enum
 import functools
 import inspect
 import json
@@ -35,6 +36,8 @@ def encode_static(value: Any, *, depth: int = 0) -> Any:
 
     if value is None:
         return ["none"]
+    if isinstance(value, enum.Enum):
+        return ["enum", _type_name(cls), encode(value.value)]
     if cls in (bool, int, str):
         return [cls.__name__, value]
     if cls is float:

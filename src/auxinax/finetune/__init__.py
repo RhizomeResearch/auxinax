@@ -141,6 +141,7 @@ from .state_migration import (
 )
 from .step import (
     AccumulatingLossBundleInfo,
+    LeafStateReduction,
     ModelStateAggregator,
     SAMStepInfo,
     StatefulSAMStepInfo,
@@ -153,6 +154,7 @@ from .step import (
     make_accumulating_loss_bundle_update_step,
     make_finetune_sam_step,
     make_finetune_update_step,
+    make_leaf_state_aggregator,
     make_loss_bundle_update_step,
     make_loss_scaled_master_update_step,
     make_master_params,
@@ -206,6 +208,7 @@ __all__ = (
     "GroupRule",
     "GroupSpecProtocol",
     "KronConfig",
+    "LeafStateReduction",
     "LoRAFAConfig",
     "LoRAPlusConfig",
     "LoRAProConfig",
@@ -284,6 +287,7 @@ __all__ = (
     "make_adalora_controller",
     "make_finetune_sam_step",
     "make_finetune_update_step",
+    "make_leaf_state_aggregator",
     "make_loss_bundle_update_step",
     "make_loss_scaled_master_update_step",
     "make_master_params",

@@ -495,3 +495,131 @@ def test_schedule_free_kron_records_wsd_lr_for_all_leaves():
 
     assert state.scheduled_lr["matrix"] == pytest.approx(0.01)
     assert state.scheduled_lr["vector"] == pytest.approx(0.01)
+
+
+def test_schedule_free_averaging_mask_and_scan_invariance():
+    params = {
+        "weight": jnp.ones((4, 4), dtype=jnp.float32),
+        "raw_scale": jnp.ones((4, 1), dtype=jnp.float32),
+        "masked": optax.MaskedNode(),
+        "none": None,
+    }
+    grads = {
+        "weight": jnp.full((4, 4), 0.2, dtype=jnp.float32),
+        "raw_scale": jnp.full((4, 1), 10.0, dtype=jnp.float32),
+        "masked": optax.MaskedNode(),
+        "none": None,
+    }
+    mask = {"weight": True, "raw_scale": False, "masked": None, "none": None}
+    lr_tree = {"weight": 0.05, "raw_scale": 0.01, "masked": None, "none": None}
+    tx = schedule_free(
+        optax.scale(-0.05),
+        learning_rate=lambda _c, _p: lr_tree,
+        b1=0.9,
+        polyak=True,
+        adamc_weight_decay=0.5,
+        averaging_mask=mask,
+    )
+    init_state = tx.init(params)
+    assert init_state.z["weight"] is not None
+    assert init_state.z["raw_scale"] is None
+    assert init_state.weight_sum["raw_scale"] is None
+    assert init_state.lr_max["raw_scale"] is None
+    assert init_state.scheduled_lr["raw_scale"] is None
+
+    def scan_step(carry, _):
+        p, st = carry
+        u, next_st = tx.update(grads, st, p, loss=jnp.asarray(1.0))
+        next_p = apply_updates(p, u, stochastic=False)
+        return (next_p, next_st), u
+
+    (final_p, final_st), all_u = jax.lax.scan(
+        scan_step, (params, init_state), None, length=4
+    )
+    assert jax.tree.structure(
+        init_state, is_leaf=lambda x: x is None
+    ) == jax.tree.structure(final_st, is_leaf=lambda x: x is None)
+    assert final_st.z["raw_scale"] is None
+    assert final_st.weight_sum["raw_scale"] is None
+    assert final_st.lr_max["raw_scale"] is None
+    assert final_st.scheduled_lr["raw_scale"] is None
+    assert final_st.scheduled_lr["weight"] is not None
+    # Non-participating raw_scale bypasses polyak_lr and adamc_weight_decay and gets base_updates directly.
+    assert jnp.allclose(all_u["raw_scale"][0], -0.05 * grads["raw_scale"])
+    # grad_l1_ema excluded raw_scale's huge gradient (10.0 * 4 = 40) and saw only weight's (0.2 * 16 = 3.2).
+    expected_l1 = jnp.sum(jnp.abs(grads["weight"])) * jnp.sqrt(jnp.pi / 2.0)
+    assert jnp.allclose(final_st.grad_l1_ema, expected_l1, rtol=1e-5)
+
+    ev = schedule_free_eval_params(final_st, final_p)
+    assert jnp.array_equal(ev["raw_scale"], final_p["raw_scale"])
+    assert not jnp.allclose(ev["weight"], final_p["weight"])
+    assert isinstance(ev["masked"], optax.MaskedNode)
+    assert ev["none"] is None
+
+
+def test_schedule_free_coupled_projection_no_drift_and_overflow_preservation():
+    params = {
+        "weight": jnp.array([0.8, -0.8], dtype=jnp.float32),
+        "raw_scale": jnp.array([0.5], dtype=jnp.float32),
+    }
+    mask = {"weight": True, "raw_scale": False}
+
+    def coupled_project(tree):
+        s = jnp.maximum(tree["raw_scale"], 0.25)
+        bound = 2.0 * s
+        w = jnp.clip(tree["weight"], -bound, bound)
+        return {"weight": w, "raw_scale": s}
+
+    tx = schedule_free(
+        optax.scale(-1.0),
+        learning_rate=0.5,
+        b1=0.9,
+        averaging_mask=mask,
+        project_fn=coupled_project,
+    )
+    state = tx.init(params)
+    p = params
+    # Push weight past bound and raw_scale below 0.25 simultaneously.
+    grads = {
+        "weight": jnp.array([-5.0, 5.0], dtype=jnp.float32),
+        "raw_scale": jnp.array([1.0], dtype=jnp.float32),
+    }
+    for _ in range(5):
+        u, state = tx.update(grads, state, p)
+        p = apply_updates(p, u, stochastic=False)
+        ev = schedule_free_eval_params(state, p, project_fn=coupled_project)
+        assert float(p["raw_scale"][0]) >= 0.25 - 1e-6
+        assert (
+            float(jnp.max(jnp.abs(state.z["weight"])))
+            <= 2.0 * float(p["raw_scale"][0]) + 1e-5
+        )
+        # No 1/b1 extrapolation drift past bound on reconstructed x_t.
+        assert (
+            float(jnp.max(jnp.abs(ev["weight"])))
+            <= 2.0 * float(p["raw_scale"][0]) + 1e-5
+        )
+        assert jnp.array_equal(ev["raw_scale"], p["raw_scale"])
+
+    # Overflow (+/-inf) must NOT be masked by saturating jnp.clip in coupled_project.
+    inf_grads = {
+        "weight": jnp.array([-jnp.inf, 0.0], dtype=jnp.float32),
+        "raw_scale": jnp.array([jnp.inf], dtype=jnp.float32),
+    }
+    u_inf, _ = tx.update(inf_grads, state, p)
+    assert not bool(jnp.all(jnp.isfinite(u_inf["weight"])))
+    assert not bool(jnp.all(jnp.isfinite(u_inf["raw_scale"])))
+
+
+def test_schedule_free_eval_params_single_non_participating_leaf():
+    p = jnp.array([1.5, -0.5], dtype=jnp.float32)
+    tx = schedule_free(
+        optax.scale(-0.1),
+        learning_rate=0.1,
+        averaging_mask=False,
+    )
+    st = tx.init(p)
+    assert st.z is None
+    u, st = tx.update(jnp.ones_like(p), st, p)
+    p2 = apply_updates(p, u, stochastic=False)
+    ev = schedule_free_eval_params(st, p2)
+    assert jnp.array_equal(ev, p2)

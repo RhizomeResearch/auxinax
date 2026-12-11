@@ -100,10 +100,13 @@ the task. [ASAM paper](https://proceedings.mlr.press/v139/kwon21b.html) and
 Two masks control the perturbation.
 
 The **inclusion mask** comes from the config. `perturb_bias` and `perturb_norm` default to `True` for SAM and `False`
-for ASAM. The test is made per plan group, not per leaf: a group is left out when `"bias"` (or `"norm"`) appears in its
-label, its role or one of its tags. On a Meristax plan the biases of a block share a `*_no_decay` group with its
-normalization parameters, and that group's role is `norm`, so `perturb_norm` decides for both.
-`axft.sam_cost_report(plan, config)` reports the bytes that are included, which is the quickest way to see the effect:
+for ASAM, while `perturb_quant_params` defaults to `False` for both so ascent perturbations do not push learned
+`"quant.scale"` or `"quant.zero_point"` leaves out of their feasible domain on Pass 2. The test is made per plan group,
+not per leaf: a group is left out when `"bias"` / `"norm"` appears in its label, its role or one of its tags, or when
+its exact lowercased role or tags match `"quant.scale"` or `"quant.zero_point"` (unless `perturb_quant_params=True`). On
+a Meristax plan the biases of a block share a `*_no_decay` group with its normalization parameters, and that group's
+role is `norm`, so `perturb_norm` decides for both. `axft.sam_cost_report(plan, config)` reports the bytes that are
+included, which is the quickest way to see the effect:
 
 ```python docs-test:requires=meristax,equinox
 for config in (
@@ -250,21 +253,27 @@ assert bool(st_info.update_applied) and int(st_info.failed_pass) == 0
 How the two passes treat state and randomness:
 
 - Both passes start from the same incoming `model_state` and receive the same `key`, drawn from the `sam` stream, so
-  dropout masks and other sampling are identical at the two points.
-- The state returned by the first pass is committed only when both passes and the resulting update are finite. The state
-  returned by the second, perturbed pass is always discarded; it is available as `info.perturbed_model_state`.
+  dropout masks and other sampling are identical at the two points. Pass `pass_quantization_key=True` to also draw one
+  `quantization_key` from `rng.quantization` and replay it identically across Pass 1 and Pass 2 via the keyword argument
+  `quantization_key=...` on `loss_fn`.
+- The state returned by the first pass is committed only when both passes and the resulting update (and Pass-1 model
+  state) are finite. The state returned by the second, perturbed pass is always discarded; it is available as
+  `info.perturbed_model_state`.
 - `info` is a `StatefulSAMStepInfo`: the `SAMStepInfo` fields plus `proposed_model_state`, `perturbed_model_state`,
-  `all_finite`, `failed_pass` (0 for none, 1 or 2 for the pass that was nonfinite), `sam_key` and `update_applied`.
-- A nonfinite pass leaves parameters, optimizer state, model state and RNG streams unchanged.
+  `all_finite`, `failed_pass` (0 for none, 1 or 2 for the pass that was nonfinite), `sam_key`, `update_applied` and
+  `quantization_key` (`None` unless `pass_quantization_key=True`).
+- A nonfinite pass leaves parameters, optimizer state, model state and RNG streams unchanged. On
+  `make_finetune_sam_step`, pass `freeze_model_state_after_steps=T` to keep `model_state` frozen once
+  `counters.successful_update >= T`.
 
 `state_policy` names what happens to the first-pass state. Meristax records the intended semantics in
 `mxft.StatePolicy`, stored as `plan.state_policy`; Auxinax does not read it, so pass its `training` field as above.
 
-| `state_policy`                      | Committed model state                                                                                               |
-| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
-| `"microbatch_sequential"` (default) | The first pass's state                                                                                              |
-| `"frozen"`, `"external"`            | None: the incoming state is returned, and the first pass's state stays in `info.proposed_model_state`               |
-| `"optimizer_step_aggregate"`        | `model_state_aggregator(old_state, proposed_state)`; without that argument the factory raises `NotImplementedError` |
+| `state_policy`                      | Committed model state                                                                                                                                                               |
+| ----------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `"microbatch_sequential"` (default) | The first pass's state                                                                                                                                                              |
+| `"frozen"`, `"external"`            | None: the incoming state is returned, and the first pass's state stays in `info.proposed_model_state`                                                                               |
+| `"optimizer_step_aggregate"`        | Aggregated via `model_state_aggregator` (`make_leaf_state_aggregator` or a binary `(old_state, proposed_state) -> state` hook); without it the factory raises `NotImplementedError` |
 
 With `has_aux=True` the loss returns `((loss, aux), new_model_state)`.
 
@@ -310,6 +319,7 @@ the visible dtype and share one loss scale, and a nonfinite pass rejects the upd
 | `norm`                                                       | `"global_l2"` | `"global_l2"` | One L2 norm over all included leaves; the only value                                                |
 | `eps`                                                        | `1e-12`       | `1e-12`       | Added to the norm before dividing                                                                   |
 | `perturb_bias`, `perturb_norm`                               | `True`        | `False`       | Include groups whose label, role or tags contain `"bias"` / `"norm"`                                |
+| `perturb_quant_params`                                       | `False`       | `False`       | Include groups matching `"quant.scale"` / `"quant.zero_point"` in SAM/ASAM ascent perturbations     |
 | `axis_name`, `partition_axis_names`, `replicated_axis_names` | `None`        | `None`        | Mapped axes over which parameter shards are summed into the norm ([distributed](../distributed.md)) |
 
 | Factory                       | Loss signature                                                       | Step signature                                                                                          |
@@ -319,8 +329,9 @@ the visible dtype and share one loss scale, and a nonfinite pass rejects the upd
 | `axft.make_finetune_sam_step` | Same as stateful                                                     | `step(visible_params, step_state, *args) -> (visible_params, step_state, info)`                         |
 
 All three take `plan=`, `base_optimizer=`, `config=` (default: SAM with `rho=0.05`), `adaptive_mask=`, `loss_fn=` and
-`has_aux=False` as keywords. The microbatch arguments belong to `make_sam_step`; `state_policy=` and
-`model_state_aggregator=` to the other two.
+`has_aux=False` as keywords. The microbatch arguments belong to `make_sam_step`; `state_policy=`,
+`model_state_aggregator=` and `pass_quantization_key=` to the other two, and `freeze_model_state_after_steps=` to
+`make_finetune_sam_step`.
 
 ## Pitfalls
 

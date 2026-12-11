@@ -6,7 +6,13 @@ import jax
 import jax.numpy as jnp
 import optax
 
-from auxinax.utils import AxisName, _is_aux_leaf, _reject_complex_tree, dist_reduce
+from auxinax.utils import (
+    AxisName,
+    _is_aux_leaf,
+    _reject_complex_tree,
+    _require_trainable_tree,
+    dist_reduce,
+)
 
 
 def _cautious_mask(gradient, direction, axes=None):
@@ -42,6 +48,7 @@ def cautious_preconditioner(
     base = optax.with_extra_args_support(inner)
 
     def init(params):
+        _require_trainable_tree(params, caller="cautious_preconditioner")
         _reject_complex_tree(params, "Cautious preconditioning")
         return base.init(params)
 

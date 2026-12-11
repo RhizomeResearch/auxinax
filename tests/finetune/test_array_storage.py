@@ -1124,3 +1124,103 @@ def test_hyperball_resume_preserves_initial_radii_and_adam_moments(tmp_path):
         strict=True,
     ):
         np.testing.assert_array_equal(actual, expected)
+
+
+@requires_four_devices
+def test_sharded_step_state_array_checkpoint_preserves_quant_rng_and_pending_model_state(
+    tmp_path,
+):
+    mesh = Mesh(np.array(jax.local_devices()[:4]).reshape(2, 2), ("data", "model"))
+    w_sharding = NamedSharding(mesh, P("data", "model"))
+    s_sharding = NamedSharding(mesh, P("data", None))
+    plan = TinyPlan(
+        trainable={
+            "w": jax.device_put(jnp.ones((4, 4), dtype=jnp.float32), w_sharding),
+            "scale": jax.device_put(jnp.ones((4, 1), dtype=jnp.float32), s_sharding),
+        },
+        labels={"w": "backbone", "scale": "quant_scale"},
+        group_specs={
+            "backbone": TinyGroup("backbone", "backbone", 0, 1.0, True, ()),
+            "quant_scale": TinyGroup(
+                "quant_scale", "backbone", 0, 1.0, False, ("quant.scale",)
+            ),
+        },
+    )
+    bundle = axft.compile_optimizer(
+        plan,
+        optimizer=axft.OptimizerConfig(base_lr=1e-2, weight_decay=0.0),
+        schedule=axft.ScheduleConfig(kind="constant", total_steps=8),
+        accumulation=axft.AccumulationConfig(steps=2),
+        group_rules=(axft.GroupRule(tag="quant.scale", freeze_after_steps=3),),
+        project_params_fn=lambda p: jax.tree.map(lambda x: jnp.clip(x, -2.0, 2.0), p),
+    )
+    agg = axft.make_leaf_state_aggregator(
+        rules={"amax": "window_max", "ema": ("ema", 0.5)}
+    )
+
+    def loss(model, model_state, key, *, quantization_key):
+        del key, model_state
+        noise = jax.random.normal(quantization_key, ()) * 1e-3
+        val = jnp.sum(model["w"] ** 2) + jnp.sum(model["scale"] ** 2) + noise
+        return val, {
+            "amax": jax.device_put(
+                jnp.max(jnp.abs(model["w"]), axis=1, keepdims=True), s_sharding
+            ),
+            "ema": jax.device_put(
+                jnp.mean(model["w"], axis=1, keepdims=True), s_sharding
+            ),
+        }
+
+    step = jax.jit(
+        axft.make_finetune_update_step(
+            plan,
+            loss,
+            bundle,
+            state_policy="optimizer_step_aggregate",
+            model_state_aggregator=agg,
+            pass_quantization_key=True,
+        )
+    )
+    init_ms = {
+        "amax": jax.device_put(jnp.zeros((4, 1), dtype=jnp.float32), s_sharding),
+        "ema": jax.device_put(jnp.ones((4, 1), dtype=jnp.float32), s_sharding),
+    }
+    initial = axft.init_finetune_step_state(
+        bundle, plan.trainable, model_state=init_ms, rng_seed=17
+    )
+    # Run 2 microsteps (1 full window) + 1 mid-window microstep.
+    p, st, _ = step(plan.trainable, initial)
+    p, st, info_win = step(p, st)
+    assert bool(info_win.update_applied)
+    assert st.accumulation.pending_model_state is not None
+    assert not bool(st.accumulation.pending_model_state_valid)
+
+    path = tmp_path / "sharded_quant_step.axarr"
+    saved = axft.make_step_state_checkpoint(bundle, st, model_checkpoint_id="q-step-1")
+    axft.save_array_state_checkpoint(path, saved, limits=ARRAY_LIMITS)
+    loaded = axft.load_array_state_checkpoint(
+        path,
+        bundle,
+        template=axft.make_step_state_checkpoint(
+            bundle, initial, model_checkpoint_id="q-step-1"
+        ),
+        model_checkpoint_id="q-step-1",
+        applied_updates=1,
+        limits=ARRAY_LIMITS,
+    )
+    resumed = axft.step_state_from_checkpoint(loaded)
+    assert resumed.accumulation.pending_model_state is not None
+    assert resumed.model_state["amax"].sharding.is_equivalent_to(s_sharding, 2)
+    assert resumed.accumulation.pending_model_state["amax"].sharding.is_equivalent_to(
+        s_sharding, 2
+    )
+    # Verify bit-identical next-step quantization draws and updates!
+    out_expected = step(p, st)
+    out_actual = step(p, resumed)
+    for actual, expected in zip(
+        jax.tree.leaves(out_actual), jax.tree.leaves(out_expected), strict=True
+    ):
+        if jax.dtypes.issubdtype(actual.dtype, jax.dtypes.prng_key):
+            actual = jax.random.key_data(actual)
+            expected = jax.random.key_data(expected)
+        np.testing.assert_array_equal(actual, expected)

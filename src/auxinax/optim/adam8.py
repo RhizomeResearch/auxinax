@@ -17,6 +17,7 @@ from optax._src import utils
 from auxinax.utils import (
     _fresh_prng_key,
     _reject_complex_tree,
+    _require_trainable_tree,
     _safe_bias_correction,
     _safe_increment,
     zeros_like_preserving_sharding,
@@ -299,6 +300,7 @@ def scale_by_adam8(
         raise ValueError("block_layout must be 'shard_local' or 'logical_global'.")
 
     def init_fn(params):
+        _require_trainable_tree(params, caller="scale_by_adam8")
         _reject_complex_tree(params, "AdamW8")
         next_key = jax.random.split(_fresh_prng_key(key), 3)[2]
         mu = _init_moment_tree(

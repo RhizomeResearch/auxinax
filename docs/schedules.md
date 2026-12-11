@@ -298,6 +298,13 @@ assert jax.tree.structure(updates) == jax.tree.structure(params)
 `learning_rate` may also be a function `(count, params) -> tree` returning one scalar per leaf; the PRISM and Aurora
 wrappers use that to weight matrix and fallback leaves by their own rates.
 
+For heterogeneous parameter trees (such as QAT models whose quantizer scales should stay on plain AdamW while weights
+use Schedule-Free averaging), `ax.schedule_free` also accepts `averaging_mask=` (a boolean tree or callable marking
+which leaves participate in Schedule-Free averaging; non-participating leaves store `None` in `ScheduleFreeState` and
+pass `base_optimizer` updates through verbatim) and `project_fn=` (an idempotent feasibility projection applied once to
+the combined `(z_next, non_participating_next)` tree before `y` interpolation, also accepted by
+`ax.schedule_free_eval_params`).
+
 ### Averaging weights
 
 Step `t` enters the average with weight `c_t = w_t / (w_1 + ... + w_t)`. `weighting_mode` chooses `w_t` from the

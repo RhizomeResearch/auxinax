@@ -808,3 +808,164 @@ def test_dion3_auto_mesh_without_context_preserves_global_fractional_update():
     np.testing.assert_array_equal(
         np.flatnonzero(np.any(out, axis=1)), np.sort(selected)
     )
+
+
+@pytest.mark.skipif(jax.local_device_count() < 4, reason="requires a 4-device mesh")
+def test_explicit_mesh_jit_init_places_freeze_groups_schedule_free_and_leaf_aggregator():
+    mesh = Mesh(
+        np.array(jax.devices()[:4]).reshape(2, 2),
+        ("data", "model"),
+        axis_types=(AxisType.Explicit, AxisType.Explicit),
+    )
+    w_sharding = NamedSharding(mesh, P("data", "model"))
+    s_sharding = NamedSharding(mesh, P("data", None))
+
+    with jax.set_mesh(mesh):
+        params = {
+            "w": jax.device_put(jnp.ones((4, 4), dtype=jnp.float32), w_sharding),
+            "scale": jax.device_put(jnp.ones((4, 1), dtype=jnp.float32), s_sharding),
+        }
+        plan = TinyPlan(
+            trainable=params,
+            labels={"w": "backbone", "scale": "quant_scale"},
+            group_specs={
+                "backbone": TinyGroup("backbone", "backbone", 0, 1.0, True, ()),
+                "quant_scale": TinyGroup(
+                    "quant_scale", "backbone", 0, 1.0, False, ("quant.scale",)
+                ),
+            },
+        )
+        bundle = axft.compile_optimizer(
+            plan,
+            method=axft.ScheduleFreeConfig(),
+            schedule=axft.ScheduleConfig(kind="constant", total_steps=6),
+            group_rules=(axft.GroupRule(tag="quant.scale", freeze_after_steps=2),),
+            project_params_fn=lambda p: jax.tree.map(
+                lambda x: jnp.clip(x, -2.0, 2.0), p
+            ),
+        )
+        # Assert factor layouts immediately after compiled jax.jit(bundle.init).
+        state = jax.jit(bundle.init)(params)
+        from auxinax.schedules.schedulefree import ScheduleFreeState
+
+        sf_state = next(
+            x
+            for x in jax.tree.leaves(
+                state, is_leaf=lambda x: isinstance(x, ScheduleFreeState)
+            )
+            if isinstance(x, ScheduleFreeState)
+        )
+        assert sf_state.z["w"].sharding.is_equivalent_to(w_sharding, 2)
+        assert sf_state.z["scale"] is None
+
+        # Verify _LeafStateAggregator preserves explicit sharding across reduce_window and commit_step.
+        agg = axft.make_leaf_state_aggregator(
+            rules={"mean_s": "mean", "amax": "window_max", "ema_s": ("ema", 0.5)}
+        )
+        old_ms = {
+            "mean_s": jax.device_put(jnp.ones((4, 1), dtype=jnp.float32), s_sharding),
+            "amax": jax.device_put(jnp.ones((4, 1), dtype=jnp.float32), s_sharding),
+            "ema_s": jax.device_put(jnp.ones((4, 1), dtype=jnp.float32), s_sharding),
+        }
+        prop_ms = {
+            "mean_s": jax.device_put(
+                jnp.full((4, 1), 3.0, dtype=jnp.float32), s_sharding
+            ),
+            "amax": jax.device_put(
+                jnp.full((4, 1), 5.0, dtype=jnp.float32), s_sharding
+            ),
+            "ema_s": jax.device_put(
+                jnp.full((4, 1), 3.0, dtype=jnp.float32), s_sharding
+            ),
+        }
+        reduced = jax.jit(agg.reduce_window)(
+            old_ms, prop_ms, jnp.asarray(2, dtype=jnp.int32)
+        )
+        committed = jax.jit(agg.commit_step)(old_ms, reduced)
+        for key in ("mean_s", "amax", "ema_s"):
+            assert reduced[key].sharding.is_equivalent_to(s_sharding, 2)
+            assert committed[key].sharding.is_equivalent_to(s_sharding, 2)
+
+
+@pytest.mark.skipif(jax.local_device_count() < 4, reason="requires a 4-device mesh")
+def test_sharded_donated_finetune_step_rolls_back_boundary_overflow_preserving_sharding():
+    mesh = Mesh(np.array(jax.devices()[:4]), ("data",))
+    w_sharding = NamedSharding(mesh, P("data", None))
+    ms_sharding = NamedSharding(mesh, P("data"))
+
+    with jax.set_mesh(mesh):
+        params = {
+            "w": jax.device_put(jnp.ones((4, 4), dtype=jnp.float32), w_sharding),
+            "scale": jax.device_put(jnp.ones((4, 1), dtype=jnp.float32), w_sharding),
+        }
+        plan = TinyPlan(
+            trainable=params,
+            labels={"w": "latent_decay", "scale": "quant_scale"},
+            group_specs={
+                "latent_decay": TinyGroup(
+                    "latent_decay", "block", 0, 1.0, True, ("quant.latent",)
+                ),
+                "quant_scale": TinyGroup(
+                    "quant_scale", "quant.scale", 0, 1.0, False, ("quant.scale",)
+                ),
+            },
+        )
+        bundle = axft.compile_optimizer(
+            plan,
+            optimizer=axft.OptimizerConfig(base_lr=2.0, weight_decay=0.0),
+            schedule=axft.ScheduleConfig(kind="constant", total_steps=10),
+            accumulation=axft.AccumulationConfig(steps=2),
+            project_params_fn=lambda tree: {
+                "w": jnp.where(tree["w"] > 1.5, jnp.nan, tree["w"]),
+                "scale": tree["scale"],
+            },
+        )
+        agg = axft.make_leaf_state_aggregator(rules={"running": ("mean", ("ema", 0.5))})
+
+        def loss_fn(model, model_state, forward_key, mult, obs):
+            del model_state, forward_key
+            return jnp.sum(model["w"] * mult), {
+                "running": jax.device_put(
+                    jnp.full((4,), obs, dtype=jnp.float32), ms_sharding
+                )
+            }
+
+        step = jax.jit(
+            axft.make_finetune_update_step(
+                plan,
+                loss_fn,
+                bundle,
+                state_policy="optimizer_step_aggregate",
+                model_state_aggregator=agg,
+            ),
+            donate_argnums=(0, 1),
+        )
+        st = axft.init_finetune_step_state(
+            bundle,
+            params,
+            model_state={
+                "running": jax.device_put(
+                    jnp.zeros((4,), dtype=jnp.float32), ms_sharding
+                )
+            },
+        )
+        p = params
+        p, st, info1 = step(p, st, jnp.asarray(-1.0), jnp.asarray(10.0))
+        assert not bool(info1.update_applied)
+        assert int(st.accumulation.microsteps_in_window) == 1
+        # Boundary candidate overflow rolls back optimizer and keeps pending window aligned.
+        p, st, info2 = step(p, st, jnp.asarray(-1.0), jnp.asarray(20.0))
+        assert not bool(info2.update_applied)
+        assert not bool(info2.all_finite)
+        assert int(st.accumulation.microsteps_in_window) == 1
+        assert bool(st.accumulation.pending_model_state_valid)
+        assert jnp.allclose(st.model_state["running"], 0.0)
+        # Clean boundary retry commits mean(10, 30) = 20 with EMA 0.5 -> 10.0 and preserves sharding.
+        p, st, info3 = step(p, st, jnp.asarray(10.0), jnp.asarray(30.0))
+        assert bool(info3.update_applied)
+        assert bool(info3.all_finite)
+        assert int(st.accumulation.microsteps_in_window) == 0
+        assert not bool(st.accumulation.pending_model_state_valid)
+        assert jnp.allclose(st.model_state["running"], 10.0)
+        assert st.model_state["running"].sharding.is_equivalent_to(ms_sharding, 1)
+        assert p["w"].sharding.is_equivalent_to(w_sharding, 2)

@@ -6,6 +6,7 @@ import math
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from importlib import metadata as importlib_metadata
+from numbers import Integral, Real
 from typing import Any, Literal, NamedTuple, cast
 
 import jax
@@ -22,7 +23,14 @@ from auxinax.optim.adam8 import (
 from auxinax.optim.magma import validate_magma_args
 from auxinax.schedules.cosine_annealing import AfterEnd
 from auxinax.schedules.wsd import ScheduleShape, _validate_shape
-from auxinax.utils import AxisName, resolve_partition_norm_axis_name
+from auxinax.utils import (
+    AxisName,
+    _apply_validated_projection,
+    resolve_partition_norm_axis_name,
+)
+from auxinax.utils import (
+    apply_updates as _apply_updates,
+)
 
 from ._fingerprint import FINGERPRINT_VERSION
 from .update_status import UpdateStatus, _update_status
@@ -789,6 +797,8 @@ class GroupRule:
     priority: int = 0
     name: str = ""
     required: bool = False
+    freeze_after_steps: int | None = None
+    freeze_after_fraction: float | None = None
 
     def __post_init__(self) -> None:
         if self.lr_multiplier <= 0.0:
@@ -809,6 +819,28 @@ class GroupRule:
             and self.min_depth > self.max_depth
         ):
             raise ValueError("min_depth cannot exceed max_depth.")
+        if (
+            self.freeze_after_steps is not None
+            and self.freeze_after_fraction is not None
+        ):
+            raise ValueError(
+                "freeze_after_steps and freeze_after_fraction are mutually exclusive."
+            )
+        if self.freeze_after_steps is not None and (
+            isinstance(self.freeze_after_steps, bool)
+            or not isinstance(self.freeze_after_steps, Integral)
+            or int(self.freeze_after_steps) < 0
+        ):
+            raise ValueError("freeze_after_steps must be a non-negative integer.")
+        if self.freeze_after_fraction is not None and (
+            isinstance(self.freeze_after_fraction, bool)
+            or not isinstance(self.freeze_after_fraction, Real)
+            or not math.isfinite(float(self.freeze_after_fraction))
+            or not 0.0 <= float(self.freeze_after_fraction) <= 1.0
+        ):
+            raise ValueError(
+                "freeze_after_fraction must be a finite real in [0.0, 1.0]."
+            )
 
 
 @dataclass(frozen=True)
@@ -908,6 +940,7 @@ class SAMConfig:
     eps: float = 1e-12
     perturb_bias: bool = True
     perturb_norm: bool = True
+    perturb_quant_params: bool = False
     axis_name: AxisName | None = None
     partition_axis_names: AxisName | None = None
     replicated_axis_names: AxisName | None = None
@@ -945,6 +978,7 @@ class SAMConfig:
             "eps": self.eps,
             "perturb_bias": self.perturb_bias,
             "perturb_norm": self.perturb_norm,
+            "perturb_quant_params": self.perturb_quant_params,
             "axis_name": self.axis_name,
             "partition_axis_names": self.partition_axis_names,
             "replicated_axis_names": self.replicated_axis_names,
@@ -958,6 +992,7 @@ class SAMConfig:
             eps=data.get("eps", 1e-12),
             perturb_bias=data.get("perturb_bias", True),
             perturb_norm=data.get("perturb_norm", True),
+            perturb_quant_params=data.get("perturb_quant_params", False),
             axis_name=data.get("axis_name"),
             partition_axis_names=data.get("partition_axis_names"),
             replicated_axis_names=data.get("replicated_axis_names"),
@@ -974,6 +1009,7 @@ class ASAMConfig:
     eps: float = 1e-12
     perturb_bias: bool = False
     perturb_norm: bool = False
+    perturb_quant_params: bool = False
     axis_name: AxisName | None = None
     partition_axis_names: AxisName | None = None
     replicated_axis_names: AxisName | None = None
@@ -1002,6 +1038,7 @@ class ASAMConfig:
             "eps": self.eps,
             "perturb_bias": self.perturb_bias,
             "perturb_norm": self.perturb_norm,
+            "perturb_quant_params": self.perturb_quant_params,
             "axis_name": self.axis_name,
             "partition_axis_names": self.partition_axis_names,
             "replicated_axis_names": self.replicated_axis_names,
@@ -1016,6 +1053,7 @@ class ASAMConfig:
             eps=data.get("eps", 1e-12),
             perturb_bias=data.get("perturb_bias", False),
             perturb_norm=data.get("perturb_norm", False),
+            perturb_quant_params=data.get("perturb_quant_params", False),
             axis_name=data.get("axis_name"),
             partition_axis_names=data.get("partition_axis_names"),
             replicated_axis_names=data.get("replicated_axis_names"),
@@ -1259,6 +1297,7 @@ class RNGStreams:
     forward: Any
     sam: Any
     stochastic_rounding: Any
+    quantization: Any
 
 
 @jax.tree_util.register_dataclass
@@ -1616,6 +1655,7 @@ class CompiledGroup:
     byte_count: int
     leaf_count: int
     matched_rule_names: tuple[str, ...] = ()
+    freeze_after_steps: int | None = None
 
 
 @dataclass(frozen=True)
@@ -1723,6 +1763,7 @@ class OptimizerReport:
                 "state_policy": self.state_policies.get(group.source_label, "moments"),
                 "role": group.role,
                 "depth": group.depth,
+                "freeze_after_steps": group.freeze_after_steps,
             }
             if verbose:
                 row.update(
@@ -1783,6 +1824,8 @@ class OptimizerBundle:
     eval_params_kind: str = "identity"
     eval_views: tuple[str, ...] = ("optimizer",)
     default_eval_view: str = "optimizer"
+    project_params_fn: Callable[[Any], Any] | None = None
+    flora_exclude_mask: Any | None = None
 
     def init(self, params: Any) -> optax.OptState:
         return self.tx.init(params)
@@ -1795,6 +1838,31 @@ class OptimizerBundle:
         **extra_args: Any,
     ) -> tuple[Any, optax.OptState]:
         return self.tx.update(grads, state, params, **extra_args)
+
+    def apply_updates(
+        self,
+        params: Any,
+        updates: Any,
+        *,
+        key: jax.Array | None = None,
+        stochastic: bool | None = None,
+    ) -> Any:
+        use_stochastic = (
+            self.precision_config.parameter_rounding == "stochastic"
+            if stochastic is None
+            else stochastic
+        )
+        candidate = _apply_updates(params, updates, key=key, stochastic=use_stochastic)
+        if (
+            self.project_params_fn is not None
+            and "schedule_free" not in self.eval_views
+        ):
+            return _apply_validated_projection(
+                self.project_params_fn,
+                candidate,
+                caller="OptimizerBundle.apply_updates",
+            )
+        return candidate
 
     def update_with_status(
         self,
@@ -1857,6 +1925,7 @@ class OptimizerBundle:
             "eval_params_kind": self.eval_params_kind,
             "eval_views": self.eval_views,
             "default_eval_view": self.default_eval_view,
+            "has_project_params_fn": self.project_params_fn is not None,
             "groups": self.report.group_table(),
             "group_table": self.report.group_table(),
             "logical_id_table_hash": self.report.logical_id_table_hash,

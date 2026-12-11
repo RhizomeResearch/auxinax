@@ -90,8 +90,10 @@ call ([accumulation](configuration.md#gradient-accumulation)).
 ## Writing your own loop
 
 A bundle is an Optax transformation with a report attached, so a hand-written step is three lines. Apply updates with
-`ax.apply_updates`; `stochastic=False` selects round-to-nearest ([low precision](../low-precision.md)). Use
-`optim.update_with_status` instead of `optim.update` when the loop needs to know what happened:
+`optim.apply_updates` (which resolves default stochastic rounding from `precision_config` and runs `project_params_fn`
+when configured) or `ax.apply_updates(..., stochastic=False)` for plain round-to-nearest
+([low precision](../low-precision.md)). Use `optim.update_with_status` instead of `optim.update` when the loop needs to
+know what happened:
 
 ```python docs-test:requires=meristax,equinox
 accumulating = axft.adamw_from_plan(
@@ -195,25 +197,40 @@ The factory and its contracts:
 
 ```python docs-test:skip
 axft.make_finetune_update_step(
-    plan, loss_fn, optimizer, *, state_policy="frozen", has_aux=False, model_state_aggregator=None
+    plan,
+    loss_fn,
+    optimizer,
+    *,
+    state_policy="frozen",
+    has_aux=False,
+    model_state_aggregator=None,
+    freeze_model_state_after_steps=None,
+    pass_quantization_key=False,
 )
 ```
 
-- **Loss:** `loss_fn(plan.combine(trainable), model_state, forward_key, *args, **kwargs) -> (value, new_model_state)`.
-  `value` is the loss, or `(loss, aux)` with `has_aux=True`. Return the incoming `model_state` when the model has none.
-  `forward_key` is a fresh key split from `step_state.rng.forward` on every call.
+- **Loss:** `loss_fn(plan.combine(trainable), model_state, forward_key, *args, **kwargs) -> (value, new_model_state)`
+  (or accepting keyword `quantization_key=` when `pass_quantization_key=True`). `value` is the loss, or `(loss, aux)`
+  with `has_aux=True`. Return the incoming `model_state` when the model has none. `forward_key` is a fresh key split
+  from `step_state.rng.forward` on every call.
 - **Step:** `step(trainable, step_state, *args, **kwargs) -> (trainable, step_state, info)`, where `trainable` is the
   tree the model computes with (the BF16 copy when there are masters) and `info` is an `axft.StatefulStepInfo`.
 
-The step honors the bundle's precision policy. With `accumulation_steps > 1` each call is one microbatch, the optimizer
-state owns the window, and a nonfinite microbatch discards its window; this requires `GradientPolicy(nonfinite="skip")`,
-the default. [`make_finetune_sam_step`](sam.md) is the SAM counterpart and uses the same state.
+The step honors the bundle's precision policy and `project_params_fn`. With `accumulation_steps > 1` each call is one
+microbatch, the optimizer state owns the gradient window, `step_state.accumulation` buffers pending `model_state`
+atomically across microbatches, and a nonfinite microbatch discards its window; this requires
+`GradientPolicy(nonfinite="skip")`, the default. [`make_finetune_sam_step`](sam.md) is the SAM counterpart and uses the
+same state.
 
 ### Step state
 
-`axft.init_finetune_step_state(bundle, trainable, *, model_state=None, master_params=None, rng_seed=0, ...)` builds the
-state. Every field can also be passed in, which is how a restored run resumes
-([composite step state](state_and_checkpoints.md#composite-step-state)).
+`axft.init_finetune_step_state(bundle, trainable, *, model_state=None, master_params=None, rng_seed=0, state_policy=None, ...)`
+builds the state. Every field can also be passed in, which is how a restored run resumes
+([composite step state](state_and_checkpoints.md#composite-step-state)). When `accumulation.steps > 1` and
+`model_state is not None`, leaving `state_policy=None` (or passing `"optimizer_step_aggregate"`) allocates a distinct
+zeroed `pending_model_state` template inside `step_state.accumulation` so `donate_argnums` and window-atomic aggregation
+work out of the box; pass `state_policy="frozen"` (or `"microbatch_sequential"` / `"external"`) to keep
+`pending_model_state=None` when your frozen `model_state` is large.
 
 | `FineTuneStepState` field | Content                                                                                               | Default from `init_finetune_step_state`                           |
 | ------------------------- | ----------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
@@ -238,34 +255,139 @@ upcast from the already rounded `trainable`. Supplied masters are rejected when 
 | `rank_step`, `average_step` | Applied updates                                                                         |
 | `loss_scale_growth_step`    | Committed calls under dynamic loss scaling, otherwise 0                                 |
 
-`axft.init_rng_streams(seed)` splits an integer seed or a key into the three named streams of `axft.RNGStreams`:
-`forward` (the loss's `forward_key`), `sam` (SAM steps) and `stochastic_rounding` (master-free BF16 updates). The update
-step draws from the first and third only. `forward` advances on committed calls and `stochastic_rounding` on applied
-updates, so a rejected attempt replays the same keys.
+`axft.init_rng_streams(seed)` creates the four named streams of `axft.RNGStreams`: `forward` (the loss's `forward_key`),
+`sam` (SAM steps), `stochastic_rounding` (master-free BF16 updates), and `quantization` (derived via
+`fold_in(root, 0x5155414E)` so the first three streams stay unchanged). `forward` advances on committed calls,
+`stochastic_rounding` advances on applied updates, and `quantization` advances on committed calls when
+`pass_quantization_key=True` (otherwise it stays untouched). Auxinax never pre-folds `jax.lax.axis_index` into
+`quantization_key`, so stochastic weight quantization draws stay identical across replicas unless your loss explicitly
+folds an axis.
 
-| `StatefulStepInfo` field | Meaning                                                                                  |
-| ------------------------ | ---------------------------------------------------------------------------------------- |
-| `value`                  | What the loss returned: the loss, or `(loss, aux)`                                       |
-| `proposed_model_state`   | The model state the loss returned, whether or not it was committed                       |
-| `all_finite`             | The gradients and the candidate update were finite and the call was committed            |
-| `forward_key`            | The key the loss received                                                                |
-| `grads_finite`           | The loss and its gradients were finite; false for a nonfinite batch or gradient overflow |
-| `update_applied`         | Parameters changed; false while a window is open and when an update is rejected          |
+| `StatefulStepInfo` field | Meaning                                                                                                |
+| ------------------------ | ------------------------------------------------------------------------------------------------------ |
+| `value`                  | What the loss returned: the loss, or `(loss, aux)`                                                     |
+| `proposed_model_state`   | The model state the loss returned, whether or not it was committed                                     |
+| `all_finite`             | The gradients, committed model state, and candidate update were finite and the call was committed      |
+| `forward_key`            | The key the loss received                                                                              |
+| `grads_finite`           | The loss and its gradients were finite; false for a nonfinite batch or gradient overflow               |
+| `update_applied`         | Parameters changed; false while a window is open and when an update is rejected                        |
+| `quantization_key`       | The per-microbatch quantization key passed to `loss_fn` when `pass_quantization_key=True`, else `None` |
 
 ### Model state
 
 `state_policy` decides what happens to the model state that the loss returns. The loss always receives a structural copy
-of the current state, so a forward that consumes its state container cannot damage the committed one.
+of the current state, so a forward that consumes its state container cannot damage the committed one. Passing
+`model_state_aggregator` with any policy other than `"optimizer_step_aggregate"` raises `ValueError`.
 
-| `state_policy`               | After a committed call, `step_state.model_state` is                                       |
-| ---------------------------- | ----------------------------------------------------------------------------------------- |
-| `"frozen"` (default)         | Unchanged. The returned state is only reported in `info.proposed_model_state`             |
-| `"microbatch_sequential"`    | The state the loss returned; under accumulation every finite microbatch commits its state |
-| `"optimizer_step_aggregate"` | `model_state_aggregator(old_state, proposed_state)`; the aggregator is required           |
-| `"external"`                 | Unchanged; you commit `info.proposed_model_state` yourself                                |
+| `state_policy`               | After a committed call, `step_state.model_state` is                                                           |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `"frozen"` (default)         | Unchanged. The returned state is only reported in `info.proposed_model_state`                                 |
+| `"microbatch_sequential"`    | The state the loss returned; under accumulation every finite microbatch commits its state                     |
+| `"optimizer_step_aggregate"` | Aggregated atomically across the window and committed at the boundary via `model_state_aggregator` (required) |
+| `"external"`                 | Unchanged; you commit `info.proposed_model_state` yourself                                                    |
 
-`axft.ModelStateAggregator` is the type of that hook, `Callable[[old_state, new_state], state]`. A rejected call never
-changes the model state. [Query models and stateful updates](query_models.md) has a runnable stateful example.
+For heterogeneous model state (for example running averages alongside peak `amax` observers), build a two-stage per-leaf
+aggregator with `axft.make_leaf_state_aggregator(default="latest", *, rules=())`. Rules match dotted PyTree paths using
+segment-aware `*` and `**` globs or `(path, leaf) -> bool` predicates (first-match-wins) and map each leaf to a
+`(window_reduce, step_update)` pair—using shorthands `"latest"`, `"mean"` (unbiased FP32 online window mean), `"max"`,
+`"window_max"` (intra-window max, replaced each step), `"min"`, `"window_min"`, `"keep"`, `("ema", decay)` (window mean
+followed by one FP32 EMA update per committed window), or an explicit `(window_reduce, step_update)` tuple. Both
+gradient overflows and observer-only nonfinite `proposed_model_state` roll back the pending window without mutating
+`step_state.model_state` (and observer-only `NaN` does not halve dynamic loss scale). Pass
+`freeze_model_state_after_steps=T` to freeze `model_state` updates once `counters.successful_update >= T`:
+
+```python docs-test:requires=meristax,equinox
+agg = axft.make_leaf_state_aggregator(
+    default="latest",
+    rules={"**.amax": "window_max", "**.running_*": ("ema", 0.9)},
+)
+
+
+def qat_stateful_loss(
+    model, model_state, forward_key, images, labels, *, quantization_key
+):
+    del forward_key
+    noise = jax.random.normal(quantization_key, ()) * 1e-4
+    loss = loss_fn(model, images, labels) + 0.0 * noise
+    proposed = {
+        "layer": {
+            "amax": jnp.max(jnp.abs(images)),
+            "running_mean": jnp.mean(images),
+        }
+    }
+    return loss, proposed
+
+
+acc_optim = axft.adamw_from_plan(
+    plan, total_steps=4, base_lr=3e-3, accumulation_steps=2
+)
+agg_step = eqx.filter_jit(
+    axft.make_finetune_update_step(
+        plan,
+        qat_stateful_loss,
+        acc_optim,
+        state_policy="optimizer_step_aggregate",
+        model_state_aggregator=agg,
+        freeze_model_state_after_steps=1,
+        pass_quantization_key=True,
+    )
+)
+init_ms = {"layer": {"amax": jnp.asarray(0.0), "running_mean": jnp.asarray(0.0)}}
+agg_state = axft.init_finetune_step_state(
+    acc_optim, plan.trainable, model_state=init_ms, rng_seed=42
+)
+agg_trainable = plan.trainable
+for idx in range(2):
+    batch = slice(8 * idx, 8 * idx + 8)
+    agg_trainable, agg_state, agg_info = agg_step(
+        agg_trainable, agg_state, images[batch], labels[batch]
+    )
+assert bool(agg_info.update_applied) and agg_info.quantization_key is not None
+assert float(agg_state.model_state["layer"]["amax"]) > 0.0
+```
+
+Plain binary `axft.ModelStateAggregator` hooks (`Callable[[old_state, new_state], state]`) remain supported and commit
+window-atomically without double-counting `old_state`. [Query models and stateful updates](query_models.md) has another
+stateful example.
+
+## Feasibility projection
+
+To keep parameters inside a feasible set on every commit (for example clamping QAT latent weights to quantizer bounds
+and scales above `eps`), bind an idempotent `project_params_fn: Trainable -> Trainable` on `compile_optimizer`:
+
+- **Single surface across loops and steps:** `optim.apply_updates(params, updates, *, key=None, stochastic=None)`
+  applies updates and runs `project_params_fn` (all 14 parameter-updating step factories delegate to it).
+- **Trace-time validation and overflow safety:** Changing PyTree structure, `None`/`MaskedNode` positions, shapes, or
+  dtypes raises `ValueError`. Pre-projection `+/-inf` or `NaN` values are preserved elementwise so saturating
+  projections such as `jnp.clip` never mask an overflow into a finite commit on guarded steps. On master-parameter runs,
+  projection runs in FP32 before casting down to visible weights.
+- **No `plan.frozen` retention:** `project_params_fn` operates strictly on `trainable`, and EMA, SWA, and Schedule-Free
+  evaluation views stay feasible automatically
+  ([averaging](averaging.md#feasibility-projection-with-ema-swa-and-schedule-free)).
+
+```python docs-test:requires=meristax,equinox
+def clamp_params(tree):
+    return jax.tree.map(
+        lambda leaf: None if leaf is None else jnp.clip(leaf, -0.5, 0.5),
+        tree,
+        is_leaf=lambda leaf: leaf is None,
+    )
+
+
+projected = axft.compile_optimizer(
+    plan,
+    recipe=axft.full_ft_adamw(total_steps=5, base_lr=3e-3),
+    project_params_fn=clamp_params,
+)
+proj_step = eqx.filter_jit(axft.make_plan_update_step(plan, loss_fn, projected))
+proj_trainable, proj_opt_state = plan.trainable, projected.init(plan.trainable)
+proj_trainable, proj_opt_state, _ = proj_step(
+    proj_trainable, proj_opt_state, images, labels
+)
+assert all(
+    float(jnp.max(jnp.abs(leaf))) <= 0.5 for leaf in jax.tree.leaves(proj_trainable)
+)
+```
 
 ## When an update is rejected
 
@@ -435,17 +557,20 @@ The loss receives the trainable tree; call `plan.combine` yourself. The optimize
 optimizer. `accumulation` may enable [Flora](configuration.md#flora-compressed-accumulation). The step is
 `step(trainable, opt_state, accumulation_state, *args, **kwargs) -> (trainable, opt_state, accumulation_state, info)`.
 
-- `axft.init_accumulation_state(trainable, accumulation, *, pending_model_state=None)` returns an empty
-  `axft.AccumulationState`. Its fields are the window's `grad_numerator`, `loss_sum`, `normalizer`, `metric_sums`,
-  `metric_normalizers`, `aux_sums`, `aux_normalizers`, `microsteps_in_window`, `all_finite`, `pending_model_state`,
-  `pending_model_state_valid`, and the static `config`. The step checks that `config` matches its own.
+- `axft.init_accumulation_state(trainable, accumulation, *, pending_model_state=None, bundle=None, exclude_mask=None)`
+  returns an empty `axft.AccumulationState`. Pass `bundle=optim` (or an explicit `exclude_mask`) when using Flora so
+  `"quant.scale"` / `"quant.zero_point"` leaves accumulate densely in FP32. Its fields are the window's
+  `grad_numerator`, `loss_sum`, `normalizer`, `metric_sums`, `metric_normalizers`, `aux_sums`, `aux_normalizers`,
+  `microsteps_in_window`, `all_finite`, `pending_model_state`, `pending_model_state_valid`, and the static `config`. The
+  step checks that `config` matches its own.
 - `info` is an `axft.AccumulatingLossBundleInfo`: `loss_bundle` is the normalized bundle of the window so far,
-  `update_applied` is true on the call that applied an update, and `all_finite` says whether every microbatch so far was
-  finite (at a boundary, whether the window was finite and its update applied).
-- A nonfinite microbatch contributes zero gradients and marks the window. At the boundary, a marked window or one whose
-  normalizer is zero is discarded: no update, the optimizer is not called, and a new window starts.
+  `update_applied` is true on the call that applied an update, and `all_finite` says whether every microbatch (including
+  `new_model_state`) and the projected boundary update were finite.
+- A nonfinite microbatch contributes zero gradients and marks the window. At the boundary, a marked window, a zero
+  normalizer, or a nonfinite projected candidate update rolls back `(weights, opt_state)` and starts a new window.
 - The step does not commit model state. `info.loss_bundle.new_model_state` holds the latest state the loss returned in
-  the window, or the result of `model_state_aggregator(pending, new)` when you pass one.
+  the window, or the intra-window aggregation produced by `model_state_aggregator` (including
+  `make_leaf_state_aggregator` configs whose `step_update` is `"replace"`, such as `"mean"` or `"window_max"`).
 
 Save an open window by passing the `AccumulationState` to the checkpoint
 ([weighted accumulation windows](state_and_checkpoints.md#weighted-accumulation-windows)).
@@ -456,20 +581,23 @@ Save an open window by passing the `AccumulationState` to the checkpoint
 when you manage that state yourself; otherwise prefer the composite step.
 [Precision policies](precision.md#steps-that-honor-the-policy) lists which parts of a policy each one honors.
 
-| Factory (all in `axft`)                                                                                                                        | Step call                                                              | Step returns                                                          |
-| ---------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- | --------------------------------------------------------------------- |
-| `make_master_update_step(loss_fn, optimizer, *, has_aux=False)`                                                                                | `(trainable, masters, opt_state, *args)`                               | `(trainable, masters, opt_state, value)`                              |
-| `make_plan_master_update_step(plan, loss_fn, optimizer, *, has_aux=False)`                                                                     | same                                                                   | same                                                                  |
-| `make_loss_scaled_master_update_step(loss_fn, optimizer, *, has_aux=False)`                                                                    | `(trainable, masters, opt_state, loss_scale, *args)`                   | `(trainable, masters, opt_state, loss_scale, value, all_finite)`      |
-| `make_plan_loss_scaled_master_update_step(plan, loss_fn, optimizer, *, has_aux=False)`                                                         | same                                                                   | same                                                                  |
-| `make_stateful_loss_scaled_master_update_step(plan, loss_fn, optimizer, *, state_policy="frozen", has_aux=False, model_state_aggregator=None)` | `(trainable, masters, opt_state, model_state, loss_scale, rng, *args)` | `(trainable, masters, opt_state, model_state, loss_scale, rng, info)` |
+| Factory (all in `axft`)                                                                                                                                                     | Step call                                                              | Step returns                                                          |
+| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| `make_master_update_step(loss_fn, optimizer, *, has_aux=False)`                                                                                                             | `(trainable, masters, opt_state, *args)`                               | `(trainable, masters, opt_state, value)`                              |
+| `make_plan_master_update_step(plan, loss_fn, optimizer, *, has_aux=False)`                                                                                                  | same                                                                   | same                                                                  |
+| `make_loss_scaled_master_update_step(loss_fn, optimizer, *, has_aux=False)`                                                                                                 | `(trainable, masters, opt_state, loss_scale, *args)`                   | `(trainable, masters, opt_state, loss_scale, value, all_finite)`      |
+| `make_plan_loss_scaled_master_update_step(plan, loss_fn, optimizer, *, has_aux=False)`                                                                                      | same                                                                   | same                                                                  |
+| `make_stateful_loss_scaled_master_update_step(plan, loss_fn, optimizer, *, state_policy="frozen", has_aux=False, model_state_aggregator=None, pass_quantization_key=False)` | `(trainable, masters, opt_state, model_state, loss_scale, rng, *args)` | `(trainable, masters, opt_state, model_state, loss_scale, rng, info)` |
 
 The `plan` variants call the loss with `plan.combine(trainable)`; the stateful one uses the composite step's loss
-contract and returns the same `StatefulStepInfo`. `axft.make_master_params(trainable, precision)` returns the masters,
-or `None` when the policy keeps none, and `axft.init_loss_scale_state(precision)` returns an `axft.LossScaleState`, or
-`None` without loss scaling. Pass both from the first call: a `None` argument is filled in on that call, which changes
-the argument structure and retraces a jitted step. The steps without an `rng` argument reject
-`parameter_rounding="stochastic"`, and the master steps add no finite-value handling beyond the bundle's own guard.
+contract and returns the same `StatefulStepInfo` (use `make_finetune_update_step` when combining
+`accumulation.steps > 1` with `state_policy="optimizer_step_aggregate"`, which
+`make_stateful_loss_scaled_master_update_step` rejects with `ValueError`).
+`axft.make_master_params(trainable, precision)` returns the masters, or `None` when the policy keeps none, and
+`axft.init_loss_scale_state(precision)` returns an `axft.LossScaleState`, or `None` without loss scaling. Pass both from
+the first call: a `None` argument is filled in on that call, which changes the argument structure and retraces a jitted
+step. The steps without an `rng` argument reject `parameter_rounding="stochastic"`, and the master steps add no
+finite-value handling beyond the bundle's own guard.
 
 ```python docs-test:requires=meristax,equinox
 def to_bf16(tree):

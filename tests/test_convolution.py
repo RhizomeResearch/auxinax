@@ -438,3 +438,113 @@ def test_plain_adamw_delegation_with_fourier_nesterov(family):
         delta, state = jax.jit(tx.update)({**p, "bias": g}, state, p)
         expected, reference = plain.update(g, reference, p["bias"])
         np.testing.assert_allclose(delta["bias"], expected, atol=1e-7)
+
+
+def test_equinox_convolution_spec_unwraps_wrapped_layers_and_excludes_siblings():
+    from dataclasses import dataclass
+
+    @jax.tree_util.register_pytree_with_keys_class
+    @dataclass(frozen=True)
+    class _Quant:
+        raw_scale: object
+
+        def tree_flatten_with_keys(self):
+            return (((jax.tree_util.GetAttrKey("raw_scale"), self.raw_scale),), None)
+
+        @classmethod
+        def tree_unflatten(cls, _aux, children):
+            return cls(*children)
+
+    @jax.tree_util.register_pytree_with_keys_class
+    @dataclass(frozen=True)
+    class _Wrapped:
+        weight: object
+        quantizer: object
+
+        def tree_flatten_with_keys(self):
+            return (
+                (
+                    (jax.tree_util.GetAttrKey("weight"), self.weight),
+                    (jax.tree_util.GetAttrKey("quantizer"), self.quantizer),
+                ),
+                None,
+            )
+
+        @classmethod
+        def tree_unflatten(cls, _aux, children):
+            return cls(*children)
+
+    class _Model(eqx.Module):
+        lin: eqx.nn.Linear
+        conv1d: eqx.nn.Conv1d
+        conv2d: eqx.nn.Conv2d
+        conv_t2d: eqx.nn.ConvTranspose2d
+        pw: eqx.nn.Conv2d
+        scale_only: eqx.nn.Linear
+        w1: object
+
+        def __call__(self, x):
+            return x
+
+    key = jax.random.key(0)
+    lin = eqx.nn.Linear(8, 4, key=key)
+    lin = eqx.tree_at(
+        lambda m: m.weight,
+        lin,
+        _Wrapped(lin.weight, _Quant(jnp.ones((4, 2), dtype=jnp.float32))),
+    )
+    conv1d = eqx.nn.Conv1d(4, 8, 3, groups=2, key=key)
+    conv1d = eqx.tree_at(
+        lambda m: m.weight,
+        conv1d,
+        _Wrapped(conv1d.weight, _Quant(jnp.ones((8, 1, 1), dtype=jnp.float32))),
+    )
+    conv2d = eqx.nn.Conv2d(4, 8, 3, groups=2, key=key)
+    conv2d = eqx.tree_at(
+        lambda m: m.weight,
+        conv2d,
+        _Wrapped(conv2d.weight, _Quant(jnp.ones((8, 1, 1, 1), dtype=jnp.float32))),
+    )
+    conv_t2d = eqx.nn.ConvTranspose2d(4, 8, 3, groups=2, key=key)
+    conv_t2d = eqx.tree_at(
+        lambda m: m.weight,
+        conv_t2d,
+        _Wrapped(conv_t2d.weight, _Quant(jnp.ones((8, 1, 1, 1), dtype=jnp.float32))),
+    )
+    pw = eqx.nn.Conv2d(4, 8, 1, key=key)
+    pw = eqx.tree_at(
+        lambda m: m.weight,
+        pw,
+        _Wrapped(pw.weight, _Quant(jnp.ones((8, 1), dtype=jnp.float32))),
+    )
+    so_lin = eqx.nn.Linear(8, 4, key=key)
+    so_lin = eqx.tree_at(
+        lambda m: m.weight,
+        so_lin,
+        _Wrapped(None, _Quant(jnp.ones((4, 2), dtype=jnp.float32))),
+    )
+    model = _Model(
+        lin=lin,
+        conv1d=conv1d,
+        conv2d=conv2d,
+        conv_t2d=conv_t2d,
+        pw=pw,
+        scale_only=so_lin,
+        w1=_Wrapped(jnp.ones((4, 4)), _Quant(jnp.ones((4, 2)))),
+    )
+
+    specs = ax.equinox_convolution_spec(model, mode="fourier")
+    assert specs.lin.weight.weight == ax.MatrixDimensionNumbers(1, 0)
+    assert specs.lin.weight.quantizer.raw_scale is None
+    assert specs.conv1d.weight.weight == ax.ConvLayout(groups=2, mode="fourier")
+    assert specs.conv1d.weight.quantizer.raw_scale is None
+    assert specs.conv2d.weight.weight == ax.ConvLayout(groups=2, mode="fourier")
+    assert specs.conv2d.weight.quantizer.raw_scale is None
+    assert specs.conv_t2d.weight.weight == ax.ConvLayout(groups=2, mode="fourier")
+    assert specs.conv_t2d.weight.quantizer.raw_scale is None
+    assert specs.pw.weight.weight is None
+    assert specs.pw.weight.quantizer.raw_scale is None
+    assert specs.scale_only.weight.weight is None
+    assert specs.scale_only.weight.quantizer.raw_scale is None
+    assert specs.w1.weight == ax.MatrixDimensionNumbers()
+    assert specs.w1.quantizer.raw_scale is None

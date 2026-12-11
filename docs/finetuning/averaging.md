@@ -126,10 +126,10 @@ print(int(opt_state.step), int(opt_state.ema_count), int(opt_state.swa_count))
   `"constant"` with no `total_steps`, starts SWA at the first update unless `start_step` is set.
 - **EMA starts at the initial parameters** and records every `update_every` updates from `start_step` on. With
   `debias=True` it starts at zero instead and the view divides by `1 - decay ** ema_count`.
-- **Apply updates with deterministic rounding.** The wrappers reconstruct the updated parameters from the update with
-  round-to-nearest. `make_plan_update_step` does the same; in a hand-written loop use
-  `ax.apply_updates(trainable, updates, stochastic=False)` so that the averaged values and your parameters agree, and
-  always pass the current parameters to `optim.update`.
+- **Apply updates through the bundle.** The wrappers reconstruct the updated parameters from the update with
+  round-to-nearest. `make_plan_update_step` and all other parameter-updating step helpers call `optim.apply_updates`; in
+  a hand-written loop call `optim.apply_updates(trainable, updates, stochastic=False)` so projected and rounded values
+  agree with the averages, and always pass the current parameters to `optim.update`.
 
 ## Average only some groups
 
@@ -188,6 +188,40 @@ EMA and SWA can be stacked on top, and `source_view` (an `axft.AveragingSourceVi
 Left at `None`, it resolves to `"schedule_free_eval"` on a Schedule-Free bundle, so the EMA follows the Schedule-Free
 evaluation point, and to `"optimizer"` everywhere else. Pass `source_view="optimizer"` to average the training iterate
 of a Schedule-Free bundle. `"schedule_free_eval"` on any other bundle raises `ValueError`.
+
+## Feasibility projection with EMA, SWA and Schedule-Free
+
+When you pass an idempotent `project_params_fn: Trainable -> Trainable` to `compile_optimizer` (for example clamping
+latent QAT weights and positive scales—see [training steps](training_steps.md#feasibility-projection)), every evaluation
+view stays feasible without needing `plan.frozen`:
+
+- **EMA and SWA** project the updated iterate at most once per step before averaging (when `source_view` is `None` or
+  `"optimizer"` and Schedule-Free is inactive) and project resolved `"ema"` and `"swa"` views in `eval_params` and
+  `bind_evaluation_view`.
+- **Schedule-Free** projects an unmasked candidate tree (`z_next` on Schedule-Free leaves together with non-averaging
+  `"adamw"` leaves such as `"quant.scale"`) once before `y` interpolation, avoiding `1 / b1` extrapolation drift while
+  keeping coupled `(weight, scale)` constraints in sync. Non-averaging `"adamw"` leaves stay on standard AdamW and
+  return current `params` in `view="schedule_free"`.
+
+```python docs-test:requires=meristax,equinox
+def clamp_weights(tree):
+    return jax.tree.map(
+        lambda x: None if x is None else jnp.clip(x, -0.5, 0.5),
+        tree,
+        is_leaf=lambda x: x is None,
+    )
+
+
+proj_optim = axft.compile_optimizer(
+    plan,
+    recipe=axft.full_ft_adamw(total_steps=6, base_lr=3e-3),
+    ema=axft.EMAConfig(enabled=True, decay=0.9),
+    project_params_fn=clamp_weights,
+)
+proj_trainable, proj_state = fit(plan, proj_optim, steps=6)
+ema_view = proj_optim.eval_params(proj_trainable, proj_state, view="ema")
+assert all(float(jnp.max(jnp.abs(leaf))) <= 0.5 for leaf in jax.tree.leaves(ema_view))
+```
 
 ## Bind a view to a checkpoint
 
