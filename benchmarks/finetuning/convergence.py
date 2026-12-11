@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
-from _common import emit, metadata
 
 import auxinax
+from _common import emit, metadata
 from auxinax import apply_updates
 
 

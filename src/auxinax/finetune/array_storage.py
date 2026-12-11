@@ -12,7 +12,7 @@ import os
 import re
 import stat
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -866,7 +866,7 @@ def _reject_symlinked_parents(path: Path) -> None:
 
 
 @contextmanager
-def _open_checkpoint_file(path: Path) -> Iterator[BinaryIO]:
+def _open_checkpoint_file(path: Path) -> Generator[BinaryIO]:
     _reject_symlinked_parents(path)
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
     try:

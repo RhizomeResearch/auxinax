@@ -106,7 +106,7 @@ def validate_plan(
             raise ValueError("plan labels must be hashable.") from error
         if not isinstance(label, str):
             # Keep the v1 ValueError contract for invalid label values.
-            raise ValueError("plan labels must be strings.")  # noqa: TRY004
+            raise ValueError("plan labels must be strings.")
         if label not in raw_groups:
             raise ValueError(f"label {label!r} is missing from plan.group_specs.")
         if identity is None:

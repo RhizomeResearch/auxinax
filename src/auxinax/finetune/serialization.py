@@ -6,7 +6,7 @@ import os
 import pickle
 import tempfile
 import warnings
-from collections.abc import Iterator, Mapping
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -665,7 +665,7 @@ def _normalize_json(value: Any) -> Any:
 
 
 @contextmanager
-def _atomic_write(destination: Path) -> Iterator[IO[bytes]]:
+def _atomic_write(destination: Path) -> Generator[IO[bytes]]:
     """Yield a temporary file that durably replaces ``destination`` on success."""
     temporary: str | None = None
     try:

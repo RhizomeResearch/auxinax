@@ -311,7 +311,7 @@ def scale_by_normuon(
         jnp.float32 if mu_dtype is None else utils.canonicalize_dtype(mu_dtype),
     )
 
-    contra_enabled = not isinstance(contra_coeff, Real) or contra_coeff != 0.0
+    contra_enabled = not isinstance(contra_coeff, Real) or bool(contra_coeff != 0.0)
 
     def resolve_dim_nums(params_or_updates):
         return _get_dimension_numbers(weight_dimension_numbers, params_or_updates)

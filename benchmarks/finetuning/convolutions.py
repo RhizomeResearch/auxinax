@@ -11,9 +11,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
-from _common import compiled_memory_bytes
 
 import auxinax as ax
+from _common import compiled_memory_bytes
 from auxinax.optim.convolution import calibrate_kernel
 from auxinax.optim.orthogonalization import MUON_NS_COEFFS
 

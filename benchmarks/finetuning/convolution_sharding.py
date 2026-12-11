@@ -9,9 +9,9 @@ import time
 import jax
 import jax.numpy as jnp
 import numpy as np
-from _common import compiled_memory_bytes
 
 import auxinax as ax
+from _common import compiled_memory_bytes
 
 
 def run(method, mode, mesh_shape, groups, steps):

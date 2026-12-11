@@ -71,15 +71,28 @@ dev = [
     "mdformat-footnote==0.1.3",
     "mdformat-gfm==1.0.0",
     "mdformat-myst==0.3.0",
-    "ruff==0.16.6",
-    "ty==0.0.78",
+    "ruff==0.17.7",
+    "ty==1.4.0",
 ]
 
+[tool.ruff]
+# Benchmark helpers (`_common`) are imported as top-level modules from benchmarks/finetuning/.
+src = [".", "src", "benchmarks/finetuning"]
+
 [tool.ruff.lint]
-ignore = ["E731", "E741", "F722"]
+extend-select = ["I"]
+# F722: jaxtyping shape strings. TRY004: the exception types raised by validation are public API.
+ignore = ["E731", "E741", "F722", "TRY004"]
 
 [tool.ty.src]
 include = ["src/auxinax"]
+
+[tool.ty.analysis]
+# Optional extras are imported lazily and may be absent from the checked environment.
+allowed-unresolved-imports = [
+    "equinox.**",
+    "meristax.**",
+]
 
 [tool.pytest.ini_options]
 markers = [

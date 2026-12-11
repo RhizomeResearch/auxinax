@@ -25,11 +25,11 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
-from _common import axft, compiled_memory_bytes, matrix_plan, metadata
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
 import auxinax
+from _common import axft, compiled_memory_bytes, matrix_plan, metadata
 from auxinax import apply_updates
 from auxinax.finetune.diagnostics import _bytes_by_addressable_device
 from auxinax.optim.adam8 import tree_state_nbytes

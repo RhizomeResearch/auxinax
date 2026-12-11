@@ -6,8 +6,8 @@ import time
 
 import jax
 import jax.numpy as jnp
-from _common import axft, benchmark_step, emit, metadata, tiny_plan, tree_l2_loss
 
+from _common import axft, benchmark_step, emit, metadata, tiny_plan, tree_l2_loss
 from auxinax import apply_updates
 
 

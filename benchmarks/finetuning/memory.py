@@ -8,6 +8,7 @@ from dataclasses import replace
 
 import jax
 import jax.numpy as jnp
+
 from _common import (
     TinyGroup,
     _make_plan,
