@@ -24,6 +24,7 @@ from auxinax.utils import (
     _tree_update_moment_f32,
     _tree_update_moment_sq_f32,
     _zeros_like_tree,
+    zeros_like_preserving_sharding,
 )
 
 
@@ -111,7 +112,9 @@ def scale_by_adam(
     def init_fn(params):
         state_key = _fresh_prng_key(key)
         mu = _zeros_like_tree(params, canonical_mu_dtype)  # First moment
-        nu = _zeros_like_tree(params, canonical_nu_dtype)  # Second moment
+        nu = jax.tree.map(
+            lambda p: zeros_like_preserving_sharding(p, canonical_nu_dtype), params
+        )
 
         magma_s = _init_magma_state(params) if use_magma else ()
 

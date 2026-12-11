@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 from typing import NamedTuple
 
 import jax
@@ -10,12 +11,25 @@ import optax
 
 from auxinax.utils import (
     AxisName,
+    _run_if,
+    _safe_increment,
     _squared_magnitude_f32,
     astype_preserving_sharding,
     dist_reduce,
     resolve_partition_norm_axis_name,
     zeros_like_preserving_sharding,
 )
+
+from ._precision import gradient_leaf_dtype
+
+
+def zeros_like_accumulator(params, dtype):
+    return jax.tree.map(
+        lambda leaf: zeros_like_preserving_sharding(
+            leaf, gradient_leaf_dtype(leaf.dtype, dtype)
+        ),
+        params,
+    )
 
 
 class GlobalNormClipState(NamedTuple):
@@ -137,23 +151,98 @@ def _preserved_state_leaf(old, new):
     return astype_preserving_sharding(old, new.dtype)
 
 
-def clear_completed_accumulation(
-    inner: optax.MultiSteps,
-) -> optax.GradientTransformationExtraArgs:
-    """Clear a completed MultiSteps window even when it contains NaNs."""
+@partial(jax.custom_jvp, nondiff_argnums=(0,))
+def _apply_once(fn, boundary, operand, *constants):
+    return _run_if(boundary, lambda x: fn(x, *constants), operand)
 
-    def update_fn(updates, state, params=None, **extra_args):
-        result, next_state = inner.update(updates, state, params, **extra_args)
-        # MultiSteps clears with multiplication by zero, which retains NaNs.
-        cleared = jax.tree.map(
-            lambda grad: jnp.where(
-                next_state.mini_step == 0, jnp.zeros_like(grad), grad
-            ),
-            next_state.acc_grads,
+
+@_apply_once.defjvp
+def _apply_once_jvp(fn, primals, tangents):
+    # A dynamic while loop has no reverse-mode transpose. Its conditional
+    # equivalent supports differentiation through an optimizer update.
+    def differentiable(boundary, operand, *constants):
+        return jax.lax.cond(boundary, lambda: fn(operand, *constants), lambda: operand)
+
+    return jax.jvp(differentiable, primals, tangents)
+
+
+def at_window_boundary(boundary, fn, operand, *, has_collectives):
+    if has_collectives:
+        # All participants must reach named collectives even when a caller
+        # supplies different counters on different shards.
+        return jax.tree.map(
+            lambda new, old: jnp.where(boundary, new, old), fn(operand), operand
         )
-        return result, next_state._replace(acc_grads=cleared)
+    # Parameters and optimizer-specific keywords may themselves be differentiated.
+    apply, constants = jax.closure_convert(fn, operand)
+    return _apply_once(apply, boundary, operand, *constants)
 
-    return optax.GradientTransformationExtraArgs(inner.init, update_fn)
+
+def accumulate_gradients(inner, config, *, has_collectives):
+    """Stream gradients into the checkpoint-compatible MultiSteps state."""
+
+    inner = optax.with_extra_args_support(inner)
+
+    def init(params):
+        zero = jnp.zeros((), jnp.int32)
+        return optax.MultiStepsState(
+            zero,
+            zero,
+            inner.init(params),
+            zeros_like_accumulator(params, config.accumulate_dtype),
+        )
+
+    def update(updates, state, params=None, **extra_args):
+        def propose(grads, inner_state):
+            return inner.update(grads, inner_state, params, **extra_args)
+
+        count = state.mini_step + 1
+        boundary = count == config.steps
+
+        def accumulate(acc, grad):
+            grad = grad.astype(jnp.result_type(acc, grad, jnp.float32))
+            if config.normalization == "none":
+                return acc + grad
+            return acc + (grad - acc) / count
+
+        accumulated = jax.tree.map(accumulate, state.acc_grads, updates)
+        shapes = jax.eval_shape(propose, accumulated, state.inner_opt_state)[0]
+        # Reuse the accumulator storage for the delta on the boundary. Holding
+        # a separate full-size zero delta through the loop raises peak memory.
+        work = jax.tree.map(
+            lambda g, spec: g.astype(jnp.result_type(g, spec.dtype)),
+            accumulated,
+            shapes,
+        )
+
+        def commit(pair):
+            delta, next_state = propose(*pair)
+            # MultiSteps preserves the storage dtypes of its loop state.
+            return optax.tree.cast_like((delta, next_state), pair)
+
+        buffer, inner_state = at_window_boundary(
+            boundary,
+            commit,
+            (work, state.inner_opt_state),
+            has_collectives=has_collectives,
+        )
+        delta = jax.tree.map(
+            lambda x, spec: jnp.where(boundary, x, 0).astype(spec.dtype), buffer, shapes
+        )
+        return delta, state._replace(
+            mini_step=jnp.where(boundary, 0, count),
+            gradient_step=jnp.where(
+                boundary, _safe_increment(state.gradient_step), state.gradient_step
+            ),
+            inner_opt_state=inner_state,
+            acc_grads=jax.tree.map(
+                lambda x, acc: jnp.where(boundary, 0, x).astype(acc.dtype),
+                buffer,
+                state.acc_grads,
+            ),
+        )
+
+    return optax.GradientTransformationExtraArgs(init, update)
 
 
 def clip_by_global_norm(

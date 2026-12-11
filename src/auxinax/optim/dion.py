@@ -65,10 +65,19 @@ def _top_slices(matrix, fraction, shards):
     if k == chunk:
         return jnp.arange(size)
     scores = jnp.sum(jnp.abs(matrix), axis=1)
-    if shards == 1:
-        return jax.lax.top_k(scores, k)[1]
     scores = jnp.pad(scores, (0, shards * chunk - size), constant_values=-jnp.inf)
-    local = jax.lax.top_k(scores.reshape(shards, chunk), k)[1]
+    scores = scores.reshape(shards, chunk)
+    mesh = jax.typeof(scores).sharding.mesh
+    if mesh.size > 1 and (mesh.auto_axes or mesh.explicit_axes):
+        # Each top-k ranks a whole quota. Splitting its reduction dimension can
+        # crash the CUDA compiler. Different quotas may still live on different GPUs.
+        layout = jax.sharding.PartitionSpec(
+            jax.sharding.PartitionSpec.UNCONSTRAINED, None
+        )
+        scores = jax.lax.with_sharding_constraint(
+            scores, jax.sharding.NamedSharding(mesh, layout)
+        )
+    local = jax.lax.top_k(scores, k)[1]
     return (local + chunk * jnp.arange(shards)[:, None]).reshape(-1)
 
 

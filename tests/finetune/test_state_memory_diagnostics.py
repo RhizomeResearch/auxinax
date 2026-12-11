@@ -73,6 +73,40 @@ def test_state_memory_summary_measures_adamw_state_categories():
     )
 
 
+def test_single_step_complex_adam_reports_real_second_moment_storage():
+    plan = tiny_plan()
+    plan = replace(
+        plan, trainable=jax.tree.map(lambda x: x.astype(jnp.complex64), plan.trainable)
+    )
+    bundle = axft.adamw_from_plan(plan, total_steps=8)
+    estimate = axft.estimate_optimizer_state_memory(plan, bundle)
+    actual = axft.optimizer_state_memory_summary(bundle, bundle.init(plan.trainable))
+    assert (
+        estimate.by_category["first_moment"]
+        == actual.by_category["first_moment"]
+        == 14 * 8
+    )
+    assert (
+        estimate.by_category["second_moment"]
+        == actual.by_category["second_moment"]
+        == 14 * 4
+    )
+    assert bundle.report.estimated_state_bytes == estimate.moment_bytes == 14 * 12
+
+
+@pytest.mark.parametrize("build", [axft.adamw_from_plan, axft.adamw8_from_plan])
+def test_accumulation_estimates_count_the_entire_initialized_state(build):
+    plan = tiny_plan()
+    bundle = build(plan, total_steps=8, accumulation_steps=4)
+    state = bundle.init(plan.trainable)
+    estimate = axft.estimate_optimizer_state_memory(plan, bundle)
+    assert estimate.by_category["accumulation"] == sum(
+        x.size * 4 for x in jax.tree.leaves(plan.trainable)
+    )
+    actual = sum(x.nbytes for x in jax.tree.leaves(state))
+    assert estimate.total_bytes == bundle.report.estimated_state_bytes == actual
+
+
 def test_state_memory_summary_accounts_for_blockwise_int8_state():
     plan = large_plan()
     quantization = axft.StateQuantizationConfig(

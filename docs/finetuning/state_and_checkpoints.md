@@ -61,14 +61,18 @@ trainable, opt_state = plan.trainable, optim.init(plan.trainable)
 for _ in range(10):
     trainable, opt_state, loss = step(trainable, opt_state, images, labels)
 
+adapter_dir = Path("adapter")
 mxft.save_delta(
     plan.combine(trainable),
-    "adapter.eqft",
+    adapter_dir,
     base_model=model,
     spec=lora_spec,
     method="lora",
 )
-model_id = "sha256:" + hashlib.sha256(Path("adapter.eqft").read_bytes()).hexdigest()
+model_id = (
+    "sha256:"
+    + hashlib.sha256((adapter_dir / "adapter_config.json").read_bytes()).hexdigest()
+)
 
 checkpoint = axft.make_state_checkpoint(
     optim,
@@ -79,16 +83,14 @@ checkpoint = axft.make_state_checkpoint(
 )
 ```
 
-`model_checkpoint_id` is a string you choose that names the model artifact this optimizer state belongs to. A content
-digest of the saved model file, as here, ties the two files together; a run name plus step number also works. Restore
-compares it for equality and nothing more.
+`model_checkpoint_id` is a string you choose that names the model artifact this optimizer state belongs to. This example
+hashes the adapter manifest, which records the digest of every weight shard. A run name and step number also work when
+they uniquely identify the saved weights. Restore compares the identifiers for equality.
 
 To resume, load the model, rebuild the plan and the bundle with the same code, and restore:
 
 ```python docs-test:requires=meristax,equinox
-resumed_plan, resumed_optim, resumed_step = build(
-    mxft.load_delta(model, "adapter.eqft")
-)
+resumed_plan, resumed_optim, resumed_step = build(mxft.load_delta(model, adapter_dir))
 resumed_state = axft.restore_state_checkpoint(
     resumed_optim, checkpoint, model_checkpoint_id=model_id
 )
@@ -467,7 +469,13 @@ boundary using a freshly initialized template. A pending window without recorded
 needs a checkpoint from before the window began.
 
 A window that the optimizer itself accumulates (`accumulation_steps=k` on the bundle) lives in the optimizer state and
-needs nothing extra.
+needs nothing extra. Real-valued dense windows retain the Optax `MultiStepsState` layout, including partial windows.
+
+For a complex-parameter checkpoint with a legacy real accumulation buffer or a complex Adam second moment, load with the
+matching original template. At a completed window, cast the restored optimizer state to the current initialized leaf
+dtypes with `optax.tree.cast_like(restored_state, optim.init(params))`, then write a fresh checkpoint. The
+squared-magnitude moment is real. A legacy partial window may already have lost the imaginary part of its gradients.
+Finish that window in the original environment or replay it from its start.
 
 ## Changing training stages
 

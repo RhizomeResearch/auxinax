@@ -33,6 +33,11 @@ single-file or multi-host array checkpoints.
     (`[recipes.py:__all__]`).
   - `build_schedule`, `preview_schedule` (`[schedules.py:__all__]`).
 
+- Dense accumulation retains the Optax `MultiStepsState` layout. It sums or averages in at least FP32, preserves complex
+  gradients, and runs the inner optimizer only on completed windows. Named collectives execute on every participant and
+  counters select the committed result. A nonfinite primary objective invalidates a guarded window even when its
+  derivative is finite.
+
 - `AccumulationConfig.flora_rank` enables a one-sided FP32 sketch for eligible real matrices. Other leaves accumulate
   densely. A window stores a key used to regenerate its projections at the update boundary. Both compiled accumulation
   and the weighted loss-bundle step use this representation (`[flora.py]`).
@@ -103,11 +108,14 @@ single-file or multi-host array checkpoints.
 
 - `estimate_optimizer_state_memory` uses abstract initialization for every family in
   `[builders.py:_TRACED_STATE_FAMILIES]` (the Dion family, Adafactor, SOAP, Shampoo, Muon, NorMuon, Aurora, PRISM,
-  Schedule-Free, projected and paired-adapter methods) and for bundles with Flora or explicit convolution routes. AdamW,
-  AdamW8 and Kron use per-leaf models; AdamW8 estimates use the same group and size eligibility rules as the optimizer
-  (`[state_estimation.py]`). `OptimizerReport.estimated_state_bytes` is the traced state size for every family except
-  AdamW and AdamW8, whose figure counts the two moments. Measured reports count shard bytes on each addressable device,
-  including replicas. Diagnostics and migration share state traversal and path encoding in `[_state_tree.py]`.
+  Schedule-Free, projected and paired-adapter methods) and for bundles with multi-step accumulation or explicit
+  convolution routes. Single-step AdamW, AdamW8 and Kron use per-leaf models. A hypothetical Kron factor dtype also uses
+  the per-leaf model; AdamW8 estimates use the same group and size eligibility rules as the optimizer
+  (`[state_estimation.py]`). `OptimizerReport.estimated_state_bytes` counts the complete wrapped state for accumulation
+  and convolution routes. For single-step plain AdamW and AdamW8 it counts moments, for GaLore and APOLLO it counts
+  projected storage, and for research transforms it counts the inner state. Complex Adam stores a real squared
+  magnitude. Measured reports count shard bytes on each addressable device, including replicas. Diagnostics and
+  migration share state traversal and path encoding in `[_state_tree.py]`.
 
 ## Invariants
 

@@ -13,6 +13,18 @@ from auxinax.optim.adam8 import estimate_quantized_moment_bytes
 from .config import CompiledGroup, StateQuantizationConfig
 
 
+def adam_moment_dtypes(
+    param_dtype: Any, storage_dtype: Any
+) -> tuple[jnp.dtype, jnp.dtype]:
+    """Storage used by Adam for its first moment and squared magnitude."""
+    storage = jnp.dtype(storage_dtype)
+    if jnp.issubdtype(storage, jnp.complexfloating):
+        return storage, jnp.dtype(jnp.float32)
+    if jnp.issubdtype(param_dtype, jnp.complexfloating):
+        return jnp.dtype(jnp.complex64), storage
+    return storage, storage
+
+
 @dataclass(frozen=True)
 class AdamW8MomentEstimate:
     """Estimated storage for one moment of one AdamW8 parameter leaf."""

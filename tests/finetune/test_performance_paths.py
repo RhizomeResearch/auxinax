@@ -11,6 +11,7 @@ import pytest
 
 import auxinax.finetune as axft
 from auxinax.finetune import step as steps
+from auxinax.finetune.transforms import accumulate_gradients
 from auxinax.optim.adam8 import quantize_blocks
 
 from .helpers import TinyGroup, TinyPlan, tiny_plan
@@ -27,6 +28,68 @@ def _bundle():
     return axft.adamw_from_plan(
         tiny_plan(), total_steps=10, schedule="constant", clip_global_norm=None
     )
+
+
+def test_accumulator_runs_inner_transform_only_on_completed_windows():
+    calls = []
+
+    def observe(updates, state, params):
+        jax.debug.callback(lambda: calls.append(True))
+        return updates, state
+
+    inner = optax.GradientTransformation(optax.identity().init, observe)
+    config = axft.AccumulationConfig(steps=3)
+    tx = accumulate_gradients(inner, config, has_collectives=False)
+    legacy = optax.MultiSteps(optax.identity(), every_k_schedule=3)
+    param = jnp.array(0.0)
+    _, state = legacy.update(jnp.array(1.0), legacy.init(param), param)
+    update = jax.jit(tx.update)
+    for grad, expected in ((2.0, 0.0), (3.0, 2.0), (4.0, 0.0)):
+        delta, state = jax.block_until_ready(update(jnp.array(grad), state, param))
+        jax.effects_barrier()
+        assert float(delta) == expected
+        assert len(calls) == int(grad >= 3)
+
+
+def test_complex_window_keeps_imaginary_terms_from_earlier_microbatches():
+    with jax.enable_x64(True):
+        tx = accumulate_gradients(
+            optax.identity(), axft.AccumulationConfig(steps=2), has_collectives=False
+        )
+        grad = jnp.array([1 + 1j * (1 + 2.0**-30)], jnp.complex128)
+        update = jax.jit(tx.update)
+        _, state = update(grad, tx.init(grad), grad)
+        assert state.acc_grads.dtype == grad.dtype
+        delta, _ = update(jnp.array([-1 - 1j]), state, grad)
+        np.testing.assert_array_equal(delta, [1j * 2.0**-31])
+
+
+def test_fp16_mean_avoids_overflow_between_opposite_microbatches():
+    tx = accumulate_gradients(
+        optax.identity(),
+        axft.AccumulationConfig(steps=2, accumulate_dtype=jnp.float16),
+        has_collectives=False,
+    )
+    grad = jnp.array(60_000.0, jnp.float16)
+    update = jax.jit(tx.update)
+    _, state = update(grad, tx.init(grad), grad)
+    assert state.acc_grads.dtype == jnp.float16
+    mean, _ = update(-grad, state, grad)
+    assert float(mean) == 0
+
+
+def test_differentiating_accumulated_update_preserves_window_mean():
+    tx = accumulate_gradients(
+        optax.identity(), axft.AccumulationConfig(steps=2), has_collectives=False
+    )
+
+    def loss(a, b):
+        pending, state = tx.update(a, tx.init(a), a)
+        update, _ = tx.update(b, state, a)
+        return 10 * pending + update**2
+
+    derivatives = jax.jit(jax.grad(loss, (0, 1)))(jnp.array(2.0), jnp.array(4.0))
+    np.testing.assert_allclose(derivatives, (3.0, 3.0))
 
 
 def test_adalora_allocates_only_at_cadence_and_final_boundary(monkeypatch):

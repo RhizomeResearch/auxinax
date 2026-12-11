@@ -64,19 +64,21 @@ static estimates exclude wrapper counters, finite guards, RNG keys, schedule-fre
 
 There are two estimates, and they answer different questions:
 
-- `optim.report.estimated_state_bytes` is one integer in the compile report. For AdamW it is two moments per trainable
-  parameter in the configured moment dtype, and for 8-bit AdamW the two quantized moments. For every other family it is
-  the size of the state the bundle would initialize.
+- `optim.report.estimated_state_bytes` is one integer in the compile report. With multiple accumulation steps it counts
+  the full initialized state, including the window. For single-step AdamW it is two moments per trainable parameter in
+  the configured moment dtype, and for 8-bit AdamW the two quantized moments. Single-step GaLore and APOLLO count
+  projected storage, and the Dion, Adafactor, SOAP, Shampoo and paired-adapter reports count their inner optimizer
+  state. These figures can exclude outer guards and counters.
 - `axft.estimate_optimizer_state_memory(plan, optim)` returns an `OptimizerStateMemoryEstimate` with a breakdown by
   category, by plan group and by placement, and one row per state leaf. It raises `ValueError` when `plan` is not the
   plan the bundle was compiled from.
 
 For AdamW, 8-bit AdamW and Kron the estimate is a per-leaf model, and its `warnings` field says what the model leaves
-out. For every other family, and for any bundle with Flora or convolution routes, the estimate traces the bundle's real
-initializer with `jax.eval_shape`, so it counts every leaf, counters included, without allocating. That matters where
-the state is not two moments per parameter: Muon, Aurora and PRISM keep no second moment for their matrix leaves, and
-Schedule-Free keeps one more copy of the parameters. Read `warnings` every time: it is where the estimate states its own
-limits.
+out. For every other family, and for bundles with multiple accumulation steps or convolution routes, the estimate traces
+the bundle's real initializer with `jax.eval_shape`, so it counts every leaf, counters included, without allocating.
+That matters where the state is not two moments per parameter: Muon, Aurora and PRISM keep no second moment for their
+matrix leaves, and Schedule-Free keeps one more copy of the parameters. Read `warnings` every time: it is where the
+estimate states its own limits.
 
 ## Measure an initialized state
 
@@ -149,18 +151,19 @@ parameters. Three things to read from it:
   comparison on your own plan.
 
 Two keywords adjust the estimate. `preconditioner_dtype=jnp.bfloat16` prices the preconditioner factors in another dtype
-(it halves Kron's 52,900 bytes); without it they are priced in FP32. `include_master_params=True` adds a
-`"master_params"` category when the bundle's [precision policy](precision.md) keeps FP32 masters; when it does and you
-leave the keyword off, `warnings` says that masters are excluded. For a measured state, pass `master_params=` to the
-summary.
+(it halves Kron's 52,900 bytes). This hypothetical Kron estimate uses the per-leaf model even with accumulation; without
+it they are priced in FP32. `include_master_params=True` adds a `"master_params"` category when the bundle's
+[precision policy](precision.md) keeps FP32 masters; when it does and you leave the keyword off, `warnings` says that
+masters are excluded. For a measured state, pass `master_params=` to the summary.
 
 The per-leaf model also leaves out what wrappers add: an EMA or SWA average ([averaging](averaging.md)) stores one more
 copy of the trainable parameters, and gradient accumulation stores one gradient-sized buffer. A traced estimate counts
 them. Where the estimate and the measurement disagree, the measurement is the fact.
 
 `axft.estimate_optimizer_state(groups, precision=None, state_quantization=None)` computes the Adam-style figure from
-compiled groups alone; `estimate_optimizer_state(optim.report.groups)` returns 256,800 here. With an enabled
-`state_quantization` it also needs `trainable=` and `labels=`.
+compiled groups alone for real parameters. Pass `trainable=` for a plan with complex leaves to count the complex first
+moments and real squared magnitudes; `estimate_optimizer_state(optim.report.groups)` returns 256,800 here. With an
+enabled `state_quantization` it also needs `trainable=` and `labels=`.
 
 For reference figures on a larger layer, [research profiles](research_profiles.md) compares a rank-8 adapter on a
 512-by-768 layer: 49,422 bytes for LoRA-FA, 122,910 for LoRA with AdamW and 3,186,702 for LoRA-Pro, counting optimizer

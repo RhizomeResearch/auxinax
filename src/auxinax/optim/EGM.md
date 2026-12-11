@@ -56,10 +56,11 @@ momentum-masked (`magma`) optimizers.
   `[aurora.py]`, `[rmnp.py]`, `[psgd.py]`):
 
   - `dion` tracks a residual and a right basis. `dion2` and `dion3` share selected-slice feedback. Their
-    `selection_shards` setting gives each contiguous partition its own top-k quota. Dion3 also tracks a variance per row
-    and updates it on selection (`[dion.py]`). `[_dion_polar.py]` implements the five-step Gram polynomial with a
-    restart after two iterations, direct square-matrix iterations and FP32 accumulation. The triangular Pallas kernel
-    runs on eligible local CUDA matrices. Global model-parallel contractions remain partitionable.
+    `selection_shards` setting gives each contiguous partition its own top-k quota. On a global mesh, each ranking sees
+    a complete quota of scores. Dion3 also tracks a variance per row and updates it on selection (`[dion.py]`).
+    `[_dion_polar.py]` implements the five-step Gram polynomial with a restart after two iterations, direct
+    square-matrix iterations and FP32 accumulation. The triangular Pallas kernel runs on eligible local CUDA matrices.
+    Global model-parallel contractions remain partitionable.
   - `MomentumAccumulator`, `MuonState`, `MuonDimensionNumbers`, `MuonNsCoeffs`, `scale_by_muon`, `scale_by_muon_shape`
     (`scale_by_shape`), `muon`, plus re-exported `orthogonalize_via_newton_schulz`, `polar_express_coeffs`, and
     `resolve_ns_coeffs` (`[muon.py:__all__]`). Muon, SODA Muon and Muon Hyperball configure momentum with `beta1` and
@@ -125,10 +126,11 @@ momentum-masked (`magma`) optimizers.
   `[orthogonalization.py:quintic_newton_schulz]`, `[aurora.py:_simple_quintic_polar]`): Reductions, norms, moment
   updates and bias correction for low-precision real parameters use `float32`. The quintic iteration uses `float32` for
   real matrices and `complex64` for Fourier channel matrices. Aurora's polar iteration defaults to BF16 arithmetic with
-  an FP32 Frobenius norm and FP32 output. Adam stores both moments in FP32 by default for real parameters. Setting
-  `mu_dtype` to BF16 enables stochastic moment storage. GaLore and APOLLO cast their moments deterministically. Direct
-  stochastic quantization with `quantize_blocks` requires a key. AdamW8 owns its rounding key in optimizer state
-  (`[adam8.py:_round_scaled]`, `[adam8.py:_quantize_to_codebook]`).
+  an FP32 Frobenius norm and FP32 output. Adam stores both moments in FP32 by default for real parameters. Complex Adam
+  keeps a real squared-magnitude moment from initialization. AdamW8 encodes each block against its stored scale,
+  saturating finite FP16/BF16 scales into range. Setting `mu_dtype` to BF16 enables stochastic moment storage. GaLore
+  and APOLLO cast their moments deterministically. Direct stochastic quantization with `quantize_blocks` requires a key.
+  AdamW8 owns its rounding key in optimizer state (`[adam8.py:_round_scaled]`, `[adam8.py:_quantize_to_codebook]`).
 
 - Weight-decay, `params`, and terminal-wrapper ownership (`[adam.py:adamw]`, `[muon.py:scale_by_muon]`,
   `[muon.py:_build_unscaled_muon_branch]`, `[prism.py:_build_unscaled_prism_branch]`,

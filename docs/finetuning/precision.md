@@ -185,7 +185,7 @@ them.
 | `make_finetune_sam_step`                                                         | Yes     | Yes          | Yes                           | Requires `accumulation_steps=1`                       |
 | `make_stateful_loss_scaled_master_update_step`                                   | Yes     | Yes          | Yes                           | Separate state arguments                              |
 | `make_loss_scaled_master_update_step`                                            | Yes     | Yes          | Rejected: carries no RNG      | Pure-loss variant                                     |
-| `make_master_update_step`, `make_plan_master_update_step`                        | Yes     | No           | Rejected: carries no RNG      | No finite-value handling                              |
+| `make_master_update_step`, `make_plan_master_update_step`                        | Yes     | No           | Rejected: carries no RNG      | Uses the configured finite guard                      |
 | `make_stateful_sam_step`                                                         | No      | No           | Yes                           | Updates the supplied parameters                       |
 | `make_update_step`, `make_plan_update_step`, `make_sam_step`, `LossBundle` steps | No      | No           | Rejected                      | Warn when the bundle keeps masters or scales the loss |
 
@@ -196,8 +196,9 @@ template built before training. `init_finetune_step_state` creates every compone
 one structure from the start.
 
 A rejected update leaves parameters, masters, optimizer state, and model state unchanged, and does not advance the
-forward or stochastic-rounding RNG streams. `StatefulStepInfo.grads_finite` reports gradient overflow separately from
-`update_applied`, so a finite gradient whose update leaves the model dtype's range shows as a rejected update.
+forward or stochastic-rounding RNG streams. `StatefulStepInfo.grads_finite` covers the primary objective and gradients
+separately from `update_applied`, so a finite gradient whose update leaves the model dtype's range shows as a rejected
+update.
 
 ## Loss scaling
 
@@ -215,9 +216,17 @@ at the boundary; this relies on the bundle's finite guard, so accumulation requi
 the default. `counters.successful_update`, `counters.schedule_step`, and `info.update_applied` count applied updates;
 `counters.microstep` counts calls.
 
-`AccumulationConfig.accumulate_dtype` sets the accumulation dtype; `PrecisionConfig.accumulation_dtype` must match it.
-The microbatch sums of `make_sam_step` and the `LossBundle` steps also accumulate in this dtype, so BF16 losses and
-gradients do not stall: a BF16 running sum of ones stops growing at 256.
+The finite guard checks the primary objective as well as its gradients. After a discarded FP16 window, replay all of its
+microbatches at the backed-off loss scale to recover that training data. Preserve the inputs, randomness, and any model
+state needed for an identical replay. With the composite step, a false `info.update_applied` and a zero
+`state.accumulation.microsteps_in_window` identify a discarded window. A positive position means the window is still
+pending.
+
+Dense accumulation performs its arithmetic in at least FP32 and passes the result to the inner transform without
+rounding it to the incoming gradient dtype. `AccumulationConfig.accumulate_dtype` sets the buffer storage dtype;
+`PrecisionConfig.accumulation_dtype` must match it. The microbatch sums of `make_sam_step` and the `LossBundle` steps
+also accumulate in this dtype, so BF16 losses and gradients do not stall: a BF16 running sum of ones stops growing at
+256\.
 
 ## Distributed training
 

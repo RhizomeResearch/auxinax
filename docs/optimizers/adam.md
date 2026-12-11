@@ -170,6 +170,9 @@ scale, the block's largest magnitude.
 | `quantize`                      | `True`        | `False` keeps every moment in `fallback_dtype`.                                                       |
 | `scale_dtype`, `fallback_dtype` | `jnp.float32` | Dtypes of the block scales and of unquantized moments.                                                |
 
+FP16 and BF16 block scales round before codes are assigned. A finite scale outside the storage range saturates, which
+limits the largest recoverable moment in that block. FP32 scales retain more range.
+
 `learning_rate`, `b1`, `b2`, `eps`, `eps_root`, `weight_decay`, `weight_decay_mask` and `nesterov` mean what they do on
 `ax.adamw`; `key` seeds the stochastic rounding, and `block_layout` is a label recorded with the state. `adamw8` has no
 `mu_dtype`, rejects complex parameters, and raises `NotImplementedError` for `use_magma=True`. For 8-bit state on a

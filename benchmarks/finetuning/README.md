@@ -351,3 +351,37 @@ at 0.001. Held-out loss started at 6.0013. It reached 2.7947 and 2.7895 for FP32
 and 2.7878 and 2.7884 for FP16. The symmetric training executables contained 180 triangular custom calls. This short run
 checks training behavior with the kernels active. The paper's large-model accuracy claims require a different training
 budget.
+
+## Dense four-microbatch windows on H100
+
+The following measurements time an optimizer update and parameter application on one H100 SXM with fixed BF16 gradients
+and FP32 weights. Each row gives the median of two order-reversed trials on the same GPU. Each fresh process warmed up
+for 32 microsteps, then timed 32 complete windows with donated state, synchronous execution and GPU preallocation
+disabled. Times include all four microsteps. Allocator peaks include compilation and warmup. JAX was 0.11.2 and Optax
+was 0.2.8.
+
+| Optimizer                 | Matrix count × width | Earlier ms | Updated ms | Earlier peak MiB | Updated peak MiB |
+| ------------------------- | -------------------- | ---------: | ---------: | ---------------: | ---------------: |
+| AdamW                     | 8 × 512              |      2.454 |      1.677 |            142.0 |             94.0 |
+| AdamW8                    | 8 × 512              |     10.818 |      5.031 |            141.0 |             93.0 |
+| Adafactor                 | 8 × 512              |      3.988 |      2.558 |            169.6 |            137.1 |
+| APOLLO                    | 8 × 512              |      2.886 |      2.560 |            153.4 |            138.7 |
+| Muon                      | 2 × 128              |      1.641 |      1.114 |            256.5 |            160.6 |
+| Dion                      | 2 × 128              |      2.988 |      1.587 |            176.5 |            144.8 |
+| GaLore                    | 2 × 128              |      1.129 |      1.011 |            256.5 |            256.4 |
+| SOAP                      | 2 × 128              |      1.572 |      1.171 |            209.2 |            146.7 |
+| Shampoo                   | 2 × 128              |      3.688 |      1.752 |            177.1 |            129.3 |
+| Kron                      | 2 × 128              |      1.520 |      1.219 |            144.8 |            144.8 |
+| Schedule-Free with Polyak | 2 × 128              |      1.594 |      1.672 |              0.9 |              0.8 |
+
+For 20 square FP32 matrices of width 1,024 plus biases, AdamW took 7.21–7.38 ms per window before the change and
+4.04–4.09 ms afterward. The final parameter checksum agreed. Peak allocation fell from 480.4 to 452.4 MiB and the
+compiled executable's temporary allocation fell from 36.0 to 0.036 MiB. Persistent state occupied 240.2 MiB in both
+versions.
+
+A 12-block Meristax ViT on two H100s provides a separate end-to-end comparison. With BF16 compute, Fashion-MNIST inputs,
+and four microbatches of 16, the parent and updated versions reached 718–734 and 651–693 images/s for full training,
+1,328–1,396 and 1,054–1,202 for a frozen backbone, and 532–718 and 584–659 for LoRA. The worst-device peaks were 1,822,
+192 and 1,595 MiB respectively for both versions. With batches already on the devices, the respective ranges were
+736–766 and 746–755, 1,490–1,557 and 1,490–1,522, and 750–776 and 699–702 images/s. These are two short trials per
+configuration. Optimizer-only savings did not yield higher throughput throughout the training loop.

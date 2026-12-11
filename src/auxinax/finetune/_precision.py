@@ -26,6 +26,15 @@ def array_leaves(tree: Any) -> list[Any]:
     ]
 
 
+def gradient_leaf_dtype(leaf_dtype: Any, requested: Any) -> jnp.dtype:
+    """Preserve both components when a real storage policy sees a complex gradient."""
+    if jnp.issubdtype(leaf_dtype, jnp.complexfloating) and not jnp.issubdtype(
+        jnp.dtype(requested), jnp.complexfloating
+    ):
+        return jnp.dtype(leaf_dtype)
+    return jnp.dtype(requested)
+
+
 def master_leaf_dtype(leaf_dtype: Any, master_dtype: Any) -> jnp.dtype:
     """Return a master dtype that keeps the leaf's precision and imaginary part."""
     leaf_dtype = jnp.dtype(leaf_dtype)

@@ -7,7 +7,9 @@ import jax.numpy as jnp
 import optax
 
 from auxinax.optim._tensor_factors import factor_sharding, normal_sketches
-from auxinax.utils import _run_if, _safe_increment
+from auxinax.utils import _safe_increment
+
+from .transforms import at_window_boundary
 
 
 class FloraBuffer(NamedTuple):
@@ -83,12 +85,14 @@ class _FloraSteps(NamedTuple):
     acc_grads: FloraBuffer
 
 
-def flora_multisteps(inner, config):
+def flora_multisteps(inner, config, *, has_collectives=False):
+    inner = optax.with_extra_args_support(inner)
+
     def init(params):
         zero = jnp.zeros((), jnp.int32)
         return _FloraSteps(zero, zero, inner.init(params), init_buffer(params, config))
 
-    def update(updates, state, params=None):
+    def update(updates, state, params=None, **extra_args):
         grads = updates
         buffer = accumulate(state.acc_grads, grads, config)
         boundary = state.mini_step + 1 == config.steps
@@ -98,7 +102,7 @@ def flora_multisteps(inner, config):
             dense = reconstruct(accumulated, grads, config)
             if config.normalization != "none":
                 dense = jax.tree.map(lambda x: x / config.steps, dense)
-            delta, inner_state = inner.update(dense, inner_state, params)
+            delta, inner_state = inner.update(dense, inner_state, params, **extra_args)
             return delta, inner_state, next_window(accumulated)
 
         # Infer output dtypes without evaluating or materializing a dense update.
@@ -108,12 +112,18 @@ def flora_multisteps(inner, config):
             ),
             grads,
         )
-        shapes = jax.eval_shape(inner.update, avals, state.inner_opt_state, params)[0]
+        shapes = jax.eval_shape(
+            lambda g: inner.update(g, state.inner_opt_state, params, **extra_args),
+            avals,
+        )[0]
         zeros = jax.tree.map(
             lambda p, s: jnp.zeros_like(p, dtype=s.dtype), grads, shapes
         )
-        updates, inner_state, buffer = _run_if(
-            boundary, apply, (zeros, state.inner_opt_state, buffer)
+        updates, inner_state, buffer = at_window_boundary(
+            boundary,
+            apply,
+            (zeros, state.inner_opt_state, buffer),
+            has_collectives=has_collectives,
         )
         return updates, _FloraSteps(
             jnp.where(boundary, 0, state.mini_step + 1),
@@ -124,4 +134,4 @@ def flora_multisteps(inner, config):
             buffer,
         )
 
-    return optax.GradientTransformation(init, update)
+    return optax.GradientTransformationExtraArgs(init, update)

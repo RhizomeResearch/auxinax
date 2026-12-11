@@ -144,9 +144,27 @@ def quantize_blocks(
     padded = jnp.pad(flat, (0, padded_size - size))
     blocks = jnp.reshape(padded, (blocks_count, block_size))
     max_abs = jnp.max(jnp.abs(blocks), axis=1)
+    peak = 127.0 if quantizer == "symmetric_int8" else 1.0
+    scales = max_abs / peak
+    if quantizer == "symmetric_int8":
+        scales = jnp.maximum(scales, jnp.finfo(jnp.float32).tiny)
+    scales = jnp.where(max_abs > 0.0, scales, 1.0)
+    if jnp.dtype(scale_dtype) in (jnp.float16, jnp.bfloat16):
+        # Encode relative to the scale that decoding will actually read.
+        # FP32 division can flush subnormals on accelerator backends.
+        limits = jnp.finfo(scale_dtype)
+        floor = max(
+            float(limits.smallest_subnormal), float(jnp.finfo(jnp.float32).tiny)
+        )
+        scales = (
+            jnp.where(
+                jnp.isfinite(scales), jnp.clip(scales, floor, float(limits.max)), scales
+            )
+            .astype(scale_dtype)
+            .astype(jnp.float32)
+        )
     if quantizer == "symmetric_int8":
         qmin, qmax = -127.0, 127.0
-        scales = jnp.where(max_abs > 0.0, max_abs / qmax, 1.0)
         scaled = jnp.clip(blocks / scales[:, None], qmin, qmax)
         rounded = _round_scaled(
             scaled,
@@ -168,8 +186,14 @@ def quantize_blocks(
         )
 
     codebook = _codebook_for_quantizer(quantizer)
-    scales = jnp.where(max_abs > 0.0, max_abs, 1.0)
-    normalized = jnp.clip(blocks / scales[:, None], codebook[0], codebook[-1])
+    denominator = scales
+    if jnp.dtype(scale_dtype) != jnp.float16:
+        # Some XLA backends implement division as multiplication by a reciprocal.
+        # Bring extreme scales into a range with a normal FP32 reciprocal.
+        factor = jnp.where(scales > 2.0**125, 0.125, 1.0)
+        blocks = blocks * factor[:, None]
+        denominator = scales * factor
+    normalized = jnp.clip(blocks / denominator[:, None], codebook[0], codebook[-1])
     codes = _quantize_to_codebook(
         normalized,
         codebook,

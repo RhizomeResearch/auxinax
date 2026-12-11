@@ -160,6 +160,40 @@ def test_dynamic_loss_scale_skips_nonfinite_update_and_backs_off():
     assert_tree_allclose(new_state, state)
 
 
+@pytest.mark.parametrize("bad_position", [0, 1])
+def test_nonfinite_primary_loss_discards_window_with_finite_derivatives(bad_position):
+    plan = _plan(jnp.float16)
+    bundle = axft.adamw_from_plan(
+        plan,
+        total_steps=8,
+        schedule="constant",
+        accumulation_steps=2,
+        precision=axft.PrecisionConfig(
+            master_params="always", loss_scale="dynamic", static_loss_scale=8
+        ),
+    )
+    visible = plan.trainable
+    master = axft.make_master_params(visible, bundle.precision_config)
+    original = master
+    state = bundle.init(master)
+    scale = axft.init_loss_scale_state(bundle.precision_config)
+
+    def loss(params, offset):
+        return jnp.sum(params["w"].astype(jnp.float32)) + offset
+
+    step = jax.jit(axft.make_loss_scaled_master_update_step(loss, bundle))
+    for pos in range(2):
+        visible, master, state, scale, _, _ = step(
+            visible, master, state, scale, jnp.nan if pos == bad_position else 0.0
+        )
+    np.testing.assert_array_equal(master["w"], original["w"])
+    assert int(state.inner_opt_state.total_nonfinite) == 1
+    assert float(scale.loss_scale) == 4.0
+    for _ in range(2):
+        visible, master, state, scale, _, _ = step(visible, master, state, scale, 0.0)
+    assert bool(jnp.all(master["w"] < original["w"]))
+
+
 def test_dynamic_loss_scale_grows_after_successful_updates():
     plan = _plan(jnp.float16)
     precision = axft.PrecisionConfig(

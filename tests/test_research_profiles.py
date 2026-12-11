@@ -565,6 +565,86 @@ def test_research_state_memory_estimate_and_first_donated_update(name):
     assert all(np.isfinite(v).all() for v in jax.tree.leaves(state))
 
 
+@pytest.mark.parametrize(
+    "method",
+    [
+        ft.AdafactorConfig(min_dim_size_to_factor=2),
+        ft.MuonConfig(),
+        ft.NorMuonConfig(),
+        ft.DionConfig(),
+        ft.Dion2Config(),
+        ft.Dion3Config(),
+        ft.AuroraConfig(),
+        ft.PrismConfig(),
+        ft.KronConfig(),
+        ft.SOAPConfig(),
+        ft.ShampooConfig(block_size=2),
+        ft.GaLoreConfig(rank=1, min_matrix_size=1),
+        ft.APOLLOConfig(rank=1),
+        ft.ScheduleFreeConfig(polyak=True),
+        "adamw8",
+        "magma",
+        ft.LoRAFAConfig((ft.AdapterPair("a", "b", 2.0),)),
+        ft.LoRAProConfig((ft.AdapterPair("a", "b", 2.0),)),
+    ],
+    ids=lambda m: m if isinstance(m, str) else type(m).__name__,
+)
+def test_dense_window_matches_one_update_on_summed_gradients(method):
+    a = jnp.array([[0.5, -1.0, 2.0], [1.0, 0.5, -1.0]])
+    b = jnp.array([[0.5, 1.0], [-1.0, 0.25], [2.0, -1.0], [1.0, 0.5]])
+    plan = adapter_plan(a, b, freeze_a=isinstance(method, ft.LoRAFAConfig))
+    params = plan.trainable
+    settings = {
+        "method": None if isinstance(method, str) else method,
+        "optimizer": ft.OptimizerConfig(use_magma=method == "magma"),
+        "state_quantization": ft.StateQuantizationConfig(
+            enabled=method == "adamw8", min_size=1, block_size=4
+        ),
+        "schedule": ft.ScheduleConfig(kind="constant", total_steps=8),
+        "key": jax.random.PRNGKey(1),
+    }
+    bundle = ft.compile_optimizer(
+        plan,
+        accumulation=ft.AccumulationConfig(steps=2, normalization="none"),
+        **settings,
+    )
+    reference = ft.compile_optimizer(plan, **settings)
+    state, ref_state = bundle.init(params), reference.init(params)
+    update, ref_update = jax.jit(bundle.update_with_status), jax.jit(reference.update)
+    for window in range(2):
+        grads = jax.tree.map(
+            lambda x, offset=(window + 1) * 0.125: (x + offset).astype(jnp.float16),
+            params,
+        )
+        kwargs = (
+            {"function_value": jnp.array(1.0)}
+            if isinstance(method, ft.ScheduleFreeConfig)
+            else {}
+        )
+        zero, pending, status = update(grads, state, params, **kwargs)
+        assert bool(status.accumulating)
+        assert all(jnp.all(x == 0) for x in jax.tree.leaves(zero))
+        for prev, actual in zip(
+            jax.tree.leaves(state.inner_opt_state),
+            jax.tree.leaves(pending.inner_opt_state),
+            strict=True,
+        ):
+            np.testing.assert_array_equal(actual, prev)
+        delta, state, status = update(grads, pending, params, **kwargs)
+        expected, ref_state = ref_update(
+            jax.tree.map(lambda x: 2 * x.astype(jnp.float32), grads),
+            ref_state,
+            params,
+            **kwargs,
+        )
+        assert bool(status.update_applied)
+        for actual, want in zip(
+            jax.tree.leaves(delta), jax.tree.leaves(expected), strict=True
+        ):
+            assert actual.dtype == want.dtype
+            np.testing.assert_allclose(actual, want, rtol=3e-4, atol=2e-6)
+
+
 @pytest.mark.parametrize("shape", ("6x4", "4x6"))
 @pytest.mark.parametrize("method", ("dion", "dion2", "dion3"))
 def test_dion_replays_microsoft_parameter_and_feedback_trace(method, shape):

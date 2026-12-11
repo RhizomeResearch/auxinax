@@ -168,7 +168,9 @@ def test_scale_by_adam_preserves_complex_first_moment_and_real_second_moment():
     grads = {"w": jnp.array([1.0 + 2.0j, -3.0 + 4.0j], dtype=jnp.complex64)}
     tx = scale_by_adam(b1=0.0, b2=0.0, eps=1e-8)
 
-    updates, state = tx.update(grads, tx.init(params), params)
+    initial = cast(ScaleByAdamState, tx.init(params))
+    assert as_array_dict(initial.nu)["w"].dtype == jnp.float32
+    updates, state = tx.update(grads, initial, params)
     state = cast(ScaleByAdamState, state)
     updates = as_array_dict(updates)
     mu = as_array_dict(state.mu)

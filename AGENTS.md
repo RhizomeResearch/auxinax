@@ -61,7 +61,9 @@ uv run pytest tests/test_docs_snippets.py -q                                # ru
   heading anchors in all tracked Markdown. Tag Meristax- or Equinox-dependent fences
   `docs-test:requires=meristax,equinox` and unrunnable fragments `docs-test:skip`; an untagged fence must not depend on
   a tagged one. Renaming a heading breaks inbound anchors, which the link test reports. `ruff format` also reformats
-  Python fences in Markdown at 88 columns, so run it on edited pages before `mdformat`.
+  Python fences in Markdown at 88 columns, so run it on edited pages before `mdformat`. Run checkpoint guides against
+  the Meristax checkout. Its adapter bundle is a directory whose `adapter_config.json` records each weight shard's
+  digest.
 - **Gitignored `uv.lock` & dual-version CI matrix:** `uv.lock` is gitignored, so CI resolves newest allowed dependencies
   while local runs use the local lock, and `.gitlab-ci.yml` (`test-minimum`) tests `jax==0.11.1` and `optax==0.2.8` with
   Meristax and four CPU devices. Code and `ty` annotations must work across both bounds. To reproduce CI's fresh
@@ -78,6 +80,9 @@ uv run pytest tests/test_docs_snippets.py -q                                # ru
   in `_TRACED_STATE_FAMILIES` and in the traced report estimate of `compile_optimizer`
   (`src/auxinax/finetune/builders.py`). Check a new family by comparing `bundle.report.estimated_state_bytes` and
   `estimate_optimizer_state_memory` with the bytes of an initialized state.
+- **Dion2/3 selection:** Top-k on a global automatic mesh needs the whole score axis for each quota. Include
+  auto-sharded BF16 row and column selections in GPU checks because a CPU reference can pass while XLA GPU fails to
+  compile.
 - **Dion3 polar parity:** Compare compiled FP16 against the pinned PyTorch polar trace. Eager execution alone can miss
   XLA eliding an intermediate FP16 rounding. For the CUDA triangular path, check a compiled custom call, mirrored edge
   tiles and manually sharded independent matrices. Use the operand mesh for dispatch. An auto-sharded argument can carry

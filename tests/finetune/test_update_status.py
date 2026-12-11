@@ -61,6 +61,80 @@ def _bundle(plan, *, steps=2, averaging=True):
     )
 
 
+@pytest.mark.parametrize("kind", ["direct", "master", "bundle", "sam"])
+def test_guard_rejects_nonfinite_objective_with_finite_gradient(kind):
+    plan = _plan()
+    bundle = _bundle(plan, steps=1, averaging=False)
+    params = plan.trainable
+    state = bundle.init(params)
+
+    def loss(p):
+        return p["w"].sum() + jnp.nan
+
+    if kind == "bundle":
+
+        def objective(p):
+            return axft.LossBundle(loss(p), jnp.array(1.0), {}, {}, None)
+
+        step = axft.make_loss_bundle_update_step(objective, bundle)
+    elif kind == "sam":
+        step = axft.make_sam_step(plan=plan, loss_fn=loss, base_optimizer=bundle)
+    elif kind == "master":
+        step = axft.make_master_update_step(loss, bundle)
+        new, _, state, _ = jax.jit(step)(params, None, state)
+    else:
+        step = axft.make_update_step(loss, bundle)
+    if kind != "master":
+        new, state, _ = jax.jit(step)(params, state)
+    _assert_trees_equal(new, params)
+    assert int(state.total_nonfinite) == 1
+
+
+@pytest.mark.parametrize("named_partitions", [False, True])
+def test_fp16_microbatch_sum_reaches_adam_in_fp32(named_partitions):
+    plan = _plan()
+
+    def adamw(accumulation):
+        return axft.adamw_from_plan(
+            plan,
+            total_steps=4,
+            schedule="constant",
+            clip_global_norm=None,
+            weight_decay=0.0,
+            axis_name="model" if named_partitions else None,
+            accumulation=accumulation,
+        )
+
+    bundle = adamw(axft.AccumulationConfig(steps=2, normalization="none"))
+    reference = adamw(axft.AccumulationConfig())
+    params = plan.trainable
+
+    def compare(value):
+        grad = {"w": jnp.full_like(params["w"], value, dtype=jnp.float16)}
+        pending, state, first = bundle.update_with_status(
+            grad, bundle.init(params), params
+        )
+        actual, _, last = bundle.update_with_status(grad, state, params)
+        expected, _ = reference.update(
+            {"w": 2 * grad["w"].astype(jnp.float32)}, reference.init(params), params
+        )
+        return (
+            pending["w"],
+            actual["w"],
+            expected["w"],
+            first.accumulating,
+            last.update_applied,
+        )
+
+    compare = jax.vmap(compare, axis_name="model")
+    pending, actual, expected, first, last = jax.jit(compare)(
+        jnp.array([60_000.0, 50_000.0])
+    )
+    assert bool(jnp.all(first)) and bool(jnp.all(last))
+    np.testing.assert_array_equal(pending, 0)
+    np.testing.assert_allclose(actual, expected, rtol=2e-6)
+
+
 @pytest.mark.parametrize("use_jit", (False, True))
 @pytest.mark.parametrize("bad_position", (0, 1))
 def test_discarded_window_does_not_advance_averages_or_poison_next_window(

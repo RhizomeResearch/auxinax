@@ -81,11 +81,15 @@ from .flora import flora_multisteps
 from .groups import compile_groups, lora_plus_rules, unmatched_rule_warnings
 from .recipes import FineTuneMethod, FineTuneOptimizerRecipe
 from .schedules import build_schedule, preview_schedule
-from .state_estimation import estimate_adamw8_moment_leaves, quantize_group_state
+from .state_estimation import (
+    adam_moment_dtypes,
+    estimate_adamw8_moment_leaves,
+    quantize_group_state,
+)
 from .transforms import (
     AlwaysSkipNonFiniteState,
+    accumulate_gradients,
     always_skip_nonfinite,
-    clear_completed_accumulation,
     clip_by_global_norm,
 )
 from .validation import validate_plan
@@ -564,6 +568,7 @@ def compile_optimizer(
     compiled_groups = compile_groups(normalized.groups, optimizer, group_rules)
     rule_warnings = unmatched_rule_warnings(normalized.groups, group_rules)
     method_config = {}
+    trace_wrapped_state = accumulation.steps > 1 or convolution_spec is not None
     state_estimate = None
     warnings = []
     state_policies = None
@@ -669,9 +674,14 @@ def compile_optimizer(
             *_galore_profile_warnings(method),
             *_galore_sharding_warnings(refresh_communication_bytes=communication),
         ]
-        state_estimate = _estimate_galore_state_bytes(
-            normalized.trainable, normalized.labels, method, precision, projected_labels
-        )
+        if not trace_wrapped_state:
+            state_estimate = _estimate_galore_state_bytes(
+                normalized.trainable,
+                normalized.labels,
+                method,
+                precision,
+                projected_labels,
+            )
         state_policies = {
             g.source_label: (
                 "galore_projected_moments"
@@ -686,13 +696,18 @@ def compile_optimizer(
             **common, method=method, key=key, convolution_spec=convolution_spec
         )
         warnings = list(_apollo_profile_warnings())
-        state_estimate = _estimate_apollo_state_bytes(
-            normalized.trainable,
-            normalized.labels,
-            method,
-            precision,
-            {g.source_label for g in compiled_groups if g.optimizer == "apollo_adamw"},
-        )
+        if not trace_wrapped_state:
+            state_estimate = _estimate_apollo_state_bytes(
+                normalized.trainable,
+                normalized.labels,
+                method,
+                precision,
+                {
+                    g.source_label
+                    for g in compiled_groups
+                    if g.optimizer == "apollo_adamw"
+                },
+            )
         policy = (
             "apollo_mini_tensor_scaling"
             if method.mini
@@ -719,7 +734,7 @@ def compile_optimizer(
             "profile_fidelity": "experimental",
             "reference_validated": False,
         }
-        if convolution_spec is None:
+        if not trace_wrapped_state:
             state_estimate = sum(
                 x.size * x.dtype.itemsize
                 for x in jax.tree.leaves(
@@ -786,7 +801,7 @@ def compile_optimizer(
         labels=normalized.labels,
         groups=compiled_groups,
     )
-    if convolution_spec is not None or isinstance(
+    if trace_wrapped_state or isinstance(
         method,
         (
             MuonConfig,
@@ -805,6 +820,14 @@ def compile_optimizer(
             convolution_spec is not None or isinstance(method, NorMuonConfig)
         ):
             state_policies = {g.source_label: g.optimizer for g in compiled_groups}
+    if state_estimate is None:
+        state_estimate = estimate_optimizer_state(
+            compiled_groups,
+            precision,
+            state_quantization,
+            trainable=normalized.trainable,
+            labels=normalized.labels,
+        )
     report = _make_report(
         normalized.fingerprint,
         normalized.logical_id_table_hash,
@@ -814,7 +837,7 @@ def compile_optimizer(
         accumulation,
         precision,
         normalized.trainable,
-        normalized.labels,
+        state_estimate,
         state_quantization=state_quantization,
         warnings=(
             *_report_warnings(normalized.warnings, normalized.trainable, precision),
@@ -823,8 +846,6 @@ def compile_optimizer(
         ),
         stochastic_bf16_moments=not isinstance(method, (GaLoreConfig, APOLLOConfig)),
     )
-    if state_estimate is not None:
-        report = replace(report, estimated_state_bytes=state_estimate)
     if state_policies is not None:
         report = replace(report, state_policies=state_policies)
     if lora_plus is not None:
@@ -935,23 +956,24 @@ def _with_guard_and_accumulation(
     gradient_policy: GradientPolicy,
     accumulation: AccumulationConfig,
     schedule: ScheduleConfig,
+    *,
+    optimizer_collectives: bool = False,
 ) -> optax.GradientTransformation:
     tx = _apply_gradient_policy(tx, gradient_policy)
     if schedule.step_counter == "attempt" and gradient_policy.nonfinite == "skip":
         tx = _consume_rejected_attempts(cast(optax.GradientTransformationExtraArgs, tx))
-    if accumulation.flora_rank is not None:
-        return flora_multisteps(tx, accumulation)
     if accumulation.steps > 1:
-        return cast(
-            optax.GradientTransformation,
-            clear_completed_accumulation(
-                optax.MultiSteps(
-                    tx,
-                    every_k_schedule=accumulation.steps,
-                    use_grad_mean=_multisteps_use_grad_mean(accumulation),
-                    accumulator_dtype=accumulation.accumulate_dtype,
-                )
-            ),
+        accumulate = (
+            flora_multisteps
+            if accumulation.flora_rank is not None
+            else accumulate_gradients
+        )
+        return accumulate(
+            tx,
+            accumulation,
+            has_collectives=optimizer_collectives
+            or gradient_policy.axis_name is not None
+            or gradient_policy.resolve_partition_axes() is not None,
         )
     return tx
 
@@ -1617,9 +1639,19 @@ def estimate_optimizer_state(
         StateQuantizationConfig() if state_quantization is None else state_quantization
     )
     if not state_quantization.enabled:
-        itemsize = jnp.dtype(precision.moment_dtype).itemsize
-        total_params = sum(group.param_count for group in groups)
-        return int(total_params * itemsize * 2)
+
+        def bytes_per_parameter(dtype):
+            mu, nu = adam_moment_dtypes(dtype, precision.moment_dtype)
+            return mu.itemsize + nu.itemsize
+
+        if trainable is not None:
+            return sum(
+                leaf.size * bytes_per_parameter(leaf.dtype)
+                for leaf in jax.tree.leaves(trainable)
+            )
+        return sum(group.param_count for group in groups) * bytes_per_parameter(
+            jnp.float32
+        )
 
     if trainable is None or labels is None:
         raise ValueError(
@@ -1813,7 +1845,13 @@ def _build_grouped_schedule_free_transform(
         adamc_weight_decay=adamc_weight_decay,
         adamc_weight_decay_mask=decay_mask,
     )
-    return _with_guard_and_accumulation(tx, gradient_policy, accumulation, schedule)
+    return _with_guard_and_accumulation(
+        tx,
+        gradient_policy,
+        accumulation,
+        schedule,
+        optimizer_collectives=polyak_axis_name is not None,
+    )
 
 
 def _adamw_for_group(
@@ -2165,7 +2203,7 @@ def _make_report(
     accumulation: AccumulationConfig,
     precision: PrecisionConfig,
     trainable: Any,
-    labels: Any,
+    estimated_state_bytes: int,
     state_quantization: StateQuantizationConfig | None = None,
     *,
     warnings: tuple[str, ...],
@@ -2190,13 +2228,7 @@ def _make_report(
         schedule_preview=schedule_preview,
         trainable_params=trainable_params,
         trainable_bytes=trainable_bytes,
-        estimated_state_bytes=estimate_optimizer_state(
-            groups,
-            precision,
-            state_quantization,
-            trainable=trainable,
-            labels=labels,
-        ),
+        estimated_state_bytes=estimated_state_bytes,
         total_steps=schedule.total_updates,
         logical_id_table_hash=logical_id_table_hash,
         model_state_structure_hash=model_state_structure_hash,
@@ -2680,10 +2712,6 @@ def _apollo_profile_warnings() -> tuple[str, ...]:
             "scaling with shared projection matrices."
         ),
     )
-
-
-def _multisteps_use_grad_mean(accumulation: AccumulationConfig) -> bool:
-    return accumulation.normalization != "none"
 
 
 __all__ = (

@@ -147,18 +147,18 @@ assert jnp.allclose(predict(deployed, images), predict(finetuned, images), atol=
 
 Model weights and optimizer state are saved separately. Meristax writes the small adapter delta; Auxinax packages the
 optimizer state with a manifest. `model_checkpoint_id` is an identifier you choose for the weights this optimizer state
-belongs to, and restoring fails unless it matches, so moments are never paired with the wrong weights. A digest of the
-delta file is a convenient choice:
+belongs to, and restoring fails unless it matches, so moments are never paired with the wrong weights. The example
+hashes the adapter manifest, which records the digest of every weight shard.
 
 ```python docs-test:requires=meristax,equinox
 import hashlib
 from pathlib import Path
 
-mxft.save_delta(
-    finetuned, "adapter.eqft", base_model=model, spec=lora_spec, method="lora"
-)
+adapter_dir = Path("adapter")
+mxft.save_delta(finetuned, adapter_dir, base_model=model, spec=lora_spec, method="lora")
 model_checkpoint_id = (
-    "sha256:" + hashlib.sha256(Path("adapter.eqft").read_bytes()).hexdigest()
+    "sha256:"
+    + hashlib.sha256((adapter_dir / "adapter_config.json").read_bytes()).hexdigest()
 )
 
 checkpoint = axft.make_state_checkpoint(
@@ -174,7 +174,7 @@ group table and optimizer configuration with the checkpoint and raises `axft.Opt
 difference:
 
 ```python docs-test:requires=meristax,equinox
-resumed_model = mxft.load_delta(model, "adapter.eqft")
+resumed_model = mxft.load_delta(model, adapter_dir)
 resumed_plan = mxft.prepare_finetune(resumed_model, trainable=lora_spec)
 resumed_optim = axft.compile_optimizer(resumed_plan, recipe=recipe)
 resumed_state = axft.restore_state_checkpoint(

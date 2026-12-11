@@ -21,7 +21,7 @@ from .config import (
     SCHEMA_VERSION,
     OptimizerBundle,
 )
-from .state_estimation import estimate_adamw8_moment_leaves
+from .state_estimation import adam_moment_dtypes, estimate_adamw8_moment_leaves
 from .validation import validate_plan
 
 
@@ -247,6 +247,13 @@ def estimate_optimizer_state_memory(
     leaves = []
     traced = (
         bundle.accumulation_config.flora_rank is not None
+        or (
+            bundle.accumulation_config.steps > 1
+            and (
+                bundle.optimizer_config.name != "kron_adam"
+                or preconditioner_dtype is None
+            )
+        )
         or "convolution_routes" in bundle.method_config
         or bundle.optimizer_config.name in _TRACED_STATE_FAMILIES
     )
@@ -553,23 +560,20 @@ def _estimate_moment_leaves(
             ),
         )
 
-    return (
+    mu, nu = adam_moment_dtypes(leaf.dtype, dtype)
+    return tuple(
         StateLeafSummary(
-            path=f"{path_text}/moment:mu",
-            category="first_moment",
+            path=f"{path_text}/moment:{suffix}",
+            category=category,
             shape=shape,
-            dtype=dtype.name,
-            bytes=leaf_bytes,
+            dtype=storage.name,
+            bytes=int(leaf.size * storage.itemsize),
             group=label,
-        ),
-        StateLeafSummary(
-            path=f"{path_text}/moment:nu",
-            category="second_moment",
-            shape=shape,
-            dtype=dtype.name,
-            bytes=leaf_bytes,
-            group=label,
-        ),
+        )
+        for suffix, category, storage in (
+            ("mu", "first_moment", mu),
+            ("nu", "second_moment", nu),
+        )
     )
 
 

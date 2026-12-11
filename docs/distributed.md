@@ -288,6 +288,11 @@ assert (
 State that is smaller than its parameter is placed by the axes it indexes: Adafactor and SOAP partition each statistic
 along the parameter axis it belongs to, Shampoo partitions its batch of equal-sized blocks when the batch divides the
 mesh, and projected moments (GaLore, APOLLO) follow the axis that is not contracted. Eager `init` applies these rules.
+For fully replicated optimizer state on an automatic mesh, pass the desired output placement explicitly, for example
+`jax.jit(tx.init, out_shardings=NamedSharding(mesh, PartitionSpec()))(params)`. An initializer that only uses parameter
+shapes can otherwise allocate its outputs on a single GPU until the first update. Use per-leaf output shardings when
+state is partitioned.
+
 To compile initialization, call `jax.jit(tx.init)` inside `jax.set_mesh(mesh)` on a mesh with explicit axes, and check
 the layout immediately: the first update can repartition a buffer that was replicated by accident, which hides the
 mistake.

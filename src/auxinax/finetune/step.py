@@ -20,7 +20,7 @@ from auxinax.utils import (
 )
 
 from . import flora
-from ._precision import master_leaf_dtype, uses_master_params
+from ._precision import gradient_leaf_dtype, master_leaf_dtype, uses_master_params
 from ._protocols import CombinableFineTunePlanProtocol, FineTunePlanProtocol
 from .builders import _advance_schedule_clocks
 from .config import (
@@ -37,7 +37,7 @@ from .config import (
     StepCounter,
     StepCounters,
 )
-from .transforms import _all_partitions_finite
+from .transforms import _all_partitions_finite, zeros_like_accumulator
 from .update_status import UpdateStatus, _pending_microsteps, _update_status
 
 
@@ -149,6 +149,9 @@ def _direct_update_step(
 
     def step(trainable, opt_state, *args, **kwargs):
         value, grads = value_and_grad(trainable, *args, **kwargs)
+        grads = _guard_objective(
+            optimizer, grads, _primary_loss(value, has_aux=has_aux)
+        )
         updates, opt_state = optimizer.update(grads, opt_state, trainable)
         trainable = apply_updates(trainable, updates, stochastic=False)
         return trainable, opt_state, value
@@ -196,7 +199,7 @@ def init_accumulation_state(
         config=accumulation,
         grad_numerator=flora.init_buffer(trainable, accumulation)
         if accumulation.flora_rank is not None
-        else _zeros_like_accumulator(
+        else zeros_like_accumulator(
             trainable,
             accumulation.accumulate_dtype,
         ),
@@ -311,9 +314,8 @@ def make_master_update_step(
     ``None`` when the policy keeps no masters. Given ``master_params=None``
     under a policy that keeps masters, the step creates them, so pass masters
     from the first call to keep the argument structure stable under JIT. The
-    step applies no finite-value or loss-scale handling of its own; use
-    ``make_loss_scaled_master_update_step`` or ``make_finetune_update_step``
-    for those.
+    step uses the bundle's gradient guard. For loss scaling use
+    ``make_loss_scaled_master_update_step`` or ``make_finetune_update_step``.
     """
 
     _require_rng_free_rounding(optimizer, "make_master_update_step")
@@ -332,6 +334,9 @@ def make_master_update_step(
         params = visible_params if master_params is None else master_params
         value, grads = value_and_grad(params, visible_params, *args, **kwargs)
         grads = _cast_gradient_tree(grads, precision.gradient_dtype)
+        grads = _guard_objective(
+            optimizer, grads, _primary_loss(value, has_aux=has_aux)
+        )
         updates, opt_state = optimizer.update(grads, opt_state, params)
         params = apply_updates(params, updates, stochastic=False)
         visible_params = _cast_tree_like(params, visible_params)
@@ -850,6 +855,7 @@ def _direct_loss_bundle_step(
             accumulate_dtype=optimizer.accumulation_config.accumulate_dtype,
         )
         grads = _tree_divide(grads, bundle.normalizer)
+        grads = _guard_objective(optimizer, grads, (bundle.loss_sum, bundle.normalizer))
         updates, opt_state = optimizer.update(grads, opt_state, trainable)
         trainable = apply_updates(trainable, updates, stochastic=False)
         return trainable, opt_state, _normalized_loss_bundle(bundle)
@@ -1089,6 +1095,9 @@ def make_sam_step(
         perturbed_loss, perturbed_aux = _split_value_aux(
             perturbed_value,
             has_aux=has_aux,
+        )
+        perturbed_grads = _guard_objective(
+            base_optimizer, perturbed_grads, (loss, perturbed_loss)
         )
         updates, opt_state = base_optimizer.update(
             perturbed_grads,
@@ -1861,38 +1870,10 @@ def _cast_tree_like(tree: Any, template: Any) -> Any:
 
 def _cast_gradient_tree(tree: Any, dtype: Any) -> Any:
     return jax.tree.map(
-        lambda leaf: (
-            None
-            if leaf is None
-            else astype_preserving_sharding(
-                leaf,
-                leaf.dtype
-                if jnp.issubdtype(leaf.dtype, jnp.complexfloating)
-                and not jnp.issubdtype(jnp.dtype(dtype), jnp.complexfloating)
-                else dtype,
-            )
+        lambda leaf: astype_preserving_sharding(
+            leaf, gradient_leaf_dtype(leaf.dtype, dtype)
         ),
         tree,
-        is_leaf=lambda x: x is None,
-    )
-
-
-def _zeros_like_accumulator(tree: Any, dtype: Any) -> Any:
-    def zeros_leaf(leaf):
-        if leaf is None:
-            return None
-        leaf_dtype = (
-            leaf.dtype
-            if jnp.issubdtype(leaf.dtype, jnp.complexfloating)
-            and not jnp.issubdtype(jnp.dtype(dtype), jnp.complexfloating)
-            else dtype
-        )
-        return zeros_like_preserving_sharding(leaf, leaf_dtype)
-
-    return jax.tree.map(
-        zeros_leaf,
-        tree,
-        is_leaf=lambda x: x is None,
     )
 
 
@@ -2120,6 +2101,16 @@ def _apply_parameter_updates(
     return apply_updates(params, updates, key, stochastic=True)
 
 
+def _guard_objective(optimizer, grads, objective):
+    # Gradient-only transforms cannot observe a bad objective with finite derivatives.
+    if optimizer.gradient_policy.nonfinite == "skip":
+        finite = _tree_all_finite(objective)
+        return jax.tree.map(
+            lambda g: jnp.where(finite, g, jnp.full_like(g, jnp.nan)), grads
+        )
+    return grads
+
+
 def _unscale_gradients(
     optimizer: OptimizerBundle,
     scaled_grads: Any,
@@ -2128,6 +2119,10 @@ def _unscale_gradients(
 ) -> tuple[Any, Any]:
     """Return unscaled gradients in the gradient dtype and their finiteness."""
 
+    if optimizer.accumulation_config.steps > 1:
+        # The window's finite guard sees only gradients. A nonfinite loss can
+        # have finite derivatives, so carry its failure into the accumulator.
+        scale = jnp.where(jnp.isfinite(loss), scale, jnp.nan)
     grads = _tree_divide(scaled_grads, scale)
     grads = _cast_gradient_tree(grads, optimizer.precision_config.gradient_dtype)
     return grads, _agree_across_axes(_tree_all_finite((loss, grads)), optimizer)

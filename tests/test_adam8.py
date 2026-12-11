@@ -103,6 +103,46 @@ def test_dynamic_unsigned_quantizer_keeps_nonnegative_values():
     assert jnp.max(jnp.abs(restored - x)) <= jnp.max(blocks.scales) * 0.01
 
 
+@pytest.mark.parametrize(
+    "quantizer", ["dynamic_signed", "dynamic_unsigned", "symmetric_int8"]
+)
+@pytest.mark.parametrize("scale_dtype", [jnp.float16, jnp.bfloat16, jnp.float32])
+def test_scales_encode_extreme_finite_blocks_and_preserve_zeros(quantizer, scale_dtype):
+    peak = 127 if quantizer == "symmetric_int8" else 1
+    largest = float(jnp.finfo(scale_dtype).max)
+    small = max(
+        float(jnp.finfo(scale_dtype).smallest_subnormal),
+        # Leave room for codebook rounding on backends that flush FP32 subnormals.
+        8 * float(jnp.finfo(jnp.float32).tiny),
+    )
+    big = min(largest * peak * 2, float(jnp.finfo(jnp.float32).max))
+    values = jnp.array([0, big, largest / 2, 0, small * 4, small])
+
+    @jax.jit
+    def roundtrip(x):
+        blocks = quantize_blocks(
+            x, block_size=3, scale_dtype=scale_dtype, quantizer=quantizer
+        )
+        return dequantize_blocks(blocks), blocks.scales
+
+    restored, scales = roundtrip(values)
+    assert scales.dtype == scale_dtype
+    assert jnp.all(jnp.isfinite(scales)) and jnp.all(scales > 0)
+    np.testing.assert_array_equal(restored[::3], [0, 0])
+    np.testing.assert_allclose(restored[1], min(big, largest * peak), rtol=0.005)
+    np.testing.assert_allclose(restored[4:] / small, [4.0, 1.0], rtol=0.02)
+
+
+def test_adam8_fp16_scale_overflow_keeps_next_update_finite():
+    tx = scale_by_adam8(block_size=2, min_size=1, scale_dtype=jnp.float16)
+    grads = jnp.asarray([0.0, 20000.0])
+    state = tx.init(jnp.zeros_like(grads))
+    for _ in range(2):
+        update, state = jax.jit(tx.update)(grads, state)
+        assert jnp.all(jnp.isfinite(update))
+        assert update[0] == 0 and update[1] > 0
+
+
 def test_scale_by_adam8_uses_signed_first_and_unsigned_second_moments():
     params = {
         "w": jnp.linspace(-1.0, 1.0, 4096, dtype=jnp.float32).reshape(64, 64),
