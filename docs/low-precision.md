@@ -150,10 +150,10 @@ assert head_final < head_start
 
 To train a whole Equinox model, initialize and update the optimizer on `eqx.filter(model, eqx.is_inexact_array)` and
 pass the model itself to `ax.apply_updates_prefix`. For a Meristax model, select the optimized leaves with
-`meristax.core.parameters.trainable_mask(model)` instead, so that buffers such as frozen PEFT bases stay out of the
-optimizer, and pass `weight_decay_mask=meristax.core.parameters.weight_decay_mask` to optimizers that decay weights.
-[Getting started](getting-started.md#train-an-equinox-or-meristax-model) has that step in float32; cast the model and
-its inputs to BF16 and pass a rounding key to make it a BF16 step.
+`meristax.core.parameters.trainable_mask(model)` instead, so that buffers such as VeRA's random bases or LoRA-FA's
+frozen `A` stay out of the optimizer, and pass `weight_decay_mask=meristax.core.parameters.weight_decay_mask` to
+optimizers that decay weights. [Getting started](getting-started.md#train-an-equinox-or-meristax-model) has that step in
+float32; cast the model and its inputs to BF16 and pass a rounding key to make it a BF16 step.
 
 ## Reference
 

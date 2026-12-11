@@ -50,9 +50,7 @@ pip install auxinax
 Auxinax requires Python 3.12+, JAX 0.11.1+ and Optax `>=0.2.8,<0.3.0`. Helpers that read layer types from an Equinox
 model need the optional extra: `pip install "auxinax[equinox]"`.
 
-To fine-tune Meristax models, install Meristax 3.x next to Auxinax. Meristax 3.0 is not on PyPI yet; until it is
-released, install it from a checkout
-(`git clone https://github.com/RhizomeResearch/meristax.git && pip install -e meristax`).
+To fine-tune Meristax models, install Meristax 3.x next to Auxinax: `pip install auxinax "meristax>=3,<4"`.
 
 ## Quickstart
 

@@ -37,8 +37,8 @@ Detailed release notes are available in [`docs/releases/3.0.0.md`](./docs/releas
 - Align GaLore projection, APOLLO scaling and refresh, RMNP row scaling and Pion defaults with their upstream
   implementations. Preserve explicit matrix-axis layouts for two-dimensional weights.
 
-- Add per-weight AdaLoRA scoring, rank allocation from live gradients, the orthogonality loss and resumable controller
-  state. Support explicit LoRA+ learning-rate anchors and adapter binding from Meristax plans.
+- Add per-weight AdaLoRA scoring, rank allocation from live gradients and resumable controller state. Support explicit
+  LoRA+ learning-rate anchors and adapter binding from Meristax plans.
 
 - Add upstream CPU update fixtures, mixed-precision sharding checks, and benchmark reporting of steady and refresh
   timings, persistent state per device and compiler temporary buffers.
@@ -122,8 +122,8 @@ release notes are available in [`docs/releases/2.0.0.md`](./docs/releases/2.0.0.
 - **Breaking:** manifests record the installed version as `auxinax_revision` instead of `rollfast_revision`, and
   fine-tuning method profiles name `auxinax` (`implemented_profile="auxinax_muon"`,
   `matrix_optimizer="auxinax.optim.muon"`, `projection_profile="auxinax_memory_min_auto"`, and the like).
-- **Breaking:** the Equimo integration follows Equimo's rename to Meristax. `auxinax.integrations.equimo` is now
-  `auxinax.integrations.meristax`, exporting `adamw_from_meristax_plan`, `from_meristax_plan`,
+- **Breaking:** the model-library integration follows that library's rename to Meristax. `auxinax.integrations.equimo`
+  is now `auxinax.integrations.meristax`, exporting `adamw_from_meristax_plan`, `from_meristax_plan`,
   `make_meristax_update_step`, and `transition_lpft_stage`. The development integration requires
   `meristax>=3.0.0,<4.0.0`, and the fine-tuning examples are named `examples/finetuning/meristax_*.py`.
 - Project links point to the public repository at https://github.com/RhizomeResearch/auxinax.
@@ -212,7 +212,7 @@ release notes are available in [`docs/releases/1.5.0.md`](./docs/releases/1.5.0.
 ### Changed
 
 - `DEFAULT_NO_DECAY_TAGS` also lists `block.layer_scale`, `ssm`, and `vector` (arrays with at most one axis), matching
-  Equimo 2.8's default no-decay policy.
+  the default no-decay policy of Meristax 2.8 (released under its former name).
 
 ### Fixed
 
@@ -337,8 +337,8 @@ Fine-tuning state, checkpoint, and update coordination improvements. Detailed re
 - Check logical checkpoint state structure and component presence, effective optimizer groups, and optional model
   identity and update position during restore. Existing schema-version-1 checkpoints remain readable using a matching
   restore template when needed.
-- Qualify full-encoder and frozen-encoder query-model plans, stateful updates, and checkpoint replay with Equimo 2.4.0;
-  require Equimo `>=2.4.0,<3.0.0` for the optional development integration.
+- Qualify full-encoder and frozen-encoder query-model plans, stateful updates, and checkpoint replay with Meristax 2.4.0
+  (released under its former name), and require it for the optional development integration.
 - Document plan compilation, checkpoint migration, loss normalization, and evaluation-view ownership.
 
 ### Fixed
@@ -394,7 +394,7 @@ The first stable API release. Detailed release notes are available in
 - Muon, NorMuon/ContraMuon, Pion, RMNP, TrasMuon, SODA, GaLore, APOLLO, SAM, and Hyperball optimizer primitives and
   wrappers.
 - Dimension-number helpers, mixed-precision policies, complex-parameter validation, partition-aware reductions, and
-  optional Equimo integration.
+  optional Meristax integration.
 - Public-import and optimizer-signature compatibility tests.
 
 ### Changed

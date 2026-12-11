@@ -4,7 +4,8 @@ Standalone scripts, each showing one feature. Run them from the repository root,
 `uv run python examples/adamw_quickstart.py`. The guides under [`docs/`](../docs/index.md) embed the same patterns with
 explanation; every code block there is executed by the test suite.
 
-Scripts named `meristax_*` need [Meristax](https://github.com/RhizomeResearch/meristax) installed
+Scripts named `meristax_*`, and `finetuning/state_memory_report.py`, need
+[Meristax](https://github.com/RhizomeResearch/meristax) installed
 ([installation](../docs/getting-started.md#installation)). They build a randomly initialized model, so none of them
 downloads weights.
 

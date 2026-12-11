@@ -7,7 +7,7 @@ job.
 
 - Use Python 3.12 or newer.
 - Use JAX `>=0.6.2` and Optax `>=0.2.8,<0.3.0`.
-- Install `rollfast[equinox]` only when using the optional Equinox helpers. Equimo remains a development/integration
+- Install `rollfast[equinox]` only when using the optional Equinox helpers. Meristax remains a development/integration
   dependency rather than a core import requirement.
 
 ## Imports

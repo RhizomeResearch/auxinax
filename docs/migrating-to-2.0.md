@@ -28,12 +28,12 @@ The documentation aliases `auxinax.finetune` as `axft`; keeping your own `rfft` 
 
 ## Meristax integration
 
-Equimo was renamed to Meristax, and the integration follows it. `auxinax.integrations.equimo` is now
-`auxinax.integrations.meristax`, with `adamw_from_meristax_plan` and `make_meristax_update_step` replacing
-`adamw_from_equimo_plan` and `make_equimo_update_step`; `from_meristax_plan` replaces `from_equimo_plan`. The tested
-integration requires `meristax>=3.0.0,<4.0.0`, the first Meristax release. Plans keep the same structure, so the
-structural `auxinax.finetune` builders accept Meristax plans unchanged. The examples now alias `meristax.finetune` as
-`mxft` and `meristax.vision.models` as `mxvm`.
+The model library the integration targets is now named Meristax, and the integration follows it.
+`auxinax.integrations.equimo` is now `auxinax.integrations.meristax`, with `adamw_from_meristax_plan` and
+`make_meristax_update_step` replacing `adamw_from_equimo_plan` and `make_equimo_update_step`; `from_meristax_plan`
+replaces `from_equimo_plan`. The tested integration requires `meristax>=3.0.0,<4.0.0`, the first Meristax release. Plans
+keep the same structure, so the structural `auxinax.finetune` builders accept Meristax plans unchanged. The examples now
+alias `meristax.finetune` as `mxft` and `meristax.vision.models` as `mxvm`.
 
 ## Checkpoints
 

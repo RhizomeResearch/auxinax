@@ -14,14 +14,11 @@ pip install auxinax
 Auxinax needs Python 3.12 or newer, JAX 0.11.1 or newer and Optax `>=0.2.8,<0.3.0`. The base import pulls in nothing
 else.
 
-| You want                                                                                 | Install                                          |
-| ---------------------------------------------------------------------------------------- | ------------------------------------------------ |
-| Optimizers and schedules on your own PyTrees                                             | `pip install auxinax`                            |
-| Convolution layouts and matrix specs derived from an Equinox model                       | `pip install "auxinax[equinox]"`                 |
-| Plan-aware fine-tuning of [Meristax](https://github.com/RhizomeResearch/meristax) models | `auxinax` plus Meristax 3.x (see the note below) |
-
-> Meristax 3.0 is not on PyPI yet. Until it is released, install it from a checkout:
-> `git clone https://github.com/RhizomeResearch/meristax.git && pip install -e meristax`.
+| You want                                                                                 | Install                                |
+| ---------------------------------------------------------------------------------------- | -------------------------------------- |
+| Optimizers and schedules on your own PyTrees                                             | `pip install auxinax`                  |
+| Convolution layouts and matrix specs derived from an Equinox model                       | `pip install "auxinax[equinox]"`       |
+| Plan-aware fine-tuning of [Meristax](https://github.com/RhizomeResearch/meristax) models | `pip install auxinax "meristax>=3,<4"` |
 
 Auxinax never imports Meristax at import time, and Meristax never imports Auxinax. `auxinax.finetune` reads a plan
 through a small structural contract, so the two libraries only have to agree on that contract

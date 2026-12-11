@@ -101,8 +101,8 @@ uv run pytest tests/test_docs_snippets.py -q                                # ru
 - **CUDA qualification with callbacks:** Set `JAX_PLATFORMS=cuda,cpu` and assert that the default devices are GPUs. The
   host-side observer in the loss-bundle boundary test requires a CPU backend even when every training step runs on CUDA.
 - **Local `Meristax` integration testing:** Integration tests default to the `meristax` release in `uv.lock`; test an
-  unreleased checkout by installing `uv pip install --python <venv>/bin/python -e . -e ../Equimo --group dev` into a
-  separate virtual environment. Run its `python -m pytest tests/test_meristax_integration.py tests/integrations`.
+  unreleased checkout by installing `uv pip install --python <venv>/bin/python -e . -e <meristax-checkout> --group dev`
+  into a separate virtual environment. Run its `python -m pytest tests/test_meristax_integration.py tests/integrations`.
 - **Hyperball layout parity:** Compare packed and unpacked logical matrices after applying updates. For manual shards,
   test unequal caution acceptance fractions and a direction below the norm floor. Track 3 replays compare FP32 Auxinax
   against the authors’ BF16 polynomial.
