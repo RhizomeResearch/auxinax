@@ -252,13 +252,12 @@ def test_finetune_update_step_advances_success_counters_and_commits_state():
         model_state={"updates": jnp.asarray(0, dtype=jnp.int32)},
     )
     step = axft.make_finetune_update_step(
-        plan,
         _loss_with_state,
         bundle,
         state_policy="microbatch_sequential",
     )
 
-    visible, step_state, info = step(plan.trainable, step_state)
+    visible, step_state, info = step(plan.trainable, step_state, plan.frozen)
 
     assert bool(info.all_finite)
     assert step_state.model_state["updates"] == 1
@@ -290,13 +289,12 @@ def test_finetune_update_step_skips_success_counters_on_nonfinite_update():
     old_optimizer_state = step_state.optimizer_state
     old_rng = step_state.rng
     step = axft.make_finetune_update_step(
-        plan,
         _nonfinite_loss_with_state,
         bundle,
         state_policy="microbatch_sequential",
     )
 
-    visible, step_state, info = step(plan.trainable, step_state)
+    visible, step_state, info = step(plan.trainable, step_state, plan.frozen)
 
     assert not bool(info.all_finite)
     assert step_state.model_state["updates"] == 0
@@ -345,9 +343,11 @@ def test_gradient_cast_overflow_rolls_back_then_accepts_next_step():
         )
 
     step = axft.make_finetune_update_step(
-        plan, loss, bundle, state_policy="microbatch_sequential"
+        loss, bundle, state_policy="microbatch_sequential"
     )
-    rejected_params, rejected, info = step(plan.trainable, initial, jnp.asarray(1e10))
+    rejected_params, rejected, info = step(
+        plan.trainable, initial, plan.frozen, jnp.asarray(1e10)
+    )
     assert jnp.isfinite(info.value)
     assert not bool(info.all_finite)
     assert_tree_allclose(rejected_params, plan.trainable)
@@ -360,7 +360,9 @@ def test_gradient_cast_overflow_rolls_back_then_accepts_next_step():
     assert rejected.optimizer_state.ema_count == 0
     assert rejected.loss_scale.loss_scale == 4.0
 
-    accepted_params, accepted, info = step(rejected_params, rejected, jnp.asarray(1.0))
+    accepted_params, accepted, info = step(
+        rejected_params, rejected, plan.frozen, jnp.asarray(1.0)
+    )
     assert bool(info.all_finite)
     assert not jnp.array_equal(
         accepted_params["head"]["w"], plan.trainable["head"]["w"]
@@ -481,17 +483,17 @@ def test_finetune_update_step_accumulates_windows_and_discards_nonfinite_ones():
 
     step = jax.jit(
         axft.make_finetune_update_step(
-            plan, loss, bundle, state_policy="microbatch_sequential"
+            loss, bundle, state_policy="microbatch_sequential"
         )
     )
 
-    params, state, info = step(plan.trainable, state, jnp.asarray(1.0))
+    params, state, info = step(plan.trainable, state, plan.frozen, jnp.asarray(1.0))
     assert bool(info.all_finite) and not bool(info.update_applied)
     assert_tree_allclose(params, plan.trainable)
     assert int(state.accumulation.microsteps_in_window) == 1
     assert int(state.counters.attempted_update) == 0
 
-    params, state, info = step(params, state, jnp.asarray(1.0))
+    params, state, info = step(params, state, plan.frozen, jnp.asarray(1.0))
     assert bool(info.update_applied)
     assert int(state.accumulation.microsteps_in_window) == 0
     assert int(state.counters.attempted_update) == 1
@@ -500,9 +502,9 @@ def test_finetune_update_step_accumulates_windows_and_discards_nonfinite_ones():
     applied = params
     assert not jnp.array_equal(applied["head"]["w"], plan.trainable["head"]["w"])
 
-    params, state, info = step(params, state, jnp.asarray(jnp.nan))
+    params, state, info = step(params, state, plan.frozen, jnp.asarray(jnp.nan))
     assert not bool(info.all_finite)
-    params, state, info = step(params, state, jnp.asarray(1.0))
+    params, state, info = step(params, state, plan.frozen, jnp.asarray(1.0))
     assert not bool(info.update_applied)
     assert_tree_allclose(params, applied)
     assert int(state.counters.attempted_update) == 2
@@ -517,7 +519,7 @@ def test_finetune_update_step_accumulation_requires_skip_guard():
     bundle = _accumulating_bundle(plan, nonfinite="none")
 
     with pytest.raises(NotImplementedError, match="nonfinite='skip'"):
-        axft.make_finetune_update_step(plan, _loss_with_state, bundle)
+        axft.make_finetune_update_step(_loss_with_state, bundle)
 
 
 def test_rng_streams_quantization_derivation_and_pass_quantization_key_contracts():
@@ -535,20 +537,20 @@ def test_rng_streams_quantization_derivation_and_pass_quantization_key_contracts
     bundle = _bundle(plan, axft.PrecisionConfig())
 
     # pass_quantization_key=False leaves rng.quantization unchanged and info.quantization_key None.
-    step_off = axft.make_finetune_update_step(plan, _loss_with_state, bundle)
+    step_off = axft.make_finetune_update_step(_loss_with_state, bundle)
     ss_off = axft.init_finetune_step_state(
         bundle, plan.trainable, model_state={"updates": jnp.asarray(0)}, rng_seed=seed
     )
-    _, ss_off_after, info_off = step_off(plan.trainable, ss_off)
+    _, ss_off_after, info_off = step_off(plan.trainable, ss_off, plan.frozen)
     assert info_off.quantization_key is None
     np.testing.assert_array_equal(ss_off_after.rng.quantization, rng.quantization)
 
     # Unsupported loss_fn raises Python's native TypeError (no inspect.signature reflection).
     step_bad_sig = axft.make_finetune_update_step(
-        plan, _loss_with_state, bundle, pass_quantization_key=True
+        _loss_with_state, bundle, pass_quantization_key=True
     )
     with pytest.raises(TypeError, match="quantization_key"):
-        step_bad_sig(plan.trainable, ss_off)
+        step_bad_sig(plan.trainable, ss_off, plan.frozen)
 
     # jax.checkpoint-wrapped loss_fn accepting quantization_key works cleanly.
     @jax.checkpoint
@@ -561,9 +563,9 @@ def test_rng_streams_quantization_derivation_and_pass_quantization_key_contracts
         )
 
     step_on = axft.make_finetune_update_step(
-        plan, ckpt_loss, bundle, pass_quantization_key=True
+        ckpt_loss, bundle, pass_quantization_key=True
     )
-    _, ss_on_after, info_on = step_on(plan.trainable, ss_off)
+    _, ss_on_after, info_on = step_on(plan.trainable, ss_off, plan.frozen)
     assert info_on.quantization_key is not None
     expected_stream, expected_qkey = jax.random.split(rng.quantization)
     np.testing.assert_array_equal(info_on.quantization_key, expected_qkey)
@@ -571,7 +573,7 @@ def test_rng_streams_quantization_derivation_and_pass_quantization_key_contracts
 
     # Duplicate quantization_key kwarg raises TypeError.
     with pytest.raises(TypeError, match="quantization_key"):
-        step_on(plan.trainable, ss_off, quantization_key=expected_qkey)
+        step_on(plan.trainable, ss_off, plan.frozen, quantization_key=expected_qkey)
 
     # rng is None raises ValueError when pass_quantization_key=True.
     unpacked_step = axft.make_stateful_loss_scaled_master_update_step(
@@ -586,6 +588,74 @@ def test_rng_streams_quantization_derivation_and_pass_quantization_key_contracts
             None,
             None,
         )
+
+
+@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float16])
+def test_window_mean_rounds_only_at_commit(dtype):
+    plan = tiny_plan()
+    bundle = axft.adamw_from_plan(plan, total_steps=5, accumulation_steps=32)
+
+    def loss(model, state, key, value):
+        return jnp.sum(model["head"]["w"] ** 2), {"mean": value, "last": value}
+
+    step = axft.make_finetune_update_step(
+        loss,
+        bundle,
+        state_policy="optimizer_step_aggregate",
+        model_state_aggregator=axft.make_leaf_state_aggregator(rules={"mean": "mean"}),
+    )
+    state = axft.init_finetune_step_state(
+        bundle,
+        plan.trainable,
+        model_state={"mean": jnp.zeros((), dtype), "last": jnp.zeros((), dtype)},
+    )
+
+    def body(carry, value):
+        params, state, info = step(*carry, plan.frozen, value)
+        return (params, state), info.update_applied & info.all_finite
+
+    run = jax.jit(lambda carry, values: jax.lax.scan(body, carry, values))
+    values = jnp.array([1.0] * 16 + [1.0625] * 16, dtype=dtype)
+    carry, applied = run((plan.trainable, state), values.at[20].set(jnp.nan))
+    assert not applied.any()
+    assert carry[1].model_state["mean"] == 0
+    for obs in (values, values[::-1]):
+        carry, applied = run(carry, obs)
+        assert applied.sum() == 1
+        assert carry[1].model_state["mean"].dtype == dtype
+        assert carry[1].model_state["mean"] == 1.03125
+        assert carry[1].model_state["last"] == obs[-1]
+        assert carry[1].accumulation.pending_model_state["mean"].dtype == jnp.float32
+
+
+@pytest.mark.parametrize("sam", [False, True])
+def test_frozen_parameters_are_dynamic_step_inputs(sam):
+    plan = tiny_plan()
+    bundle = axft.adamw_from_plan(plan, total_steps=5)
+    state = axft.init_finetune_step_state(bundle, plan.trainable)
+    base = jnp.ones((256, 256))
+    frozen = {**plan.frozen, "embed": base}
+
+    def loss(model, state, key, factor):
+        return jnp.sum(model["head"]["w"] ** 2) + factor * model["embed"].sum(), state
+
+    if sam:
+        step = axft.make_finetune_sam_step(
+            plan=plan, base_optimizer=bundle, loss_fn=loss
+        )
+    else:
+        step = axft.make_finetune_update_step(loss, bundle)
+    args = plan.trainable, state, frozen, jnp.array(2.0)
+    traced = jax.make_jaxpr(step)(*args)
+    assert all(getattr(x, "nbytes", 0) < base.nbytes for x in traced.consts)
+    compiled = jax.jit(step).lower(*args).compile()
+    assert compiled.memory_analysis().argument_size_in_bytes >= base.nbytes
+    _, _, info = compiled(*args)
+    _, _, zero_info = compiled(
+        plan.trainable, state, jax.tree.map(jnp.zeros_like, frozen), args[-1]
+    )
+    difference = info.loss - zero_info.loss if sam else info.value - zero_info.value
+    np.testing.assert_allclose(difference, 2 * base.size)
 
 
 def test_window_atomic_model_state_rollback_scan_donate_and_observer_nan():
@@ -626,7 +696,6 @@ def test_window_atomic_model_state_rollback_scan_donate_and_observer_nan():
         return loss, proposed
 
     step = axft.make_finetune_update_step(
-        plan,
         loss_fn,
         bundle,
         state_policy="optimizer_step_aggregate",
@@ -649,7 +718,7 @@ def test_window_atomic_model_state_rollback_scan_donate_and_observer_nan():
     def scan_body(carry, inputs):
         params, ss = carry
         gf, ov = inputs
-        params, ss, info = step(params, ss, gf, ov)
+        params, ss, info = step(params, ss, plan.frozen, gf, ov)
         return (params, ss), (info.all_finite, info.update_applied)
 
     (p_clean, ss_clean), (finites, applieds) = jax.lax.scan(
@@ -675,7 +744,9 @@ def test_window_atomic_model_state_rollback_scan_donate_and_observer_nan():
     for idx, (gf, ov) in enumerate(
         [(1.0, 10.0), (1.0, 20.0), (1.0, 30.0), (jnp.nan, 40.0)]
     ):
-        p, ss, info = jitted_donated(p, ss, jnp.asarray(gf), jnp.asarray(ov))
+        p, ss, info = jitted_donated(
+            p, ss, plan.frozen, jnp.asarray(gf), jnp.asarray(ov)
+        )
         if idx < 3:
             assert bool(info.all_finite)
         else:
@@ -701,7 +772,7 @@ def test_window_atomic_model_state_rollback_scan_donate_and_observer_nan():
         seen_finites = []
         for ov in obs_vals:
             p_obs, ss_obs, info_obs = jitted_donated(
-                p_obs, ss_obs, jnp.asarray(1.0), jnp.asarray(ov)
+                p_obs, ss_obs, plan.frozen, jnp.asarray(1.0), jnp.asarray(ov)
             )
             seen_finites.append(bool(info_obs.all_finite))
         assert seen_finites[:bad_idx] == [True] * bad_idx
@@ -718,9 +789,7 @@ def test_window_atomic_model_state_rollback_scan_donate_and_observer_nan():
         assert not bool(ss_obs.accumulation.pending_model_state_valid)
 
     # 4. state_policy="frozen" ignores NaN proposed_model_state completely.
-    frozen_step = axft.make_finetune_update_step(
-        plan, loss_fn, bundle, state_policy="frozen"
-    )
+    frozen_step = axft.make_finetune_update_step(loss_fn, bundle, state_policy="frozen")
     ss_frz = axft.init_finetune_step_state(
         bundle,
         plan.trainable,
@@ -729,14 +798,14 @@ def test_window_atomic_model_state_rollback_scan_donate_and_observer_nan():
     )
     assert ss_frz.accumulation.pending_model_state is None
     _, ss_frz_after, info_frz = frozen_step(
-        plan.trainable, ss_frz, jnp.asarray(1.0), jnp.asarray(jnp.nan)
+        plan.trainable, ss_frz, plan.frozen, jnp.asarray(1.0), jnp.asarray(jnp.nan)
     )
     assert bool(info_frz.all_finite)
     assert_tree_allclose(ss_frz_after.model_state, init_ms_ref)
 
     # 5. Missing pending_model_state raises ValueError under optimizer_step_aggregate + steps > 1.
     with pytest.raises(ValueError, match="pending_model_state"):
-        step(plan.trainable, ss_frz, jnp.asarray(1.0), jnp.asarray(2.0))
+        step(plan.trainable, ss_frz, plan.frozen, jnp.asarray(1.0), jnp.asarray(2.0))
 
 
 def test_plain_binary_model_state_aggregator_replaces_at_boundary_without_double_counting():
@@ -748,15 +817,14 @@ def test_plain_binary_model_state_aggregator_replaces_at_boundary_without_double
         model_state={"updates": jnp.asarray(5, dtype=jnp.int32)},
     )
     step_bin = axft.make_finetune_update_step(
-        plan,
         _loss_with_aggregate_state,
         acc_bundle,
         state_policy="optimizer_step_aggregate",
         model_state_aggregator=_aggregate_updates,
     )
-    p, ss, _ = step_bin(plan.trainable, ss)
+    p, ss, _ = step_bin(plan.trainable, ss, plan.frozen)
     assert int(ss.model_state["updates"]) == 5  # Not committed mid-window!
-    p, ss, info = step_bin(p, ss)
+    p, ss, info = step_bin(p, ss, plan.frozen)
     assert bool(info.update_applied)
     # 5 + 1 + 1 = 7 (NOT 5 + 7 = 12 double-counted!).
     assert int(ss.model_state["updates"]) == 7
@@ -851,7 +919,6 @@ def test_leaf_state_aggregator_globs_flattened_keys_and_freeze_horizon():
     b1 = _bundle(plan, axft.PrecisionConfig())
     agg_ema = axft.make_leaf_state_aggregator(rules={"v": ("ema", 0.5)})
     step1 = axft.make_finetune_update_step(
-        plan,
         lambda m, ms, k: (jnp.sum(m["head"]["w"] ** 2), {"v": jnp.asarray(10.0)}),
         b1,
         state_policy="optimizer_step_aggregate",
@@ -861,15 +928,14 @@ def test_leaf_state_aggregator_globs_flattened_keys_and_freeze_horizon():
     s1 = axft.init_finetune_step_state(
         b1, plan.trainable, model_state={"v": jnp.asarray(2.0)}
     )
-    p1, s1, _ = step1(plan.trainable, s1)
+    p1, s1, _ = step1(plan.trainable, s1, plan.frozen)
     np.testing.assert_allclose(s1.model_state["v"], 6.0)
     # Step 2 is frozen (successful_update == 1 == freeze_model_state_after_steps).
-    _, s1, _ = step1(p1, s1)
+    _, s1, _ = step1(p1, s1, plan.frozen)
     np.testing.assert_allclose(s1.model_state["v"], 6.0)
 
     # freeze_model_state_after_steps also applies to microbatch_sequential.
     step_seq_frz = axft.make_finetune_update_step(
-        plan,
         _loss_with_state,
         b1,
         state_policy="microbatch_sequential",
@@ -878,7 +944,7 @@ def test_leaf_state_aggregator_globs_flattened_keys_and_freeze_horizon():
     s_seq = axft.init_finetune_step_state(
         b1, plan.trainable, model_state={"updates": jnp.asarray(3, dtype=jnp.int32)}
     )
-    _, s_seq, _ = step_seq_frz(plan.trainable, s_seq)
+    _, s_seq, _ = step_seq_frz(plan.trainable, s_seq, plan.frozen)
     assert int(s_seq.model_state["updates"]) == 3
 
 
@@ -915,7 +981,6 @@ def test_leaf_state_aggregator_validation_and_loss_bundle_integration():
         )
     with pytest.raises(ValueError, match="optimizer_step_aggregate"):
         axft.make_finetune_update_step(
-            plan,
             _loss_with_state,
             b1,
             state_policy="frozen",
@@ -932,7 +997,6 @@ def test_leaf_state_aggregator_validation_and_loss_bundle_integration():
     for bad_frz in (True, -1, 1.5):
         with pytest.raises(ValueError, match="freeze_model_state_after_steps"):
             axft.make_finetune_update_step(
-                plan,
                 _loss_with_state,
                 b1,
                 freeze_model_state_after_steps=bad_frz,  # type: ignore[arg-type]
@@ -1048,7 +1112,6 @@ def test_finetune_update_step_candidate_overflow_rollback_keeps_window_aligned()
         return loss, {"amax": val_amax}
 
     step = axft.make_finetune_update_step(
-        plan,
         loss_fn,
         bundle,
         state_policy="optimizer_step_aggregate",
@@ -1056,12 +1119,16 @@ def test_finetune_update_step_candidate_overflow_rollback_keeps_window_aligned()
     )
     p = huge_trainable
     for val in (1.0, 2.0, 3.0):
-        p, step_state, info = step(p, step_state, jnp.asarray(val, dtype=jnp.float32))
+        p, step_state, info = step(
+            p, step_state, plan.frozen, jnp.asarray(val, dtype=jnp.float32)
+        )
         assert bool(info.all_finite)
         assert not bool(info.update_applied)
     # Microbatch 4 triggers a boundary whose candidate update overflows +inf,
     # rolling back optimizer_state to mini_step=3; accumulation must stay aligned.
-    p, step_state, info = step(p, step_state, jnp.asarray(4.0, dtype=jnp.float32))
+    p, step_state, info = step(
+        p, step_state, plan.frozen, jnp.asarray(4.0, dtype=jnp.float32)
+    )
     assert not bool(info.all_finite)
     assert not bool(info.update_applied)
     assert int(step_state.optimizer_state.mini_step) == 3
@@ -1119,7 +1186,6 @@ def test_finetune_update_step_supports_donating_both_params_and_step_state(
         return loss, {"amax": ms["amax"] + 1.0, "mean": ms["mean"] + 0.5}
 
     step = axft.make_finetune_update_step(
-        plan,
         loss_fn,
         bundle,
         state_policy="optimizer_step_aggregate",
@@ -1128,7 +1194,7 @@ def test_finetune_update_step_supports_donating_both_params_and_step_state(
     jstep = jax.jit(step, donate_argnums=(0, 1))
     params = plan.trainable
     for _ in range(3):
-        params, step_state, info = jstep(params, step_state)
+        params, step_state, info = jstep(params, step_state, plan.frozen)
         assert bool(info.all_finite)
 
 
@@ -1183,7 +1249,6 @@ def test_frozen_group_nan_gradient_rolls_back_accumulated_model_state_without_bi
 
     step = jax.jit(
         axft.make_finetune_update_step(
-            plan,
             loss_fn,
             bundle,
             state_policy="optimizer_step_aggregate",
@@ -1195,7 +1260,7 @@ def test_frozen_group_nan_gradient_rolls_back_accumulated_model_state_without_bi
     )
     p = plan.trainable
     for ov, inj in ((10.0, False), (20.0, True), (30.0, False), (40.0, False)):
-        p, st, info = step(p, st, jnp.asarray(ov), jnp.asarray(inj))
+        p, st, info = step(p, st, plan.frozen, jnp.asarray(ov), jnp.asarray(inj))
     # Even though freeze_groups isolates the frozen NaN at the boundary, the rejected
     # microbatch tainted the model-state window and must roll back rather than commit a biased mean.
     assert not bool(info.all_finite)
@@ -1205,7 +1270,7 @@ def test_frozen_group_nan_gradient_rolls_back_accumulated_model_state_without_bi
 
     # Next clean 4-microbatch window commits the exact unbiased mean (25.0).
     for ov in (10.0, 20.0, 30.0, 40.0):
-        p, st, info = step(p, st, jnp.asarray(ov), jnp.asarray(False))
+        p, st, info = step(p, st, plan.frozen, jnp.asarray(ov), jnp.asarray(False))
     assert bool(info.all_finite)
     assert bool(info.update_applied)
     np.testing.assert_allclose(st.model_state["running"], 25.0)

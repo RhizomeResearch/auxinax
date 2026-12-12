@@ -217,11 +217,11 @@ def _finetune_case(name: str, plan: Any, sharding: Any | None):
     params = plan.trainable
     if sharding is not None:
         params = jax.device_put(params, sharding["params"])
-    update = axft.make_finetune_update_step(plan, _finetune_loss, bundle)
+    update = axft.make_finetune_update_step(_finetune_loss, bundle)
 
     def step(carry, batch):
         params, step_state = carry
-        params, step_state, _ = update(params, step_state, batch)
+        params, step_state, _ = update(params, step_state, plan.frozen, batch)
         return params, step_state
 
     return (

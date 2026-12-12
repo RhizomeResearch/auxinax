@@ -714,14 +714,14 @@ def _low_precision_run(precision):
 
     step = jax.jit(
         axft.make_finetune_update_step(
-            plan, loss, bundle, state_policy="microbatch_sequential"
+            loss, bundle, state_policy="microbatch_sequential"
         )
     )
     state = axft.init_finetune_step_state(
         bundle, plan.trainable, model_state={"updates": jnp.asarray(0)}, rng_seed=5
     )
-    params, state, _ = step(plan.trainable, state)
-    return bundle, step, params, state
+    params, state, _ = step(plan.trainable, state, plan.frozen)
+    return bundle, step, params, state, plan.frozen
 
 
 @pytest.mark.parametrize(
@@ -733,7 +733,7 @@ def _low_precision_run(precision):
     ids=("masters_and_loss_scale", "master_free_stochastic"),
 )
 def test_step_state_checkpoint_resumes_the_next_step_exactly(precision):
-    bundle, step, params, state = _low_precision_run(precision)
+    bundle, step, params, state, frozen = _low_precision_run(precision)
 
     checkpoint = axft.make_step_state_checkpoint(
         bundle, state, model_checkpoint_id="model-step-1"
@@ -746,8 +746,8 @@ def test_step_state_checkpoint_resumes_the_next_step_exactly(precision):
 
     assert checkpoint.manifest["components"]["rng"] is True
     assert checkpoint.manifest["counters"]["successful_update"] == 1
-    expected = step(params, state)
-    actual = step(params, resumed)
+    expected = step(params, state, frozen)
+    actual = step(params, resumed, frozen)
     assert jax.tree.structure(actual) == jax.tree.structure(expected)
     for left, right in zip(
         jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True
@@ -756,7 +756,7 @@ def test_step_state_checkpoint_resumes_the_next_step_exactly(precision):
 
 
 def test_step_state_from_checkpoint_rejects_a_plain_optimizer_checkpoint():
-    bundle, _, _, state = _low_precision_run(axft.bf16_mixed_precision())
+    bundle, _, _, state, _ = _low_precision_run(axft.bf16_mixed_precision())
 
     plain = axft.make_state_checkpoint(
         bundle,
@@ -769,13 +769,13 @@ def test_step_state_from_checkpoint_rejects_a_plain_optimizer_checkpoint():
 
 
 def test_low_precision_checkpoints_require_rounding_rng_and_warn_without_masters():
-    bundle, _, _, state = _low_precision_run(axft.bf16_master_free_precision())
+    bundle, _, _, state, _ = _low_precision_run(axft.bf16_master_free_precision())
     with pytest.raises(ValueError, match="stochastic"):
         axft.make_state_checkpoint(
             bundle, state.optimizer_state, model_checkpoint_id="model-step-1"
         )
 
-    bundle, _, _, state = _low_precision_run(axft.bf16_mixed_precision())
+    bundle, _, _, state, _ = _low_precision_run(axft.bf16_mixed_precision())
     with pytest.warns(UserWarning, match="checkpoint omits them"):
         axft.make_state_checkpoint(
             bundle, state.optimizer_state, model_checkpoint_id="model-step-1"

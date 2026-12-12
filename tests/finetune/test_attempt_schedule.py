@@ -88,9 +88,9 @@ def _assert_trees_equal(left, right):
 def test_applied_updates_use_the_learning_rate_of_their_attempt_slot(family):
     plan, bundle = _build(family, "attempt")
     _, reference = _build(family, "optimizer")
-    step = jax.jit(axft.make_finetune_update_step(plan, _loss, bundle))
+    step = jax.jit(axft.make_finetune_update_step(_loss, bundle))
     skip = jax.jit(axft.make_skip_attempt_step(bundle))
-    reference_step = jax.jit(axft.make_finetune_update_step(plan, _loss, reference))
+    reference_step = jax.jit(axft.make_finetune_update_step(_loss, reference))
     params = reference_params = plan.trainable
     state = axft.init_finetune_step_state(bundle, params)
     reference_state = axft.init_finetune_step_state(reference, reference_params)
@@ -111,7 +111,7 @@ def test_applied_updates_use_the_learning_rate_of_their_attempt_slot(family):
             state = skip(state)
         else:
             scale = jnp.asarray(jnp.nan if attempt == "nonfinite" else 1.0)
-            params, state, info = step(params, state, scale)
+            params, state, info = step(params, state, plan.frozen, scale)
             assert bool(info.update_applied) == (attempt == "apply")
 
         if attempt == "apply":
@@ -122,7 +122,7 @@ def test_applied_updates_use_the_learning_rate_of_their_attempt_slot(family):
                 optimizer_state=_with_clocks(reference_state.optimizer_state, slot),
             )
             reference_params, reference_state, _ = reference_step(
-                reference_params, reference_state, jnp.asarray(1.0)
+                reference_params, reference_state, plan.frozen, jnp.asarray(1.0)
             )
             _assert_trees_equal(params, reference_params)
             _assert_trees_equal(
@@ -168,9 +168,9 @@ def test_held_rate_follows_the_attempt_clock_across_skips():
 
     plan, bundle = build("attempt")
     _, reference = build("optimizer")
-    step = jax.jit(axft.make_finetune_update_step(plan, _loss, bundle))
+    step = jax.jit(axft.make_finetune_update_step(_loss, bundle))
     skip = jax.jit(axft.make_skip_attempt_step(bundle))
-    reference_step = jax.jit(axft.make_finetune_update_step(plan, _loss, reference))
+    reference_step = jax.jit(axft.make_finetune_update_step(_loss, reference))
     params = reference_params = plan.trainable
     state = axft.init_finetune_step_state(bundle, params)
     reference_state = axft.init_finetune_step_state(reference, reference_params)
@@ -182,7 +182,7 @@ def test_held_rate_follows_the_attempt_clock_across_skips():
         if attempt == "skip":
             state = skip(state)
             continue
-        params, state, _ = step(params, state, jnp.asarray(1.0))
+        params, state, _ = step(params, state, plan.frozen, jnp.asarray(1.0))
         # Forcing the reference clock to the interval's first slot gives the
         # update that interval's rate.
         interval_start = slot // per_interval * per_interval
@@ -193,7 +193,7 @@ def test_held_rate_follows_the_attempt_clock_across_skips():
             ),
         )
         reference_params, reference_state, _ = reference_step(
-            reference_params, reference_state, jnp.asarray(1.0)
+            reference_params, reference_state, plan.frozen, jnp.asarray(1.0)
         )
         _assert_trees_equal(params, reference_params)
 
@@ -206,11 +206,11 @@ def test_attempt_clock_without_skips_matches_optimizer_clock(family):
     _, optimizer_bundle = _build(family, "optimizer")
     results = []
     for bundle in (attempt_bundle, optimizer_bundle):
-        step = jax.jit(axft.make_finetune_update_step(plan, _loss, bundle))
+        step = jax.jit(axft.make_finetune_update_step(_loss, bundle))
         params = plan.trainable
         state = axft.init_finetune_step_state(bundle, params)
         for _ in range(3):
-            params, state, _ = step(params, state, jnp.asarray(1.0))
+            params, state, _ = step(params, state, plan.frozen, jnp.asarray(1.0))
         results.append((params, state))
 
     _assert_trees_equal(results[0], results[1])
@@ -252,11 +252,12 @@ def test_rejected_bundle_update_consumes_its_slot_under_attempt_clock(
 
 def test_resume_after_skipped_attempt_matches_uninterrupted_run():
     plan, bundle = _build("adamw", "attempt")
-    step = jax.jit(axft.make_finetune_update_step(plan, _loss, bundle))
+    step = jax.jit(axft.make_finetune_update_step(_loss, bundle))
     skip = jax.jit(axft.make_skip_attempt_step(bundle))
     params, state, _ = step(
         plan.trainable,
         axft.init_finetune_step_state(bundle, plan.trainable),
+        plan.frozen,
         jnp.asarray(1.0),
     )
     state = skip(state)
@@ -270,10 +271,10 @@ def test_resume_after_skipped_attempt_matches_uninterrupted_run():
     resumed = axft.step_state_from_checkpoint(checkpoint)
 
     def finish(params, state):
-        params, state, _ = step(params, state, jnp.asarray(jnp.nan))
-        params, state, _ = step(params, state, jnp.asarray(1.0))
+        params, state, _ = step(params, state, plan.frozen, jnp.asarray(jnp.nan))
+        params, state, _ = step(params, state, plan.frozen, jnp.asarray(1.0))
         state = skip(state)
-        params, state, _ = step(params, state, jnp.asarray(1.0))
+        params, state, _ = step(params, state, plan.frozen, jnp.asarray(1.0))
         return params, state
 
     _assert_trees_equal(finish(params, resumed), finish(params, state))
@@ -281,13 +282,13 @@ def test_resume_after_skipped_attempt_matches_uninterrupted_run():
 
 def test_accumulation_window_is_one_attempt():
     plan, bundle = _build("adamw", "attempt", accumulation_steps=2)
-    step = jax.jit(axft.make_finetune_update_step(plan, _loss, bundle))
+    step = jax.jit(axft.make_finetune_update_step(_loss, bundle))
     params = plan.trainable
     state = axft.init_finetune_step_state(bundle, params)
 
     clocks = []
     for scale in (1.0, 1.0, 1.0, jnp.nan, 1.0, 1.0):
-        params, state, _ = step(params, state, jnp.asarray(scale))
+        params, state, _ = step(params, state, plan.frozen, jnp.asarray(scale))
         clocks.append(_clocks(state.optimizer_state))
 
     # Mid-window microbatches leave the clock; the discarded window consumes one.

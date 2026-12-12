@@ -169,20 +169,20 @@ def stateful_loss(model, model_state, key, images, labels):
     return loss_fn(model, images, labels), model_state
 
 
-finetune_step = axft.make_finetune_update_step(plan, stateful_loss, optim)
+finetune_step = axft.make_finetune_update_step(stateful_loss, optim)
 
 
 @eqx.filter_jit
-def run(trainable, step_state):
+def run(trainable, step_state, frozen):
     def body(carry, _):
-        trainable, step_state, info = finetune_step(*carry, images, labels)
+        trainable, step_state, info = finetune_step(*carry, frozen, images, labels)
         return (trainable, step_state), info.value
 
     return jax.lax.scan(body, (trainable, step_state), length=10)
 
 
 step_state = axft.init_finetune_step_state(optim, plan.trainable, rng_seed=0)
-(trainable, step_state), losses = run(plan.trainable, step_state)
+(trainable, step_state), losses = run(plan.trainable, step_state, plan.frozen)
 print(
     f"loss {float(losses[0]):.3f} -> {float(losses[-1]):.3f}",
     int(step_state.counters.successful_update),
@@ -193,11 +193,14 @@ print(
 loss 1.371 -> 0.901 10
 ```
 
+Both composite steps require `plan.frozen` as the third argument, including for full fine-tuning. They reconstruct the
+model from the two complementary trees before calling the loss. Pass the frozen tree through the outermost JIT as shown
+above and exclude it from donation. Closing over a large backbone can embed gigabytes of constants.
+
 The factory and its contracts:
 
 ```python docs-test:skip
 axft.make_finetune_update_step(
-    plan,
     loss_fn,
     optimizer,
     *,
@@ -209,12 +212,12 @@ axft.make_finetune_update_step(
 )
 ```
 
-- **Loss:** `loss_fn(plan.combine(trainable), model_state, forward_key, *args, **kwargs) -> (value, new_model_state)`
-  (or accepting keyword `quantization_key=` when `pass_quantization_key=True`). `value` is the loss, or `(loss, aux)`
-  with `has_aux=True`. Return the incoming `model_state` when the model has none. `forward_key` is a fresh key split
-  from `step_state.rng.forward` on every call.
-- **Step:** `step(trainable, step_state, *args, **kwargs) -> (trainable, step_state, info)`, where `trainable` is the
-  tree the model computes with (the BF16 copy when there are masters) and `info` is an `axft.StatefulStepInfo`.
+- **Loss:** `loss_fn(model, model_state, forward_key, *args, **kwargs) -> (value, new_model_state)` (or accepting
+  keyword `quantization_key=` when `pass_quantization_key=True`). `value` is the loss, or `(loss, aux)` with
+  `has_aux=True`. Return the incoming `model_state` when the model has none. `forward_key` is a fresh key split from
+  `step_state.rng.forward` on every call.
+- **Step:** `step(trainable, step_state, frozen, *args, **kwargs) -> (trainable, step_state, info)`, where `trainable`
+  is the tree the model computes with (the BF16 copy when there are masters) and `info` is an `axft.StatefulStepInfo`.
 
 The step honors the bundle's precision policy and `project_params_fn`. With `accumulation_steps > 1` each call is one
 microbatch, the optimizer state owns the gradient window, `step_state.accumulation` buffers pending `model_state`
@@ -286,6 +289,9 @@ of the current state, so a forward that consumes its state container cannot dama
 | `"optimizer_step_aggregate"` | Aggregated atomically across the window and committed at the boundary via `model_state_aggregator` (required) |
 | `"external"`                 | Unchanged; you commit `info.proposed_model_state` yourself                                                    |
 
+Composite steps reserve FP32 pending buffers for BF16 and FP16 observers across accumulation windows. The committed
+state retains its original dtype. Build restore templates with the same initialization policy.
+
 For heterogeneous model state (for example running averages alongside peak `amax` observers), build a two-stage per-leaf
 aggregator with `axft.make_leaf_state_aggregator(default="latest", *, rules=())`. Rules match dotted PyTree paths using
 segment-aware `*` and `**` globs or `(path, leaf) -> bool` predicates (first-match-wins) and map each leaf to a
@@ -323,7 +329,6 @@ acc_optim = axft.adamw_from_plan(
 )
 agg_step = eqx.filter_jit(
     axft.make_finetune_update_step(
-        plan,
         qat_stateful_loss,
         acc_optim,
         state_policy="optimizer_step_aggregate",
@@ -340,7 +345,7 @@ agg_trainable = plan.trainable
 for idx in range(2):
     batch = slice(8 * idx, 8 * idx + 8)
     agg_trainable, agg_state, agg_info = agg_step(
-        agg_trainable, agg_state, images[batch], labels[batch]
+        agg_trainable, agg_state, plan.frozen, images[batch], labels[batch]
     )
 assert bool(agg_info.update_applied) and agg_info.quantization_key is not None
 assert float(agg_state.model_state["layer"]["amax"]) > 0.0
@@ -399,7 +404,7 @@ finetune_jit = eqx.filter_jit(finetune_step)
 before = step_state
 poisoned = images.at[0].set(jnp.nan)
 rejected_trainable, step_state, info = finetune_jit(
-    trainable, step_state, poisoned, labels
+    trainable, step_state, plan.frozen, poisoned, labels
 )
 
 print(bool(info.grads_finite), bool(info.all_finite), bool(info.update_applied))

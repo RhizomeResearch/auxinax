@@ -67,10 +67,10 @@ def train(optim, steps=20):
         else {}
     )
     state = axft.init_finetune_step_state(optim, plan.trainable, rng_seed=0, **masters)
-    step = eqx.filter_jit(axft.make_finetune_update_step(plan, loss_fn, optim))
+    step = eqx.filter_jit(axft.make_finetune_update_step(loss_fn, optim))
     trainable, losses = plan.trainable, []
     for _ in range(steps):
-        trainable, state, info = step(trainable, state, images, labels)
+        trainable, state, info = step(trainable, state, plan.frozen, images, labels)
         losses.append(float(info.value))
     return trainable, state, losses
 
@@ -173,8 +173,8 @@ state = axft.init_finetune_step_state(
     master_params=fp32_plan.trainable,  # The original float32 weights, before the cast.
     rng_seed=0,
 )
-step = eqx.filter_jit(axft.make_finetune_update_step(plan, loss_fn, optim))
-trainable, state, info = step(plan.trainable, state, images, labels)
+step = eqx.filter_jit(axft.make_finetune_update_step(loss_fn, optim))
+trainable, state, info = step(plan.trainable, state, plan.frozen, images, labels)
 print(bool(info.update_applied), bool(info.grads_finite))
 ```
 

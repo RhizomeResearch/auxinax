@@ -193,15 +193,17 @@ single-file or multi-host array checkpoints.
   candidates (`cand_finite`) even under `nonfinite="none"`. `init_finetune_step_state` allocates distinct zeroed
   `pending_model_state` templates (when `accumulation.steps > 1`, `model_state is not None`, and
   `state_policy in (None, "optimizer_step_aggregate")`) and distinct zero counters/masters so `FineTuneStepState` is
-  safely donatable via `donate_argnums`; window-atomic commits taint `acc.all_finite` on any rejected mid-window
-  microbatch (rolling back both gradient overflows—including frozen-group non-finite gradients—and observer-only
-  non-finite `proposed_model_state` without halving dynamic loss scale or desynchronizing
-  `counters.loss_scale_growth_step`), reset window-pending state only when the window actually closes
-  (`next_microsteps == 0`) to stay aligned with `optimizer_state` on boundary candidate-overflow rollback, and honor
-  `freeze_model_state_after_steps`. Step commits, `always_skip_nonfinite`, `freeze_groups`, `_LeafStateAggregator`, and
-  EMA/SWA updates select via `jnp.where` without top-level `jax.lax.cond` (and with zero `while` loops on
-  `accumulation.steps == 1` projected steps). Finiteness and acceptance require agreement across declared
-  parameter-partition axes (`[step.py:_agree_across_axes]`).
+  safely donatable via `donate_argnums`. BF16/FP16 observers have FP32 pending buffers, including on restore via
+  `step_state_from_checkpoint`. Leaf reductions cast to the committed dtype at the boundary. Both composite factories
+  require the frozen tree as the third positional step input across JIT. Only SAM needs the plan at construction for its
+  perturbation mask. Window-atomic commits taint `acc.all_finite` on any rejected mid-window microbatch (rolling back
+  both gradient overflows—including frozen-group non-finite gradients—and observer-only non-finite
+  `proposed_model_state` without halving dynamic loss scale or desynchronizing `counters.loss_scale_growth_step`), reset
+  window-pending state only when the window actually closes (`next_microsteps == 0`) to stay aligned with
+  `optimizer_state` on boundary candidate-overflow rollback, and honor `freeze_model_state_after_steps`. Step commits,
+  `always_skip_nonfinite`, `freeze_groups`, `_LeafStateAggregator`, and EMA/SWA updates select via `jnp.where` without
+  top-level `jax.lax.cond` (and with zero `while` loops on `accumulation.steps == 1` projected steps). Finiteness and
+  acceptance require agreement across declared parameter-partition axes (`[step.py:_agree_across_axes]`).
 
 - Checkpoint trust boundaries and schema compatibility (`[serialization.py:load_state_checkpoint]`,
   `[serialization.py:make_step_state_checkpoint]`, `[serialization.py:_compatibility_view]`,

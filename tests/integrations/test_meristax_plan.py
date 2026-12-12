@@ -325,19 +325,21 @@ def test_meristax_qat_e2eqp_and_qlora_plans_integrate_end_to_end():
 
     step = eqx.filter_jit(
         axft.make_finetune_update_step(
-            qat_plan, qat_loss, muon_bundle, pass_quantization_key=True
+            qat_loss, muon_bundle, pass_quantization_key=True
         )
     )
     step_state = axft.init_finetune_step_state(
         muon_bundle, qat_plan.trainable, rng_seed=7
     )
-    trainable, step_state, info = step(qat_plan.trainable, step_state, images, targets)
+    trainable, step_state, info = step(
+        qat_plan.trainable, step_state, qat_plan.frozen, images, targets
+    )
     assert bool(info.update_applied)
     assert jnp.isfinite(info.value)
     assert info.quantization_key is not None
     assert all(bool(jnp.all(jnp.isfinite(leaf))) for leaf in jax.tree.leaves(trainable))
 
-    # Scale-only E2E-QP plan works with Schedule-Free (all leaves non-averaging).
+    # Learned quantizer parameters work with Schedule-Free.
     e2e_plan = mxft.prepare_finetune(
         qat_model, trainable=mxft.quant_scales_trainable_spec()
     )
@@ -368,3 +370,38 @@ def test_meristax_qat_e2eqp_and_qlora_plans_integrate_end_to_end():
     lp_state = lp_bundle.init(qlora_plan.trainable)
     assert lp_bundle.report.estimated_state_bytes > 0
     assert lp_state is not None
+
+    state = axft.init_finetune_step_state(lp_bundle, qlora_plan.trainable)
+    frozen = qlora_plan.frozen
+    dynamic_inputs = (qlora_plan.trainable, state, frozen, images, targets)
+    dynamic = axft.make_finetune_update_step(
+        qat_loss, lp_bundle, pass_quantization_key=True
+    )
+    traced, _, _ = eqx.filter_make_jaxpr(dynamic)(*dynamic_inputs)
+    captured = {id(x) for x in traced.consts}
+    assert not any(
+        id(x) in captured for x in jax.tree.leaves(frozen) if eqx.is_array(x)
+    )
+    params, _, info = eqx.filter_jit(dynamic)(*dynamic_inputs)
+
+    def objective(trainable):
+        return qat_loss(
+            qlora_plan.combine(trainable),
+            None,
+            None,
+            images,
+            targets,
+            quantization_key=info.quantization_key,
+        )[0]
+
+    value, grads = eqx.filter_jit(eqx.filter_value_and_grad(objective))(
+        qlora_plan.trainable
+    )
+    updates, _ = lp_bundle.update(grads, lp_state, qlora_plan.trainable)
+    expected = lp_bundle.apply_updates(qlora_plan.trainable, updates, stochastic=False)
+    assert bool(info.update_applied)
+    assert jnp.allclose(info.value, value)
+    for actual, ref in zip(
+        jax.tree.leaves(params), jax.tree.leaves(expected), strict=True
+    ):
+        assert jnp.allclose(actual, ref, rtol=1e-5, atol=1e-6)

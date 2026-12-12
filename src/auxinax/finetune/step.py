@@ -257,6 +257,7 @@ class _LeafStateAggregator:
             if window_reduce == "mean":
                 _require_inexact_state_leaf(path, old_leaf, "mean")
                 _require_inexact_state_leaf(path, prop_leaf, "mean")
+                prop_leaf = _promote_accumulator(prop_leaf, jnp.float32)
             if isinstance(step_update, tuple):
                 _require_inexact_state_leaf(path, old_leaf, "ema")
                 _require_inexact_state_leaf(path, prop_leaf, "ema")
@@ -274,7 +275,7 @@ class _LeafStateAggregator:
                 return None
             if prop_leaf is None:
                 return pend_leaf
-            window_reduce, _ = self._resolve(path, pend_leaf)
+            window_reduce, _ = self._resolve(path, prop_leaf)
             if window_reduce == "keep":
                 return pend_leaf
             if window_reduce == "latest":
@@ -295,7 +296,7 @@ class _LeafStateAggregator:
                 prop_hi = prop_leaf.astype(compute_dtype)
                 denom = jnp.maximum(jnp.asarray(window_count, dtype=jnp.float32), 1.0)
                 mean_hi = pend_hi + (prop_hi - pend_hi) / denom
-                return astype_preserving_sharding(mean_hi, pend_leaf.dtype, pend_leaf)
+                return with_reference_sharding(mean_hi, pend_leaf)
             raise ValueError(f"Unsupported window state reduction: {window_reduce!r}.")
 
         return jax.tree_util.tree_map_with_path(
@@ -315,14 +316,11 @@ class _LeafStateAggregator:
             if step_update == "keep":
                 return old_leaf
             if step_update == "replace":
-                return with_reference_sharding(win_leaf, old_leaf)
-            if step_update == "max":
-                return with_reference_sharding(
-                    jnp.maximum(old_leaf, win_leaf), old_leaf
-                )
-            if step_update == "min":
-                return with_reference_sharding(
-                    jnp.minimum(old_leaf, win_leaf), old_leaf
+                return astype_preserving_sharding(win_leaf, old_leaf.dtype, old_leaf)
+            if step_update in ("max", "min"):
+                reduce = jnp.maximum if step_update == "max" else jnp.minimum
+                return astype_preserving_sharding(
+                    reduce(old_leaf, win_leaf), old_leaf.dtype, old_leaf
                 )
             if isinstance(step_update, tuple) and step_update[0] == "ema":
                 _require_inexact_state_leaf(path, old_leaf, "ema")
@@ -429,6 +427,28 @@ def make_update_step(
     return _direct_update_step(loss_fn, optimizer, has_aux=has_aux)
 
 
+def _plan_loss[T](
+    plan: CombinableFineTunePlanProtocol, loss_fn: Callable[..., T]
+) -> Callable[..., T]:
+    def loss(trainable, *args, **kwargs):
+        return loss_fn(plan.combine(trainable), *args, **kwargs)
+
+    return loss
+
+
+def _partitioned_loss[T](loss_fn: Callable[..., T]) -> Callable[..., T]:
+    def loss(trainable, state, key, frozen, *args, **kwargs):
+        model = jax.tree.map(
+            lambda trained, fixed: fixed if trained is None else trained,
+            trainable,
+            frozen,
+            is_leaf=lambda x: x is None,
+        )
+        return loss_fn(model, state, key, *args, **kwargs)
+
+    return loss
+
+
 def make_plan_update_step(
     plan: CombinableFineTunePlanProtocol,
     loss_fn: Callable[..., Any],
@@ -443,10 +463,7 @@ def make_plan_update_step(
 
     _check_direct_precision(optimizer, "make_plan_update_step")
 
-    def trainable_loss(trainable, *args, **kwargs):
-        return loss_fn(plan.combine(trainable), *args, **kwargs)
-
-    return _direct_update_step(trainable_loss, optimizer, has_aux=has_aux)
+    return _direct_update_step(_plan_loss(plan, loss_fn), optimizer, has_aux=has_aux)
 
 
 def _direct_update_step(
@@ -889,8 +906,7 @@ def make_stateful_loss_scaled_master_update_step(
             "use make_finetune_update_step instead."
         )
     step = _make_stateful_master_step(
-        plan,
-        loss_fn,
+        _plan_loss(plan, loss_fn),
         optimizer,
         state_policy=state_policy,
         has_aux=has_aux,
@@ -908,7 +924,6 @@ def make_stateful_loss_scaled_master_update_step(
 
 
 def _make_stateful_master_step(
-    plan: CombinableFineTunePlanProtocol,
     loss_fn: Callable[..., tuple[Any, Any | None]],
     optimizer: OptimizerBundle,
     *,
@@ -940,7 +955,7 @@ def _make_stateful_master_step(
         )
         return _scale_stateful_loss_value(
             loss_fn(
-                plan.combine(visible),
+                visible,
                 _clone_model_state(model_state),
                 forward_key,
                 *args,
@@ -1050,7 +1065,6 @@ def _make_stateful_master_step(
 
 
 def make_finetune_update_step(
-    plan: CombinableFineTunePlanProtocol,
     loss_fn: Callable[..., tuple[Any, Any | None]],
     optimizer: OptimizerBundle,
     *,
@@ -1073,14 +1087,14 @@ def make_finetune_update_step(
     nonfinite microbatch discards its window. ``counters`` and
     ``info.update_applied`` follow applied updates. ``FineTuneStepState`` is a
     PyTree, so the step runs under ``jax.jit`` and ``jax.lax.scan``.
+
+    Call ``step(params, state, plan.frozen, *loss_args)``. The step combines
+    the complementary parameter trees before calling the loss. Pass the
+    frozen tree through the outermost JIT and exclude it from donation.
     """
 
-    freeze_after = _validate_freeze_model_state_after_steps(
-        freeze_model_state_after_steps
-    )
     inner_step = _make_stateful_master_step(
-        plan,
-        loss_fn,
+        _partitioned_loss(loss_fn),
         optimizer,
         state_policy=state_policy,
         has_aux=has_aux,
@@ -1090,7 +1104,28 @@ def make_finetune_update_step(
         manage_model_state=False,
     )
 
-    def step(visible_params, step_state: FineTuneStepState, *args, **kwargs):
+    return _composite_step(
+        inner_step,
+        optimizer,
+        state_policy=state_policy,
+        model_state_aggregator=model_state_aggregator,
+        freeze_model_state_after_steps=freeze_model_state_after_steps,
+    )
+
+
+def _composite_step(
+    inner_step: Callable[..., Any],
+    optimizer: OptimizerBundle,
+    *,
+    state_policy: str,
+    model_state_aggregator: ModelStateAggregator | None,
+    freeze_model_state_after_steps: int | None,
+) -> Callable[..., Any]:
+    freeze_after = _validate_freeze_model_state_after_steps(
+        freeze_model_state_after_steps
+    )
+
+    def step(visible_params, step_state: FineTuneStepState, frozen, *args, **kwargs):
         _check_step_state_masters(visible_params, step_state, optimizer)
         (
             visible_params,
@@ -1108,6 +1143,7 @@ def make_finetune_update_step(
             step_state.model_state,
             step_state.loss_scale,
             step_state.rng,
+            frozen,
             *args,
             **kwargs,
         )
@@ -1188,11 +1224,8 @@ def make_plan_loss_scaled_master_update_step(
 ) -> Callable[..., Any]:
     """Return a loss-scaled master step whose loss receives ``plan.combine``."""
 
-    def trainable_loss(trainable, *args, **kwargs):
-        return loss_fn(plan.combine(trainable), *args, **kwargs)
-
     return make_loss_scaled_master_update_step(
-        trainable_loss,
+        _plan_loss(plan, loss_fn),
         optimizer,
         has_aux=has_aux,
     )
@@ -1207,10 +1240,9 @@ def make_plan_master_update_step(
 ) -> Callable[..., Any]:
     """Return a master-parameter step whose loss receives ``plan.combine``."""
 
-    def trainable_loss(trainable, *args, **kwargs):
-        return loss_fn(plan.combine(trainable), *args, **kwargs)
-
-    return make_master_update_step(trainable_loss, optimizer, has_aux=has_aux)
+    return make_master_update_step(
+        _plan_loss(plan, loss_fn), optimizer, has_aux=has_aux
+    )
 
 
 def make_loss_bundle_update_step(
@@ -1318,6 +1350,16 @@ def make_accumulating_loss_bundle_update_step(
             exclude_mask=optimizer.flora_exclude_mask,
         )
         accumulated_bundle = _loss_bundle_from_accumulation(next_accumulation)
+        if (
+            isinstance(model_state_aggregator, _LeafStateAggregator)
+            and bundle.new_model_state is not None
+        ):
+            accumulated_bundle = replace(
+                accumulated_bundle,
+                new_model_state=_cast_tree_like(
+                    accumulated_bundle.new_model_state, bundle.new_model_state
+                ),
+            )
         boundary = next_accumulation.microsteps_in_window >= accumulation.steps
         window_finite = jnp.logical_and(
             next_accumulation.all_finite,
@@ -1422,11 +1464,8 @@ def make_plan_loss_bundle_update_step(
 
     _check_direct_precision(optimizer, "make_plan_loss_bundle_update_step")
 
-    def trainable_loss(trainable, *args, **kwargs):
-        return loss_fn(plan.combine(trainable), *args, **kwargs)
-
     return _direct_loss_bundle_step(
-        trainable_loss,
+        _plan_loss(plan, loss_fn),
         optimizer,
         microbatch_axis=microbatch_axis,
         microbatch_count=microbatch_count,
@@ -1472,11 +1511,7 @@ def make_sam_step(
     mask = _sam_perturb_mask(plan, config)
     accumulate_dtype = base_optimizer.accumulation_config.accumulate_dtype
     value_and_grad = jax.value_and_grad(
-        lambda trainable, *args, **kwargs: loss_fn(
-            plan.combine(trainable),
-            *args,
-            **kwargs,
-        ),
+        _plan_loss(plan, loss_fn),
         has_aux=has_aux,
     )
 
@@ -1584,7 +1619,7 @@ def make_stateful_sam_step(
         base_optimizer=base_optimizer,
         config=config,
         adaptive_mask=adaptive_mask,
-        loss_fn=loss_fn,
+        loss_fn=_plan_loss(plan, loss_fn),
         state_policy=state_policy,
         has_aux=has_aux,
         model_state_aggregator=model_state_aggregator,
@@ -1604,7 +1639,7 @@ def make_stateful_sam_step(
 
 def make_finetune_sam_step(
     *,
-    plan: CombinableFineTunePlanProtocol,
+    plan: FineTunePlanProtocol,
     base_optimizer: OptimizerBundle,
     config: SAMConfig | ASAMConfig | None = None,
     adaptive_mask: Any | None = None,
@@ -1627,17 +1662,18 @@ def make_finetune_sam_step(
     to the optimization parameters (masters when present); both passes evaluate
     the model at the visible dtype and share one loss scale. A nonfinite pass
     rejects the update and lowers a dynamic loss scale.
+
+    Call ``step(params, state, plan.frozen, *loss_args)``. The step combines
+    the complementary parameter trees before calling the loss. Pass the
+    frozen tree through the outermost JIT and exclude it from donation.
     """
 
-    freeze_after = _validate_freeze_model_state_after_steps(
-        freeze_model_state_after_steps
-    )
     core = _make_sam_core(
         plan=plan,
         base_optimizer=base_optimizer,
         config=config,
         adaptive_mask=adaptive_mask,
-        loss_fn=loss_fn,
+        loss_fn=_partitioned_loss(loss_fn),
         state_policy=state_policy,
         has_aux=has_aux,
         model_state_aggregator=model_state_aggregator,
@@ -1646,50 +1682,18 @@ def make_finetune_sam_step(
         manage_model_state=False,
     )
 
-    def step(visible_params, step_state: FineTuneStepState, *args, **kwargs):
-        _check_step_state_masters(visible_params, step_state, base_optimizer)
-        (
-            visible_params,
-            master_params,
-            opt_state,
-            _,
-            loss_scale_state,
-            rng,
-            info,
-            status,
-        ) = core(
-            visible_params,
-            step_state.master_params,
-            step_state.optimizer_state,
-            step_state.model_state,
-            step_state.loss_scale,
-            step_state.rng,
-            *args,
-            **kwargs,
-        )
-        step_state, combined_all_finite = _commit_finetune_model_state_and_advance(
-            step_state,
-            base_optimizer,
-            state_policy=state_policy,
-            model_state_aggregator=model_state_aggregator,
-            freeze_model_state_after_steps=freeze_after,
-            status=status,
-            grad_committed=info.all_finite,
-            proposed_model_state=info.proposed_model_state,
-            optimizer_state=opt_state,
-            master_params=master_params,
-            loss_scale=loss_scale_state,
-            rng=rng,
-        )
-        info = info._replace(all_finite=combined_all_finite)
-        return visible_params, step_state, info
-
-    return step
+    return _composite_step(
+        core,
+        base_optimizer,
+        state_policy=state_policy,
+        model_state_aggregator=model_state_aggregator,
+        freeze_model_state_after_steps=freeze_model_state_after_steps,
+    )
 
 
 def _make_sam_core(
     *,
-    plan: CombinableFineTunePlanProtocol,
+    plan: FineTunePlanProtocol,
     base_optimizer: OptimizerBundle,
     config: SAMConfig | ASAMConfig | None,
     adaptive_mask: Any | None = None,
@@ -1729,7 +1733,7 @@ def _make_sam_core(
         )
         return _scale_stateful_loss_value(
             loss_fn(
-                plan.combine(_cast_tree_like(params, visible_template)),
+                _cast_tree_like(params, visible_template),
                 _clone_model_state(model_state),
                 sam_key,
                 *args,
@@ -2739,13 +2743,18 @@ def _validate_freeze_model_state_after_steps(value: int | None) -> int | None:
 
 
 def _zero_model_state_template(model_state: Any) -> Any:
-    """Allocate a distinct zeroed template matching ``model_state`` for donation safety."""
+    """Reserve working precision before the reduction policy is known."""
 
     return jax.tree.map(
         lambda leaf: (
             leaf
             if leaf is None or not hasattr(leaf, "dtype")
-            else zeros_like_preserving_sharding(leaf)
+            else zeros_like_preserving_sharding(
+                leaf,
+                jnp.float32
+                if leaf.dtype in (jnp.bfloat16, jnp.float16)
+                else leaf.dtype,
+            )
         ),
         model_state,
         is_leaf=lambda x: x is None,
@@ -2894,12 +2903,17 @@ def _commit_finetune_model_state_and_advance(
                 acc.pending_model_state,
                 old_model_state,
             )
-            candidate_pending = model_state_aggregator(base, proposed_model_state)
-            committed_state = candidate_pending
+            # Binary callbacks retain their model-state dtype contract.
+            committed_state = model_state_aggregator(
+                _cast_tree_like(base, old_model_state), proposed_model_state
+            )
+            candidate_pending = committed_state
 
         step_ok = jnp.logical_and(grad_committed, window_model_state_finite)
         next_pending_in_window = _select_tree(
-            step_ok, candidate_pending, acc.pending_model_state
+            step_ok,
+            _cast_tree_like(candidate_pending, acc.pending_model_state),
+            acc.pending_model_state,
         )
         next_valid_in_window = jnp.where(
             step_ok, jnp.asarray(True), acc.pending_model_state_valid

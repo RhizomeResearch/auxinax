@@ -415,7 +415,6 @@ def test_single_step_projected_finetune_and_freeze_groups_trace_no_while_or_cond
     )
     agg = axft.make_leaf_state_aggregator(rules={"s": ("ema", 0.9)})
     step = axft.make_finetune_update_step(
-        plan,
         lambda m, ms, k: (jnp.sum(m["w"] ** 2), {"s": ms["s"] + 1.0}),
         bundle,
         state_policy="optimizer_step_aggregate",
@@ -425,6 +424,6 @@ def test_single_step_projected_finetune_and_freeze_groups_trace_no_while_or_cond
     st = axft.init_finetune_step_state(
         bundle, plan.trainable, model_state={"s": jnp.asarray(0.0)}
     )
-    graph = jax.make_jaxpr(step)(plan.trainable, st).jaxpr
+    graph = jax.make_jaxpr(step)(plan.trainable, st, plan.frozen).jaxpr
     for eqn in graph.eqns:
         assert eqn.primitive.name not in ("cond", "while")

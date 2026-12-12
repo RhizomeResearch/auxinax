@@ -345,14 +345,16 @@ def stateful_loss(model, model_state, key, images, labels):
 
 
 finetune_step = eqx.filter_jit(
-    axft.make_finetune_update_step(full_plan, stateful_loss, full_optim)
+    axft.make_finetune_update_step(stateful_loss, full_optim)
 )
 trainable, step_state = (
     full_plan.trainable,
     axft.init_finetune_step_state(full_optim, full_plan.trainable, rng_seed=0),
 )
 for _ in range(5):
-    trainable, step_state, info = finetune_step(trainable, step_state, images, labels)
+    trainable, step_state, info = finetune_step(
+        trainable, step_state, full_plan.frozen, images, labels
+    )
 
 step_checkpoint = axft.make_step_state_checkpoint(
     full_optim, step_state, model_checkpoint_id="model-step-5"
@@ -374,9 +376,9 @@ loaded = axft.load_array_state_checkpoint(
 )
 resumed_step_state = axft.step_state_from_checkpoint(loaded)
 
-continued, _, _ = finetune_step(trainable, step_state, images, labels)
+continued, _, _ = finetune_step(trainable, step_state, full_plan.frozen, images, labels)
 resumed, resumed_step_state, _ = finetune_step(
-    trainable, resumed_step_state, images, labels
+    trainable, resumed_step_state, full_plan.frozen, images, labels
 )
 assert all(
     bool(jnp.array_equal(a, b))

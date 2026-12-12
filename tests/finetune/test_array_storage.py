@@ -425,9 +425,9 @@ def test_step_state_array_checkpoint_resumes_the_next_step_exactly(tmp_path):
         del model_state, key
         return jnp.sum(model["head"]["w"].astype(jnp.float32) ** 2), None
 
-    step = jax.jit(axft.make_finetune_update_step(plan, loss, bundle))
+    step = jax.jit(axft.make_finetune_update_step(loss, bundle))
     initial = axft.init_finetune_step_state(bundle, plan.trainable, rng_seed=9)
-    params, state, _ = step(plan.trainable, initial)
+    params, state, _ = step(plan.trainable, initial, plan.frozen)
     path = tmp_path / "optimizer.axarr"
     saved = axft.make_step_state_checkpoint(
         bundle, state, model_checkpoint_id="training-model-1"
@@ -447,8 +447,8 @@ def test_step_state_array_checkpoint_resumes_the_next_step_exactly(tmp_path):
     resumed = axft.step_state_from_checkpoint(loaded)
 
     for actual, expected in zip(
-        jax.tree.leaves(step(params, resumed)),
-        jax.tree.leaves(step(params, state)),
+        jax.tree.leaves(step(params, resumed, plan.frozen)),
+        jax.tree.leaves(step(params, state, plan.frozen)),
         strict=True,
     ):
         assert jnp.array_equal(actual, expected)
@@ -1173,7 +1173,6 @@ def test_sharded_step_state_array_checkpoint_preserves_quant_rng_and_pending_mod
 
     step = jax.jit(
         axft.make_finetune_update_step(
-            plan,
             loss,
             bundle,
             state_policy="optimizer_step_aggregate",
@@ -1183,18 +1182,20 @@ def test_sharded_step_state_array_checkpoint_preserves_quant_rng_and_pending_mod
     )
     init_ms = {
         "amax": jax.device_put(jnp.zeros((4, 1), dtype=jnp.float32), s_sharding),
-        "ema": jax.device_put(jnp.ones((4, 1), dtype=jnp.float32), s_sharding),
+        "ema": jax.device_put(jnp.ones((4, 1), dtype=jnp.bfloat16), s_sharding),
     }
     initial = axft.init_finetune_step_state(
         bundle, plan.trainable, model_state=init_ms, rng_seed=17
     )
-    # Run 2 microsteps (1 full window) + 1 mid-window microstep.
-    p, st, _ = step(plan.trainable, initial)
-    p, st, info_win = step(p, st)
+    # Checkpoint a live window so the pending mean affects the next commit.
+    p, st, _ = step(plan.trainable, initial, plan.frozen)
+    p, st, info_win = step(p, st, plan.frozen)
     assert bool(info_win.update_applied)
     assert st.accumulation.pending_model_state is not None
     assert not bool(st.accumulation.pending_model_state_valid)
 
+    p, st, _ = step(p, st, plan.frozen)
+    assert bool(st.accumulation.pending_model_state_valid)
     path = tmp_path / "sharded_quant_step.axarr"
     saved = axft.make_step_state_checkpoint(bundle, st, model_checkpoint_id="q-step-1")
     axft.save_array_state_checkpoint(path, saved, limits=ARRAY_LIMITS)
@@ -1210,13 +1211,17 @@ def test_sharded_step_state_array_checkpoint_preserves_quant_rng_and_pending_mod
     )
     resumed = axft.step_state_from_checkpoint(loaded)
     assert resumed.accumulation.pending_model_state is not None
+    assert resumed.model_state["ema"].dtype == jnp.bfloat16
+    pending = resumed.accumulation.pending_model_state["ema"]
+    assert pending.dtype == jnp.float32
+    assert pending.sharding.is_equivalent_to(s_sharding, 2)
     assert resumed.model_state["amax"].sharding.is_equivalent_to(s_sharding, 2)
     assert resumed.accumulation.pending_model_state["amax"].sharding.is_equivalent_to(
         s_sharding, 2
     )
     # Verify bit-identical next-step quantization draws and updates!
-    out_expected = step(p, st)
-    out_actual = step(p, resumed)
+    out_expected = step(p, st, plan.frozen)
+    out_actual = step(p, resumed, plan.frozen)
     for actual, expected in zip(
         jax.tree.leaves(out_actual), jax.tree.leaves(out_expected), strict=True
     ):

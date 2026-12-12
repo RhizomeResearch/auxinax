@@ -26,7 +26,8 @@ and in which direction, a plant grows. Auxinax shapes gradients to decide how pa
   ([switching optimizers](docs/finetuning/optimizers.md)).
 - **Plan-aware fine-tuning with Meristax.** Linear probes, full fine-tuning with layer-wise decay, LoRA, LoRA+, LoRA-FA,
   LoRA-Pro, AdaLoRA, SAM, EMA and SWA, compiled from a plan into one jittable step
-  ([fine-tuning](docs/finetuning/index.md)).
+  ([fine-tuning](docs/finetuning/index.md)). For large frozen backbones,
+  [pass frozen arrays through JIT](docs/finetuning/training_steps.md#the-composite-step).
 - **See the run before it starts.** Every compiled optimizer reports each group's effective learning rate, weight decay
   and estimated state size, and exports a manifest for your experiment log.
 - **Low precision that keeps training.** BF16 and FP16 parameters with float32 masters or stochastic rounding, loss

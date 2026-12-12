@@ -66,9 +66,7 @@ def loss_fn(model, model_state, forward_key, inputs, labels, position):
 
 
 step = eqx.filter_jit(
-    axft.make_finetune_update_step(
-        plan, loss_fn, optim, state_policy="microbatch_sequential"
-    )
+    axft.make_finetune_update_step(loss_fn, optim, state_policy="microbatch_sequential")
 )
 trainable = plan.trainable
 step_state = axft.init_finetune_step_state(
@@ -81,7 +79,9 @@ for attempt in range(4):
     batch = (
         inputs * jnp.nan if attempt == 1 else inputs
     )  # the second attempt is nonfinite
-    trainable, step_state, info = step(trainable, step_state, batch, labels, position)
+    trainable, step_state, info = step(
+        trainable, step_state, plan.frozen, batch, labels, position
+    )
     state_changed = any(
         not bool(jnp.array_equal(old, new))
         for old, new in zip(

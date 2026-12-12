@@ -359,8 +359,8 @@ def test_low_precision_finetune_step_preserves_parameter_sharding(precision):
         del key
         return jnp.sum(model["w"].astype(jnp.float32) ** 2), model_state
 
-    step = jax.jit(axft.make_finetune_update_step(plan, loss, bundle))
-    updated, state, info = step(params, state)
+    step = jax.jit(axft.make_finetune_update_step(loss, bundle))
+    updated, state, info = step(params, state, plan.frozen)
 
     assert bool(info.update_applied)
     assert updated["w"].dtype == jnp.bfloat16
@@ -427,11 +427,11 @@ def test_preconditioned_finetuning_matches_single_device_on_a_mesh(
             )
             return jnp.mean((product - target) ** 2), model_state
 
-        step = jax.jit(axft.make_finetune_update_step(plan, loss, bundle))
+        step = jax.jit(axft.make_finetune_update_step(loss, bundle))
         for target in (
             np.random.default_rng(16).normal(size=(4, 4, 4)).astype(np.float32)
         ):
-            p, state, info = step(p, state, target)
+            p, state, info = step(p, state, plan.frozen, target)
             assert bool(info.update_applied)
         return p, state.master_params
 
@@ -932,7 +932,6 @@ def test_sharded_donated_finetune_step_rolls_back_boundary_overflow_preserving_s
 
         step = jax.jit(
             axft.make_finetune_update_step(
-                plan,
                 loss_fn,
                 bundle,
                 state_policy="optimizer_step_aggregate",
@@ -950,18 +949,18 @@ def test_sharded_donated_finetune_step_rolls_back_boundary_overflow_preserving_s
             },
         )
         p = params
-        p, st, info1 = step(p, st, jnp.asarray(-1.0), jnp.asarray(10.0))
+        p, st, info1 = step(p, st, plan.frozen, jnp.asarray(-1.0), jnp.asarray(10.0))
         assert not bool(info1.update_applied)
         assert int(st.accumulation.microsteps_in_window) == 1
         # Boundary candidate overflow rolls back optimizer and keeps pending window aligned.
-        p, st, info2 = step(p, st, jnp.asarray(-1.0), jnp.asarray(20.0))
+        p, st, info2 = step(p, st, plan.frozen, jnp.asarray(-1.0), jnp.asarray(20.0))
         assert not bool(info2.update_applied)
         assert not bool(info2.all_finite)
         assert int(st.accumulation.microsteps_in_window) == 1
         assert bool(st.accumulation.pending_model_state_valid)
         assert jnp.allclose(st.model_state["running"], 0.0)
         # Clean boundary retry commits mean(10, 30) = 20 with EMA 0.5 -> 10.0 and preserves sharding.
-        p, st, info3 = step(p, st, jnp.asarray(10.0), jnp.asarray(30.0))
+        p, st, info3 = step(p, st, plan.frozen, jnp.asarray(10.0), jnp.asarray(30.0))
         assert bool(info3.update_applied)
         assert bool(info3.all_finite)
         assert int(st.accumulation.microsteps_in_window) == 0

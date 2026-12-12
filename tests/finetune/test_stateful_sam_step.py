@@ -238,7 +238,7 @@ def test_sam_quantization_key_replay_freeze_model_state_and_pass1_finiteness():
         bundle, plan.trainable, model_state={"v": jnp.asarray(0.0)}, rng_seed=7
     )
     expected_qstream, expected_qkey = jax.random.split(ss.rng.quantization)
-    p1, ss1, info1 = step(plan.trainable, ss, extra_scale=jnp.asarray(1.0))
+    p1, ss1, info1 = step(plan.trainable, ss, plan.frozen, extra_scale=jnp.asarray(1.0))
     assert bool(info1.all_finite)
     np.testing.assert_array_equal(info1.quantization_key, expected_qkey)
     np.testing.assert_array_equal(ss1.rng.quantization, expected_qstream)
@@ -247,7 +247,7 @@ def test_sam_quantization_key_replay_freeze_model_state_and_pass1_finiteness():
     assert float(ss1.model_state["v"]) == 1.0
 
     # Step 2: model_state frozen (successful_update == 1 == freeze_model_state_after_steps).
-    _, ss2, info2 = step(p1, ss1, extra_scale=jnp.asarray(1.0))
+    _, ss2, info2 = step(p1, ss1, plan.frozen, extra_scale=jnp.asarray(1.0))
     assert bool(info2.all_finite)
     assert float(ss2.model_state["v"]) == 1.0
 
@@ -264,7 +264,7 @@ def test_sam_quantization_key_replay_freeze_model_state_and_pass1_finiteness():
         bundle, plan.trainable, model_state={"v": jnp.asarray(0.0)}, rng_seed=7
     )
     _, ss_p2_after, info_p2 = step_unfrozen(
-        plan.trainable, ss_p2, extra_scale=jnp.asarray(1.0), bad_pass2=True
+        plan.trainable, ss_p2, plan.frozen, extra_scale=jnp.asarray(1.0), bad_pass2=True
     )
     assert bool(info_p2.all_finite)
     assert float(ss_p2_after.model_state["v"]) == 1.0
@@ -273,7 +273,7 @@ def test_sam_quantization_key_replay_freeze_model_state_and_pass1_finiteness():
         bundle, plan.trainable, model_state={"v": jnp.asarray(0.0)}, rng_seed=7
     )
     _, ss_p1_after, info_p1 = step_unfrozen(
-        plan.trainable, ss_p1, extra_scale=jnp.asarray(1.0), bad_pass1=True
+        plan.trainable, ss_p1, plan.frozen, extra_scale=jnp.asarray(1.0), bad_pass1=True
     )
     assert not bool(info_p1.all_finite)
     assert float(ss_p1_after.model_state["v"]) == 0.0
@@ -283,6 +283,7 @@ def test_sam_quantization_key_replay_freeze_model_state_and_pass1_finiteness():
         step_unfrozen(
             plan.trainable,
             ss_p1,
+            plan.frozen,
             extra_scale=jnp.asarray(1.0),
             quantization_key=expected_qkey,
         )

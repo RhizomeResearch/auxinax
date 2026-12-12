@@ -41,9 +41,6 @@ class Plan:
         self.identities = {"head": {"weight": Identity("head.weight")}}
         self.group_specs = {"head": Group("head")}
 
-    def combine(self, trainable):
-        return trainable
-
 
 weight_key, input_key = jax.random.split(jax.random.key(0))
 true_weight = jax.random.normal(weight_key, (64,))
@@ -71,17 +68,17 @@ def train(precision: axft.PrecisionConfig):
         precision=precision,
     )
     state = axft.init_finetune_step_state(optimizer, plan.trainable, rng_seed=0)
-    step = axft.make_finetune_update_step(plan, loss_fn, optimizer)
+    step = axft.make_finetune_update_step(loss_fn, optimizer)
 
     @jax.jit
-    def run(params, state):
+    def run(params, state, frozen):
         def body(carry, _):
-            params, state, info = step(*carry)
+            params, state, info = step(*carry, frozen)
             return (params, state), info.value
 
         return jax.lax.scan(body, (params, state), length=STEPS)
 
-    (params, state), losses = run(plan.trainable, state)
+    (params, state), losses = run(plan.trainable, state, plan.frozen)
     return optimizer, params, state, losses
 
 
@@ -131,9 +128,9 @@ with TemporaryDirectory() as directory:
         limits=limits,
     )
     resumed = axft.step_state_from_checkpoint(loaded)
-    step = jax.jit(axft.make_finetune_update_step(plan, loss_fn, optimizer))
-    expected, _, _ = step(params, state)
-    actual, _, _ = step(params, resumed)
+    step = jax.jit(axft.make_finetune_update_step(loss_fn, optimizer))
+    expected, _, _ = step(params, state, plan.frozen)
+    actual, _, _ = step(params, resumed, plan.frozen)
     print(
         "Resumed step matches the uninterrupted run:",
         bool(jnp.array_equal(actual["head"]["weight"], expected["head"]["weight"])),

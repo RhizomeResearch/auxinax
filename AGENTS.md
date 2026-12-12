@@ -98,6 +98,8 @@ uv run pytest tests/test_docs_snippets.py -q                                # ru
   update when changing restoration logic.
 - **Compiled factor placement:** Test `jax.jit(tx.init)` inside `jax.set_mesh(mesh)` with explicit axes. Assert factor
   layouts immediately after initialization. The first update can repartition an accidentally replicated buffer.
+- **Frozen backbones:** For composite steps, pass `plan.frozen` through the outermost JIT and exclude it from donation.
+  Closing over a quantized model can embed every frozen array in the compiled step.
 - **CUDA qualification with callbacks:** Set `JAX_PLATFORMS=cuda,cpu` and assert that the default devices are GPUs. The
   host-side observer in the loss-bundle boundary test requires a CPU backend even when every training step runs on CUDA.
 - **Local `Meristax` integration testing:** Integration tests default to the `meristax` release in `uv.lock`; test an

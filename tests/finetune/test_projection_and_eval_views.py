@@ -212,8 +212,8 @@ def _run_builder_step(builder_name: str, *, overflow: bool, nonfinite: str = "sk
         step_state = axft.init_finetune_step_state(
             bundle, params, model_state=model_state
         )
-        step = axft.make_finetune_update_step(plan, stateful_loss, bundle)
-        new_p, new_ss, info = step(params, step_state)
+        step = axft.make_finetune_update_step(stateful_loss, bundle)
+        new_p, new_ss, info = step(params, step_state, plan.frozen)
         return new_p, new_ss.optimizer_state, bool(info.all_finite)
     if builder_name == "make_stateful_sam_step":
         step = axft.make_stateful_sam_step(
@@ -228,7 +228,7 @@ def _run_builder_step(builder_name: str, *, overflow: bool, nonfinite: str = "sk
         step = axft.make_finetune_sam_step(
             plan=plan, base_optimizer=bundle, loss_fn=stateful_loss
         )
-        new_p, new_ss, info = step(params, step_state)
+        new_p, new_ss, info = step(params, step_state, plan.frozen)
         return new_p, new_ss.optimizer_state, bool(info.all_finite)
     if builder_name == "make_accumulating_loss_bundle_update_step":
         acc_cfg = axft.AccumulationConfig(steps=2)
@@ -542,10 +542,12 @@ def test_master_param_projection_runs_in_fp32_before_bf16_cast_and_rolls_back_no
         del key
         return -jnp.sum(model["w"].astype(jnp.float32)) * factor, model_state
 
-    step = axft.make_finetune_update_step(plan, loss, bundle)
+    step = axft.make_finetune_update_step(loss, bundle)
     step_state = axft.init_finetune_step_state(bundle, plan.trainable)
 
-    visible, next_state, info = step(plan.trainable, step_state, jnp.asarray(1.0))
+    visible, next_state, info = step(
+        plan.trainable, step_state, plan.frozen, jnp.asarray(1.0)
+    )
     assert bool(info.all_finite)
     # Projection saw FP32 master params, NOT BF16 visible params!
     assert observed_dtypes == [jnp.float32]
@@ -565,9 +567,9 @@ def test_master_param_projection_runs_in_fp32_before_bf16_cast_and_rolls_back_no
         precision=axft.bf16_mixed_precision(),
         project_params_fn=bad_proj,
     )
-    bad_step = axft.make_finetune_update_step(plan, loss, bad_bundle)
+    bad_step = axft.make_finetune_update_step(loss, bad_bundle)
     init_ss = axft.init_finetune_step_state(bad_bundle, plan.trainable)
-    vis2, ss2, info2 = bad_step(plan.trainable, init_ss, jnp.asarray(1.0))
+    vis2, ss2, info2 = bad_step(plan.trainable, init_ss, plan.frozen, jnp.asarray(1.0))
     assert not bool(info2.all_finite)
     assert_tree_allclose(vis2, plan.trainable)
     assert_tree_allclose(ss2.master_params, init_ss.master_params)

@@ -302,7 +302,7 @@ visible, step_state = (
 )
 for _ in range(3):
     visible, step_state, ft_info = finetune_sam_step(
-        visible, step_state, images, labels
+        visible, step_state, plan.frozen, images, labels
     )
 print(int(step_state.counters.successful_update))  # 3
 ```
@@ -326,7 +326,7 @@ the visible dtype and share one loss scale, and a nonfinite pass rejects the upd
 | ----------------------------- | -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
 | `axft.make_sam_step`          | `loss_fn(model, *args) -> loss`                                      | `step(trainable, opt_state, *args) -> (trainable, opt_state, info)`                                     |
 | `axft.make_stateful_sam_step` | `loss_fn(model, model_state, key, *args) -> (loss, new_model_state)` | `step(trainable, opt_state, model_state, rng, *args) -> (trainable, opt_state, model_state, rng, info)` |
-| `axft.make_finetune_sam_step` | Same as stateful                                                     | `step(visible_params, step_state, *args) -> (visible_params, step_state, info)`                         |
+| `axft.make_finetune_sam_step` | Same as stateful                                                     | `step(visible_params, step_state, frozen, *args) -> (visible_params, step_state, info)`                 |
 
 All three take `plan=`, `base_optimizer=`, `config=` (default: SAM with `rho=0.05`), `adaptive_mask=`, `loss_fn=` and
 `has_aux=False` as keywords. The microbatch arguments belong to `make_sam_step`; `state_policy=`,

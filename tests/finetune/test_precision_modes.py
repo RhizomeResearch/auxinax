@@ -60,12 +60,12 @@ def test_finetune_update_step_trains_under_jit_and_scan_in_each_mode(mode):
     plan = _plan(dtype)
     bundle = _bundle(plan, precision)
     state = axft.init_finetune_step_state(bundle, plan.trainable, rng_seed=0)
-    step = axft.make_finetune_update_step(plan, _quadratic_loss, bundle)
+    step = axft.make_finetune_update_step(_quadratic_loss, bundle)
 
     @jax.jit
     def train(params, state):
         def body(carry, _):
-            params, state, info = step(*carry, jnp.zeros(4))
+            params, state, info = step(*carry, plan.frozen, jnp.zeros(4))
             return (params, state), info.value
 
         return jax.lax.scan(body, (params, state), length=20)
@@ -97,12 +97,10 @@ def test_master_free_stochastic_rounding_keeps_updates_below_bf16_spacing():
         )
         bundle = _bundle(plan, precision, base_lr=learning_rate)
         state = axft.init_finetune_step_state(bundle, plan.trainable, rng_seed=3)
-        step = jax.jit(
-            axft.make_finetune_update_step(plan, _scaled_linear_loss, bundle)
-        )
+        step = jax.jit(axft.make_finetune_update_step(_scaled_linear_loss, bundle))
         params = plan.trainable
         for _ in range(steps):
-            params, state, info = step(params, state, jnp.asarray(1.0))
+            params, state, info = step(params, state, plan.frozen, jnp.asarray(1.0))
             assert bool(info.update_applied)
         assert state.master_params is None
         assert params["w"].dtype == jnp.bfloat16
@@ -118,19 +116,21 @@ def test_stochastic_rounding_stream_advances_only_with_applied_updates():
     plan = _plan(jnp.bfloat16)
     bundle = _bundle(plan, axft.bf16_master_free_precision())
     initial = axft.init_finetune_step_state(bundle, plan.trainable, rng_seed=0)
-    step = jax.jit(axft.make_finetune_update_step(plan, _scaled_linear_loss, bundle))
+    step = jax.jit(axft.make_finetune_update_step(_scaled_linear_loss, bundle))
 
-    params, rejected, info = step(plan.trainable, initial, jnp.asarray(jnp.inf))
+    params, rejected, info = step(
+        plan.trainable, initial, plan.frozen, jnp.asarray(jnp.inf)
+    )
     assert not bool(info.update_applied)
     assert_tree_allclose(params, plan.trainable)
     assert_rng_equal(rejected.rng, initial.rng)
 
-    params, accepted, info = step(params, rejected, jnp.asarray(1.0))
+    params, accepted, info = step(params, rejected, plan.frozen, jnp.asarray(1.0))
     assert bool(info.update_applied)
     assert not jnp.array_equal(
         accepted.rng.stochastic_rounding, initial.rng.stochastic_rounding
     )
-    replayed, _, _ = step(plan.trainable, initial, jnp.asarray(1.0))
+    replayed, _, _ = step(plan.trainable, initial, plan.frozen, jnp.asarray(1.0))
     np.testing.assert_array_equal(replayed["w"], params["w"])
 
 
@@ -182,9 +182,9 @@ def test_candidate_overflow_is_rejected_without_lowering_the_loss_scale():
     precision = axft.fp16_mixed_precision(static_loss_scale=8.0)
     bundle = _bundle(plan, precision, base_lr=1000.0)
     initial = axft.init_finetune_step_state(bundle, plan.trainable)
-    step = axft.make_finetune_update_step(plan, _scaled_linear_loss, bundle)
+    step = axft.make_finetune_update_step(_scaled_linear_loss, bundle)
 
-    params, state, info = step(plan.trainable, initial, jnp.asarray(-1.0))
+    params, state, info = step(plan.trainable, initial, plan.frozen, jnp.asarray(-1.0))
 
     assert bool(info.grads_finite)
     assert not bool(info.all_finite) and not bool(info.update_applied)
@@ -239,7 +239,7 @@ def test_finetune_sam_step_matches_stateful_sam_without_masters():
     direct = axft.make_stateful_sam_step(
         plan=plan, base_optimizer=bundle, loss_fn=_quadratic_loss
     )
-    params, state, info = composite(plan.trainable, state, target)
+    params, state, info = composite(plan.trainable, state, plan.frozen, target)
     expected, opt_state, _, rng, _ = direct(
         plan.trainable, bundle.init(plan.trainable), None, rng, target
     )
@@ -263,7 +263,7 @@ def test_finetune_sam_step_updates_masters_and_backs_off_on_overflow():
         )
     )
 
-    params, state, info = step(plan.trainable, initial, jnp.full(4, 3.0))
+    params, state, info = step(plan.trainable, initial, plan.frozen, jnp.full(4, 3.0))
     assert bool(info.update_applied)
     assert params["w"].dtype == jnp.float16
     assert state.master_params["w"].dtype == jnp.float32
@@ -272,7 +272,9 @@ def test_finetune_sam_step_updates_masters_and_backs_off_on_overflow():
     )
     assert not jnp.array_equal(state.master_params["w"], initial.master_params["w"])
 
-    rejected_params, rejected, info = step(params, state, jnp.full(4, jnp.inf))
+    rejected_params, rejected, info = step(
+        params, state, plan.frozen, jnp.full(4, jnp.inf)
+    )
     assert not bool(info.all_finite)
     assert int(info.failed_pass) == 1
     assert_tree_allclose(rejected_params, params)
@@ -287,10 +289,10 @@ def test_finetune_steps_require_masters_in_step_state():
     state = replace(
         axft.init_finetune_step_state(bundle, plan.trainable), master_params=None
     )
-    step = axft.make_finetune_update_step(plan, _quadratic_loss, bundle)
+    step = axft.make_finetune_update_step(_quadratic_loss, bundle)
 
     with pytest.raises(ValueError, match="master_params is None"):
-        step(plan.trainable, state, jnp.zeros(4))
+        step(plan.trainable, state, plan.frozen, jnp.zeros(4))
 
 
 def test_step_state_rejects_masters_with_less_precision_than_visible_params():
@@ -370,8 +372,8 @@ def test_complex_low_precision_trainables_keep_complex_masters():
         value = jnp.sum(model["w"].astype(jnp.float32) ** 2)
         return value + jnp.sum(jnp.abs(model["z"]) ** 2), model_state
 
-    params, state, info = axft.make_finetune_update_step(plan, loss, bundle)(
-        trainable, state
+    params, state, info = axft.make_finetune_update_step(loss, bundle)(
+        trainable, state, plan.frozen
     )
 
     assert bool(info.update_applied)
@@ -525,10 +527,10 @@ def test_stochastic_rounding_noise_differs_across_partitions_not_replicas():
         precision=axft.bf16_master_free_precision(),
     )
     state = axft.init_finetune_step_state(bundle, plan.trainable, rng_seed=0)
-    step = axft.make_finetune_update_step(plan, _scaled_linear_loss, bundle)
+    step = axft.make_finetune_update_step(_scaled_linear_loss, bundle)
 
     def shard_step(params, state):
-        return step(params, state, jnp.asarray(1.0))[0]["w"]
+        return step(params, state, plan.frozen, jnp.asarray(1.0))[0]["w"]
 
     replicated = (None, None)
     params = jax.jit(

@@ -186,7 +186,6 @@ def test_quant_routing_projection_and_leaf_aggregator_keep_cuda_graphs_unsplit()
         }
 
     step_single = axft.make_finetune_update_step(
-        plan,
         stateful_loss,
         frozen_bundle,
         state_policy="optimizer_step_aggregate",
@@ -217,7 +216,7 @@ def test_quant_routing_projection_and_leaf_aggregator_keep_cuda_graphs_unsplit()
             lambda p, u: frozen_bundle.apply_updates(p, u, stochastic=False)
         )(params, params),
         jax.make_jaxpr(sf_bundle.update)(params, sf_state, params),
-        jax.make_jaxpr(step_single)(params, step_state),
+        jax.make_jaxpr(step_single)(params, step_state, plan.frozen),
     ]
     for graph in graphs_no_while:
         assert not _conds_outside_loops(graph.jaxpr)
@@ -232,7 +231,6 @@ def test_quant_routing_projection_and_leaf_aggregator_keep_cuda_graphs_unsplit()
         project_params_fn=project,
     )
     step_acc = axft.make_finetune_update_step(
-        plan,
         stateful_loss,
         acc_bundle,
         state_policy="optimizer_step_aggregate",
@@ -243,7 +241,7 @@ def test_quant_routing_projection_and_leaf_aggregator_keep_cuda_graphs_unsplit()
     acc_step_state = axft.init_finetune_step_state(
         acc_bundle, params, model_state=model_state
     )
-    acc_graph = jax.make_jaxpr(step_acc)(params, acc_step_state)
+    acc_graph = jax.make_jaxpr(step_acc)(params, acc_step_state, plan.frozen)
     assert not _conds_outside_loops(acc_graph.jaxpr)
 
 

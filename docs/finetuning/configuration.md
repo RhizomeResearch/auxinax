@@ -551,9 +551,7 @@ def stateful_loss(model, model_state, key, images, labels):
     return loss_fn(model, images, labels), model_state
 
 
-update = eqx.filter_jit(
-    axft.make_finetune_update_step(plan, stateful_loss, attempt_optim)
-)
+update = eqx.filter_jit(axft.make_finetune_update_step(stateful_loss, attempt_optim))
 skip = jax.jit(axft.make_skip_attempt_step(attempt_optim))
 
 trainable, step_state = (
@@ -562,7 +560,9 @@ trainable, step_state = (
 )
 for has_targets in (True, False, True):
     if has_targets:
-        trainable, step_state, info = update(trainable, step_state, images, labels)
+        trainable, step_state, info = update(
+            trainable, step_state, plan.frozen, images, labels
+        )
     else:
         step_state = skip(step_state)
 

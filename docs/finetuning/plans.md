@@ -68,8 +68,9 @@ Auxinax never imports Meristax. It accepts any object with these attributes (`ax
 
 Two optional members are used when present:
 
-- `combine(trainable)` returns the full model. The plan-aware step factories (`make_plan_update_step`,
-  `make_finetune_update_step`, the SAM steps) need it (`axft.CombinableFineTunePlanProtocol`); the builders do not.
+- `combine(trainable)` returns the full model for the `make_plan_*` factories and the unpacked stateful and SAM helpers
+  (`axft.CombinableFineTunePlanProtocol`). The composite steps combine the complementary `trainable` and `frozen` trees
+  supplied on each call.
 - `model_state` and `lineage` are hashed into reports and fingerprints.
 
 The logical ID is the stable name of a parameter. Optimizer checkpoints and stage transitions match state to parameters
