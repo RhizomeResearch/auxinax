@@ -11,9 +11,9 @@ Repository-specific reference for `auxinax` (Python 3.12+ JAX/Optax optimizers, 
 - **Public stability & release gates:** See [docs/stability.md](docs/stability.md) for the 3.x public surface,
   deprecation, and checkpoint schema policy, and [docs/release-checklist.md](docs/release-checklist.md) for release
   gates.
-- **Design specs (future `docs/designs/`):** No `docs/designs/` directory exists yet. Once design specs are added under
-  `docs/designs/` (`docs/designs/SITEMAP.md`), mutate existing `0X-*.md` specs in place when behavior evolves—any
-  creation or edit under `docs/designs/` requires prior approval.
+- **Design specs:** Authoritative specs live under [docs/designs/SITEMAP.md](docs/designs/SITEMAP.md). Mutate existing
+  `docs/designs/0X-*.md` specs in place when behavior evolves—any creation or edit under `docs/designs/` requires prior
+  approval.
 - **Post-change sync:** After checks pass, update every affected per-directory `EGM.md` in its existing style (no prior
   approval needed), and update `README.md` / `docs/` / `examples/` when public contracts change.
 - **Scratch & intake:** Write ephemeral EGM scratch (briefs, plans, checklists, reports) to git-ignored `tmp/egm/`. Raw

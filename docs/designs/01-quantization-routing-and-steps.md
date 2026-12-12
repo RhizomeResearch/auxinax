@@ -9,7 +9,7 @@ ______________________________________________________________________
 ## Overview
 
 Auxinax `3.0.0` needs zero-optional-dependency support for Quantization-Aware Training (QAT), QLoRA fine-tuning, and
-running model-state observers produced by pure-JAX quantization libraries such as Lignax `v0.1.0` and model frameworks
+running model-state observers produced by pure-JAX quantization libraries such as Lignax `v0.1.1` and model frameworks
 such as Meristax `3.0.0`. This specification (`01-quantization-routing-and-steps.md`, referred to as Spec `01`) defines
 the core layer: how `auxinax.optim` and `auxinax.finetune` route quantization-tagged parameter groups, protect wrapped
 Equinox weights and standalone Optax loops from silent corruption, thread a dedicated quantization PRNG stream and
@@ -147,9 +147,9 @@ fine-tuning (`auxinax.finetune`) and standalone optimizer usage (`auxinax.optim`
 - **Direct latent-free grid parameter updates and delayed FP8 scaling:** Deferred until upstream Lignax ships
   `lignax.grids(model)` and Lignax Design 03 XLA FP8 lowered GEMM (`xla_fp8`) clears its `>= 5%` GPU step-time gate.
   Spec `01` locks only the forward-compatible `RNGStreams.quantization` and window-atomic `model_state` seams.
-- **Companion Meristax changes:** Foreign-node tag registration (emitting `"quant.latent"`, `"quant.scale"`,
-  `"quant.zero_point"`, `"buffer"`), `LoRALinear` over `QArray`, activation sites, packed checkpoints, and ONNX export
-  live in the Meristax repository.
+- **Companion Meristax changes:** Stateless lazy `lignax.leaf_roles` tag delegation (emitting `"quant.latent"`,
+  `"quant.scale"`, `"quant.zero_point"`, `"quant.frozen"`, `"buffer"`), `LoRALinear` over `QArray`, activation sites,
+  packed checkpoints, and ONNX export live in the Meristax repository.
 - **Unreleased `3.0.0` legacy shims:** Auxinax `3.0.0` is unreleased; `RNGStreams`, `CompiledGroup`, `GroupRule`,
   `SAMConfig`, and `OptimizerBundle` are finalized directly for `3.0.0` while preserving existing `2.x`
   optimizer-manifest compatibility and warm-start detection.
@@ -274,7 +274,7 @@ None. All five design questions are resolved in the Technical Plan below:
   - Equinox spec helpers assign the convolution/matrix spec strictly at `(GetAttrKey("weight"), GetAttrKey("weight"))`
     and `None` to sibling quantizer leaves (returning all-`None` subtrees when `.weight` is `None`), and default matrix,
     `Hyperball`, and `Dion` partitioners exclude 2D sibling quantizer leaves while routing composite module weights
-    (`LoRALinear.lora_a`, `Block.proj`) normally—without importing `lignax`.
+    (`LoRALinear.lora_A`, `Block.proj`) normally—without importing `lignax`.
   - Passing active integer payloads raises `TypeError` naming exact PyTree path and dtype before allocating optimizer
     state (while frozen `None`-updated integer payloads in `apply_updates_prefix` QLoRA trees pass). Passing active
     `"quant.frozen"` float buffers when `lignax` is loaded raises `ValueError` naming path, role, and remediation, while
@@ -714,8 +714,8 @@ checkpoint schema contracts.
 
 - **Pros**: Allows direct `isinstance(node, lignax.FakeQuantized)` and `lignax.roles(params)` checks without duck typing
   or passive `sys.modules` lookups.
-- **Cons**: Violates Auxinax's base import firewall (`import auxinax` depends strictly on `jax` and `optax`), pulls
-  `ml_dtypes` and `lignax` into non-quantized installs, and blocks `auxinax` installation before `lignax` is on PyPI.
+- **Cons**: Violates Auxinax's base import firewall (`import auxinax` depends strictly on `jax` and `optax`) and pulls
+  `ml_dtypes` and `lignax` into non-quantized installs.
 - **Reason for Rejection**: Duck-typed `.weight`-wrapper detection, string role/tag routing, and passive
   `sys.modules.get("lignax")` lookups preserve the base import firewall with one dictionary lookup per optimizer `init`
   when `lignax` is unloaded.
@@ -789,7 +789,7 @@ ______________________________________________________________________
   [src/auxinax/finetune/EGM.md](../../src/auxinax/finetune/EGM.md) — Package contracts and verification suites.
 - [docs/stability.md](../stability.md) and [docs/finetuning/compatibility.md](../finetuning/compatibility.md) — Auxinax
   `3.x` public API surface, checkpoint contract, and supported runtime matrix.
-- Upstream Lignax `v0.1.0` core design (`lignax` `docs/designs/01-core-spine.md`) — `FakeQuantized`, `LearnedQuantizer`,
+- Upstream Lignax `v0.1.1` core design (`lignax` `docs/designs/01-core-spine.md`) — `FakeQuantized`, `LearnedQuantizer`,
   `StaticQuantizer`, `QArray`, `roles`, `clip_latent`, and `round_to` semantics.
 - Reference papers:
   - Esser et al., *Learned Step Size Quantization (LSQ)*, ICLR 2020
