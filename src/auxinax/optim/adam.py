@@ -8,8 +8,10 @@ import jax.numpy as jnp
 import optax
 from optax._src import utils
 
+from auxinax.optim.cautious import cautious_preconditioner
 from auxinax.optim.magma import apply_magma_internal, validate_magma_args
 from auxinax.utils import (
+    AxisName,
     _apply_weight_decay_tree,
     _cast_state_tree,
     _fresh_prng_key,
@@ -255,6 +257,8 @@ def adamw(
     weight_decay_mask: Any | Callable[[optax.Params], Any] | None = None,
     *,
     nesterov: bool = False,
+    caution: bool = False,
+    partition_axis_names: AxisName | None = None,
     use_magma: bool = False,
     magma_p: float = 0.5,
     magma_tau: float = 2.0,
@@ -333,6 +337,13 @@ def adamw(
         nesterov: Whether to use Nesterov momentum. The solver with
             nesterov=True is equivalent to the :func:`optax.nadamw` optimizer. This
             modification is described in [Dozat 2016].
+        caution: If True, wraps :func:`scale_by_adam` in
+            :func:`cautious_preconditioner` prior to decoupled weight decay
+            (C-AdamW, Liang et al., 2024). Cannot be combined with
+            ``use_magma=True`` or complex parameters / ``mu_dtype``.
+        partition_axis_names: Named sharding axis or axes over which each
+            parameter tensor is partitioned inside a manual map (such as
+            ``shard_map``) when ``caution=True``. Rejected when ``caution=False``.
         use_magma: If True, applies Momentum-aligned gradient masking (Magma).
             The conditional expected multiplier on the proposed update is magma_p
             times the current alignment score.
@@ -381,27 +392,52 @@ def adamw(
         On Surprising Effectiveness of Masking Updates in Adaptive Optimizers.
         arXiv preprint arXiv:2602.15322.
 
+        Liang, K., Chen, L., Liu, B., & Liu, Q. (2024).
+        Cautious Optimizers: Improving Training with One Line of Code.
+        arXiv preprint arXiv:2411.16085.
+
     .. seealso::
         The related functions :func:`optax.adam` and :func:`optax.nadamw`.
     """
+    if type(caution) is not bool:
+        raise TypeError(f"caution must be a bool, got {type(caution).__name__}.")
+    if not caution and partition_axis_names is not None:
+        raise ValueError("partition_axis_names is only supported when caution=True.")
+    if caution:
+        if use_magma:
+            raise ValueError("caution=True cannot be combined with use_magma=True.")
+        if axis_name is not None:
+            raise ValueError(
+                "axis_name is only used when use_magma=True; pass "
+                "partition_axis_names for sharded cautious AdamW."
+            )
+        if mu_dtype is not None and jnp.issubdtype(
+            jnp.dtype(utils.canonicalize_dtype(mu_dtype)), jnp.complexfloating
+        ):
+            raise ValueError("caution=True does not support complex mu_dtype.")
 
-    components = [
-        scale_by_adam(
-            b1=b1,
-            b2=b2,
-            eps=eps,
-            eps_root=eps_root,
-            mu_dtype=mu_dtype,
-            weight_decay=weight_decay if use_magma else 0.0,
-            weight_decay_mask=weight_decay_mask if use_magma else None,
-            nesterov=nesterov,
-            use_magma=use_magma,
-            magma_p=magma_p,
-            magma_tau=magma_tau,
-            axis_name=axis_name,
-            key=key,
+    direction_transform: optax.GradientTransformation = scale_by_adam(
+        b1=b1,
+        b2=b2,
+        eps=eps,
+        eps_root=eps_root,
+        mu_dtype=mu_dtype,
+        weight_decay=weight_decay if use_magma else 0.0,
+        weight_decay_mask=weight_decay_mask if use_magma else None,
+        nesterov=nesterov,
+        use_magma=use_magma,
+        magma_p=magma_p,
+        magma_tau=magma_tau,
+        axis_name=axis_name,
+        key=key,
+    )
+    if caution:
+        direction_transform = cautious_preconditioner(
+            direction_transform,
+            partition_axis_names=partition_axis_names,
         )
-    ]
+
+    components: list[optax.GradientTransformation] = [direction_transform]
 
     if _has_nonzero_or_scheduled(weight_decay) and not use_magma:
         components.append(optax.add_decayed_weights(weight_decay, weight_decay_mask))

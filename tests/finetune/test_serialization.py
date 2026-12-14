@@ -1109,3 +1109,105 @@ def test_quant_routing_serialization_roundtrip_legacy_compat_and_rng_schema(tmp_
             template=ckpt_ref,
             model_checkpoint_id="m-rng",
         )
+
+
+def test_restore_backfills_optimizer_caution_from_2x_manifest_without_mutating():
+    plan = tiny_plan()
+    bundle_off = axft.adamw_from_plan(plan, total_steps=5, schedule="constant")
+    bundle_on = axft.adamw_from_plan(
+        plan, total_steps=5, schedule="constant", caution=True
+    )
+    ckpt_off = axft.make_state_checkpoint(
+        bundle_off, bundle_off.init(plan.trainable), model_checkpoint_id="m-caution"
+    )
+    ckpt_on = axft.make_state_checkpoint(
+        bundle_on, bundle_on.init(plan.trainable), model_checkpoint_id="m-caution"
+    )
+
+    # Strip "caution" from a saved manifest to simulate a 2.x checkpoint.
+    legacy_opt = {
+        k: v for k, v in ckpt_off.manifest["optimizer_config"].items() if k != "caution"
+    }
+    legacy_manifest = {
+        **ckpt_off.manifest,
+        "optimizer_config": legacy_opt,
+        "optimizer": dict(legacy_opt),
+    }
+    legacy_ckpt = replace(ckpt_off, manifest=legacy_manifest)
+
+    assert (
+        axft.restore_state_checkpoint(
+            bundle_off, legacy_ckpt, model_checkpoint_id="m-caution"
+        )
+        is ckpt_off.state
+    )
+    # Manifest must not be mutated in place.
+    assert "caution" not in legacy_ckpt.manifest["optimizer_config"]
+
+    # Strict restore rejects mismatched caution=True vs 2.x default False, and vice versa.
+    with pytest.raises(axft.OptimizerStateRestoreError, match="optimizer_config"):
+        axft.restore_state_checkpoint(
+            bundle_on, legacy_ckpt, model_checkpoint_id="m-caution"
+        )
+    with pytest.raises(axft.OptimizerStateRestoreError, match="optimizer_config"):
+        axft.restore_state_checkpoint(
+            bundle_off, ckpt_on, model_checkpoint_id="m-caution"
+        )
+    # Saved caution=True restores strictly against caution=True bundle.
+    assert (
+        axft.restore_state_checkpoint(
+            bundle_on, ckpt_on, model_checkpoint_id="m-caution"
+        )
+        is ckpt_on.state
+    )
+
+
+def test_restore_allows_unary_to_dynamic_projector_mode_and_records_informational_flag():
+    plan = tiny_plan()
+    unary_bundle = axft.compile_optimizer(
+        plan,
+        schedule=axft.ScheduleConfig(kind="constant", total_steps=6),
+        project_params_fn=lambda p: p,
+        project_params_takes_frozen=False,
+    )
+    dynamic_bundle = axft.compile_optimizer(
+        plan,
+        schedule=axft.ScheduleConfig(kind="constant", total_steps=6),
+        project_params_fn=lambda p, f: p,
+        project_params_takes_frozen=True,
+    )
+    no_proj_bundle = axft.compile_optimizer(
+        plan,
+        schedule=axft.ScheduleConfig(kind="constant", total_steps=6),
+    )
+    assert unary_bundle.manifest()["project_params_takes_frozen"] is False
+    assert dynamic_bundle.manifest()["project_params_takes_frozen"] is True
+    assert no_proj_bundle.manifest()["project_params_takes_frozen"] is False
+
+    unary_ckpt = axft.make_state_checkpoint(
+        unary_bundle, unary_bundle.init(plan.trainable), model_checkpoint_id="m-proj"
+    )
+    dynamic_ckpt = axft.make_state_checkpoint(
+        dynamic_bundle,
+        dynamic_bundle.init(plan.trainable),
+        model_checkpoint_id="m-proj",
+    )
+
+    # Informational project_params_takes_frozen allows strict unary <-> dynamic resume.
+    assert (
+        axft.restore_state_checkpoint(
+            dynamic_bundle, unary_ckpt, model_checkpoint_id="m-proj"
+        )
+        is unary_ckpt.state
+    )
+    assert (
+        axft.restore_state_checkpoint(
+            unary_bundle, dynamic_ckpt, model_checkpoint_id="m-proj"
+        )
+        is dynamic_ckpt.state
+    )
+    # Omitting project_params_fn entirely is still rejected via has_project_params_fn.
+    with pytest.raises(axft.OptimizerStateRestoreError, match="has_project_params_fn"):
+        axft.restore_state_checkpoint(
+            no_proj_bundle, dynamic_ckpt, model_checkpoint_id="m-proj"
+        )

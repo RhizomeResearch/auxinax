@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal, NamedTuple
@@ -14,6 +15,7 @@ from auxinax.optim.adam import ScaleByAdamState
 from auxinax.optim.adam8 import QuantizedBlocks, tree_state_nbytes
 from auxinax.optim.muon import MuonState
 from auxinax.schedules.schedulefree import ScheduleFreeState
+from auxinax.utils import _AUXINAX_SKIP_FILE_PREFIXES
 
 from ._protocols import FineTunePlanProtocol
 from ._state_tree import _format_tokens, _is_state_leaf, _path_leaves, _path_tokens
@@ -249,6 +251,32 @@ def reconfigure_optimizer(
         schedule_counter_behavior=_counter_behavior(counter_policy, state_policy),
         clock_behavior=transfer.clocks,
     )
+    if (
+        old_bundle.project_params_fn is not None
+        and new_bundle.project_params_fn is None
+    ):
+        warnings.warn(
+            "reconfigure_optimizer migrated from a bundle with project_params_fn "
+            "to a bundle with project_params_fn=None; pass project_params_fn "
+            "(and project_params_takes_frozen if applicable) when compiling "
+            "new_bundle if parameter projection should remain active.",
+            UserWarning,
+            skip_file_prefixes=_AUXINAX_SKIP_FILE_PREFIXES,
+        )
+    elif (
+        old_bundle.project_params_fn is not None
+        and new_bundle.project_params_fn is not None
+        and old_bundle.project_params_takes_frozen
+        != new_bundle.project_params_takes_frozen
+    ):
+        warnings.warn(
+            "reconfigure_optimizer changed project_params_takes_frozen from "
+            f"{old_bundle.project_params_takes_frozen} to "
+            f"{new_bundle.project_params_takes_frozen}; ensure training steps and "
+            "evaluation views supply `frozen` matching the new bundle.",
+            UserWarning,
+            skip_file_prefixes=_AUXINAX_SKIP_FILE_PREFIXES,
+        )
     return new_bundle, transfer.state, report
 
 

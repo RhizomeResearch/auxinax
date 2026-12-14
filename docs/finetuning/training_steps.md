@@ -358,15 +358,29 @@ stateful example.
 ## Feasibility projection
 
 To keep parameters inside a feasible set on every commit (for example clamping QAT latent weights to quantizer bounds
-and scales above `eps`), bind an idempotent `project_params_fn: Trainable -> Trainable` on `compile_optimizer`:
+and scales above `eps`), bind an idempotent `project_params_fn` on `compile_optimizer`:
 
-- **Single surface across loops and steps:** `optim.apply_updates(params, updates, *, key=None, stochastic=None)`
-  applies updates and runs `project_params_fn` (all 14 parameter-updating step factories delegate to it).
+- **Unary vs. dynamic `frozen` projection:** By default (`project_params_takes_frozen=False`), `project_params_fn` takes
+  `(trainable) -> trainable`. For partitioned QAT plans whose quantizer scales live in `plan.frozen`, pass a
+  two-argument projector such as `lignax.clip_latent` with `project_params_takes_frozen=True` so `plan.frozen` stays a
+  dynamic JIT argument instead of embedding gigabytes of frozen blockwise scales as XLA constants.
+- **Single surface across loops and steps:**
+  `optim.apply_updates(params, updates, *, key=None, stochastic=None, frozen=...)` applies updates and runs
+  `project_params_fn`. All 14 parameter-updating step factories support unary projection, while dynamic
+  `project_params_takes_frozen=True` requires `make_finetune_update_step` or `make_finetune_sam_step` (the 12
+  non-composite builders raise `ValueError` at build time rather than binding batch data as `frozen`). In custom loops,
+  pass `frozen=plan.frozen` to `optim.update` / `optim.update_with_status` and `optim.apply_updates` (omitting `frozen`
+  raises `ValueError` whenever projection needs it; explicit `frozen=None` is accepted on all-trainable trees).
+- **Quantized-closure warning on plan-closing helpers:** Passing a plan whose `plan.frozen` carries quantized `lignax`
+  arrays (`QArray`, `StaticQuantizer`, `LearnedQuantizer`, frozen `FakeQuantized`, or Meristax `_FixedCodes`) to any
+  plan-closing builder (`make_plan_*`, `make_meristax_update_step`, `make_sam_step`, `make_stateful_sam_step`) emits a
+  `UserWarning` recommending `make_finetune_update_step` / `make_finetune_sam_step` with `plan.frozen` passed
+  dynamically.
 - **Trace-time validation and overflow safety:** Changing PyTree structure, `None`/`MaskedNode` positions, shapes, or
   dtypes raises `ValueError`. Pre-projection `+/-inf` or `NaN` values are preserved elementwise so saturating
   projections such as `jnp.clip` never mask an overflow into a finite commit on guarded steps. On master-parameter runs,
   projection runs in FP32 before casting down to visible weights.
-- **No `plan.frozen` retention:** `project_params_fn` operates strictly on `trainable`, and EMA, SWA, and Schedule-Free
+- **No `plan.frozen` retention:** `OptimizerBundle` never retains `plan.frozen`, and EMA, SWA, and Schedule-Free
   evaluation views stay feasible automatically
   ([averaging](averaging.md#feasibility-projection-with-ema-swa-and-schedule-free)).
 
@@ -392,6 +406,59 @@ proj_trainable, proj_opt_state, _ = proj_step(
 assert all(
     float(jnp.max(jnp.abs(leaf))) <= 0.5 for leaf in jax.tree.leaves(proj_trainable)
 )
+```
+
+With dynamic `frozen` projection (`project_params_takes_frozen=True`) and `make_finetune_update_step`:
+
+```python docs-test:requires=lignax,meristax,equinox
+import lignax
+import meristax.quantize as mxq
+
+dyn_spec = lignax.QSpec(
+    encoding=lignax.Encoding(
+        format=lignax.IntFormat(bits=4, signed=True),
+        scales=(
+            lignax.ScaleLevel(
+                granularity=lignax.Block(axis=-1, size=16),
+                scale_dtype="float32",
+                symmetric=False,
+            ),
+        ),
+    ),
+    range=lignax.Learned(init="minmax", grad_scale="lsq"),
+    rounding="nearest",
+)
+dyn_qat_model = lignax.prepare(
+    model, mxq.weight_plan(model, dyn_spec, min_in_features=16)
+)
+dyn_plan = mxft.prepare_finetune(
+    dyn_qat_model, trainable=mxft.TrainableSpec(mode="full")
+)
+dyn_optim = axft.compile_optimizer(
+    dyn_plan,
+    recipe=axft.qat_adamw(total_steps=4, base_lr=1e-3),
+    project_params_fn=lignax.clip_latent,
+    project_params_takes_frozen=True,
+)
+
+
+def dyn_loss(m, model_state, forward_key, batch_x, batch_y):
+    del forward_key
+    logits = jax.vmap(
+        lambda x: mxq.call_resolved(m, lambda mod: mod(x, inference=True))
+    )(batch_x)
+    return (
+        optax.softmax_cross_entropy_with_integer_labels(logits, batch_y).mean(),
+        model_state,
+    )
+
+
+dyn_step = eqx.filter_jit(axft.make_finetune_update_step(dyn_loss, dyn_optim))
+dyn_state = axft.init_finetune_step_state(dyn_optim, dyn_plan.trainable, rng_seed=0)
+dyn_trainable, dyn_state, dyn_info = dyn_step(
+    dyn_plan.trainable, dyn_state, dyn_plan.frozen, images, labels
+)
+assert bool(dyn_info.update_applied) and jnp.isfinite(dyn_info.value)
 ```
 
 ## When an update is rejected

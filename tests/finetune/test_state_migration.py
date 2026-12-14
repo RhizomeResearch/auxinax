@@ -1288,3 +1288,180 @@ def test_hybrid_qat_to_adamw_e2eqp_preserves_adam_clock_and_resets_mismatched_cl
     assert jnp.all(adam_reset.mu["scale"] == 0.0)
     assert jnp.all(adam_reset.mu["zp"] == 0.0)
     assert rep_reset.clock_behavior["optimizer_algorithm_schedule"] == "reset"
+
+
+def test_qat_caution_toggle_preserves_factorized_layout_ema_swa_and_coordinates():
+    from auxinax.finetune.builders import _FactorizedAdamWState
+
+    plan = TinyPlan(
+        trainable={
+            "w1": jnp.full((2, 2), 1.0, dtype=jnp.float32),
+            "w2": jnp.full((2, 2), 2.0, dtype=jnp.float32),
+            "scale": jnp.full((2, 1), 0.5, dtype=jnp.float32),
+        },
+        labels={"w1": "latent", "w2": "latent", "scale": "quant_scale"},
+        group_specs={
+            "latent": TinyGroup("latent", "backbone", 0, 1.0, True, ("quant.latent",)),
+            "quant_scale": TinyGroup(
+                "quant_scale", "quant.scale", 0, 1.0, False, ("quant.scale",)
+            ),
+        },
+    )
+    common = {
+        "ema": axft.EMAConfig(enabled=True, decay=0.5),
+        "swa": axft.SWAConfig(enabled=True, start_step=0, frequency=1),
+    }
+    b_off = axft.compile_optimizer(
+        plan, recipe=axft.qat_adamw(total_steps=10, caution=False), **common
+    )
+    b_on = axft.compile_optimizer(
+        plan, recipe=axft.qat_adamw(total_steps=10, caution=True), **common
+    )
+    st_off = b_off.init(plan.trainable)
+    assert any(
+        isinstance(x, _FactorizedAdamWState)
+        for x in jax.tree.leaves(
+            st_off, is_leaf=lambda x: isinstance(x, _FactorizedAdamWState)
+        )
+    )
+    g1 = {
+        "w1": jnp.full((2, 2), 0.4, dtype=jnp.float32),
+        "w2": jnp.full((2, 2), -0.7, dtype=jnp.float32),
+        "scale": jnp.full((2, 1), 0.2, dtype=jnp.float32),
+    }
+    p = plan.trainable
+    for _ in range(2):
+        u, st_off = b_off.update(g1, st_off, p)
+        p = b_off.apply_updates(p, u, stochastic=False)
+
+    # Toggle caution False -> True: exact same_layout preserves EMA/SWA & moments cleanly.
+    _, st_on, rep_on = axft.reconfigure_optimizer(
+        old_plan=plan,
+        old_bundle=b_off,
+        old_state=st_off,
+        new_plan=plan,
+        new_bundle=b_on,
+        counter_policy="continue_global_step",
+    )
+    assert rep_on.clock_behavior["averaging"] == "preserved"
+    assert jnp.allclose(st_on.ema_params["w1"], st_off.ema_params["w1"])
+    assert jnp.allclose(st_on.swa_params["w2"], st_off.swa_params["w2"])
+    assert int(st_on.ema_count) == int(st_off.ema_count) == 2
+
+    # Toggle back True -> False and verify next update on two same-shaped leaves matches.
+    _, st_back, _ = axft.reconfigure_optimizer(
+        old_plan=plan,
+        old_bundle=b_on,
+        old_state=st_on,
+        new_plan=plan,
+        new_bundle=b_off,
+        counter_policy="continue_global_step",
+    )
+    g2 = {
+        "w1": jnp.full((2, 2), 0.15, dtype=jnp.float32),
+        "w2": jnp.full((2, 2), -0.35, dtype=jnp.float32),
+        "scale": jnp.full((2, 1), 0.05, dtype=jnp.float32),
+    }
+    u_ref, _ = b_off.update(g2, st_off, p)
+    u_back, _ = b_off.update(g2, st_back, p)
+    assert jnp.allclose(u_back["w1"], u_ref["w1"], atol=1e-6)
+    assert jnp.allclose(u_back["w2"], u_ref["w2"], atol=1e-6)
+    assert not jnp.allclose(u_back["w1"], u_back["w2"])
+
+
+def test_reconfigure_and_transfer_warn_on_projection_drop_or_mode_change_only_after_strict_checks():
+    import warnings
+
+    plan = tiny_plan()
+    b_none = axft.compile_optimizer(
+        plan, schedule=axft.ScheduleConfig(kind="constant", total_steps=6)
+    )
+    b_unary = axft.compile_optimizer(
+        plan,
+        schedule=axft.ScheduleConfig(kind="constant", total_steps=6),
+        project_params_fn=lambda p: p,
+        project_params_takes_frozen=False,
+    )
+    b_dyn = axft.compile_optimizer(
+        plan,
+        schedule=axft.ScheduleConfig(kind="constant", total_steps=6),
+        project_params_fn=lambda p, f: p,
+        project_params_takes_frozen=True,
+    )
+    st_none = b_none.init(plan.trainable)
+    st_unary = b_unary.init(plan.trainable)
+    st_dyn = b_dyn.init(plan.trainable)
+
+    # 1. Dropping projection emits UserWarning with external-frame attribution on both APIs.
+    for fn in (axft.reconfigure_optimizer, axft.transfer_optimizer_state):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            fn(
+                old_plan=plan,
+                old_bundle=b_unary,
+                old_state=st_unary,
+                new_plan=plan,
+                new_bundle=b_none,
+            )
+        assert len(caught) == 1
+        assert caught[0].category is UserWarning
+        assert caught[0].filename == __file__
+        assert "project_params_fn=None" in str(caught[0].message)
+
+    # 2. Flipping unary <-> dynamic emits UserWarning with external-frame attribution.
+    for old_b, old_st, new_b in ((b_unary, st_unary, b_dyn), (b_dyn, st_dyn, b_unary)):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            axft.transfer_optimizer_state(
+                old_plan=plan,
+                old_bundle=old_b,
+                old_state=old_st,
+                new_plan=plan,
+                new_bundle=new_b,
+            )
+        assert len(caught) == 1
+        assert caught[0].category is UserWarning
+        assert caught[0].filename == __file__
+        assert "project_params_takes_frozen" in str(caught[0].message)
+
+    # 3. Same projection mode or None -> projected emits zero warnings.
+    for old_b, old_st, new_b in (
+        (b_unary, st_unary, b_unary),
+        (b_dyn, st_dyn, b_dyn),
+        (b_none, st_none, b_dyn),
+    ):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            axft.reconfigure_optimizer(
+                old_plan=plan,
+                old_bundle=old_b,
+                old_state=old_st,
+                new_plan=plan,
+                new_bundle=new_b,
+            )
+        assert caught == []
+
+    # 4. Strict ValueError (incompatible shared parameter shape) emits ZERO preceding warning.
+    bad_plan = TinyPlan(
+        trainable={
+            **plan.trainable,
+            "head": {"w": jnp.ones((4, 1), dtype=jnp.float32)},
+        },
+        labels=plan.labels,
+        group_specs=plan.group_specs,
+    )
+    b_bad = axft.compile_optimizer(
+        bad_plan, schedule=axft.ScheduleConfig(kind="constant", total_steps=6)
+    )
+    with warnings.catch_warnings(record=True) as caught_err:
+        warnings.simplefilter("always")
+        with pytest.raises(ValueError, match="incompatible shared parameter leaves"):
+            axft.reconfigure_optimizer(
+                old_plan=plan,
+                old_bundle=b_dyn,
+                old_state=st_dyn,
+                new_plan=bad_plan,
+                new_bundle=b_bad,
+                strict=True,
+            )
+    assert caught_err == []

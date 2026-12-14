@@ -491,7 +491,7 @@ def test_project_params_fn_with_ema_swa_schedule_free_bind_eval_and_no_frozen_re
         }
         calls["count"] = 0
         sf_updates, sf_state = sf_bundle.update(grads, sf_state, plan.trainable)
-        # Schedule-Free calls project_fn once inside schedule_free; averaging does NOT double-project
+        # Schedule-Free calls project_params_fn once inside schedule_free; averaging does NOT double-project
         # when source_view == "optimizer" (and each enabled schedule_free_eval resolves once).
         expected_calls = 1 if sf_source == "optimizer" else 3
         assert calls["count"] == expected_calls
@@ -573,3 +573,421 @@ def test_master_param_projection_runs_in_fp32_before_bf16_cast_and_rolls_back_no
     assert not bool(info2.all_finite)
     assert_tree_allclose(vis2, plan.trainable)
     assert_tree_allclose(ss2.master_params, init_ss.master_params)
+
+
+def _dynamic_scale_clip(params, frozen):
+    bound = frozen["frozen_slot"]["bound"].astype(jnp.float32)
+    return {
+        "w": jnp.clip(params["w"], -bound, bound).astype(params["w"].dtype),
+        "scale": jnp.maximum(
+            params["scale"], frozen["frozen_slot"]["min_scale"]
+        ).astype(params["scale"].dtype),
+        "frozen_slot": params["frozen_slot"],
+    }
+
+
+def _dynamic_plan(
+    *, dtype: Any = jnp.float32, init_val: float = 0.8, bound: float = 0.25
+):
+    frozen_payload = {
+        "bound": jnp.asarray(bound, dtype=jnp.float32),
+        "min_scale": jnp.asarray(0.2, dtype=jnp.float32),
+        "q_codes": jnp.ones((4, 4), dtype=jnp.int8),
+        "zero_point": jnp.zeros((4, 1), dtype=jnp.int32),
+        "e8m0_scale": jnp.ones((4, 1), dtype=jnp.float8_e8m0fnu),
+    }
+    none_slot = {k: None for k in frozen_payload}
+    return TinyPlan(
+        trainable={
+            "w": jnp.full((4, 4), init_val, dtype=dtype),
+            "scale": jnp.full((4, 1), init_val, dtype=dtype),
+            "frozen_slot": none_slot,
+        },
+        labels={
+            "w": "backbone_no_decay",
+            "scale": "quant_scale",
+            "frozen_slot": dict(none_slot),
+        },
+        group_specs={
+            "backbone_no_decay": TinyGroup(
+                "backbone_no_decay",
+                role="backbone",
+                depth=0,
+                lr_multiplier=1.0,
+                weight_decay=False,
+                tags=("quant.latent",),
+            ),
+            "quant_scale": TinyGroup(
+                "quant_scale",
+                role="backbone",
+                depth=0,
+                lr_multiplier=1.0,
+                weight_decay=False,
+                tags=("quant.scale",),
+            ),
+        },
+        frozen={"w": None, "scale": None, "frozen_slot": frozen_payload},
+    )
+
+
+def test_dynamic_frozen_projection_ema_swa_schedule_free_and_bind_eval():
+    plan = _dynamic_plan(init_val=0.8, bound=0.25)
+    calls = {"count": 0}
+
+    def counting_dynamic(params, frozen):
+        calls["count"] += 1
+        return _dynamic_scale_clip(params, frozen)
+
+    # Validation at compile_optimizer, wrap_with_averaging (even disabled), make_averaging_eval_fn.
+    with pytest.raises(ValueError, match="project_params_fn"):
+        axft.compile_optimizer(plan, project_params_takes_frozen=True)
+    with pytest.raises(TypeError, match="project_params_takes_frozen"):
+        axft.compile_optimizer(
+            plan,
+            project_params_fn=counting_dynamic,
+            project_params_takes_frozen=1,  # type: ignore[arg-type]
+        )
+    from auxinax.finetune.averaging import make_averaging_eval_fn, wrap_with_averaging
+
+    base_tx = axft.compile_optimizer(
+        plan, schedule=axft.ScheduleConfig(kind="constant", total_steps=4)
+    ).tx
+    with pytest.raises(ValueError, match="project_params_fn"):
+        wrap_with_averaging(
+            base_tx,
+            ema=axft.EMAConfig(enabled=False),
+            swa=axft.SWAConfig(enabled=False),
+            total_steps=4,
+            project_params_takes_frozen=True,
+        )
+    with pytest.raises(ValueError, match="project_params_fn"):
+        make_averaging_eval_fn(
+            ema=axft.EMAConfig(enabled=True),
+            swa=axft.SWAConfig(enabled=False),
+            project_params_takes_frozen=True,
+        )
+
+    grads = {
+        "w": -jnp.ones((4, 4), dtype=jnp.float32),
+        "scale": jnp.ones((4, 1), dtype=jnp.float32),
+        "frozen_slot": {k: None for k in plan.frozen["frozen_slot"]},
+    }
+
+    # 1. AdamW + EMA + SWA with dynamic frozen.
+    bundle = axft.compile_optimizer(
+        plan,
+        optimizer=axft.OptimizerConfig(base_lr=0.1, weight_decay=0.0),
+        schedule=axft.ScheduleConfig(kind="constant", total_steps=6),
+        ema=axft.EMAConfig(enabled=True, decay=0.5),
+        swa=axft.SWAConfig(enabled=True, start_step=0, frequency=1),
+        project_params_fn=counting_dynamic,
+        project_params_takes_frozen=True,
+    )
+    assert bundle.manifest()["has_project_params_fn"] is True
+    assert bundle.manifest()["project_params_takes_frozen"] is True
+    state = bundle.init(plan.trainable)
+
+    # Omitting frozen fails on update, update_with_status, and apply_updates,
+    # while eval_params(..., view="optimizer") succeeds without frozen.
+    with pytest.raises(ValueError, match="frozen"):
+        bundle.update(grads, state, plan.trainable)
+    with pytest.raises(ValueError, match="frozen"):
+        bundle.update_with_status(grads, state, plan.trainable)
+    with pytest.raises(ValueError, match="frozen"):
+        bundle.apply_updates(plan.trainable, grads, stochastic=False)
+    raw = bundle.eval_params(plan.trainable, state, view="optimizer")
+    assert jnp.array_equal(raw["w"], plan.trainable["w"])
+
+    calls["count"] = 0
+    updates, state, status = bundle.update_with_status(
+        grads, state, plan.trainable, frozen=plan.frozen
+    )
+    assert bool(status.update_applied)
+    assert calls["count"] == 1
+    params = bundle.apply_updates(
+        plan.trainable, updates, stochastic=False, frozen=plan.frozen
+    )
+    assert float(jnp.max(jnp.abs(params["w"]))) <= 0.25 + 1e-6
+
+    ckpt = axft.make_state_checkpoint(bundle, state, model_checkpoint_id="m-dyn")
+    for view in ("ema", "swa"):
+        with pytest.raises(ValueError, match="frozen"):
+            bundle.eval_params(params, state, view=view)
+        ev = bundle.eval_params(params, state, view=view, frozen=plan.frozen)
+        assert float(jnp.max(jnp.abs(ev["w"]))) <= 0.25 + 1e-6
+        bound_view = axft.bind_evaluation_view(
+            bundle,
+            plan,
+            params,
+            ckpt,
+            view=view,
+            model_checkpoint_id="m-dyn",
+            optimizer_checkpoint_id="opt-dyn",
+            applied_updates=1,
+        )
+        assert float(jnp.max(jnp.abs(bound_view.trainable["w"]))) <= 0.25 + 1e-6
+
+    # 2. Schedule-Free + EMA + SWA (both source views) with dynamic frozen.
+    for sf_source in ("optimizer", "schedule_free_eval"):
+        sf_bundle = axft.compile_optimizer(
+            plan,
+            method=axft.ScheduleFreeConfig(),
+            optimizer=axft.OptimizerConfig(base_lr=0.1, weight_decay=0.0),
+            schedule=axft.ScheduleConfig(kind="constant", total_steps=6),
+            ema=axft.EMAConfig(enabled=True, decay=0.5, source_view=sf_source),
+            swa=axft.SWAConfig(
+                enabled=True, start_step=0, frequency=1, source_view=sf_source
+            ),
+            project_params_fn=counting_dynamic,
+            project_params_takes_frozen=True,
+        )
+        sf_state = sf_bundle.init(plan.trainable)
+        with pytest.raises(ValueError, match="frozen"):
+            sf_bundle.update(grads, sf_state, plan.trainable)
+        calls["count"] = 0
+        sf_updates, sf_state = sf_bundle.update(
+            grads, sf_state, plan.trainable, frozen=plan.frozen
+        )
+        expected_calls = 1 if sf_source == "optimizer" else 3
+        assert calls["count"] == expected_calls
+        # apply_updates skips projection under Schedule-Free and accepts/ignores frozen.
+        calls["count"] = 0
+        sf_params = sf_bundle.apply_updates(
+            plan.trainable, sf_updates, stochastic=False
+        )
+        assert calls["count"] == 0
+        for view in ("schedule_free", "ema", "swa"):
+            ev = sf_bundle.eval_params(
+                sf_params, sf_state, view=view, frozen=plan.frozen
+            )
+            assert float(jnp.max(jnp.abs(ev["w"]))) <= 0.25 + 1e-6
+        assert jnp.array_equal(
+            sf_bundle.eval_params(sf_params, sf_state, view="optimizer")["w"],
+            sf_params["w"],
+        )
+
+    # 3. Plain AdamW (no averaging, no Schedule-Free): update discards frozen, apply_updates requires it.
+    plain_bundle = axft.compile_optimizer(
+        plan,
+        optimizer=axft.OptimizerConfig(base_lr=0.1, weight_decay=0.0),
+        schedule=axft.ScheduleConfig(kind="constant", total_steps=6),
+        project_params_fn=counting_dynamic,
+        project_params_takes_frozen=True,
+    )
+    plain_state = plain_bundle.init(plan.trainable)
+    u_plain, plain_state = plain_bundle.update(
+        grads, plain_state, plan.trainable, frozen=plan.frozen
+    )
+    with pytest.raises(ValueError, match="frozen"):
+        plain_bundle.apply_updates(plan.trainable, u_plain, stochastic=False)
+    p_plain = plain_bundle.apply_updates(
+        plan.trainable, u_plain, stochastic=False, frozen=plan.frozen
+    )
+    assert float(jnp.max(jnp.abs(p_plain["w"]))) <= 0.25 + 1e-6
+
+
+@pytest.mark.parametrize("use_flora", [False, True], ids=["dense_acc", "flora_acc"])
+def test_dynamic_frozen_schedule_free_with_accumulation_and_non_float_frozen_leaves(
+    use_flora,
+):
+    # Dedicated 8x8 plan so Flora sketches w while keeping 2D scale dense; frozen carries
+    # int8 codes, int32 zero points, and float8_e8m0fnu scales through closure_convert.
+    frozen_payload = {
+        "bound": jnp.asarray(0.25, dtype=jnp.float32),
+        "min_scale": jnp.asarray(0.2, dtype=jnp.float32),
+        "q_codes": jnp.ones((8, 8), dtype=jnp.int8),
+        "zero_point": jnp.zeros((8, 1), dtype=jnp.int32),
+        "e8m0_scale": jnp.ones((8, 1), dtype=jnp.float8_e8m0fnu),
+    }
+    none_slot = {k: None for k in frozen_payload}
+    plan = TinyPlan(
+        trainable={
+            "w": jnp.full((8, 8), 0.8, dtype=jnp.float32),
+            "scale": jnp.full((8, 1), 0.8, dtype=jnp.float32),
+            "frozen_slot": none_slot,
+        },
+        labels={
+            "w": "backbone_no_decay",
+            "scale": "quant_scale",
+            "frozen_slot": dict(none_slot),
+        },
+        group_specs={
+            "backbone_no_decay": TinyGroup(
+                "backbone_no_decay", "backbone", 0, 1.0, False, ("quant.latent",)
+            ),
+            "quant_scale": TinyGroup(
+                "quant_scale", "backbone", 0, 1.0, False, ("quant.scale",)
+            ),
+        },
+        frozen={"w": None, "scale": None, "frozen_slot": frozen_payload},
+    )
+    acc = (
+        axft.AccumulationConfig(steps=2, flora_rank=2, flora_min_dim=4)
+        if use_flora
+        else axft.AccumulationConfig(steps=2)
+    )
+    bundle = axft.compile_optimizer(
+        plan,
+        method=axft.ScheduleFreeConfig(),
+        optimizer=axft.OptimizerConfig(base_lr=0.1, weight_decay=0.0),
+        schedule=axft.ScheduleConfig(kind="constant", total_steps=6),
+        accumulation=acc,
+        project_params_fn=_dynamic_scale_clip,
+        project_params_takes_frozen=True,
+    )
+
+    def loss(model, model_state, key):
+        del key
+        val = -jnp.sum(model["w"]) + jnp.sum(model["scale"])
+        return val, model_state
+
+    step = jax.jit(axft.make_finetune_update_step(loss, bundle))
+    step_state = axft.init_finetune_step_state(bundle, plan.trainable)
+    params = plan.trainable
+    # Window 1 with bound=0.25 (2 microsteps).
+    params, step_state, info1 = step(params, step_state, plan.frozen)
+    assert not bool(info1.update_applied)
+    params, step_state, info2 = step(params, step_state, plan.frozen)
+    assert bool(info2.update_applied)
+    assert float(jnp.max(jnp.abs(params["w"]))) <= 0.25 + 1e-5
+
+    # Window 2 with tighter dynamic bound=0.12 without recompiling!
+    tighter_frozen = {
+        "w": None,
+        "scale": None,
+        "frozen_slot": {
+            **frozen_payload,
+            "bound": jnp.asarray(0.12, dtype=jnp.float32),
+        },
+    }
+    params, step_state, info3 = step(params, step_state, tighter_frozen)
+    assert not bool(info3.update_applied)
+    params, step_state, info4 = step(params, step_state, tighter_frozen)
+    assert bool(info4.update_applied)
+    # Schedule-Free projects z_2 to the tighter 0.12 bound, interpolates y_2 = b1*x_2 + (1-b1)*z_2
+    # strictly below Window 1's 0.25 bound, and projects the evaluation view to <= 0.12.
+    from auxinax.schedules.schedulefree import ScheduleFreeState
+
+    sf_state = next(
+        x
+        for x in jax.tree.leaves(
+            step_state.optimizer_state,
+            is_leaf=lambda x: isinstance(x, ScheduleFreeState),
+        )
+        if isinstance(x, ScheduleFreeState)
+    )
+    assert float(jnp.max(jnp.abs(sf_state.z["w"]))) <= 0.12 + 1e-5
+    assert float(jnp.max(jnp.abs(params["w"]))) < 0.20
+    sf_eval = bundle.eval_params(
+        params, step_state.optimizer_state, view="schedule_free", frozen=tighter_frozen
+    )
+    assert float(jnp.max(jnp.abs(sf_eval["w"]))) <= 0.12 + 1e-5
+
+
+def test_dynamic_frozen_bf16_masters_custom_unary_eval_fn_and_explicit_none():
+    # 1. BF16 mixed precision: FP32 master params are projected dynamically with frozen.
+    plan = _dynamic_plan(dtype=jnp.bfloat16, init_val=0.6, bound=0.33333334)
+    seen_dtypes: list[Any] = []
+
+    def inspect_dynamic(params, frozen):
+        seen_dtypes.append(params["w"].dtype)
+        return _dynamic_scale_clip(params, frozen)
+
+    bundle = axft.compile_optimizer(
+        plan,
+        optimizer=axft.OptimizerConfig(base_lr=0.1, b1=0.0, b2=0.0, weight_decay=0.0),
+        schedule=axft.ScheduleConfig(kind="constant", total_steps=4),
+        precision=axft.bf16_mixed_precision(),
+        project_params_fn=inspect_dynamic,
+        project_params_takes_frozen=True,
+    )
+
+    def loss(model, model_state, key):
+        del key
+        return -jnp.sum(model["w"].astype(jnp.float32)), model_state
+
+    step = axft.make_finetune_update_step(loss, bundle)
+    ss = axft.init_finetune_step_state(bundle, plan.trainable)
+    vis, ss, info = step(plan.trainable, ss, plan.frozen)
+    assert bool(info.all_finite)
+    assert seen_dtypes == [jnp.float32]
+    np.testing.assert_allclose(ss.master_params["w"], 0.33333334, rtol=1e-6)
+    np.testing.assert_array_equal(vis["w"], ss.master_params["w"].astype(jnp.bfloat16))
+
+    # 2. Custom 3-argument EvalFn remains backward compatible when project_params_takes_frozen=False.
+    from dataclasses import replace
+
+    unary_calls = {"count": 0}
+
+    def custom_three_arg_eval(params, state, view):
+        del state, view
+        unary_calls["count"] += 1
+        return params
+
+    base_bundle = axft.compile_optimizer(
+        plan,
+        schedule=axft.ScheduleConfig(kind="constant", total_steps=4),
+        project_params_fn=_clip_projection(0.25),
+    )
+    custom_bundle = replace(
+        base_bundle,
+        eval_fn=custom_three_arg_eval,
+        eval_views=("optimizer", "custom"),
+        default_eval_view="custom",
+    )
+    out = custom_bundle.eval_params(
+        plan.trainable, custom_bundle.init(plan.trainable), view="custom"
+    )
+    assert unary_calls["count"] == 1
+    assert out is plan.trainable
+
+    from auxinax.finetune.averaging import make_averaging_eval_fn, wrap_with_averaging
+
+    avg_eval = make_averaging_eval_fn(
+        ema=axft.EMAConfig(enabled=True, decay=0.5),
+        swa=axft.SWAConfig(enabled=False),
+        inner_eval_fn=custom_three_arg_eval,
+        project_params_fn=_clip_projection(0.25),
+        project_params_takes_frozen=False,
+    )
+    avg_tx = wrap_with_averaging(
+        base_bundle.tx,
+        ema=axft.EMAConfig(enabled=True, decay=0.5),
+        swa=axft.SWAConfig(enabled=False),
+        total_steps=4,
+        project_params_fn=_clip_projection(0.25),
+        project_params_takes_frozen=False,
+    )
+    avg_state = avg_tx.init(plan.trainable)
+    assert avg_eval(plan.trainable, avg_state, "custom") is plan.trainable
+    assert unary_calls["count"] == 2
+
+    # 3. Explicit frozen=None reaches 2-arg projector (distinct from omitted _UNSET).
+    seen_none = {"ok": False}
+
+    def accept_none(params, frozen):
+        assert frozen is None
+        seen_none["ok"] = True
+        return params
+
+    none_bundle = axft.compile_optimizer(
+        plan,
+        schedule=axft.ScheduleConfig(kind="constant", total_steps=4),
+        ema=axft.EMAConfig(enabled=True, decay=0.5),
+        project_params_fn=accept_none,
+        project_params_takes_frozen=True,
+    )
+    none_state = none_bundle.init(plan.trainable)
+    grads = jax.tree.map(
+        lambda x: None if x is None else jnp.zeros_like(x),
+        plan.trainable,
+        is_leaf=lambda x: x is None,
+    )
+    u, none_state = none_bundle.update(grads, none_state, plan.trainable, frozen=None)
+    assert seen_none["ok"] is True
+    seen_none["ok"] = False
+    p_out = none_bundle.apply_updates(plan.trainable, u, stochastic=False, frozen=None)
+    assert seen_none["ok"] is True
+    seen_none["ok"] = False
+    none_bundle.eval_params(p_out, none_state, view="ema", frozen=None)
+    assert seen_none["ok"] is True

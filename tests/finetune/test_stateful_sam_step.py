@@ -356,3 +356,98 @@ def test_sam_excludes_quant_params_by_default_and_honors_perturb_quant_params(cf
         else:
             assert scale_delta == 0.0
             assert zp_delta == 0.0
+
+
+def test_finetune_sam_step_dynamic_frozen_projection_no_const_capture_and_bf16_masters():
+    from .helpers import TinyGroup, TinyPlan
+
+    sentinel = jnp.full((4, 4), 54321.25, dtype=jnp.float32)
+    plan = TinyPlan(
+        trainable={
+            "w": jnp.full((4, 4), 0.9, dtype=jnp.bfloat16),
+            "frozen_scale": {"bound": None, "sentinel": None},
+        },
+        frozen={
+            "w": None,
+            "frozen_scale": {
+                "bound": jnp.asarray(0.25, dtype=jnp.float32),
+                "sentinel": sentinel,
+            },
+        },
+        labels={"w": "latent", "frozen_scale": {"bound": None, "sentinel": None}},
+        group_specs={
+            "latent": TinyGroup("latent", "backbone", 0, 1.0, False, ("quant.latent",))
+        },
+    )
+    traces = {"count": 0}
+    seen_dtypes = []
+
+    def dynamic_project(params, frozen):
+        traces["count"] += 1
+        seen_dtypes.append(params["w"].dtype)
+        bound = frozen["frozen_scale"]["bound"]
+        return {
+            "w": jnp.clip(params["w"], -bound, bound).astype(params["w"].dtype),
+            "frozen_scale": params["frozen_scale"],
+        }
+
+    bundle = axft.compile_optimizer(
+        plan,
+        optimizer=axft.OptimizerConfig(base_lr=0.1, b1=0.0, b2=0.0, weight_decay=0.0),
+        schedule=axft.ScheduleConfig(kind="constant", total_steps=6),
+        ema=axft.EMAConfig(enabled=True, decay=0.5),
+        precision=axft.bf16_mixed_precision(),
+        project_params_fn=dynamic_project,
+        project_params_takes_frozen=True,
+    )
+
+    def loss_fn(model, model_state, key, scale_factor=1.0):
+        del key
+        return -scale_factor * jnp.sum(model["w"].astype(jnp.float32)), model_state
+
+    raw_step = axft.make_finetune_sam_step(
+        plan=plan, base_optimizer=bundle, loss_fn=loss_fn
+    )
+    step = jax.jit(raw_step, donate_argnums=(0, 1))
+    ss = axft.init_finetune_step_state(bundle, plan.trainable)
+
+    jaxpr = jax.make_jaxpr(raw_step)(plan.trainable, ss, plan.frozen)
+    assert not any(
+        getattr(c, "shape", None) == sentinel.shape and bool(jnp.allclose(c, sentinel))
+        for c in jaxpr.consts
+    )
+    assert seen_dtypes and all(dt == jnp.float32 for dt in seen_dtypes)
+
+    p1, ss, info1 = step(plan.trainable, ss, plan.frozen)
+    assert bool(info1.all_finite)
+    assert all(dt == jnp.float32 for dt in seen_dtypes)
+    traces_after_first = traces["count"]
+    assert traces_after_first >= 1
+    assert float(jnp.max(jnp.abs(ss.master_params["w"]))) <= 0.25 + 1e-6
+    assert p1["w"].dtype == jnp.bfloat16
+
+    tighter_frozen = {
+        "w": None,
+        "frozen_scale": {
+            "bound": jnp.asarray(0.125, dtype=jnp.float32),
+            "sentinel": sentinel,
+        },
+    }
+    p2, ss, info2 = step(p1, ss, tighter_frozen)
+    assert bool(info2.all_finite)
+    assert traces["count"] == traces_after_first
+    assert float(jnp.max(jnp.abs(ss.master_params["w"]))) <= 0.125 + 1e-6
+    assert float(jnp.max(jnp.abs(p2["w"].astype(jnp.float32)))) <= 0.125 + 1e-3
+    ema_view = bundle.eval_params(
+        p2, ss.optimizer_state, view="ema", frozen=tighter_frozen
+    )
+    assert float(jnp.max(jnp.abs(ema_view["w"]))) <= 0.125 + 1e-3
+
+    # Non-finite gradient rollback under donate_argnums=(0, 1) preserves params and masters.
+    p2_snap = p2["w"].copy()
+    m2_snap = ss.master_params["w"].copy()
+    p3, ss, info3 = step(p2, ss, tighter_frozen, jnp.asarray(jnp.nan))
+    assert not bool(info3.all_finite)
+    assert not bool(info3.update_applied)
+    assert jnp.array_equal(p3["w"], p2_snap)
+    assert jnp.array_equal(ss.master_params["w"], m2_snap)

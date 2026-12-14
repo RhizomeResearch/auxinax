@@ -71,18 +71,20 @@ for name, optimizer in variants.items():
     assert loss < start, name
 ```
 
-| Argument            | Default        | Meaning                                                                                                   |
-| ------------------- | -------------- | --------------------------------------------------------------------------------------------------------- |
-| `learning_rate`     | required       | Scalar or Optax schedule.                                                                                 |
-| `b1`, `b2`          | `0.9`, `0.999` | Decay rates of the first and second moments.                                                              |
-| `eps`               | `1e-8`         | Added to the denominator outside the square root.                                                         |
-| `weight_decay`      | `1e-4`         | Decoupled decay, scalar or schedule. It is multiplied by the learning rate, as in PyTorch.                |
-| `weight_decay_mask` | `None`         | Tree of booleans (or a prefix of one), or a function of the parameters returning it. `True` leaves decay. |
-| `mu_dtype`          | `None`         | Storage dtype of both moments. `None` stores FP32.                                                        |
-| `nesterov`          | `False`        | `True` gives NAdamW.                                                                                      |
-| `use_magma`         | `False`        | Enable [Magma](#magma), with `magma_p`, `magma_tau`.                                                      |
-| `axis_name`         | `None`         | Mapped axis that Magma reduces its alignment statistics over. Unused without Magma.                       |
-| `key`               | `None`         | PRNG key for BF16 moment rounding and Magma masks. `None` seeds the state from `42`.                      |
+| Argument               | Default        | Meaning                                                                                                           |
+| ---------------------- | -------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `learning_rate`        | required       | Scalar or Optax schedule.                                                                                         |
+| `b1`, `b2`             | `0.9`, `0.999` | Decay rates of the first and second moments.                                                                      |
+| `eps`                  | `1e-8`         | Added to the denominator outside the square root.                                                                 |
+| `weight_decay`         | `1e-4`         | Decoupled decay, scalar or schedule. It is multiplied by the learning rate, as in PyTorch.                        |
+| `weight_decay_mask`    | `None`         | Tree of booleans (or a prefix of one), or a function of the parameters returning it. `True` leaves decay.         |
+| `mu_dtype`             | `None`         | Storage dtype of both moments. `None` stores FP32.                                                                |
+| `nesterov`             | `False`        | `True` gives NAdamW.                                                                                              |
+| `caution`              | `False`        | Keyword-only. Enable [Cautious AdamW (`C-AdamW`)](#cautious-updates) before decoupled decay.                      |
+| `partition_axis_names` | `None`         | Keyword-only. Mapped shard axes for cautious acceptance counts; requires `caution=True`.                          |
+| `use_magma`            | `False`        | Enable [Magma](#magma), with `magma_p`, `magma_tau`. Mutually exclusive with `caution=True`.                      |
+| `axis_name`            | `None`         | Mapped axis that Magma reduces its alignment statistics over. Unused without Magma; rejected with `caution=True`. |
+| `key`                  | `None`         | PRNG key for BF16 moment rounding and Magma masks. `None` seeds the state from `42`.                              |
 
 `help(ax.adamw)` documents the remaining argument (`eps_root`) and the update equations.
 
@@ -278,25 +280,42 @@ memory cost are in [research profiles](../finetuning/research_profiles.md#magma)
 
 ## Cautious updates
 
-`ax.cautious_preconditioner` wraps a transform that produces a positive direction (one you still have to negate and
-scale), and zeroes the entries whose sign disagrees with the gradient. It then divides the tensor by the fraction of
-entries it kept, and emits zero when every entry disagrees. Chain weight decay and the negative learning rate *after*
-it, so that neither is masked:
+`ax.adamw(..., caution=True)` builds Cautious AdamW (`C-AdamW`), wrapping `ax.scale_by_adam` in
+`ax.cautious_preconditioner` prior to decoupled weight decay and learning-rate scaling so neither decay nor step-size
+scaling is masked. Inside a manual `jax.shard_map`, pass the sharded parameter axes as `partition_axis_names=` (do not
+pass `axis_name`, which belongs to Magma and is rejected when `caution=True`). `caution=True` is mutually exclusive with
+`use_magma=True` and rejects complex parameters or complex `mu_dtype`.
+
+For custom chains or per-leaf selective masking (for example leaving 1-element quantizer scales uncautious inside a
+single shared preconditioner), call `ax.cautious_preconditioner(inner, *, partition_axis_names=None, mask=None)`
+directly. It wraps a transform that produces a positive direction (one you still have to negate and scale), zeroes
+entries whose sign disagrees with the gradient, divides each masked tensor by the fraction of entries it kept, and emits
+zero when every entry disagrees:
 
 ```python
-cautious_adamw = optax.chain(
-    ax.cautious_preconditioner(ax.scale_by_adam()),
+loss, _ = fit(ax.adamw(1e-3, weight_decay=1e-2, caution=True))
+assert loss < start
+
+masked_cautious_adamw = optax.chain(
+    ax.cautious_preconditioner(
+        ax.scale_by_adam(),
+        mask={"w": True, "b": False},
+    ),
     optax.add_decayed_weights(1e-2),
     optax.scale_by_learning_rate(1e-3),
 )
-loss, _ = fit(cautious_adamw)
+loss, _ = fit(masked_cautious_adamw)
 assert loss < start
 ```
 
-The wrapped transform owns all the state. The comparison uses sign bits, so a signed zero counts. Complex parameters are
-rejected. For local shards inside a named map, pass the mesh axes that partition the tensor as `partition_axis_names` so
-the kept fraction is counted over the whole tensor ([multi-device training](../distributed.md)). `ax.soap(caution=True)`
-applies the same rule inside SOAP ([preconditioned optimizers](preconditioned.md)).
+The wrapped transform owns all the state (`ScaleByAdamState` is unchanged). In `mask=`, static `False`, `None`, or
+`optax.MaskedNode` leaves (or prefix subtrees) bypass masking at trace time with zero collectives, static `True` masks
+the subtree, a traced 0-D `jnp.bool_` array selects with `jnp.where`, and a callable `mask(params)` requires `params` at
+`update`. The comparison uses sign bits, so a signed zero counts. Complex parameters, gradients, and directions are
+rejected at `init` and `update`. For local shards inside a named map, pass the mesh axes that partition the tensor as
+`partition_axis_names` so the kept fraction is counted over the whole tensor
+([multi-device training](../distributed.md)). `ax.soap(caution=True)` applies the same rule inside SOAP
+([preconditioned optimizers](preconditioned.md)).
 
 ## Related pages
 

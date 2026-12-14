@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from importlib import metadata as importlib_metadata
 from numbers import Integral, Real
-from typing import Any, Literal, NamedTuple, cast
+from typing import Any, Literal, NamedTuple, Protocol, cast
 
 import jax
 import jax.numpy as jnp
@@ -24,8 +24,11 @@ from auxinax.optim.magma import validate_magma_args
 from auxinax.schedules.cosine_annealing import AfterEnd
 from auxinax.schedules.wsd import ScheduleShape, _validate_shape
 from auxinax.utils import (
+    _UNSET,
     AxisName,
+    ProjectParamsFn,
     _apply_validated_projection,
+    _validate_projection_mode,
     resolve_partition_norm_axis_name,
 )
 from auxinax.utils import (
@@ -306,6 +309,7 @@ class OptimizerConfig:
     magma_p: float = 0.5
     magma_tau: float = 2.0
     lora_b_lr_ratio: float | None = None
+    caution: bool = False
 
     def __post_init__(self) -> None:
         if self.base_lr <= 0.0:
@@ -323,6 +327,22 @@ class OptimizerConfig:
         validate_magma_args(self.magma_p, self.magma_tau)
         if self.lora_b_lr_ratio is not None and self.lora_b_lr_ratio <= 0.0:
             raise ValueError("lora_b_lr_ratio must be positive when provided.")
+        if type(self.caution) is not bool:
+            raise TypeError(
+                f"caution must be a bool, got {type(self.caution).__name__}."
+            )
+        if self.caution and self.use_magma:
+            raise ValueError("caution=True cannot be combined with use_magma=True.")
+        if self.caution and self.name != "adamw":
+            hint = (
+                " Use SOAPConfig(caution=True) for cautious SOAP."
+                if self.name == "soap"
+                else ""
+            )
+            raise ValueError(
+                f"OptimizerConfig(caution=True) is only supported for name='adamw', "
+                f"got {self.name!r}.{hint}"
+            )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -339,6 +359,7 @@ class OptimizerConfig:
             "magma_p": self.magma_p,
             "magma_tau": self.magma_tau,
             "lora_b_lr_ratio": self.lora_b_lr_ratio,
+            "caution": self.caution,
         }
 
     @classmethod
@@ -356,7 +377,15 @@ class OptimizerConfig:
             magma_p=data.get("magma_p", 0.5),
             magma_tau=data.get("magma_tau", 2.0),
             lora_b_lr_ratio=data.get("lora_b_lr_ratio"),
+            caution=data.get("caution", False),
         )
+
+
+# Fields added to ``OptimizerConfig.to_dict`` in 3.0.0, within schema version 1.
+# Restores compare older manifests as if they held these defaults.
+_OPTIMIZER_FIELDS_ADDED_IN_3_0 = {
+    "caution": False,
+}
 
 
 @dataclass(frozen=True)
@@ -799,10 +828,49 @@ class GroupRule:
     required: bool = False
     freeze_after_steps: int | None = None
     freeze_after_fraction: float | None = None
+    terms_any: tuple[str, ...] = ()
+    forbidden: bool = False
 
     def __post_init__(self) -> None:
-        if self.lr_multiplier <= 0.0:
-            raise ValueError("lr_multiplier must be positive.")
+        if (
+            isinstance(self.lr_multiplier, bool)
+            or not isinstance(self.lr_multiplier, Real)
+            or not math.isfinite(float(self.lr_multiplier))
+            or float(self.lr_multiplier) <= 0.0
+        ):
+            raise ValueError("lr_multiplier must be a finite positive real.")
+        if not isinstance(self.terms_any, tuple):
+            raise TypeError(
+                "terms_any must be a tuple of strings, got "
+                f"{type(self.terms_any).__name__}."
+            )
+        for term in self.terms_any:
+            if not isinstance(term, str) or not term.strip():
+                raise ValueError(
+                    "terms_any elements must be non-empty, non-whitespace strings."
+                )
+        if self.terms_any and (self.role is not None or self.tag is not None):
+            raise ValueError("terms_any is mutually exclusive with role and tag.")
+        if type(self.forbidden) is not bool:
+            raise TypeError(
+                f"forbidden must be a bool, got {type(self.forbidden).__name__}."
+            )
+        if self.forbidden:
+            if self.required:
+                raise ValueError("forbidden and required are mutually exclusive.")
+            if (
+                float(self.lr_multiplier) != 1.0
+                or self.weight_decay is not None
+                or self.weight_decay_value is not None
+                or self.optimizer is not None
+                or self.freeze_after_steps is not None
+                or self.freeze_after_fraction is not None
+            ):
+                raise ValueError(
+                    "forbidden GroupRule cannot set modifier fields "
+                    "(lr_multiplier, weight_decay, weight_decay_value, optimizer, "
+                    "freeze_after_steps, freeze_after_fraction)."
+                )
         if self.weight_decay is not None and self.weight_decay_value is not None:
             raise ValueError(
                 "weight_decay and weight_decay_value are mutually exclusive."
@@ -1803,6 +1871,24 @@ class OptimizerReport:
         return "\n".join(lines)
 
 
+class _UnaryEvalFn(Protocol):
+    def __call__(self, params: Any, state: optax.OptState | None, view: str) -> Any: ...
+
+
+class _FrozenEvalFn(Protocol):
+    def __call__(
+        self,
+        params: Any,
+        state: optax.OptState | None,
+        view: str,
+        *,
+        frozen: Any = ...,
+    ) -> Any: ...
+
+
+EvalFn = _UnaryEvalFn | _FrozenEvalFn
+
+
 @dataclass(frozen=True)
 class OptimizerBundle:
     """Compiled Optax transformation plus static fine-tuning metadata."""
@@ -1820,12 +1906,20 @@ class OptimizerBundle:
     ema_config: EMAConfig = field(default_factory=EMAConfig)
     swa_config: SWAConfig = field(default_factory=SWAConfig)
     method_config: Mapping[str, Any] = field(default_factory=dict)
-    eval_fn: Callable[[Any, optax.OptState | None, str], Any] | None = None
+    eval_fn: EvalFn | None = None
     eval_params_kind: str = "identity"
     eval_views: tuple[str, ...] = ("optimizer",)
     default_eval_view: str = "optimizer"
-    project_params_fn: Callable[[Any], Any] | None = None
+    project_params_fn: ProjectParamsFn | None = None
     flora_exclude_mask: Any | None = None
+    project_params_takes_frozen: bool = False
+
+    def __post_init__(self) -> None:
+        _validate_projection_mode(
+            self.project_params_fn,
+            self.project_params_takes_frozen,
+            caller="OptimizerBundle",
+        )
 
     def init(self, params: Any) -> optax.OptState:
         return self.tx.init(params)
@@ -1837,6 +1931,19 @@ class OptimizerBundle:
         params: Any | None = None,
         **extra_args: Any,
     ) -> tuple[Any, optax.OptState]:
+        frozen = extra_args.pop("frozen", _UNSET)
+        needs_frozen = self.project_params_takes_frozen and (
+            self.ema_config.enabled
+            or self.swa_config.enabled
+            or "schedule_free" in self.eval_views
+        )
+        if needs_frozen:
+            if frozen is _UNSET:
+                raise ValueError(
+                    "OptimizerBundle.update requires frozen=... when "
+                    "project_params_takes_frozen=True with EMA/SWA or Schedule-Free."
+                )
+            extra_args["frozen"] = frozen
         return self.tx.update(grads, state, params, **extra_args)
 
     def apply_updates(
@@ -1846,6 +1953,7 @@ class OptimizerBundle:
         *,
         key: jax.Array | None = None,
         stochastic: bool | None = None,
+        frozen: Any = _UNSET,
     ) -> Any:
         use_stochastic = (
             self.precision_config.parameter_rounding == "stochastic"
@@ -1861,6 +1969,8 @@ class OptimizerBundle:
                 self.project_params_fn,
                 candidate,
                 caller="OptimizerBundle.apply_updates",
+                frozen=frozen,
+                takes_frozen=self.project_params_takes_frozen,
             )
         return candidate
 
@@ -1882,13 +1992,18 @@ class OptimizerBundle:
         state: optax.OptState | None = None,
         *,
         view: str | None = None,
+        frozen: Any = _UNSET,
     ) -> Any:
         resolved_view = self.default_eval_view if view is None else view
+        if resolved_view == "optimizer":
+            return params
         if self.eval_fn is not None:
+            if self.project_params_takes_frozen:
+                return cast(_FrozenEvalFn, self.eval_fn)(
+                    params, state, resolved_view, frozen=frozen
+                )
             return self.eval_fn(params, state, resolved_view)
-        if resolved_view != "optimizer":
-            raise ValueError(f"unknown eval params view: {resolved_view!r}.")
-        return params
+        raise ValueError(f"unknown eval params view: {resolved_view!r}.")
 
     def manifest(self) -> dict[str, Any]:
         optimizer_profiles = (self.optimizer_config.name,)
@@ -1926,6 +2041,7 @@ class OptimizerBundle:
             "eval_views": self.eval_views,
             "default_eval_view": self.default_eval_view,
             "has_project_params_fn": self.project_params_fn is not None,
+            "project_params_takes_frozen": self.project_params_takes_frozen,
             "groups": self.report.group_table(),
             "group_table": self.report.group_table(),
             "logical_id_table_hash": self.report.logical_id_table_hash,

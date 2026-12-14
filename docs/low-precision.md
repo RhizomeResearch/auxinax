@@ -288,6 +288,222 @@ Hyperball computes logical radii and deltas in FP32, including for scanned layer
 preserve the radius most closely. With direct BF16 storage, `ax.apply_updates` adds the FP32 delta before stochastic or
 deterministic rounding. Visible norms then include the parameter rounding error.
 
+## Quantization-aware training
+
+Auxinax supports Quantization-Aware Training (QAT), QLoRA, and EfficientQAT `E2E-QP` without pulling `lignax` or
+`meristax` into `import auxinax`. Choose the tier that matches your stack:
+
+### Pure JAX with Lignax (Tier 2)
+
+For standalone JAX models, use `lignax.partition` and `lignax.combine` to keep frozen quantized buffers out of
+`jax.grad` and optimizer state, pass `lignax.decay_mask(trainable, decay_latent=False)` (ParetoQ zero latent decay) to
+`ax.adamw` or `optax.multi_transform`, and clip latent weights with `lignax.clip_latent(trainable, frozen)` after
+`ax.apply_updates`. When donating `(trainable, opt_state)` via `jax.jit(..., donate_argnums=(0, 1))`, snapshot compact
+codes with `lignax.quantized_codes(trainable, frozen)` **before** the step and pass them to `lignax.grid_flip_fraction`
+afterward so donated buffers are never read after deletion:
+
+```python docs-test:requires=lignax
+from functools import partial
+
+import lignax
+import optax
+
+tier2_spec = lignax.QSpec(
+    encoding=lignax.Encoding(
+        format=lignax.IntFormat(bits=4, signed=True),
+        scales=(
+            lignax.ScaleLevel(
+                granularity=lignax.Block(axis=-1, size=8),
+                scale_dtype="float32",
+                symmetric=False,
+            ),
+        ),
+    ),
+    range=lignax.Learned(init="minmax", grad_scale="lsq"),
+    rounding="nearest",
+)
+tier2_plan = lignax.QuantPlan([lignax.Rule("w", spec=tier2_spec)])
+tier2_model = lignax.prepare(
+    {"w": 0.1 * jr.normal(jr.key(10), (16, 16)), "b": jnp.zeros((16,))},
+    tier2_plan,
+)
+tier2_trainable, tier2_frozen = lignax.partition(tier2_model)
+tier2_decay = lignax.decay_mask(tier2_trainable, decay_latent=False)
+# Mask cautious updates off quantizer scales/zero-points while keeping latent weights cautious.
+tier2_caution_mask = lignax.decay_mask(tier2_trainable, min_ndim=0, decay_latent=True)
+tier2_tx = optax.chain(
+    ax.cautious_preconditioner(ax.scale_by_adam(eps=1e-8), mask=tier2_caution_mask),
+    optax.add_decayed_weights(0.05, mask=tier2_decay),
+    optax.scale_by_learning_rate(1e-2),
+)
+tier2_state = tier2_tx.init(tier2_trainable)
+tier2_x = jr.normal(jr.key(11), (16, 16))
+tier2_y = jr.normal(jr.key(12), (16, 16))
+
+
+def tier2_loss(trainable, frozen):
+    resolved = lignax.resolve(lignax.combine(trainable, frozen))
+    return jnp.mean((tier2_x @ resolved["w"].T + resolved["b"] - tier2_y) ** 2)
+
+
+@partial(jax.jit, donate_argnums=(0, 1))
+def tier2_step(trainable, opt_state, frozen):
+    loss, grads = jax.value_and_grad(tier2_loss)(trainable, frozen)
+    updates, opt_state = tier2_tx.update(grads, opt_state, trainable)
+    trainable = ax.apply_updates(trainable, updates, stochastic=False)
+    trainable = lignax.clip_latent(trainable, frozen)
+    return trainable, opt_state, loss
+
+
+codes_before = lignax.quantized_codes(tier2_trainable, tier2_frozen)
+tier2_trainable, tier2_state, tier2_val = tier2_step(
+    tier2_trainable, tier2_state, tier2_frozen
+)
+flips = lignax.grid_flip_fraction(codes_before, tier2_trainable, tier2_frozen)
+health = lignax.quantizer_health(tier2_trainable, tier2_frozen)
+assert jnp.isfinite(tier2_val) and jnp.isfinite(flips["global_flip_fraction"])
+assert float(health["nonfinite_scale_count"]) == 0.0
+```
+
+### Meristax plans with `auxinax.finetune` (Tier 1)
+
+On Meristax models, compile with `axft.qat_adamw` (ParetoQ zero latent decay, `eps=1e-8`, optional `caution=True`), bind
+`project_params_fn=lignax.clip_latent` with `project_params_takes_frozen=True`, and run `axft.make_finetune_update_step`
+so `plan.frozen` passes dynamically without embedding frozen blockwise scales as XLA constants. For QLoRA with learned
+scales, pair `axft.lora_adamw(..., eps=1e-8)` with `axft.qat_group_rules(latent_weight_decay=None)`. When moving from
+Stage-1 QAT to Stage-2 EfficientQAT `E2E-QP` (`meristax.quantize.prepare_fixed_codes` +
+`meristax.finetune.quant_scales_trainable_spec`), compile with `axft.qat_scale_only_adamw` and initialize fresh
+optimizer moments via `bundle.init`:
+
+```python docs-test:requires=lignax,meristax,equinox
+import equinox as eqx
+import lignax
+import optax
+
+import auxinax.finetune as axft
+import meristax.finetune as mxft
+import meristax.quantize as mxq
+import meristax.vision.models as mxvm
+
+
+def _make_demo_vit():
+    return mxvm.VisionTransformer(
+        img_size=32,
+        in_channels=3,
+        dim=32,
+        patch_size=8,
+        num_heads=[2],
+        depths=[1],
+        num_classes=4,
+        key=jr.key(20),
+    )
+
+
+vit = _make_demo_vit()
+batch_x = jr.normal(jr.key(21), (4, 3, 32, 32))
+batch_y = jnp.array([0, 1, 2, 3])
+
+# Stage 1: ParetoQ / LSQ+ QAT with C-AdamW and dynamic frozen lignax.clip_latent.
+lsq_plus = lignax.QSpec(
+    encoding=lignax.Encoding(
+        format=lignax.IntFormat(bits=4, signed=True),
+        scales=(
+            lignax.ScaleLevel(
+                granularity=lignax.Block(axis=-1, size=16),
+                scale_dtype="float32",
+                symmetric=False,
+            ),
+        ),
+    ),
+    range=lignax.Learned(init="minmax", grad_scale="lsq"),
+    rounding="stochastic",
+)
+qat_vit = lignax.prepare(vit, mxq.weight_plan(vit, lsq_plus, min_in_features=16))
+qat_plan = mxft.prepare_finetune(qat_vit, trainable=mxft.TrainableSpec(mode="full"))
+qat_bundle = axft.compile_optimizer(
+    qat_plan,
+    recipe=axft.qat_adamw(
+        total_steps=4, base_lr=1e-3, caution=True, scale_lr_multiplier=0.5
+    ),
+    project_params_fn=lignax.clip_latent,
+    project_params_takes_frozen=True,
+)
+
+
+def qat_loss(m, model_state, forward_key, x, y, *, quantization_key):
+    del forward_key
+    logits = jax.vmap(
+        lambda img: mxq.call_resolved(
+            m, lambda mod: mod(img, inference=True), key=quantization_key
+        )
+    )(x)
+    return (
+        optax.softmax_cross_entropy_with_integer_labels(logits, y).mean(),
+        model_state,
+    )
+
+
+raw_qat_step = axft.make_finetune_update_step(
+    qat_loss, qat_bundle, pass_quantization_key=True
+)
+frozen_arrays, frozen_static = eqx.partition(qat_plan.frozen, eqx.is_array)
+donated_qat_step = jax.jit(
+    lambda tr, st, fr_arr, x, y: raw_qat_step(
+        tr, st, eqx.combine(fr_arr, frozen_static), x, y
+    ),
+    donate_argnums=(0, 1),
+)
+qat_state = axft.init_finetune_step_state(qat_bundle, qat_plan.trainable, rng_seed=0)
+qat_codes_before = lignax.quantized_codes(qat_plan.trainable, qat_plan.frozen)
+qat_trainable, qat_state, qat_info = donated_qat_step(
+    qat_plan.trainable, qat_state, frozen_arrays, batch_x, batch_y
+)
+qat_flips = lignax.grid_flip_fraction(qat_codes_before, qat_trainable, qat_plan.frozen)
+assert bool(qat_info.update_applied) and jnp.isfinite(qat_flips["global_flip_fraction"])
+
+# Stage 2 (E2E-QP): convert to fixed codes and initialize fresh optimizer moments for scales.
+fixed_vit = mxq.prepare_fixed_codes(lignax.convert(qat_plan.combine(qat_trainable)))
+e2e_plan = mxft.prepare_finetune(
+    fixed_vit,
+    trainable=mxft.quant_scales_trainable_spec(train_norm=True, train_bias=True),
+)
+e2e_bundle = axft.compile_optimizer(
+    e2e_plan, recipe=axft.qat_scale_only_adamw(total_steps=4, base_lr=5e-4)
+)
+e2e_step = eqx.filter_jit(
+    axft.make_finetune_update_step(qat_loss, e2e_bundle, pass_quantization_key=True)
+)
+e2e_state = axft.init_finetune_step_state(e2e_bundle, e2e_plan.trainable, rng_seed=1)
+_, _, e2e_info = e2e_step(
+    e2e_plan.trainable, e2e_state, e2e_plan.frozen, batch_x, batch_y
+)
+assert bool(e2e_info.update_applied) and jnp.isfinite(e2e_info.value)
+
+# QLoRA: NF4 frozen backbone + LoRA adapters with eps=1e-8 and latent_weight_decay=None.
+nf4 = lignax.presets.make_nf4(block_size=16)
+qlora_base = _make_demo_vit()
+qlora_vit = mxft.apply_lora(
+    lignax.convert(
+        lignax.prepare(qlora_base, mxq.weight_plan(qlora_base, nf4, min_in_features=16))
+    ),
+    mxft.LoRAConfig(rank=4, alpha=8.0),
+    key=jr.key(22),
+)
+qlora_plan = mxft.prepare_finetune(
+    qlora_vit, trainable=mxft.TrainableSpec(mode="peft", method_name="lora")
+)
+qlora_recipe = axft.lora_adamw(total_steps=4, base_lr=1e-3, eps=1e-8)
+qlora_bundle = axft.compile_optimizer(
+    qlora_plan,
+    recipe=qlora_recipe,
+    group_rules=(
+        *qlora_recipe.group_rules,
+        *axft.qat_group_rules(latent_weight_decay=None),
+    ),
+)
+assert qlora_bundle.optimizer_config.eps == 1e-8
+```
+
 ## Related pages
 
 - [Precision policies](finetuning/precision.md): `axft.PrecisionConfig`, BF16 and FP16 presets, diagnostics.

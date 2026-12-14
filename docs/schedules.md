@@ -301,9 +301,12 @@ wrappers use that to weight matrix and fallback leaves by their own rates.
 For heterogeneous parameter trees (such as QAT models whose quantizer scales should stay on plain AdamW while weights
 use Schedule-Free averaging), `ax.schedule_free` also accepts `averaging_mask=` (a boolean tree or callable marking
 which leaves participate in Schedule-Free averaging; non-participating leaves store `None` in `ScheduleFreeState` and
-pass `base_optimizer` updates through verbatim) and `project_fn=` (an idempotent feasibility projection applied once to
-the combined `(z_next, non_participating_next)` tree before `y` interpolation, also accepted by
-`ax.schedule_free_eval_params`).
+pass `base_optimizer` updates through verbatim) and `project_params_fn=` (an idempotent feasibility projection applied
+once to the combined `(z_next, non_participating_next)` tree before `y` interpolation, also accepted by
+`ax.schedule_free_eval_params`). Set `project_params_takes_frozen=True` to bind a two-argument projector
+`(params, frozen) -> params` (for example `lignax.clip_latent`); `update(..., frozen=...)` consumes `frozen` locally
+without forwarding it to `base_optimizer`, and `ax.schedule_free_eval_params(..., frozen=...)` passes the same dynamic
+`frozen` tree (raising `ValueError` if `frozen` is omitted when `project_params_takes_frozen=True`).
 
 ### Averaging weights
 
@@ -370,26 +373,29 @@ is zero.
 The prebuilt optimizers prefix some wrapper arguments with `sf_`. Defaults are those of `ax.schedule_free`; where a
 prebuilt optimizer differs, its default follows in parentheses.
 
-| `ax.schedule_free`        | Prebuilt name                   | Default                   | Meaning                                                                                  |
-| ------------------------- | ------------------------------- | ------------------------- | ---------------------------------------------------------------------------------------- |
-| `b1`                      | `sf_b1`                         | `0.9`                     | Interpolation between the average and `z`.                                               |
-| `weighting_mode`          | `weighting_mode`                | `SCHEDULET` (`PRACTICAL`) | See [averaging weights](#averaging-weights).                                             |
-| `state_dtype`             | `state_dtype`                   | `None`                    | Dtype of `z`. `None` keeps each parameter's dtype; BF16 `z` is rounded stochastically.   |
-| `key`                     | `key`                           | `None`                    | PRNG key for that rounding. `None` uses a fixed seed.                                    |
-| `r`                       | `sf_r`                          | `0.0`                     | Exponent of the step weighting `t ** r`.                                                 |
-| `c_warmup`                | `sf_c_warmup`                   | `0`                       | For this many first steps the average follows `z` (`c_t = 1`) and accumulates no weight. |
-| `weight_lr_power`         | `sf_weight_lr_power`            | `2.0`                     | Exponent for `PRACTICAL` and `POWER`.                                                    |
-| `use_lr_max`              | `sf_use_lr_max`                 | `False` (`None`)          | Weight by the running maximum learning rate. `None` follows `schedule_free_plus`.        |
-| `b1_anneal_steps`         | `sf_b1_anneal_steps`            | `0`                       | Steps over which the interpolation moves from `b1` to `b1_max`. `0` keeps `b1` fixed.    |
-| `b1_max`                  | `sf_b1_max`                     | `0.965`                   | End of that annealing. `None` means `b1`.                                                |
-| `polyak`                  | `polyak`                        | `False` (`None`)          | Polyak step size. `None` follows `schedule_free_plus`.                                   |
-| `polyak_beta`             | `polyak_beta`                   | `0.0`                     | Decay of the gradient-magnitude average, in `[0, 1)`.                                    |
-| `polyak_f_star`           | `polyak_f_star`                 | `0.0`                     | Objective value subtracted from the loss.                                                |
-| `polyak_eps`              | not exposed                     | `1e-30`                   | Floor of the Polyak denominator.                                                         |
-| `polyak_axis_name`        | `polyak_axis_name`              | `None`                    | Named axis to reduce Polyak statistics over ([multi-device training](distributed.md)).   |
-| `lr_max_init`             | not exposed                     | `1e-8`                    | Initial running maximum. `ax.schedule_free_adam` passes its `eps`.                       |
-| `adamc_weight_decay`      | `weight_decay` with `use_adamc` | `0.0`                     | AdamC decay coefficient.                                                                 |
-| `adamc_weight_decay_mask` | `weight_decay_mask`             | `None`                    | Tree or function selecting the leaves that decay.                                        |
+| `ax.schedule_free`            | Prebuilt name                   | Default                   | Meaning                                                                                          |
+| ----------------------------- | ------------------------------- | ------------------------- | ------------------------------------------------------------------------------------------------ |
+| `b1`                          | `sf_b1`                         | `0.9`                     | Interpolation between the average and `z`.                                                       |
+| `weighting_mode`              | `weighting_mode`                | `SCHEDULET` (`PRACTICAL`) | See [averaging weights](#averaging-weights).                                                     |
+| `state_dtype`                 | `state_dtype`                   | `None`                    | Dtype of `z`. `None` keeps each parameter's dtype; BF16 `z` is rounded stochastically.           |
+| `key`                         | `key`                           | `None`                    | PRNG key for that rounding. `None` uses a fixed seed.                                            |
+| `r`                           | `sf_r`                          | `0.0`                     | Exponent of the step weighting `t ** r`.                                                         |
+| `c_warmup`                    | `sf_c_warmup`                   | `0`                       | For this many first steps the average follows `z` (`c_t = 1`) and accumulates no weight.         |
+| `weight_lr_power`             | `sf_weight_lr_power`            | `2.0`                     | Exponent for `PRACTICAL` and `POWER`.                                                            |
+| `use_lr_max`                  | `sf_use_lr_max`                 | `False` (`None`)          | Weight by the running maximum learning rate. `None` follows `schedule_free_plus`.                |
+| `b1_anneal_steps`             | `sf_b1_anneal_steps`            | `0`                       | Steps over which the interpolation moves from `b1` to `b1_max`. `0` keeps `b1` fixed.            |
+| `b1_max`                      | `sf_b1_max`                     | `0.965`                   | End of that annealing. `None` means `b1`.                                                        |
+| `polyak`                      | `polyak`                        | `False` (`None`)          | Polyak step size. `None` follows `schedule_free_plus`.                                           |
+| `polyak_beta`                 | `polyak_beta`                   | `0.0`                     | Decay of the gradient-magnitude average, in `[0, 1)`.                                            |
+| `polyak_f_star`               | `polyak_f_star`                 | `0.0`                     | Objective value subtracted from the loss.                                                        |
+| `polyak_eps`                  | not exposed                     | `1e-30`                   | Floor of the Polyak denominator.                                                                 |
+| `polyak_axis_name`            | `polyak_axis_name`              | `None`                    | Named axis to reduce Polyak statistics over ([multi-device training](distributed.md)).           |
+| `lr_max_init`                 | not exposed                     | `1e-8`                    | Initial running maximum. `ax.schedule_free_adam` passes its `eps`.                               |
+| `adamc_weight_decay`          | `weight_decay` with `use_adamc` | `0.0`                     | AdamC decay coefficient.                                                                         |
+| `adamc_weight_decay_mask`     | `weight_decay_mask`             | `None`                    | Tree or function selecting the leaves that decay.                                                |
+| `averaging_mask`              | not exposed                     | `None`                    | Tree or function selecting leaves that participate in Schedule-Free averaging.                   |
+| `project_params_fn`           | not exposed                     | `None`                    | Idempotent feasibility projector `(params) -> params` or `(params, frozen) -> params`.           |
+| `project_params_takes_frozen` | not exposed                     | `False`                   | When `True`, require dynamic `frozen=` on `update` / `schedule_free_eval_params` for projection. |
 
 ### Schedule-Free pitfalls
 

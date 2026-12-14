@@ -121,23 +121,25 @@ The head trains ten times faster and block 0 decays at `0.1`. `block_00_no_decay
 zero: rules tune the decay of groups the plan decays and can never enable decay on a group the plan marks as no-decay
 (biases, norms, layer scales, vectors, embeddings). The third rule matched nothing and is reported as a warning.
 
-| Field                   | Default | Meaning                                                                                                    |
-| ----------------------- | ------- | ---------------------------------------------------------------------------------------------------------- |
-| `label`                 | `None`  | Match the group whose label equals this value                                                              |
-| `label_prefix`          | `None`  | Match groups whose label starts with this value                                                            |
-| `role`                  | `None`  | Match groups whose role equals this value                                                                  |
-| `tag`                   | `None`  | Match groups whose tags contain this value                                                                 |
-| `min_depth`             | `None`  | Match groups whose depth is at least this value                                                            |
-| `max_depth`             | `None`  | Match groups whose depth is at most this value                                                             |
-| `lr_multiplier`         | `1.0`   | Multiplied into the group's learning rate; must be positive                                                |
-| `weight_decay`          | `None`  | `True` selects the optimizer's global coefficient, `False` selects zero                                    |
-| `weight_decay_value`    | `None`  | An explicit non-negative coefficient; mutually exclusive with `weight_decay`                               |
-| `optimizer`             | `None`  | Optimizer family for the group, where the bundle supports the mix                                          |
-| `freeze_after_steps`    | `None`  | Non-negative integer update count after which this group's updates and moments freeze (mutually exclusive) |
-| `freeze_after_fraction` | `None`  | Fraction of `schedule.total_updates` in `[0.0, 1.0]` resolved via `round(fraction * total_updates)`        |
-| `priority`              | `0`     | Tie-breaker among matching rules that set decay, optimizer, or freeze horizon; the highest wins            |
-| `name`                  | `""`    | Shown in `matched_rules`; a named rule that matches nothing produces a warning                             |
-| `required`              | `False` | Raise `ValueError` at compile time when no group with trainable leaves matches                             |
+| Field                   | Default | Meaning                                                                                                          |
+| ----------------------- | ------- | ---------------------------------------------------------------------------------------------------------------- |
+| `label`                 | `None`  | Match the group whose label equals this value                                                                    |
+| `label_prefix`          | `None`  | Match groups whose label starts with this value                                                                  |
+| `role`                  | `None`  | Match groups whose role equals this value                                                                        |
+| `tag`                   | `None`  | Match groups whose tags contain this value                                                                       |
+| `terms_any`             | `()`    | Tuple of non-blank terms matched case-insensitively against role or tags; mutually exclusive with `role`/`tag`   |
+| `min_depth`             | `None`  | Match groups whose depth is at least this value                                                                  |
+| `max_depth`             | `None`  | Match groups whose depth is at most this value                                                                   |
+| `lr_multiplier`         | `1.0`   | Multiplied into the group's learning rate; must be a finite positive non-`bool` number                           |
+| `weight_decay`          | `None`  | `True` selects the optimizer's global coefficient, `False` selects zero                                          |
+| `weight_decay_value`    | `None`  | An explicit non-negative coefficient; mutually exclusive with `weight_decay`                                     |
+| `optimizer`             | `None`  | Optimizer family for the group, where the bundle supports the mix                                                |
+| `freeze_after_steps`    | `None`  | Non-negative integer update count after which this group's updates and moments freeze (mutually exclusive)       |
+| `freeze_after_fraction` | `None`  | Fraction of `schedule.total_updates` in `[0.0, 1.0]` resolved via `round(fraction * total_updates)`              |
+| `priority`              | `0`     | Tie-breaker among matching rules that set decay, optimizer, or freeze horizon; the highest wins                  |
+| `name`                  | `""`    | Shown in `matched_rules`; a named non-forbidden rule that matches nothing produces a warning                     |
+| `required`              | `False` | Raise `ValueError` at compile time when no group with trainable leaves matches                                   |
+| `forbidden`             | `False` | Raise `ValueError` at compile time if any active group matches; mutually exclusive with `required` and modifiers |
 
 - **Matching.** A rule matches a group when every selector it sets matches; a rule with no selector matches every group.
   A depth bound never matches a group without a depth (head, embeddings, final norm). Rules see groups, not leaves, so
@@ -151,9 +153,13 @@ zero: rules tune the decay of groups the plan decays and can never enable decay 
   compilation raises `ValueError` naming them. The report shows the resolved values as `weight_decay`, `optimizer`, and
   `freeze_after_steps` (and `preview_groups` emits `"freeze_after_steps"` on every row). Schedule-Free Adam with AdamC
   supports a single nonzero coefficient across Schedule-Free groups.
-- **Required and unmatched rules.** `GroupRule(required=True, name="...")` rejects compilation when the selector is
-  absent or matches only an empty group. Optional named rules that match nothing are listed in `optim.report.warnings`;
-  unnamed ones stay silent.
+- **Required, forbidden, and unmatched rules.** `GroupRule(required=True, name="...")` rejects compilation when the
+  selector is absent or matches only an empty group. `GroupRule(forbidden=True, name="...")` is the dual compile-time
+  guard: it rejects any active group (`leaf_count > 0`) matching the selector, cannot be combined with `required=True`
+  or any modifier field (`lr_multiplier != 1.0`, `weight_decay`, `weight_decay_value`, `optimizer`,
+  `freeze_after_steps`, `freeze_after_fraction`), is never recorded in empty-group `matched_rules`, and never produces
+  an unmatched-rule warning. Optional non-forbidden named rules that match nothing are listed in
+  `optim.report.warnings`; unnamed ones stay silent.
 
 The `optimizer` field keeps a group on another optimizer family. All 18 compiler families accept `optimizer="adamw"`
 groups alongside their native optimizer (for example for heads or quantizer scales); AdamW bundles also accept
@@ -271,10 +277,11 @@ with Flora, or perturb during SAM. Whenever a plan group's exact `role` or `tags
 
 - **Specificity-gated defaults:** The group defaults to `optimizer="adamw"` and `weight_decay=0.0` (using `adam_b1` on
   hybrids and non-averaging `"adamw"` under `ScheduleFreeConfig`). Broad rules such as
-  `GroupRule(role="backbone", optimizer="muon_adam", weight_decay_value=0.05)` still contribute `lr_multiplier` and
-  freeze horizons, but are ignored for `optimizer` and `weight_decay` unless a quantizer-specific rule explicitly
-  targets `"quant.scale"`, `"quant.zero_point"`, or the exact group `label`. `validate_plan` rejects any group that
-  mixes quantizer parameters with `"quant.latent"` / `"latent_weight"`.
+  `GroupRule(role="backbone", optimizer="muon_adam", weight_decay_value=0.05)` or mixed rules such as
+  `GroupRule(terms_any=("backbone", "quant.scale"), ...)` still contribute `lr_multiplier` and freeze horizons, but are
+  ignored for `optimizer` and `weight_decay` unless a quantizer-specific rule explicitly targets `"quant.scale"`,
+  `"quant.zero_point"`, a `terms_any` tuple where **every** term is in `QUANT_PARAM_TERMS`, or the exact group `label`.
+  `validate_plan` rejects any group that mixes quantizer parameters with `"quant.latent"` / `"latent_weight"`.
 - **Forced FP32 moments:** Even under `PrecisionConfig(moment_dtype=jnp.bfloat16)` or `adamw8`, quantizer-parameter
   groups keep FP32 moments (`state_policy="adamw_fp32_moments"` in `group_table()`), while non-quantized groups keep
   their configured precision.

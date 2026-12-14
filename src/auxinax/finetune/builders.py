@@ -16,6 +16,7 @@ from auxinax.optim.adam import adamw, scale_by_adam
 from auxinax.optim.adam8 import adamw8, tree_state_nbytes
 from auxinax.optim.apollo import apollo_adamw
 from auxinax.optim.aurora import aurora
+from auxinax.optim.cautious import cautious_preconditioner
 from auxinax.optim.convolution import (
     ConvLayout,
     equinox_convolution_spec,
@@ -38,7 +39,12 @@ from auxinax.schedules.schedulefree import (
     schedule_free,
     schedule_free_eval_params,
 )
-from auxinax.utils import _fresh_prng_key
+from auxinax.utils import (
+    _UNSET,
+    ProjectParamsFn,
+    _fresh_prng_key,
+    _validate_projection_mode,
+)
 
 from ._precision import precision_report, validate_precision
 from ._protocols import FineTunePlanProtocol
@@ -165,16 +171,31 @@ def _require_optimizer_schedule_clock(schedule: ScheduleConfig, family: str) -> 
         )
 
 
-def _validate_complex_plan_compatibility(trainable: Any, *, family: str) -> None:
+def _validate_complex_plan_compatibility(
+    trainable: Any,
+    *,
+    family: str,
+    caution: bool = False,
+    moment_dtype: Any | None = None,
+) -> None:
+    if (
+        caution
+        and moment_dtype is not None
+        and jnp.issubdtype(jnp.dtype(moment_dtype), jnp.complexfloating)
+    ):
+        raise ValueError(
+            "OptimizerConfig(caution=True) does not support complex moment_dtype."
+        )
     complex_paths = [
         jax.tree_util.keystr(path)
         for path, leaf in jax.tree_util.tree_leaves_with_path(trainable)
         if hasattr(leaf, "dtype")
         and jnp.issubdtype(jnp.dtype(leaf.dtype), jnp.complexfloating)
     ]
-    if complex_paths and family != "adamw":
+    if complex_paths and (family != "adamw" or caution):
+        target = "Cautious AdamW" if caution else family
         raise ValueError(
-            f"{family} does not support complex fine-tuning leaves; found one at "
+            f"{target} does not support complex fine-tuning leaves; found one at "
             f"{complex_paths[0]}. Use plain AdamW or a complex-safe matrix/Adam "
             "wrapper."
         )
@@ -464,7 +485,8 @@ def compile_optimizer(
     group_rules: Iterable[GroupRule] | None = None,
     total_steps: int | None = None,
     allow_empty_groups: bool = False,
-    project_params_fn: Callable[[Any], Any] | None = None,
+    project_params_fn: ProjectParamsFn | None = None,
+    project_params_takes_frozen: bool = False,
 ) -> OptimizerBundle:
     """Compile a structural fine-tuning plan into an Optax transformation.
 
@@ -473,6 +495,11 @@ def compile_optimizer(
     or use "fourier", "flatten" or "delegate" on an Equinox plan.
     """
 
+    _validate_projection_mode(
+        project_params_fn,
+        project_params_takes_frozen,
+        caller="compile_optimizer",
+    )
     if recipe is not None:
         recipe_method = getattr(recipe, "method", None)
         if (
@@ -574,6 +601,8 @@ def compile_optimizer(
             method, (MuonConfig, NorMuonConfig, AuroraConfig, PrismConfig, KronConfig)
         )
         else optimizer.name,
+        caution=optimizer.caution,
+        moment_dtype=precision.moment_dtype,
     )
     _validate_builder_precision(
         normalized.trainable,
@@ -655,6 +684,7 @@ def compile_optimizer(
             **asdict(method),
             adam_b1=sf_adam_b1,
             project_params_fn=project_params_fn,
+            project_params_takes_frozen=project_params_takes_frozen,
             key=key,
         )
         method_config = _schedule_free_method_config(
@@ -802,7 +832,9 @@ def compile_optimizer(
     tx, eval_fn, views, default_view = _build_averaging(
         tx,
         inner_eval_fn=partial(
-            _schedule_free_eval_params, project_params_fn=project_params_fn
+            _schedule_free_eval_params,
+            project_params_fn=project_params_fn,
+            project_params_takes_frozen=project_params_takes_frozen,
         )
         if isinstance(method, ScheduleFreeConfig)
         else None,
@@ -818,6 +850,7 @@ def compile_optimizer(
         labels=normalized.labels,
         groups=compiled_groups,
         project_params_fn=project_params_fn,
+        project_params_takes_frozen=project_params_takes_frozen,
     )
     if _uses_traced_state_estimate(
         optimizer=optimizer,
@@ -894,6 +927,7 @@ def compile_optimizer(
         default_eval_view=default_view,
         project_params_fn=project_params_fn,
         flora_exclude_mask=flora_exclude_mask,
+        project_params_takes_frozen=project_params_takes_frozen,
     )
 
 
@@ -1048,6 +1082,7 @@ def adamw_from_plan(
     b1: float = 0.9,
     b2: float = 0.999,
     eps: float = 1e-6,
+    caution: bool = False,
     clip_global_norm: float | None = 1.0,
     gradient_policy: GradientPolicy | None = None,
     accumulation_steps: int = 1,
@@ -1088,6 +1123,7 @@ def adamw_from_plan(
         b1=b1,
         b2=b2,
         eps=eps,
+        caution=caution,
         lora_b_lr_ratio=lora_b_lr_ratio,
         **kwargs,
     )
@@ -1895,7 +1931,8 @@ def _build_grouped_schedule_free_transform(
     polyak_f_star: float,
     polyak_axis_name: str | tuple[str, ...] | None,
     adam_b1: float = 0.9,
-    project_params_fn: Callable[[Any], Any] | None = None,
+    project_params_fn: ProjectParamsFn | None = None,
+    project_params_takes_frozen: bool = False,
     group_freeze_steps: Mapping[str, int] | None = None,
     flora_exclude_mask: Any | None = None,
 ) -> optax.GradientTransformation:
@@ -1985,7 +2022,8 @@ def _build_grouped_schedule_free_transform(
         adamc_weight_decay=adamc_weight_decay,
         adamc_weight_decay_mask=decay_mask,
         averaging_mask=averaging_mask,
-        project_fn=project_params_fn,
+        project_params_fn=project_params_fn,
+        project_params_takes_frozen=project_params_takes_frozen,
     )
     return _with_guard_and_accumulation(
         tx,
@@ -2010,6 +2048,7 @@ def _adamw_for_group(
     moment_dtype = (
         jnp.float32 if group_forces_fp32_moments(group) else precision.moment_dtype
     )
+    group_caution = optimizer.caution and not group_forces_fp32_moments(group)
     return adamw(
         learning_rate=lr_schedule,
         b1=optimizer.b1,
@@ -2019,11 +2058,19 @@ def _adamw_for_group(
         mu_dtype=moment_dtype,
         weight_decay=group.weight_decay_value,
         nesterov=optimizer.nesterov,
+        caution=group_caution,
+        partition_axis_names=(
+            gradient_policy.resolve_partition_axes() if group_caution else None
+        ),
         use_magma=optimizer.use_magma,
         magma_p=optimizer.magma_p,
         magma_tau=optimizer.magma_tau,
         key=key,
-        axis_name=_optimizer_axis_name(gradient_policy.axis_name),
+        axis_name=(
+            _optimizer_axis_name(gradient_policy.axis_name)
+            if optimizer.use_magma
+            else None
+        ),
     )
 
 
@@ -2142,7 +2189,7 @@ def _build_factorized_adamw_transform(
         for group in groups
     }
     weight_decays = {group.source_label: group.weight_decay_value for group in groups}
-    adam = scale_by_adam(
+    adam: optax.GradientTransformation = scale_by_adam(
         b1=optimizer.b1,
         b2=optimizer.b2,
         eps=optimizer.eps,
@@ -2152,8 +2199,24 @@ def _build_factorized_adamw_transform(
         nesterov=optimizer.nesterov,
         use_magma=False,
         key=key,
-        axis_name=_optimizer_axis_name(gradient_policy.axis_name),
+        axis_name=None,
     )
+    if optimizer.caution:
+        quant_param_labels = {
+            group.source_label for group in groups if group_forces_fp32_moments(group)
+        }
+        caution_mask = jax.tree.map(
+            lambda label: (
+                None if label is None else (str(label) not in quant_param_labels)
+            ),
+            labels,
+            is_leaf=lambda x: x is None,
+        )
+        adam = cautious_preconditioner(
+            adam,
+            partition_axis_names=gradient_policy.resolve_partition_axes(),
+            mask=caution_mask,
+        )
 
     def init_fn(params):
         return _FactorizedAdamWState(
@@ -2311,7 +2374,9 @@ def _schedule_free_eval_params(
     state: optax.OptState | None,
     view: str,
     *,
-    project_params_fn: Callable[[Any], Any] | None = None,
+    project_params_fn: ProjectParamsFn | None = None,
+    project_params_takes_frozen: bool = False,
+    frozen: Any = _UNSET,
 ) -> Any:
     if view == "optimizer":
         return params
@@ -2321,7 +2386,11 @@ def _schedule_free_eval_params(
         raise ValueError("schedule-free eval_params requires optimizer state.")
     schedule_free_state = _unwrap_schedule_free_state(state)
     return schedule_free_eval_params(
-        schedule_free_state, params, project_fn=project_params_fn
+        schedule_free_state,
+        params,
+        project_params_fn=project_params_fn,
+        project_params_takes_frozen=project_params_takes_frozen,
+        frozen=frozen,
     )
 
 

@@ -10,6 +10,7 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import optax
 import pytest
 
@@ -802,3 +803,129 @@ def test_flora_excludes_quant_scales_and_forwards_schedule_free_plus_extra_args(
     assert bool(jnp.any(u2["w"] != 0.0))
     assert bool(jnp.any(u2["scale_2d"] != 0.0))
     assert u2["frozen_leaf"] is None
+
+
+def test_qat_cautious_adamw_preserves_factorized_state_excludes_scales_and_matches_multi_transform():
+    plan = _quant_plan()
+    g1 = jax.tree.map(
+        lambda x: None if x is None else jnp.full_like(x, 10.0),
+        plan.trainable,
+        is_leaf=lambda x: x is None,
+    )
+    g2 = {
+        key: (
+            None
+            if leaf is None
+            # Opposite sign to momentum: scales/zp must stay uncautious (not dropped to 0!).
+            else (
+                jnp.full_like(leaf, -1.0)
+                if key in ("scale_blk", "scale_ch", "zero_pt")
+                else jnp.where(
+                    (jnp.arange(leaf.size).reshape(leaf.shape) % 2) == 0, -1.0, 1.0
+                ).astype(leaf.dtype)
+            )
+        )
+        for key, leaf in plan.trainable.items()
+    }
+    grads_seq = [g1, g2]
+
+    # Factorized C-AdamW (FP32 moments, no freeze_after_steps).
+    fact_bundle = axft.compile_optimizer(
+        plan,
+        recipe=axft.qat_adamw(total_steps=10, caution=True),
+        schedule=axft.ScheduleConfig(kind="constant", total_steps=10),
+        gradient_policy=axft.GradientPolicy(clip_global_norm=None),
+    )
+    fact_state = fact_bundle.init(plan.trainable)
+    assert _find_state(fact_state, _FactorizedAdamWState) is not None
+
+    # Multi-transform C-AdamW (freeze_after_steps=100 forces multi_transform without freezing steps 0-1).
+    mt_bundle = axft.compile_optimizer(
+        plan,
+        recipe=axft.qat_adamw(
+            total_steps=100, caution=True, freeze_scales_after_steps=100
+        ),
+        schedule=axft.ScheduleConfig(kind="constant", total_steps=100),
+        gradient_policy=axft.GradientPolicy(clip_global_norm=None),
+    )
+    mt_state = mt_bundle.init(plan.trainable)
+    assert _find_state(mt_state, optax.MultiTransformState) is not None
+
+    # Uncautious baseline to confirm scales match uncautious updates while weights differ.
+    base_bundle = axft.compile_optimizer(
+        plan,
+        recipe=axft.qat_adamw(total_steps=10, caution=False),
+        schedule=axft.ScheduleConfig(kind="constant", total_steps=10),
+        gradient_policy=axft.GradientPolicy(clip_global_norm=None),
+    )
+    base_state = base_bundle.init(plan.trainable)
+
+    p_fact = p_mt = p_base = plan.trainable
+    for g in grads_seq:
+        u_fact, fact_state = fact_bundle.update(g, fact_state, p_fact)
+        u_mt, mt_state = mt_bundle.update(g, mt_state, p_mt)
+        u_base, base_state = base_bundle.update(g, base_state, p_base)
+        assert u_fact["frozen_slot"] is None and u_mt["frozen_slot"] is None
+        for key in ("latent_w", "head_w", "scale_blk", "scale_ch", "zero_pt"):
+            np.testing.assert_allclose(u_fact[key], u_mt[key], atol=1e-7)
+        # Quantizer parameters stay uncautious (identical to uncautious AdamW).
+        for q_key in ("scale_blk", "scale_ch", "zero_pt"):
+            np.testing.assert_allclose(u_fact[q_key], u_base[q_key], atol=1e-7)
+        p_fact = fact_bundle.apply_updates(p_fact, u_fact)
+        p_mt = mt_bundle.apply_updates(p_mt, u_mt)
+        p_base = base_bundle.apply_updates(p_base, u_base)
+
+    # Step 2 had opposing gradient signs on latent_w and head_w, so cautious updates differ from uncautious.
+    assert not jnp.allclose(u_fact["latent_w"], u_base["latent_w"])
+    assert not jnp.allclose(u_fact["head_w"], u_base["head_w"])
+    assert bool(jnp.all(u_fact["scale_blk"] != 0.0))
+    assert bool(jnp.all(u_fact["scale_ch"] != 0.0))
+    assert bool(jnp.all(u_fact["zero_pt"] != 0.0))
+
+    # adamw_from_plan forwards caution=True cleanly.
+    plan_bundle = axft.adamw_from_plan(plan, total_steps=10, caution=True)
+    assert plan_bundle.optimizer_config.caution is True
+
+
+def test_cautious_optimizer_config_and_compile_optimizer_reject_unsupported_combinations():
+    plan = _quant_plan()
+    with pytest.raises(TypeError, match="caution must be a bool"):
+        axft.OptimizerConfig(caution=1)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="use_magma"):
+        axft.OptimizerConfig(caution=True, use_magma=True)
+    with pytest.raises(ValueError, match="SOAPConfig"):
+        axft.OptimizerConfig(name="soap", caution=True)
+    with pytest.raises(ValueError, match="name='adamw'"):
+        axft.compile_optimizer(
+            plan,
+            recipe=axft.qat_adamw(total_steps=10, caution=True),
+            method=axft.MuonConfig(),
+        )
+    with pytest.raises(ValueError, match="SOAPConfig"):
+        axft.compile_optimizer(
+            plan,
+            recipe=axft.qat_adamw(total_steps=10, caution=True),
+            method=axft.SOAPConfig(),
+        )
+    with pytest.raises(ValueError, match="name='adamw'"):
+        axft.compile_optimizer(
+            plan,
+            recipe=axft.qat_adamw(total_steps=10, caution=True),
+            state_quantization=axft.StateQuantizationConfig(enabled=True),
+        )
+    with pytest.raises(ValueError, match="complex moment_dtype"):
+        axft.compile_optimizer(
+            plan,
+            recipe=axft.qat_adamw(total_steps=10, caution=True),
+            precision=axft.PrecisionConfig(moment_dtype=jnp.complex64),
+        )
+    complex_plan = TinyPlan(
+        trainable={"w": jnp.ones((2, 2), dtype=jnp.complex64)},
+        labels={"w": "backbone"},
+        group_specs={"backbone": TinyGroup("backbone", "backbone", 0, 1.0, True, ())},
+    )
+    with pytest.raises(ValueError, match="complex fine-tuning leaves"):
+        axft.compile_optimizer(
+            complex_plan,
+            optimizer=axft.OptimizerConfig(caution=True),
+        )

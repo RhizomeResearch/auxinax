@@ -87,6 +87,7 @@ def get_equinox_weight_decay_mask(model):
     "optimizer_fn, kwargs",
     [
         pytest.param(adamw, {"use_magma": True}, id="adamw"),
+        pytest.param(adamw, {"caution": True}, id="cautious_adamw"),
         pytest.param(
             prism,
             {"prism_weight_dimension_numbers": get_equinox_prism_spec},

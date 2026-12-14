@@ -61,16 +61,18 @@ A recipe (`axft.FineTuneOptimizerRecipe`) bundles an optimizer config, a schedul
 Every built-in recipe uses AdamW with linear warmup then cosine decay and clips gradients at a global norm of 1.0; they
 differ in learning rate and weight decay:
 
-| Recipe                                                               | `base_lr`     | `weight_decay`       | Use for                                     |
-| -------------------------------------------------------------------- | ------------- | -------------------- | ------------------------------------------- |
-| `linear_probe_adamw(total_steps=...)`                                | `1e-3`        | `0.0`                | Head-only training                          |
-| `full_ft_adamw(total_steps=...)`                                     | `5e-4`        | `0.05`               | Full fine-tuning, usually with an LLRD plan |
-| `partial_ft_adamw(total_steps=...)`                                  | `2e-4`        | `0.05`               | Last blocks or other partial plans          |
-| `lora_adamw(total_steps=..., lora_b_lr_ratio=None)`                  | `2e-4`        | `0.0`                | LoRA, or LoRA+ with a ratio                 |
-| `adapters_adamw(total_steps=...)`                                    | `1e-3`        | `0.01`               | Bottleneck adapters                         |
-| `prompts_adamw(total_steps=...)`                                     | `1e-3`        | `0.0`                | Prompt and prefix tuning                    |
-| `bitfit_adamw(total_steps=...)`                                      | `1e-3`        | `0.0`                | Bias-only training                          |
-| `head_backbone_adamw(backbone_lr=..., head_lr=..., total_steps=...)` | `backbone_lr` | `0.05` (head `0.01`) | Different rates for head and backbone       |
+| Recipe                                                               | `base_lr`     | `weight_decay`       | Use for                                            |
+| -------------------------------------------------------------------- | ------------- | -------------------- | -------------------------------------------------- |
+| `linear_probe_adamw(total_steps=...)`                                | `1e-3`        | `0.0`                | Head-only training                                 |
+| `full_ft_adamw(total_steps=...)`                                     | `5e-4`        | `0.05`               | Full fine-tuning, usually with an LLRD plan        |
+| `partial_ft_adamw(total_steps=...)`                                  | `2e-4`        | `0.05`               | Last blocks or other partial plans                 |
+| `lora_adamw(total_steps=..., lora_b_lr_ratio=None, eps=1e-6)`        | `2e-4`        | `0.0`                | LoRA, LoRA+ with a ratio, or QLoRA (`eps=1e-8`)    |
+| `adapters_adamw(total_steps=...)`                                    | `1e-3`        | `0.01`               | Bottleneck adapters                                |
+| `prompts_adamw(total_steps=...)`                                     | `1e-3`        | `0.0`                | Prompt and prefix tuning                           |
+| `bitfit_adamw(total_steps=...)`                                      | `1e-3`        | `0.0`                | Bias-only training                                 |
+| `head_backbone_adamw(backbone_lr=..., head_lr=..., total_steps=...)` | `backbone_lr` | `0.05` (head `0.01`) | Different rates for head and backbone              |
+| `qat_adamw(total_steps=..., eps=1e-8, caution=False, ...)`           | `1e-4`        | `0.05` (latent `0`)  | ParetoQ / LSQ+ QAT (`C-AdamW` optional)            |
+| `qat_scale_only_adamw(total_steps=..., eps=1e-8)`                    | `5e-5`        | `0.0`                | EfficientQAT `E2E-QP` fixed-code scale-only tuning |
 
 Each takes `base_lr=` and `weight_decay=` to change those two. `compile_optimizer` accepts the recipe and any field you
 want to replace; an explicit argument always wins over the recipe's:
@@ -131,17 +133,17 @@ Shared arguments:
 | `gradient_policy`, `precision` | `None`            | Nonfinite handling and collective axes; BF16/FP16 policy ([precision](precision.md)) |
 | `axis_name`                    | `None`            | Mesh axis for partitioned parameters ([multi-device training](../distributed.md))    |
 
-| Builder                        | Equivalent `method=` | Extra arguments                                                                    |
-| ------------------------------ | -------------------- | ---------------------------------------------------------------------------------- |
-| `adamw_from_plan`              | none                 | `b1`, `b2`, `eps=1e-6`, `lora_b_lr_ratio`, `sharding`, any `OptimizerConfig` field |
-| `adamw8_from_plan`             | none (8-bit state)   | `state_quantization` ([memory](memory.md))                                         |
-| `schedule_free_adam_from_plan` | `ScheduleFreeConfig` | requires `total_steps`; `schedule="wsd"`, `weight_decay=0.0`, the `sf_*` options   |
-| `muon_adam_from_plan`          | `MuonConfig`         | `muon=axft.MuonConfig(...)`, `adam_b1`, `adam_b2`, `adam_eps`                      |
-| `hybrid_aurora_adam_from_plan` | `AuroraConfig`       | `b1`, `polar_ns_iters`                                                             |
-| `hybrid_prism_adam_from_plan`  | `PrismConfig`        | `b1`, `ns_iters`                                                                   |
-| `hybrid_kron_adam_from_plan`   | `KronConfig`         | `b1`, `preconditioner_update_probability`, `preconditioner_dtype`                  |
-| `galore_adamw_from_plan`       | `GaLoreConfig`       | `galore=axft.GaLoreConfig(rank=...)` (required)                                    |
-| `apollo_adamw_from_plan`       | `APOLLOConfig`       | `apollo=axft.APOLLOConfig(...)`                                                    |
+| Builder                        | Equivalent `method=` | Extra arguments                                                                                     |
+| ------------------------------ | -------------------- | --------------------------------------------------------------------------------------------------- |
+| `adamw_from_plan`              | none                 | `b1`, `b2`, `eps=1e-6`, `caution=False`, `lora_b_lr_ratio`, `sharding`, any `OptimizerConfig` field |
+| `adamw8_from_plan`             | none (8-bit state)   | `state_quantization` ([memory](memory.md))                                                          |
+| `schedule_free_adam_from_plan` | `ScheduleFreeConfig` | requires `total_steps`; `schedule="wsd"`, `weight_decay=0.0`, the `sf_*` options                    |
+| `muon_adam_from_plan`          | `MuonConfig`         | `muon=axft.MuonConfig(...)`, `adam_b1`, `adam_b2`, `adam_eps`                                       |
+| `hybrid_aurora_adam_from_plan` | `AuroraConfig`       | `b1`, `polar_ns_iters`                                                                              |
+| `hybrid_prism_adam_from_plan`  | `PrismConfig`        | `b1`, `ns_iters`                                                                                    |
+| `hybrid_kron_adam_from_plan`   | `KronConfig`         | `b1`, `preconditioner_update_probability`, `preconditioner_dtype`                                   |
+| `galore_adamw_from_plan`       | `GaLoreConfig`       | `galore=axft.GaLoreConfig(rank=...)` (required)                                                     |
+| `apollo_adamw_from_plan`       | `APOLLOConfig`       | `apollo=axft.APOLLOConfig(...)`                                                                     |
 
 `axft.optimizer_from_plan` is an alias of `compile_optimizer`.
 
@@ -268,15 +270,16 @@ builder defaults in the table above, including warmup-cosine and clipping.
 
 ### What each method requires
 
-| Constraint                                                                 | Applies to                                                                                                                                    |
-| -------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| Moments must be FP32 (`precision.moment_dtype`)                            | SOAP, Shampoo, Dion, Dion2, Dion3, Adafactor, LoRA-FA, LoRA-Pro                                                                               |
-| Mixed `GroupRule(optimizer=...)` allows only the method and `"adamw"`      | Every method except AdamW (`"adamw8"` also allowed when 8-bit state is enabled); paired LoRA-FA/LoRA-Pro factors stay on their adapter method |
-| `OptimizerConfig` `nesterov`, `eps_root` and `use_magma` must stay default | SOAP, Shampoo, Dion, Dion2, Dion3, Adafactor, LoRA-FA, LoRA-Pro                                                                               |
-| No Magma                                                                   | The above, plus Muon, NorMuon, Aurora, PRISM, Kron, Schedule-Free                                                                             |
-| `ScheduleConfig(step_counter="optimizer")` only                            | SOAP, Shampoo, Dion, Dion2, Dion3, Adafactor, LoRA-FA, LoRA-Pro, GaLore, APOLLO, Schedule-Free                                                |
-| Real-valued parameters only                                                | Every method except AdamW and the matrix hybrids (Muon, NorMuon, Aurora, PRISM, Kron)                                                         |
-| 8-bit state (`state_quantization`)                                         | AdamW only                                                                                                                                    |
+| Constraint                                                                 | Applies to                                                                                                                                        |
+| -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Moments must be FP32 (`precision.moment_dtype`)                            | SOAP, Shampoo, Dion, Dion2, Dion3, Adafactor, LoRA-FA, LoRA-Pro                                                                                   |
+| Mixed `GroupRule(optimizer=...)` allows only the method and `"adamw"`      | Every method except AdamW (`"adamw8"` also allowed when 8-bit state is enabled); paired LoRA-FA/LoRA-Pro factors stay on their adapter method     |
+| `OptimizerConfig` `nesterov`, `eps_root` and `use_magma` must stay default | SOAP, Shampoo, Dion, Dion2, Dion3, Adafactor, LoRA-FA, LoRA-Pro                                                                                   |
+| No Magma                                                                   | The above, plus Muon, NorMuon, Aurora, PRISM, Kron, Schedule-Free                                                                                 |
+| `OptimizerConfig(caution=True)` (`C-AdamW`)                                | Plain `"adamw"` only (real parameters and real `moment_dtype`, mutually exclusive with `use_magma=True`; use `SOAPConfig(caution=True)` for SOAP) |
+| `ScheduleConfig(step_counter="optimizer")` only                            | SOAP, Shampoo, Dion, Dion2, Dion3, Adafactor, LoRA-FA, LoRA-Pro, GaLore, APOLLO, Schedule-Free                                                    |
+| Real-valued parameters only                                                | Every method except AdamW and the matrix hybrids (Muon, NorMuon, Aurora, PRISM, Kron)                                                             |
+| 8-bit state (`state_quantization`)                                         | AdamW only                                                                                                                                        |
 
 A violated constraint raises when the bundle is compiled, not during training.
 
@@ -365,6 +368,84 @@ print(f"Magma: loss {train(plan, magma)[-1]:.3f}")
 With a GaLore or APOLLO method, Magma applies only to groups a rule assigns to plain AdamW; the projected groups keep
 their own update. The compiler derives a separate random stream for each group from `key=`.
 [Adam family](../optimizers/adam.md) describes the algorithm and its parameters.
+
+## QAT, Cautious AdamW, and `E2E-QP` recipes
+
+For Quantization-Aware Training (QAT), QLoRA with learned scales, and EfficientQAT `E2E-QP` fixed-code scale tuning,
+Auxinax provides three zero-optional-dependency recipe helpers and plan-compiled Cautious AdamW (`C-AdamW`):
+
+- **`axft.qat_group_rules(...)`** emits composable `GroupRule` tuples:
+  - A ParetoQ latent-weight decay rule (`terms_any=("quant.latent", "latent_weight")`, `weight_decay_value=0.0`, default
+    `priority=1`) so latent weights stay undecayed while unquantized float heads and embeddings keep their configured
+    weight decay—without conflicting with `head_backbone_adamw`'s `priority=0` head rule. Pass
+    `latent_weight_decay=None` for QLoRA + learned-scales plans that have no latent weights.
+  - A joint `terms_any=("quant.scale", "quant.zero_point")` rule for shared `scale_lr_multiplier` and cooldown freeze
+    horizons (`freeze_scales_after_steps` / `freeze_scales_after_fraction`), producing zero unmatched-rule warnings on
+    symmetric QAT plans that have no `"quant.zero_point"` group (or split rules when `zero_point_lr_multiplier`
+    differs).
+  - Compose with `head_backbone_adamw(..., eps=1e-8)` or `lora_adamw(..., eps=1e-8)` by concatenating
+    `group_rules=(*recipe.group_rules, *axft.qat_group_rules(...))`.
+- **`axft.qat_adamw(...)`** pairs `OptimizerConfig(base_lr=1e-4, weight_decay=0.05, eps=1e-8, caution=caution)` with
+  `qat_group_rules(...)`. Defaulting `eps=1e-8` prevents Adam's denominator from damping LSQ-scaled `raw_scale`
+  gradients. Enabling `caution=True` (also accepted on `adamw_from_plan` and `OptimizerConfig`) activates `C-AdamW` on
+  non-quantizer leaves while automatically excluding `"quant.scale"` / `"quant.zero_point"` groups from cautious masking
+  and preserving single-tree factorized AdamW state on FP32-moment plans.
+- **`axft.qat_scale_only_adamw(...)`** configures FP32-moment, zero-decay, non-cautious AdamW (`eps=1e-8`) for
+  EfficientQAT Stage-2 `E2E-QP` runs. Its rules require an active `"quant.scale"` group and include a compile-time
+  `GroupRule(terms_any=("quant.latent", "latent_weight"), forbidden=True)` guard that rejects accidentally trainable
+  `FakeQuantized` latent weights before allocating optimizer state. Because Stage-2 `E2E-QP` changes scale
+  parameterization (from `LearnedQuantizer.raw_scale` to `_FixedCodes.scale`), initialize fresh optimizer moments via
+  `bundle.init` rather than transferring Stage-1 QAT moments.
+
+```python docs-test:requires=lignax,meristax,equinox
+import lignax
+import meristax.quantize as mxq
+
+lsq_spec = lignax.QSpec(
+    encoding=lignax.Encoding(
+        format=lignax.IntFormat(bits=4, signed=True),
+        scales=(
+            lignax.ScaleLevel(
+                granularity=lignax.Block(axis=-1, size=16),
+                scale_dtype="float32",
+                symmetric=False,
+            ),
+        ),
+    ),
+    range=lignax.Learned(init="minmax", grad_scale="lsq"),
+    rounding="nearest",
+)
+qat_model = lignax.prepare(model, mxq.weight_plan(model, lsq_spec, min_in_features=16))
+qat_plan = mxft.prepare_finetune(qat_model, trainable=mxft.TrainableSpec(mode="full"))
+qat_optim = axft.compile_optimizer(
+    qat_plan,
+    recipe=axft.qat_adamw(
+        total_steps=6,
+        base_lr=1e-3,
+        caution=True,
+        scale_lr_multiplier=0.5,
+        freeze_scales_after_fraction=0.75,
+    ),
+    project_params_fn=lignax.clip_latent,
+    project_params_takes_frozen=True,
+)
+assert qat_optim.optimizer_config.caution is True
+assert qat_optim.optimizer_config.eps == 1e-8
+
+# Stage-2 E2E-QP: convert QAT weights to fixed integer codes and tune only scales (+ optional norms/biases).
+e2e_model = mxq.prepare_fixed_codes(lignax.convert(qat_model))
+e2e_plan = mxft.prepare_finetune(
+    e2e_model,
+    trainable=mxft.quant_scales_trainable_spec(train_norm=True, train_bias=True),
+)
+e2e_optim = axft.compile_optimizer(
+    e2e_plan, recipe=axft.qat_scale_only_adamw(total_steps=6, base_lr=5e-4)
+)
+assert e2e_optim.optimizer_config.weight_decay == 0.0
+```
+
+See [Low precision](../low-precision.md#quantization-aware-training) for complete Tier-1 (Meristax) and Tier-2 (pure-JAX
+\+ Lignax) QAT, QLoRA, and `E2E-QP` training loops.
 
 ## Related pages
 

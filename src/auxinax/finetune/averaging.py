@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, cast
 
 import jax
 import jax.numpy as jnp
@@ -12,14 +11,23 @@ from jax.core import Tracer
 
 from auxinax.schedules.schedulefree import ScheduleFreeState
 from auxinax.utils import (
+    _UNSET,
+    ProjectParamsFn,
     _apply_validated_projection,
+    _validate_projection_mode,
     apply_updates,
     astype_preserving_sharding,
     with_reference_sharding,
     zeros_like_preserving_sharding,
 )
 
-from .config import AveragingSourceView, EMAConfig, SWAConfig
+from .config import (
+    AveragingSourceView,
+    EMAConfig,
+    EvalFn,
+    SWAConfig,
+    _FrozenEvalFn,
+)
 from .update_status import _update_status, _wrapped_states
 
 
@@ -33,9 +41,6 @@ class AveragingState(NamedTuple):
     ema_count: jax.Array
     swa_params: Any
     swa_count: jax.Array
-
-
-EvalFn = Callable[[Any, optax.OptState | None, str], Any]
 
 
 class _AveragingSetup(NamedTuple):
@@ -56,7 +61,8 @@ def _build_averaging(
     inner_eval_fn: EvalFn | None = None,
     inner_views: tuple[str, ...] = ("optimizer",),
     inner_default: str = "optimizer",
-    project_params_fn: Callable[[Any], Any] | None = None,
+    project_params_fn: ProjectParamsFn | None = None,
+    project_params_takes_frozen: bool = False,
 ) -> _AveragingSetup:
     """Assemble parameter averaging and its matching evaluation views."""
     return _AveragingSetup(
@@ -69,12 +75,14 @@ def _build_averaging(
             groups=groups,
             source_eval_fn=inner_eval_fn,
             project_params_fn=project_params_fn,
+            project_params_takes_frozen=project_params_takes_frozen,
         ),
         eval_fn=make_averaging_eval_fn(
             ema=ema,
             swa=swa,
             inner_eval_fn=inner_eval_fn,
             project_params_fn=project_params_fn,
+            project_params_takes_frozen=project_params_takes_frozen,
         ),
         eval_views=eval_views(ema=ema, swa=swa, inner_views=inner_views),
         default_eval_view=default_eval_view(
@@ -98,10 +106,16 @@ def wrap_with_averaging(
     labels: Any | None = None,
     groups: tuple[Any, ...] = (),
     source_eval_fn: EvalFn | None = None,
-    project_params_fn: Callable[[Any], Any] | None = None,
+    project_params_fn: ProjectParamsFn | None = None,
+    project_params_takes_frozen: bool = False,
 ) -> optax.GradientTransformationExtraArgs:
     """Wrap an optimizer and maintain EMA/SWA params after applied updates."""
 
+    _validate_projection_mode(
+        project_params_fn,
+        project_params_takes_frozen,
+        caller="wrap_with_averaging",
+    )
     if not averaging_enabled(ema, swa):
         return optax.GradientTransformationExtraArgs(tx.init, tx.update)
     if (
@@ -131,6 +145,18 @@ def wrap_with_averaging(
     def update_fn(updates, state, params=None, **extra_args):
         if params is None:
             raise ValueError("EMA/SWA averaging requires params in optimizer.update.")
+        frozen = extra_args.pop("frozen", _UNSET)
+        schedule_free_active = any(
+            isinstance(node, ScheduleFreeState)
+            for node in _wrapped_states(state.inner_state)
+        )
+        if schedule_free_active and project_params_takes_frozen:
+            if frozen is _UNSET:
+                raise ValueError(
+                    "wrap_with_averaging requires frozen=... when "
+                    "project_params_takes_frozen=True with Schedule-Free."
+                )
+            extra_args["frozen"] = frozen
         if extra_args:
             base_updates, inner_state = tx.update(
                 updates,
@@ -145,9 +171,6 @@ def wrap_with_averaging(
         applied = _update_status(state.inner_state, inner_state).update_applied
         next_step = state.step + applied.astype(jnp.int32)
 
-        schedule_free_active = any(
-            isinstance(node, ScheduleFreeState) for node in _wrapped_states(inner_state)
-        )
         needs_projected_next = (
             project_params_fn is not None
             and not schedule_free_active
@@ -158,7 +181,11 @@ def wrap_with_averaging(
         )
         projected_next_params = (
             _apply_validated_projection(
-                project_params_fn, next_params, caller="wrap_with_averaging"
+                project_params_fn,
+                next_params,
+                caller="wrap_with_averaging",
+                frozen=frozen,
+                takes_frozen=project_params_takes_frozen,
             )
             if needs_projected_next
             else None
@@ -176,6 +203,8 @@ def wrap_with_averaging(
                 ema_input,
                 inner_state,
                 source_eval_fn,
+                frozen=frozen,
+                project_params_takes_frozen=project_params_takes_frozen,
             )
             ema_params, ema_count = _update_ema(
                 state.ema_params,
@@ -201,6 +230,8 @@ def wrap_with_averaging(
                 swa_input,
                 inner_state,
                 source_eval_fn,
+                frozen=frozen,
+                project_params_takes_frozen=project_params_takes_frozen,
             )
             swa_params, swa_count = _update_swa(
                 state.swa_params,
@@ -231,6 +262,9 @@ def _averaging_source_params(
     params: Any,
     inner_state: optax.OptState,
     source_eval_fn: EvalFn | None,
+    *,
+    frozen: Any = _UNSET,
+    project_params_takes_frozen: bool = False,
 ) -> Any:
     if source_view in {None, "optimizer"}:
         return params
@@ -238,6 +272,10 @@ def _averaging_source_params(
         if source_eval_fn is None:
             raise ValueError(
                 "schedule_free_eval averaging requires a schedule-free source eval fn."
+            )
+        if project_params_takes_frozen:
+            return cast(_FrozenEvalFn, source_eval_fn)(
+                params, inner_state, "schedule_free", frozen=frozen
             )
         return source_eval_fn(params, inner_state, "schedule_free")
     raise ValueError(f"unknown averaging source_view: {source_view!r}.")
@@ -248,39 +286,55 @@ def make_averaging_eval_fn(
     ema: EMAConfig,
     swa: SWAConfig,
     inner_eval_fn: EvalFn | None = None,
-    project_params_fn: Callable[[Any], Any] | None = None,
+    project_params_fn: ProjectParamsFn | None = None,
+    project_params_takes_frozen: bool = False,
 ) -> EvalFn | None:
     """Build an eval-parameter resolver for optimizer, EMA, and SWA views."""
 
+    _validate_projection_mode(
+        project_params_fn,
+        project_params_takes_frozen,
+        caller="make_averaging_eval_fn",
+    )
     if not averaging_enabled(ema, swa) and inner_eval_fn is None:
         return None
 
-    def eval_fn(params: Any, state: optax.OptState | None, view: str) -> Any:
+    def eval_fn(
+        params: Any,
+        state: optax.OptState | None,
+        view: str,
+        *,
+        frozen: Any = _UNSET,
+    ) -> Any:
         if view == "optimizer":
             return params
         averaging_state = state if isinstance(state, AveragingState) else None
         inner_state = (
             averaging_state.inner_state if averaging_state is not None else state
         )
-        if view == "ema":
-            if not ema.enabled or averaging_state is None:
-                raise ValueError("EMA eval params are not enabled for this bundle.")
-            resolved = _eval_ema(params, averaging_state, ema)
+        if view in {"ema", "swa"}:
+            if view == "ema":
+                if not ema.enabled or averaging_state is None:
+                    raise ValueError("EMA eval params are not enabled for this bundle.")
+                resolved = _eval_ema(params, averaging_state, ema)
+            else:
+                if not swa.enabled or averaging_state is None:
+                    raise ValueError("SWA eval params are not enabled for this bundle.")
+                resolved = _eval_swa(params, averaging_state)
             if project_params_fn is not None:
                 return _apply_validated_projection(
-                    project_params_fn, resolved, caller="make_averaging_eval_fn"
-                )
-            return resolved
-        if view == "swa":
-            if not swa.enabled or averaging_state is None:
-                raise ValueError("SWA eval params are not enabled for this bundle.")
-            resolved = _eval_swa(params, averaging_state)
-            if project_params_fn is not None:
-                return _apply_validated_projection(
-                    project_params_fn, resolved, caller="make_averaging_eval_fn"
+                    project_params_fn,
+                    resolved,
+                    caller="make_averaging_eval_fn",
+                    frozen=frozen,
+                    takes_frozen=project_params_takes_frozen,
                 )
             return resolved
         if inner_eval_fn is not None:
+            if project_params_takes_frozen:
+                return cast(_FrozenEvalFn, inner_eval_fn)(
+                    params, inner_state, view, frozen=frozen
+                )
             return inner_eval_fn(params, inner_state, view)
         raise ValueError(f"unknown eval params view: {view!r}.")
 

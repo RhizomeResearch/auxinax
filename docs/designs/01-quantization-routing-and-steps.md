@@ -17,11 +17,14 @@ window-atomic model-state aggregation through training steps, and enforce idempo
 across training updates and evaluation views (`EMA`, `SWA`, and `Schedule-Free`).
 
 Base `import auxinax` remains strictly dependent on `jax` and `optax`. Spec `01` owns only low-level compiler, routing,
-wrapped-layer, PRNG, model-state, and projection mechanics. All four user-facing QAT controls (`qat_group_rules` with
-`latent_weight_decay=0.0`, `qat_proximal_dampening` and its decoupled-drift hook, `qat_scale_only_adamw` for end-to-end
-quantization-parameter fine-tuning \[`E2E-QP`\], and cautious QAT masking) alongside `auxinax.integrations.lignax` live
-in companion Spec `02` (`02-lignax-integration-and-qat.md`). Low-precision storage codecs (`_LeafStorageSpec`,
-`StateCodec`, `Companded`, and `Split`) live in companion Spec `03` (`03-low-precision-storage-and-codecs.md`).
+wrapped-layer, PRNG, model-state, and projection mechanics. User-facing zero-optional-dependency QAT and `E2E-QP`
+recipes (`qat_group_rules`, `qat_adamw`, `qat_scale_only_adamw`), `adamw`-scoped `C-AdamW`, opt-in dynamic
+`project_params_takes_frozen=True` projection, quantized-closure warnings, and 0-child registered PyTree checkpointing
+live in companion Spec `02`
+([02-qat-recipes-cautious-adamw-and-dynamic-projection.md](02-qat-recipes-cautious-adamw-and-dynamic-projection.md),
+implemented). Low-precision storage codecs (`_LeafStorageSpec`, `StateCodec`, `Companded`, `Split`), optional lazy
+`auxinax.integrations.lignax`, and `LignaxQSpecCodec` live in companion Spec `03`
+(`03-low-precision-storage-and-codecs.md`).
 
 ## The Problem
 
@@ -135,15 +138,16 @@ fine-tuning (`auxinax.finetune`) and standalone optimizer usage (`auxinax.optim`
 
 ## Non-Goals
 
-- **User-facing QAT controls, decoupled-drift hooks, and Lignax integration helpers:** Lazy `auxinax.integrations`,
-  `src/auxinax/integrations/lignax.py`, `make_trainable_clip_latent`, `partition_for_qat`, `decoupled_drift_tx`, all
-  four zero-per-parameter-state QAT controls (`qat_group_rules` with `latent_weight_decay=0.0`,
-  `qat_proximal_dampening`, `qat_scale_only_adamw` / `E2E-QP`, and unscaled-direction cautious QAT wiring),
-  `LignaxQSpecCodec`, SPMD QAT health and flip telemetry, `make_meristax_finetune_step`, and `pyproject.toml`
-  optional-extra declarations belong in companion Spec `02` (`02-lignax-integration-and-qat.md`).
-- **Low-precision storage refactor and state codecs:** `_LeafStorageSpec`, public `StateCodec` / `EncodedStateLeaf`,
-  `_checkpoint_tree.py` codec `metadata()`, `Companded` 8-bit moments, and non-QAT BF16 `Split` (`bf16+int8`) parameter
-  residuals belong in companion Spec `03` (`03-low-precision-storage-and-codecs.md`).
+- **User-facing QAT recipes, `C-AdamW`, and dynamic `frozen` projection:** Zero-optional-dependency QAT / `E2E-QP`
+  recipes (`GroupRule.terms_any`, `GroupRule.forbidden`, `qat_group_rules`, `qat_adamw`, `qat_scale_only_adamw`),
+  `adamw`-scoped `C-AdamW`, opt-in dynamic `project_params_takes_frozen=True` projection, quantized-closure warnings,
+  and 0-child registered PyTree checkpointing belong in companion Spec `02`
+  ([02-qat-recipes-cautious-adamw-and-dynamic-projection.md](02-qat-recipes-cautious-adamw-and-dynamic-projection.md),
+  implemented).
+- **Low-precision storage refactor, state codecs, and optional `lignax` integration:** `_LeafStorageSpec`, public
+  `StateCodec` / `EncodedStateLeaf`, `_checkpoint_tree.py` codec `metadata()`, `Companded` 8-bit moments, non-QAT BF16
+  `Split` (`bf16+int8`) parameter residuals, lazy `auxinax.integrations.lignax`, `LignaxQSpecCodec`, and optional
+  `lignax` extra declarations belong in companion Spec `03` (`03-low-precision-storage-and-codecs.md`).
 - **Direct latent-free grid parameter updates and delayed FP8 scaling:** Deferred until upstream Lignax ships
   `lignax.grids(model)` and Lignax Design 03 XLA FP8 lowered GEMM (`xla_fp8`) clears its `>= 5%` GPU step-time gate.
   Spec `01` locks only the forward-compatible `RNGStreams.quantization` and window-atomic `model_state` seams.
@@ -292,7 +296,9 @@ implementing this specification; this document focuses on cross-cutting architec
 - [src/auxinax/optim/EGM.md](../../src/auxinax/optim/EGM.md): `.weight`-wrapper discovery and sibling exclusion across
   default matrix, convolution, `Hyperball`, and `Dion` routing, plus standalone optimizer `init` trainability guards.
 - [src/auxinax/schedules/EGM.md](../../src/auxinax/schedules/EGM.md): single-outer
-  `schedule_free(..., averaging_mask=..., project_fn=...)` and `schedule_free_eval_params(..., project_fn=...)`.
+  `schedule_free(..., averaging_mask=..., project_params_fn=...)` and
+  `schedule_free_eval_params(..., project_params_fn=...)` (renamed from unreleased `project_fn` and extended with
+  `project_params_takes_frozen=False` in Spec `02`).
 - [src/auxinax/finetune/EGM.md](../../src/auxinax/finetune/EGM.md): quantization group routing, `freeze_groups`,
   forced-FP32 scale moments, Flora exclusion, SAM protection, shared traced state estimation,
   `OptimizerBundle.project_params_fn` / `apply_updates`, `EMA`/`SWA` averaging projection, `RNGStreams.quantization`,
@@ -325,7 +331,8 @@ reusing `FineTuneStepState.accumulation`.
 | compile_optimizer(..., project_params_fn=...)                                |
 |   1. Group transform routing (all 5 builder families):                       |
 |      - quant.scale / quant.zero_point -> forced FP32 AdamW (adam_b1, wd=0)   |
-|      - Schedule-Free: single-outer schedule_free(averaging_mask, project_fn) |
+|      - Schedule-Free: single-outer schedule_free(averaging_mask,             |
+|        project_params_fn)                                                    |
 |   2. Outer freeze_groups (only when any group freezes; pure jnp.where        |
 |      upstream of always_skip_nonfinite and clip_by_global_norm, inside       |
 |      accumulation; preserves MultiTransform / ScheduleFree / Adapter states) |
@@ -440,11 +447,12 @@ quantizer-parameter groups:
   `freeze_after_steps` (`ValueError`).
 - **Projected (`galore_adamw`, `apollo_adamw`):** Applies forced FP32 moments on `"adamw"` fallback groups.
 - **Schedule-Free (`schedule_free_adam`):** Uses single-outer
-  `schedule_free(..., averaging_mask=..., project_fn=project_params_fn)` wrapping a unified clipped `_multi_transform`
-  base optimizer. `"adamw"` groups (including quantizer scales) get `averaging_mask=False`, captured `adam_b1`
-  (defaulting `0.0 -> 0.9`), forced FP32 moments, `None` across per-leaf `ScheduleFreeState` trees (`z`, `weight_sum`,
-  `lr_max`, `scheduled_lr`), exclusion from `ScheduleFree+` (`polyak=True`, `use_adamc=True`) reductions/decay, direct
-  `base_updates` pass-through, and current $y_t$ in `schedule_free_eval_params`.
+  `schedule_free(..., averaging_mask=..., project_params_fn=project_params_fn)` wrapping a unified clipped
+  `_multi_transform` base optimizer (extended with `project_params_takes_frozen=False` in Spec `02`). `"adamw"` groups
+  (including quantizer scales) get `averaging_mask=False`, captured `adam_b1` (defaulting `0.0 -> 0.9`), forced FP32
+  moments, `None` across per-leaf `ScheduleFreeState` trees (`z`, `weight_sum`, `lr_max`, `scheduled_lr`), exclusion
+  from `ScheduleFree+` (`polyak=True`, `use_adamc=True`) reductions/decay, direct `base_updates` pass-through, and
+  current $y_t$ in `schedule_free_eval_params`.
 
 #### 2.3 Flora Sketch Exclusion, SAM Scale Protection, and Shared Traced State Estimation
 
@@ -505,12 +513,13 @@ and [src/auxinax/finetune/EGM.md](../../src/auxinax/finetune/EGM.md) for detaile
 
 #### 4.1 Shared `_apply_validated_projection`, `project_params_fn`, and `OptimizerBundle.apply_updates`
 
-- `_apply_validated_projection(project_fn, candidate, *, caller)` validates trace-time PyTreeDef, active non-aux leaf
-  positions, shapes, and dtypes (`ValueError` on mismatch) and applies fused elementwise
+- `_apply_validated_projection(project_fn, candidate, *, caller, ...)` validates trace-time PyTreeDef, active non-aux
+  leaf positions, shapes, and dtypes (`ValueError` on mismatch) and applies fused elementwise
   `jnp.where(jnp.isfinite(raw_leaf), proj_leaf, raw_leaf)` so saturating projections (e.g., `jnp.clip`) never mask
   `+/-inf` or `NaN` overflows into finite commits, with zero extra global reduction and zero duplicate FP32 master HBM
-  buffering.
-- `compile_optimizer(..., project_params_fn=...)` binds an idempotent `Trainable -> Trainable` projector on
+  buffering (extended in Spec `02` with optional dynamic `frozen` / `takes_frozen`).
+- `compile_optimizer(..., project_params_fn=...)` binds an idempotent `Trainable -> Trainable` projector (or opt-in
+  `(Trainable, Frozen) -> Trainable` with `project_params_takes_frozen=True` in Spec `02`) on
   `OptimizerBundle.project_params_fn` (never retaining `plan.frozen`; recorded via `"has_project_params_fn"` in
   `bundle.manifest()`).
 - `OptimizerBundle.apply_updates(params, updates, *, key=None, stochastic=None)` is the single canonical projected
@@ -528,14 +537,15 @@ and [src/auxinax/finetune/EGM.md](../../src/auxinax/finetune/EGM.md) for detaile
 
 #### 4.3 `Schedule-Free` Coupled Projection
 
-- `schedule_free(..., averaging_mask=..., project_fn=...)` assembles one unmasked candidate tree (`z_next` on
-  participating leaves, `(params + base_updates).astype(params.dtype)` on non-participating leaves), applies
-  `_apply_validated_projection` once so coupled bounds (such as `(weight, raw_scale)`) see live values together, writes
-  projected participating leaves to `z_next` before $y_t$ interpolation (preventing $1/\beta_1$ extrapolation drift),
-  and emits non-participating output deltas in FP32.
-- `schedule_free_eval_params(state, params, *, project_fn=None)` reconstructs $x_t$ on participating leaves, applies
-  `_apply_validated_projection` when provided, and restores non-participating (`z is None`) leaves to current `params`
-  verbatim (including single-leaf `z is None` trees).
+- `schedule_free(..., averaging_mask=..., project_params_fn=...)` (extended with `project_params_takes_frozen=False` in
+  Spec `02`) assembles one unmasked candidate tree (`z_next` on participating leaves,
+  `(params + base_updates).astype(params.dtype)` on non-participating leaves), applies `_apply_validated_projection`
+  once so coupled bounds (such as `(weight, raw_scale)`) see live values together, writes projected participating leaves
+  to `z_next` before $y_t$ interpolation (preventing $1/\beta_1$ extrapolation drift), and emits non-participating
+  output deltas in FP32.
+- `schedule_free_eval_params(state, params, *, project_params_fn=None, ...)` reconstructs $x_t$ on participating leaves,
+  applies `_apply_validated_projection` when provided, and restores non-participating (`z is None`) leaves to current
+  `params` verbatim (including single-leaf `z is None` trees).
 
 #### 4.4 Step Commit Execution Order and 14-Builder Classification
 
@@ -624,7 +634,7 @@ checkpoint schema contracts.
 | `SAMConfig` / `ASAMConfig` (`config.py`)                                    | Add `perturb_quant_params: bool = False`                                                                                                                                                                                                                                                     | Defaults to `False` in `from_dict()` when absent                                                                             |
 | `RNGStreams` (`config.py`)                                                  | Add required 4th field `quantization: Any` (`fold_in(root, 0x5155414E)`)                                                                                                                                                                                                                     | Strict `match_tree_schema` rejects legacy 3-field `RNGStreams` payloads; `forward`/`sam`/`stochastic_rounding` bit-identical |
 | `StatefulStepInfo` / `StatefulSAMStepInfo` (`step.py`)                      | Append `quantization_key` (optional, default `None`)                                                                                                                                                                                                                                         | Defaulted final field                                                                                                        |
-| `schedule_free` / `schedule_free_eval_params` (`schedules/schedulefree.py`) | Add optional `averaging_mask`, `project_fn`                                                                                                                                                                                                                                                  | Default-preserving when omitted                                                                                              |
+| `schedule_free` / `schedule_free_eval_params` (`schedules/schedulefree.py`) | Add optional `averaging_mask`, `project_params_fn` (initially `project_fn` in Spec `01`, unified to `project_params_fn` + `project_params_takes_frozen` in Spec `02`)                                                                                                                        | Default-preserving when omitted                                                                                              |
 | `transforms.__all__` (`finetune/transforms.py`)                             | Add `FreezeGroupsState`, `freeze_groups` (internal to `finetune.transforms`)                                                                                                                                                                                                                 | Only inserted into `opt_state` when a group sets `freeze_after_steps`                                                        |
 | Step builders (`step.py`)                                                   | Add `pass_quantization_key: bool = False` (4 stateful builders), `freeze_model_state_after_steps` (optional `int` on `make_finetune_update_step`, `make_finetune_sam_step`), `state_policy` (optional on `init_finetune_step_state`), `bundle` / `exclude_mask` on `init_accumulation_state` | All existing positional signatures unchanged                                                                                 |
 
@@ -636,10 +646,10 @@ checkpoint schema contracts.
   `auxinax.integrations` in one document and avoids cross-spec coordination.
 - **Cons**: Couples deterministic CPU-verifiable compiler and step fixes to target-GPU-gated storage codecs (`Companded`
   and `Split`), stalling Meristax QAT and QLoRA integration on unrelated kernel work.
-- **Reason for Rejection**: Splitting into three subsystem specs (`01` zero-import core plumbing, `02` all four
-  user-facing QAT controls plus `integrations/lignax.py`, `03` storage refactor and GPU-gated codecs) keeps Spec `01`
-  independently verifiable on CPU and lets all user-facing QAT controls be qualified together against live Lignax models
-  in Spec `02`.
+- **Reason for Rejection**: Splitting into three subsystem specs (`01` zero-import core plumbing, `02` zero-import QAT /
+  `E2E-QP` recipes, `C-AdamW`, and dynamic `frozen`-threaded projection, `03` storage refactor, optional `lignax`
+  integration, and GPU-gated codecs) keeps Spec `01` independently verifiable on CPU and lets user-facing QAT workflows
+  be qualified against live Lignax and Meristax models in Spec `02`.
 
 ### Alternative B: Low-Priority Default Rules (`priority=-1`) or Hard Non-Overridable Invariant in `compile_groups`
 
@@ -673,8 +683,8 @@ checkpoint schema contracts.
   Schedule-Free branch (breaking coupled `lignax.clip_latent`), strips `GradientTransformationExtraArgs` (breaking
   `ScheduleFree+` `polyak=True`), breaks `learning_rate_tree` and `_decay_mask_from_labels`, and forces synthetic
   wrapper special-casing across five modules.
-- **Reason for Rejection**: Extending single-outer `schedule_free` with `averaging_mask` and `project_fn` keeps live
-  `(weight, raw_scale)` pairs unmasked for projection, preserves `polyak=True` and `learning_rate_tree`, allocates
+- **Reason for Rejection**: Extending single-outer `schedule_free` with `averaging_mask` and `project_params_fn` keeps
+  live `(weight, raw_scale)` pairs unmasked for projection, preserves `polyak=True` and `learning_rate_tree`, allocates
   `None` on non-participating state leaves, and avoids five-file synthetic partition plumbing.
 
 ### Alternative E: Adding Step-Only `post_update_fn` / `post_update_model_fn` Hooks Alongside `project_params_fn`
@@ -707,8 +717,9 @@ checkpoint schema contracts.
   $O(N \log N)$ sort per tensor every step and enforces a zero-mean Gaussian prior that distorts heavy-tailed pretrained
   weights during fine-tuning.
 - **Reason for Rejection**: Excluded due to its 3–6 B/param state overhead (Nagel) and $O(N \log N)$ sorting plus
-  Gaussian-prior distortion (`CEWT`); replaced by four zero-per-parameter-state QAT controls built on Spec `01`'s hooks
-  and delivered in companion Spec `02`.
+  Gaussian-prior distortion (`CEWT`); replaced by zero-per-parameter-state QAT controls built on Spec `01`'s hooks and
+  delivered in companion Spec `02`
+  ([02-qat-recipes-cautious-adamw-and-dynamic-projection.md](02-qat-recipes-cautious-adamw-and-dynamic-projection.md)).
 
 ### Alternative H: Importing `lignax` Directly Inside Base `auxinax.optim` and `auxinax.finetune`
 
@@ -751,7 +762,7 @@ checkpoint schema contracts.
   accumulators, scaling linearly with scale leaf size on extreme micro-block formats.
 - **Coupled `(weight, scale, zero_point)` eval residual in `Schedule-Free`:** Projecting `z_next` preserves convex-set
   feasibility for fixed bounds and pure `(weight, raw_scale)` constraints, while bilinear `raw_zero_point` coupling can
-  leave a small residual on $x_t$ clamped by `schedule_free_eval_params(..., project_fn=...)`.
+  leave a small residual on $x_t$ clamped by `schedule_free_eval_params(..., project_params_fn=...)`.
 - **Checkpoint trust boundary:** Strict manifest and `match_tree_schema` validation guard tree structure, field layout,
   shapes, and dtypes, while pickle deserialization still trusts the checkpoint producer (array checkpoints remain the
   preferred format for untrusted or cross-topology restores).
@@ -775,10 +786,12 @@ ______________________________________________________________________
   `jax.jit(tx.init)` placement, typed PRNG logical shard indexing in `array_storage.py`).
   `OptimizerReport.group_table(verbose=False)` remains strictly JSON-primitive, and `2.x` optimizer-manifest
   compatibility and warm-start detection remain intact.
-- **Memory Isolation:** `OptimizerBundle` never retains references to `plan.frozen`. `project_params_fn` operates
-  strictly on `Trainable -> Trainable`, `flora_exclude_mask` holds only `bool` / `None` leaves, and elementwise
-  `jnp.isfinite` preservation inside `_apply_validated_projection` avoids keeping a duplicate full-model FP32
-  `raw_candidate` tree alive during step commits.
+- **Memory Isolation:** `OptimizerBundle` never retains references to `plan.frozen`. `project_params_fn` operates on
+  `Trainable -> Trainable` by default (or dynamic `(Trainable, Frozen) -> Trainable` under
+  `project_params_takes_frozen=True` in Spec `02`, still without storing `plan.frozen` on `OptimizerBundle`),
+  `flora_exclude_mask` holds only `bool` / `None` leaves, and elementwise `jnp.isfinite` preservation inside
+  `_apply_validated_projection` avoids keeping a duplicate full-model FP32 `raw_candidate` tree alive during step
+  commits.
 
 ______________________________________________________________________
 
@@ -807,14 +820,18 @@ ______________________________________________________________________
 
 ## Future Improvements
 
-- **Companion Spec `02` (`02-lignax-integration-and-qat.md`):** Consumes Spec `01`'s `project_params_fn`,
-  `"quant.latent"` routing, and `freeze_groups` hooks, and introduces `decoupled_drift_tx` alongside lazy
-  `auxinax.integrations.lignax` (`make_trainable_clip_latent`, `partition_for_qat`, `qat_proximal_dampening`,
-  `qat_group_rules`, `qat_scale_only_adamw` / `E2E-QP`, cautious QAT wiring, `LignaxQSpecCodec`, and SPMD QAT
-  health/`grid_flip_fraction` diagnostics).
+- **Companion Spec `02`
+  ([02-qat-recipes-cautious-adamw-and-dynamic-projection.md](02-qat-recipes-cautious-adamw-and-dynamic-projection.md),
+  Implemented):** Consumes Spec `01`'s `project_params_fn`, `"quant.latent"` routing, and `freeze_groups` hooks, adding
+  zero-optional-dependency QAT / `E2E-QP` recipes (`GroupRule.terms_any`, `GroupRule.forbidden`, `qat_group_rules`,
+  `qat_adamw`, `qat_scale_only_adamw`, `lora_adamw(..., eps=...)`), `adamw`-scoped `C-AdamW` preserving factorized QAT
+  state via masked `cautious_preconditioner`, fail-closed dynamic `project_params_takes_frozen=True` projection unified
+  across `schedule_free*` / `OptimizerBundle` / `EMA` / `SWA` / composite steps, zero-import quantized-closure warnings,
+  and 0-child registered PyTree checkpointing.
 - **Companion Spec `03` (`03-low-precision-storage-and-codecs.md`):** Consolidates existing BF16 moment branches behind
   projector-capable `_LeafStorageSpec`, public immutable `StateCodec` / `EncodedStateLeaf`, innermost-axis `Companded`
-  8-bit EMA moments, and non-QAT BF16 `Split` (`bf16+int8`) residuals behind target-GPU memory and convergence gates.
+  8-bit EMA moments, non-QAT BF16 `Split` (`bf16+int8`) residuals behind target-GPU memory and convergence gates, and
+  optional lazy `auxinax.integrations.lignax` / `LignaxQSpecCodec`.
 - **Lignax Design 03 & Backlog Readiness:** `RNGStreams.quantization` and window-atomic two-stage
   `make_leaf_state_aggregator` support future Lignax `"noise"` QAT rounding, NVFP4 backward stochastic rounding / random
   Hadamard transforms, and delayed FP8 `amax` windows (if delayed scaling clears its `>= 5%` GPU step-time gate) without

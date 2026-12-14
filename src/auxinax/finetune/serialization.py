@@ -22,6 +22,7 @@ from ._checkpoint_tree import (
 )
 from ._fingerprint import FINGERPRINT_VERSION
 from .config import (
+    _OPTIMIZER_FIELDS_ADDED_IN_3_0,
     _PRECISION_FIELDS_ADDED_IN_1_3,
     _SCHEDULE_FIELDS_ADDED_AFTER_1_4,
     SCHEMA_VERSION,
@@ -625,6 +626,10 @@ def _compatibility_view(manifest: Mapping[str, Any]) -> dict[str, Any]:
     view["schedule_config"] = {
         **_SCHEDULE_FIELDS_ADDED_AFTER_1_4,
         **view["schedule_config"],
+    }
+    view["optimizer_config"] = {
+        **_OPTIMIZER_FIELDS_ADDED_IN_3_0,
+        **view["optimizer_config"],
     }
     method = view["method_config"]
     if method.get("method") == "kron":

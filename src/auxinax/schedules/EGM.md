@@ -25,16 +25,16 @@ built around Optax schedules and `GradientTransformationExtraArgs`.
     `(count, params) -> tree` learning-rate type alias.
   - `ScheduleFreeState` (`[schedulefree.py:ScheduleFreeState]`): `NamedTuple` carrying
     `(b1, weight_sum, step_count, base_state, z, key, lr_max, scheduled_lr, grad_l1_ema, grad_l1_ema_corr, polyak_lr, polyak_value, ip_term)`.
-  - `schedule_free(base_optimizer, learning_rate, b1=0.9, weighting_mode=WeightingMode.SCHEDULET, state_dtype=None, key=None, *, r=0.0, c_warmup=0, weight_lr_power=2.0, use_lr_max=False, b1_anneal_steps=0, b1_max=0.965, polyak=False, polyak_beta=0.0, polyak_f_star=0.0, polyak_eps=1e-30, polyak_axis_name=None, lr_max_init=1e-8, adamc_weight_decay=0.0, adamc_weight_decay_mask=None, averaging_mask=None, project_fn=None) -> optax.GradientTransformationExtraArgs`
+  - `schedule_free(base_optimizer, learning_rate, b1=0.9, weighting_mode=WeightingMode.SCHEDULET, state_dtype=None, key=None, *, r=0.0, c_warmup=0, weight_lr_power=2.0, use_lr_max=False, b1_anneal_steps=0, b1_max=0.965, polyak=False, polyak_beta=0.0, polyak_f_star=0.0, polyak_eps=1e-30, polyak_axis_name=None, lr_max_init=1e-8, adamc_weight_decay=0.0, adamc_weight_decay_mask=None, averaging_mask=None, project_params_fn=None, project_params_takes_frozen=False) -> optax.GradientTransformationExtraArgs`
     (`[schedulefree.py:schedule_free]`).
   - `schedule_free_adam`, `schedule_free_aurora`, `schedule_free_kron`, `schedule_free_prism`
     (`[schedulefree.py:schedule_free_adam]`, `[schedulefree.py:schedule_free_aurora]`,
     `[schedulefree.py:schedule_free_kron]`, `[schedulefree.py:schedule_free_prism]`): Pre-configured WSD-scheduled
     Schedule-Free (and Schedule-Free+) optimizer wrappers.
-  - `schedule_free_eval_params(state, params, *, project_fn=None) -> optax.Params`
+  - `schedule_free_eval_params(state, params, *, project_params_fn=None, project_params_takes_frozen=False, frozen=_UNSET) -> optax.Params`
     (`[schedulefree.py:schedule_free_eval_params]`): Reconstructs the averaged `x` evaluation sequence from training
     iterate `y` (`params`) and `ScheduleFreeState.z`, passing non-participating (`z is None`) leaves through verbatim
-    and applying validated `project_fn` when provided.
+    and applying validated `project_params_fn` (unary or 2-argument with dynamic `frozen`) when provided.
 - Compatibility Re-exports:
   - `GradClipMode`, `PreconditionerMode`, `precond_update_prob_schedule` (`[__init__.py:__all__]`): Re-exported from
     `auxinax.optim.psgd`.
@@ -62,13 +62,16 @@ built around Optax schedules and `GradientTransformationExtraArgs`.
   via `_reject_complex_tree`; requires `params is not None` on `update`; allows `None` and `optax.MaskedNode` auxiliary
   leaves; allows `None` learning-rate leaves while requiring every non-`None` learning-rate leaf to be scalar
   (`shape == ()`); accumulates `z` updates in `float32` with stochastic `bfloat16` rounding when `z` leaves are
-  `bfloat16`; strips `{"function_value", "loss", "value"}` from `extra_args` before calling `base_optimizer.update`
-  (requiring one of them when `polyak=True`). When `averaging_mask` marks leaves `False`, per-leaf state trees (`z`,
-  `weight_sum`, `lr_max`, `scheduled_lr`) store `None` across both `init` and `update`, non-participating gradients are
-  excluded from `_sum_abs_tree` / `polyak_lr` / `adamc_decay_updates` / `y` interpolation, and `base_updates` pass
-  directly through. When `project_fn` is set, an unmasked candidate tree (`z_next` on participating leaves,
+  `bfloat16`; strips `{"function_value", "loss", "value", "frozen"}` from `extra_args` before calling
+  `base_optimizer.update` (requiring a loss key when `polyak=True` and requiring `frozen=` when
+  `project_params_takes_frozen=True`). Validates `(project_params_fn, project_params_takes_frozen)` at entry via
+  `_validate_projection_mode`. When `averaging_mask` marks leaves `False`, per-leaf state trees (`z`, `weight_sum`,
+  `lr_max`, `scheduled_lr`) store `None` across both `init` and `update`, non-participating gradients are excluded from
+  `_sum_abs_tree` / `polyak_lr` / `adamc_decay_updates` / `y` interpolation, and `base_updates` pass directly through.
+  When `project_params_fn` is set, an unmasked candidate tree (`z_next` on participating leaves,
   `(params + base_updates).astype(params.dtype)` on non-participating leaves) passes once through
-  `_apply_validated_projection` before `y` interpolation, with non-participating output deltas emitted in FP32.
+  `_apply_validated_projection(..., frozen=frozen, takes_frozen=project_params_takes_frozen)` before `y` interpolation,
+  with non-participating output deltas emitted in FP32.
 - Schedule-Free warmup and Schedule-Free+ defaults (`[schedulefree.py:schedule_free]`,
   `[schedulefree.py:schedule_free_adam]`, `[schedulefree.py:schedule_free_aurora]`,
   `[schedulefree.py:schedule_free_kron]`, `[schedulefree.py:schedule_free_prism]`): `WeightingMode.POWER` forces
@@ -77,10 +80,12 @@ built around Optax schedules and `GradientTransformationExtraArgs`.
   `adamc_weight_decay`, and shifts omitted Adam `(b1, b2)` defaults to `(0.9, 0.95)`. The four prebuilt wrappers pass
   `final_lr_ratio=1 / decay_steps` to their WSD schedule (`[schedulefree.py:_cooldown_floor]`), so the cooldown is
   `(total_steps - count) / decay_steps` and the last update of a run is not zero.
-- Evaluation reconstruction (`[schedulefree.py:schedule_free_eval_params]`): Accepts `ScheduleFreeState` (or objects
-  with non-`None` `b1` and a `z` attribute, including single-leaf `z is None` trees; `ValueError` otherwise), clamps
-  `b1` to `>= 1e-8`, reconstructs `x` on participating (`z is not None`) leaves, applies `_apply_validated_projection`
-  when `project_fn` is set, and restores non-participating leaves to current `params` verbatim.
+- Evaluation reconstruction (`[schedulefree.py:schedule_free_eval_params]`): Validates
+  `(project_params_fn, project_params_takes_frozen)` via `_validate_projection_mode`, accepts `ScheduleFreeState` (or
+  objects with non-`None` `b1` and a `z` attribute, including single-leaf `z is None` trees; `ValueError` otherwise),
+  clamps `b1` to `>= 1e-8`, reconstructs `x` on participating (`z is not None`) leaves, applies
+  `_apply_validated_projection` when `project_params_fn` is set (ignoring `frozen` when `project_params_fn is None`),
+  and restores non-participating leaves to current `params` verbatim.
 
 ## Side Effects
 

@@ -1274,3 +1274,328 @@ def test_frozen_group_nan_gradient_rolls_back_accumulated_model_state_without_bi
     assert bool(info.all_finite)
     assert bool(info.update_applied)
     np.testing.assert_allclose(st.model_state["running"], 25.0)
+
+
+def _make_fake_lignax_classes():
+    """Synthetic PyTrees with __module__='lignax.synthetic' (zero real lignax import)."""
+
+    class _FakeLignaxQArray:
+        __module__ = "lignax.synthetic"
+
+        def __init__(self, data):
+            self.data = data
+
+    class _FakeLignaxEmpty:
+        __module__ = "lignax.synthetic"
+
+    jax.tree_util.register_pytree_node(
+        _FakeLignaxQArray,
+        lambda node: ((node.data,), None),
+        lambda aux, children: _FakeLignaxQArray(children[0]),
+    )
+    jax.tree_util.register_pytree_node(
+        _FakeLignaxEmpty,
+        lambda node: ((), None),
+        lambda aux, children: _FakeLignaxEmpty(),
+    )
+    return _FakeLignaxQArray, _FakeLignaxEmpty
+
+
+_FAKE_LIGNAX_QARRAY, _FAKE_LIGNAX_EMPTY = _make_fake_lignax_classes()
+
+
+class _NonLignaxWrapper:
+    def __init__(self, data):
+        self.data = data
+
+
+jax.tree_util.register_pytree_node(
+    _NonLignaxWrapper,
+    lambda node: ((node.data,), None),
+    lambda aux, children: _NonLignaxWrapper(children[0]),
+)
+
+
+def test_finetune_update_step_dynamic_frozen_projection_avoids_xla_const_capture():
+    from .helpers import TinyGroup, TinyPlan
+
+    sentinel = jnp.full((4, 4), 12345.5, dtype=jnp.float32)
+    plan = TinyPlan(
+        trainable={
+            "w": jnp.full((4, 4), 0.9, dtype=jnp.float32),
+            "frozen_scale": {"bound": None, "sentinel": None},
+        },
+        frozen={
+            "w": None,
+            "frozen_scale": {
+                "bound": jnp.asarray(0.25, dtype=jnp.float32),
+                "sentinel": sentinel,
+            },
+        },
+        labels={"w": "latent", "frozen_scale": {"bound": None, "sentinel": None}},
+        group_specs={
+            "latent": TinyGroup("latent", "backbone", 0, 1.0, False, ("quant.latent",))
+        },
+    )
+    traces = {"count": 0}
+
+    def dynamic_project(params, frozen):
+        traces["count"] += 1
+        bound = frozen["frozen_scale"]["bound"]
+        return {
+            "w": jnp.clip(params["w"], -bound, bound),
+            "frozen_scale": params["frozen_scale"],
+        }
+
+    bundle = axft.compile_optimizer(
+        plan,
+        optimizer=axft.OptimizerConfig(base_lr=0.1, weight_decay=0.0),
+        schedule=axft.ScheduleConfig(kind="constant", total_steps=6),
+        project_params_fn=dynamic_project,
+        project_params_takes_frozen=True,
+    )
+
+    def loss_fn(model, model_state, key):
+        del key
+        return -jnp.sum(model["w"]), model_state
+
+    raw_step = axft.make_finetune_update_step(loss_fn, bundle)
+    step = jax.jit(raw_step)
+    step_state = axft.init_finetune_step_state(bundle, plan.trainable)
+
+    # Verify frozen arrays are not captured as closed-over jaxpr constants.
+    jaxpr = jax.make_jaxpr(raw_step)(plan.trainable, step_state, plan.frozen)
+    assert not any(
+        getattr(c, "shape", None) == sentinel.shape and bool(jnp.allclose(c, sentinel))
+        for c in jaxpr.consts
+    )
+
+    # Changing frozen bound across JIT calls updates clipping without retracing.
+    p1, step_state, info1 = step(plan.trainable, step_state, plan.frozen)
+    assert bool(info1.all_finite)
+    assert float(jnp.max(jnp.abs(p1["w"]))) <= 0.25 + 1e-6
+    traces_after_first = traces["count"]
+    assert traces_after_first >= 1
+
+    tighter_frozen = {
+        "w": None,
+        "frozen_scale": {
+            "bound": jnp.asarray(0.1, dtype=jnp.float32),
+            "sentinel": sentinel,
+        },
+    }
+    p2, step_state, info2 = step(p1, step_state, tighter_frozen)
+    assert bool(info2.all_finite)
+    assert float(jnp.max(jnp.abs(p2["w"]))) <= 0.1 + 1e-6
+    assert traces["count"] == traces_after_first
+
+
+def _make_fake_quantized_plan(*, weight_dtype):
+    from .helpers import TinyGroup, TinyPlan
+
+    return TinyPlan(
+        trainable={
+            "w": jnp.ones((4, 4), dtype=weight_dtype),
+            "q": _FAKE_LIGNAX_QARRAY(None),
+        },
+        frozen={
+            "w": None,
+            "q": _FAKE_LIGNAX_QARRAY(jnp.ones((4, 4), dtype=jnp.int8)),
+        },
+        labels={"w": "backbone", "q": _FAKE_LIGNAX_QARRAY(None)},
+        group_specs={"backbone": TinyGroup("backbone", "backbone", 0, 1.0, False, ())},
+    )
+
+
+def _invoke_non_composite_builder(builder_name, plan, bundle):
+    plain_loss = lambda model: jnp.sum(model["w"])
+    stateful_loss = lambda model, st, key: (jnp.sum(model["w"]), st)
+    bundle_loss = lambda model: axft.LossBundle(
+        loss_sum=jnp.sum(model["w"]),
+        normalizer=jnp.asarray(1.0),
+        metrics_sums={},
+        metric_normalizers={},
+        new_model_state=None,
+    )
+    builders = {
+        "make_update_step": lambda: axft.make_update_step(plain_loss, bundle),
+        "make_plan_update_step": lambda: axft.make_plan_update_step(
+            plan, plain_loss, bundle
+        ),
+        "make_master_update_step": lambda: axft.make_master_update_step(
+            plain_loss, bundle
+        ),
+        "make_plan_master_update_step": lambda: axft.make_plan_master_update_step(
+            plan, plain_loss, bundle
+        ),
+        "make_loss_scaled_master_update_step": lambda: (
+            axft.make_loss_scaled_master_update_step(plain_loss, bundle)
+        ),
+        "make_plan_loss_scaled_master_update_step": lambda: (
+            axft.make_plan_loss_scaled_master_update_step(plan, plain_loss, bundle)
+        ),
+        "make_stateful_loss_scaled_master_update_step": lambda: (
+            axft.make_stateful_loss_scaled_master_update_step(
+                plan, stateful_loss, bundle
+            )
+        ),
+        "make_loss_bundle_update_step": lambda: axft.make_loss_bundle_update_step(
+            bundle_loss, bundle
+        ),
+        "make_plan_loss_bundle_update_step": lambda: (
+            axft.make_plan_loss_bundle_update_step(plan, bundle_loss, bundle)
+        ),
+        "make_accumulating_loss_bundle_update_step": lambda: (
+            axft.make_accumulating_loss_bundle_update_step(
+                bundle_loss, bundle, accumulation=axft.AccumulationConfig(steps=2)
+            )
+        ),
+        "make_sam_step": lambda: axft.make_sam_step(
+            plan=plan, base_optimizer=bundle, loss_fn=plain_loss
+        ),
+        "make_stateful_sam_step": lambda: axft.make_stateful_sam_step(
+            plan=plan, base_optimizer=bundle, loss_fn=stateful_loss
+        ),
+    }
+    return builders[builder_name]()
+
+
+@pytest.mark.parametrize(
+    "builder_name",
+    [
+        "make_update_step",
+        "make_plan_update_step",
+        "make_master_update_step",
+        "make_plan_master_update_step",
+        "make_loss_scaled_master_update_step",
+        "make_plan_loss_scaled_master_update_step",
+        "make_stateful_loss_scaled_master_update_step",
+        "make_loss_bundle_update_step",
+        "make_plan_loss_bundle_update_step",
+        "make_accumulating_loss_bundle_update_step",
+        "make_sam_step",
+        "make_stateful_sam_step",
+    ],
+)
+def test_non_composite_builders_reject_dynamic_frozen_projection_without_prior_warning(
+    builder_name,
+):
+    import warnings
+
+    # Include both BF16 masters (would otherwise warn in _check_direct_precision)
+    # and a quantized frozen payload (would otherwise warn in _plan_loss) so we prove
+    # _require_unary_projection raises ValueError ahead of every warning!
+    plan = _make_fake_quantized_plan(weight_dtype=jnp.bfloat16)
+    bundle = axft.compile_optimizer(
+        plan,
+        schedule=axft.ScheduleConfig(kind="constant", total_steps=4),
+        precision=axft.bf16_mixed_precision(),
+        project_params_fn=lambda p, f: p,
+        project_params_takes_frozen=True,
+    )
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(
+            ValueError, match="make_finetune_update_step.*make_finetune_sam_step"
+        ):
+            _invoke_non_composite_builder(builder_name, plan, bundle)
+    assert caught == []
+
+
+@pytest.mark.parametrize(
+    "builder_name",
+    [
+        "make_plan_update_step",
+        "make_plan_master_update_step",
+        "make_plan_loss_scaled_master_update_step",
+        "make_stateful_loss_scaled_master_update_step",
+        "make_plan_loss_bundle_update_step",
+        "make_sam_step",
+        "make_stateful_sam_step",
+    ],
+)
+def test_plan_closing_builders_warn_on_lignax_frozen_payload_with_external_frame(
+    builder_name,
+):
+    import warnings
+
+    plan = _make_fake_quantized_plan(weight_dtype=jnp.float32)
+    bundle = axft.compile_optimizer(
+        plan, schedule=axft.ScheduleConfig(kind="constant", total_steps=4)
+    )
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        _invoke_non_composite_builder(builder_name, plan, bundle)
+
+    assert len(caught) == 1
+    assert caught[0].category is UserWarning
+    assert caught[0].filename == __file__
+    msg = str(caught[0].message)
+    for required in (
+        "make_finetune_update_step",
+        "make_finetune_sam_step",
+        "init_finetune_step_state(bundle, plan.trainable)",
+        "donate_argnums=(0, 1)",
+    ):
+        assert required in msg
+
+
+def test_plan_closing_builders_skip_warning_for_non_quantized_or_duck_typed_plans():
+    import warnings
+
+    from .helpers import TinyGroup, TinyPlan
+
+    # 1. Zero-array lignax node, int32 frequency_indices, and non-lignax wrapper: zero warnings.
+    plan = TinyPlan(
+        trainable={
+            "w": jnp.ones((4, 4), dtype=jnp.float32),
+            "aux": {
+                "empty_quantizer": _FAKE_LIGNAX_EMPTY(),
+                "frequency_indices": None,
+                "other_wrapper": _NonLignaxWrapper(None),
+            },
+        },
+        frozen={
+            "w": None,
+            "aux": {
+                "empty_quantizer": _FAKE_LIGNAX_EMPTY(),
+                "frequency_indices": jnp.arange(4, dtype=jnp.int32),
+                "other_wrapper": _NonLignaxWrapper(jnp.ones((2, 2), dtype=jnp.int8)),
+            },
+        },
+        labels={
+            "w": "backbone",
+            "aux": {
+                "empty_quantizer": _FAKE_LIGNAX_EMPTY(),
+                "frequency_indices": None,
+                "other_wrapper": _NonLignaxWrapper(None),
+            },
+        },
+        group_specs={"backbone": TinyGroup("backbone", "backbone", 0, 1.0, False, ())},
+    )
+    bundle = axft.compile_optimizer(
+        plan, schedule=axft.ScheduleConfig(kind="constant", total_steps=4)
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        axft.make_plan_update_step(plan, lambda m: jnp.sum(m["w"]), bundle)
+    assert caught == []
+
+    # 2. Duck-typed plan without `.frozen` attribute: zero warnings.
+    class _DuckPlan:
+        def __init__(self, base):
+            self.trainable = base.trainable
+            self.labels = base.labels
+            self.group_specs = base.group_specs
+
+        def combine(self, trainable):
+            return trainable
+
+    duck = _DuckPlan(plan)
+    assert not hasattr(duck, "frozen")
+    with warnings.catch_warnings(record=True) as caught_duck:
+        warnings.simplefilter("always")
+        axft.make_plan_update_step(duck, lambda m: jnp.sum(m["w"]), bundle)
+    assert caught_duck == []

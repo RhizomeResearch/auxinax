@@ -191,10 +191,18 @@ of a Schedule-Free bundle. `"schedule_free_eval"` on any other bundle raises `Va
 
 ## Feasibility projection with EMA, SWA and Schedule-Free
 
-When you pass an idempotent `project_params_fn: Trainable -> Trainable` to `compile_optimizer` (for example clamping
-latent QAT weights and positive scales—see [training steps](training_steps.md#feasibility-projection)), every evaluation
-view stays feasible without needing `plan.frozen`:
+When you pass an idempotent `project_params_fn` to `compile_optimizer` (for example clamping latent QAT weights and
+positive scales—see [training steps](training_steps.md#feasibility-projection)), every evaluation view stays feasible:
 
+- **Unary mode (`project_params_takes_frozen=False`, default):** `project_params_fn` has signature
+  `(Trainable) -> Trainable` and requires no `plan.frozen`. Custom 3-argument `EvalFn(params, state, view)` callbacks
+  remain backward-compatible.
+- **Dynamic `frozen` mode (`project_params_takes_frozen=True`):** `project_params_fn` has signature
+  `(Trainable, Frozen) -> Trainable` (for example `lignax.clip_latent`), eliminating closed-over frozen scale arrays
+  from XLA constants. Pass `frozen=plan.frozen` to
+  `optim.eval_params(trainable, opt_state, view=..., frozen=plan.frozen)` for `"ema"`, `"swa"`, and `"schedule_free"`
+  views (omitting `frozen` raises `ValueError`; `"optimizer"` always returns `params` verbatim without requiring
+  `frozen`). `axft.bind_evaluation_view` passes `frozen=plan.frozen` automatically.
 - **EMA and SWA** project the updated iterate at most once per step before averaging (when `source_view` is `None` or
   `"optimizer"` and Schedule-Free is inactive) and project resolved `"ema"` and `"swa"` views in `eval_params` and
   `bind_evaluation_view`.

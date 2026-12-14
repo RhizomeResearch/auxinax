@@ -29,8 +29,13 @@ compilation and step-building primitives without adding hard third-party depende
 - Structural plan validation (`[meristax.py:_validate_meristax_like_plan]`): Plans passed to the adapters must expose
   `trainable`, `frozen`, `labels`, `group_specs`, and `identities` attributes; missing attributes raise `TypeError`
   listing their names.
-- Combinable plan requirement (`[meristax.py:_require_combine]`): `plan` passed to `make_meristax_update_step` must
-  additionally expose a `combine` attribute (`hasattr(plan, "combine")`), raising `TypeError` if absent.
+- Combinable plan requirement and quantized/projection safeguards (`[meristax.py:_require_combine]`,
+  `[meristax.py:make_meristax_update_step]`): `plan` passed to `make_meristax_update_step` must additionally expose a
+  `combine` attribute (`hasattr(plan, "combine")`), raising `TypeError` if absent. Because it delegates to
+  `make_plan_update_step`, it rejects `project_params_takes_frozen=True` bundles with `ValueError` (ahead of any
+  warnings) and emits a quantized-closure `UserWarning` (attributed to the external caller) when `plan.frozen` holds
+  `lignax`-backed quantized arrays, directing callers to `auxinax.finetune.make_finetune_update_step` /
+  `make_finetune_sam_step`.
 - Adapter discovery also calls `plan.combine(plan.trainable)`. For LoRA-FA it requires a common gradient correction
   policy and Gram ridge across the discovered modules. A module with a custom VJP and `gradient_mode="corrected_v3"`
   supplies corrected gradients. The raw-gradient path assigns the correction to the optimizer.

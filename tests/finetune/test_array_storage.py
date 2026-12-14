@@ -1229,3 +1229,219 @@ def test_sharded_step_state_array_checkpoint_preserves_quant_rng_and_pending_mod
             actual = jax.random.key_data(actual)
             expected = jax.random.key_data(expected)
         np.testing.assert_array_equal(actual, expected)
+
+
+class _CustomZeroChildPyTree:
+    """Non-dataclass 0-child registered PyTree node."""
+
+    def __init__(self, tag: str):
+        self.tag = tag
+
+
+jax.tree_util.register_pytree_node(
+    _CustomZeroChildPyTree,
+    lambda node: ((), node.tag),
+    lambda aux, children: _CustomZeroChildPyTree(aux),
+)
+
+
+def test_zero_child_registered_pytrees_roundtrip_and_2x_dataclass_compat(tmp_path):
+    import equinox as eqx
+
+    lignax = pytest.importorskip("lignax")
+
+    from auxinax.finetune._checkpoint_tree import (
+        describe_tree,
+        match_tree_schema,
+        restore_tree,
+    )
+
+    class _CustomInitStatelessModule(eqx.Module):
+        label: str = eqx.field(static=True)
+        derived: int = eqx.field(init=False, static=True)
+
+        def __init__(self, label: str):
+            self.label = label
+            self.derived = len(label)
+
+    # 1. Round-trip lignax.DynamicQuantizer, eqx.nn.Identity, custom non-dataclass 0-child PyTree,
+    #    and custom-__init__ stateless eqx.Module through save/load_array_state_checkpoint.
+    plan, bundle = _bundle()
+    init_state = bundle.init(plan.trainable)
+    dyn_q = lignax.DynamicQuantizer(lignax.presets.a8_dynamic_per_token)
+    identity = eqx.nn.Identity()
+    custom_node = _CustomZeroChildPyTree("meta")
+    stateless_mod = _CustomInitStatelessModule("abc")
+    model_state = {
+        "dyn_q": dyn_q,
+        "identity": identity,
+        "custom": custom_node,
+        "stateless": stateless_mod,
+        "obs": jnp.ones((2,), dtype=jnp.float32),
+    }
+
+    ckpt = axft.make_state_checkpoint(
+        bundle,
+        init_state,
+        model_checkpoint_id="zero-child-1",
+        model_state=model_state,
+    )
+    path = tmp_path / "zero_child.axarr"
+    axft.save_array_state_checkpoint(path, ckpt, limits=ARRAY_LIMITS)
+    loaded = axft.load_array_state_checkpoint(
+        path,
+        bundle,
+        template=ckpt,
+        model_checkpoint_id="zero-child-1",
+        limits=ARRAY_LIMITS,
+    )
+    assert isinstance(loaded.model_state["dyn_q"], lignax.DynamicQuantizer)
+    assert isinstance(loaded.model_state["identity"], eqx.nn.Identity)
+    assert isinstance(loaded.model_state["custom"], _CustomZeroChildPyTree)
+    assert loaded.model_state["custom"].tag == "meta"
+    assert isinstance(loaded.model_state["stateless"], _CustomInitStatelessModule)
+    assert loaded.model_state["stateless"].derived == 3
+    np.testing.assert_array_equal(loaded.model_state["obs"], model_state["obs"])
+
+    # 2. Symmetric 2.x "dataclass" <-> "registered_pytree" strict match and restore_tree
+    #    for eqx.nn.Identity and custom-__init__ stateless eqx.Module.
+    for mod, legacy_dc_schema in (
+        (
+            identity,
+            {
+                "kind": "dataclass",
+                "type": f"{type(identity).__module__}.{type(identity).__qualname__}",
+                "fields": [],
+                "children": [],
+            },
+        ),
+        (
+            stateless_mod,
+            {
+                "kind": "dataclass",
+                "type": f"{type(stateless_mod).__module__}.{type(stateless_mod).__qualname__}",
+                "fields": ["label", "derived"],
+                "children": [
+                    {"kind": "scalar", "type": "str", "value": "abc"},
+                    {"kind": "scalar", "type": "int", "value": 3},
+                ],
+            },
+        ),
+    ):
+        new_schema, _ = describe_tree(mod)
+        assert new_schema["kind"] == "registered_pytree"
+        assert new_schema["children"] == []
+        # Both argument orders (serialization.py vs array_storage.py) must match.
+        match_tree_schema(new_schema, legacy_dc_schema)
+        match_tree_schema(legacy_dc_schema, new_schema)
+        # restore_tree uses definition.unflatten([]) instead of dataclasses.replace.
+        rebuilt = restore_tree(mod, legacy_dc_schema, [])
+        assert type(rebuilt) is type(mod)
+        if isinstance(mod, _CustomInitStatelessModule):
+            assert rebuilt.label == "abc" and rebuilt.derived == 3
+
+    # 3. Malformed / non-zero-array legacy dataclass schemas must still be rejected.
+    id_schema, _ = describe_tree(identity)
+    id_type = id_schema["type"]
+    bad_schemas = [
+        # Contains an array leaf.
+        {
+            "kind": "dataclass",
+            "type": id_type,
+            "fields": ["w"],
+            "children": [
+                {
+                    "kind": "array",
+                    "index": 0,
+                    "shape": [2],
+                    "dtype": "float32",
+                    "scope": "local",
+                }
+            ],
+        },
+        # Wrong type name.
+        {
+            "kind": "dataclass",
+            "type": "other.Type",
+            "fields": [],
+            "children": [],
+        },
+        # Extra key on dataclass node.
+        {
+            "kind": "dataclass",
+            "type": id_type,
+            "fields": [],
+            "children": [],
+            "extra": 1,
+        },
+        # bool smuggled as int scalar.
+        {
+            "kind": "dataclass",
+            "type": id_type,
+            "fields": ["n"],
+            "children": [{"kind": "scalar", "type": "int", "value": True}],
+        },
+        # Non-finite float scalar.
+        {
+            "kind": "dataclass",
+            "type": id_type,
+            "fields": ["x"],
+            "children": [{"kind": "scalar", "type": "float", "value": float("nan")}],
+        },
+        # Field/children length mismatch.
+        {
+            "kind": "dataclass",
+            "type": id_type,
+            "fields": ["a"],
+            "children": [],
+        },
+        # Duplicate dataclass field names.
+        {
+            "kind": "dataclass",
+            "type": id_type,
+            "fields": ["a", "a"],
+            "children": [{"kind": "none"}, {"kind": "none"}],
+        },
+        # Duplicate dict keys inside a dataclass field.
+        {
+            "kind": "dataclass",
+            "type": id_type,
+            "fields": ["d"],
+            "children": [
+                {
+                    "kind": "dict",
+                    "keys": ["k", "k"],
+                    "children": [{"kind": "none"}, {"kind": "none"}],
+                }
+            ],
+        },
+    ]
+    # Also test depth > 64 rejection.
+    deep: dict[str, object] = {"kind": "none"}
+    for _ in range(66):
+        deep = {"kind": "list", "children": [deep]}
+    bad_schemas.append(
+        {"kind": "dataclass", "type": id_type, "fields": ["deep"], "children": [deep]}
+    )
+    for bad in bad_schemas:
+        with pytest.raises(ValueError):
+            match_tree_schema(id_schema, bad)
+        with pytest.raises(ValueError):
+            match_tree_schema(bad, id_schema)
+
+    # 4. restore_tree rejects a "registered_pytree" schema against a non-registered dataclass.
+    import dataclasses as _dc
+
+    @_dc.dataclass(frozen=True)
+    class _PlainZeroArrayDC:
+        tag: str = "x"
+
+    plain = _PlainZeroArrayDC()
+    plain_schema, _ = describe_tree(plain)
+    forged_reg = {
+        "kind": "registered_pytree",
+        "type": plain_schema["type"],
+        "children": [],
+    }
+    with pytest.raises(ValueError, match="non-registered template"):
+        restore_tree(plain, forged_reg, [])

@@ -67,6 +67,7 @@ def _optimizers():
     sf = {"learning_rate": 0.01, "total_steps": 10}
     return {
         "adamw": lambda: r.adamw(0.01),
+        "adamw_caution": lambda: r.adamw(0.01, caution=True),
         "adamw8": lambda: r.adamw8(0.01),
         "aurora": lambda: r.aurora(0.01),
         "riemannian_aurora": lambda: r.riemannian_aurora(0.01),
@@ -243,6 +244,51 @@ def test_quant_routing_projection_and_leaf_aggregator_keep_cuda_graphs_unsplit()
     )
     acc_graph = jax.make_jaxpr(step_acc)(params, acc_step_state, plan.frozen)
     assert not _conds_outside_loops(acc_graph.jaxpr)
+
+    # Dynamic-frozen projection (plain, Schedule-Free + EMA/SWA, accumulation, and SAM)
+    # and QAT C-AdamW also keep zero top-level conds.
+    dyn_frozen = {"w": None, "scale": None}
+    dyn_project = lambda p, f: jax.tree.map(lambda x: jnp.clip(x, -1.0, 1.0), p)
+    for cfg_kwargs in (
+        {"recipe": axft.qat_adamw(total_steps=6, caution=True)},
+        {
+            "method": axft.ScheduleFreeConfig(),
+            "ema": axft.EMAConfig(enabled=True, decay=0.9),
+            "swa": axft.SWAConfig(enabled=True, start_step=0),
+        },
+        {"accumulation": axft.AccumulationConfig(steps=2)},
+    ):
+        dyn_bundle = axft.compile_optimizer(
+            plan,
+            schedule=axft.ScheduleConfig(kind="constant", total_steps=6),
+            project_params_fn=dyn_project,
+            project_params_takes_frozen=True,
+            **cfg_kwargs,
+        )
+        dyn_step = axft.make_finetune_update_step(
+            stateful_loss, dyn_bundle, pass_quantization_key=True
+        )
+        dyn_ss = axft.init_finetune_step_state(
+            dyn_bundle, params, model_state=model_state
+        )
+        dyn_graph = jax.make_jaxpr(dyn_step)(params, dyn_ss, dyn_frozen)
+        assert not _conds_outside_loops(dyn_graph.jaxpr)
+
+    sam_bundle = axft.compile_optimizer(
+        plan,
+        recipe=axft.qat_adamw(total_steps=6, caution=True),
+        project_params_fn=dyn_project,
+        project_params_takes_frozen=True,
+    )
+    sam_step = axft.make_finetune_sam_step(
+        plan=plan,
+        base_optimizer=sam_bundle,
+        loss_fn=stateful_loss,
+        pass_quantization_key=True,
+    )
+    sam_ss = axft.init_finetune_step_state(sam_bundle, params, model_state=model_state)
+    sam_graph = jax.make_jaxpr(sam_step)(params, sam_ss, dyn_frozen)
+    assert not _conds_outside_loops(sam_graph.jaxpr)
 
 
 def test_kron_skips_only_the_preconditioner_update_without_a_cond():

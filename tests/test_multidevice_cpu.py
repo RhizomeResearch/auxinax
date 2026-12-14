@@ -968,3 +968,287 @@ def test_sharded_donated_finetune_step_rolls_back_boundary_overflow_preserving_s
         assert jnp.allclose(st.model_state["running"], 10.0)
         assert st.model_state["running"].sharding.is_equivalent_to(ms_sharding, 1)
         assert p["w"].sharding.is_equivalent_to(w_sharding, 2)
+
+
+@pytest.mark.skipif(jax.local_device_count() < 4, reason="requires a 4-device mesh")
+@pytest.mark.parametrize("weight_decay", [0.0, 0.1])
+def test_adamw_caution_shard_map_matches_dense_with_exact_acceptance_counts(
+    weight_decay,
+):
+    import auxinax as ax
+
+    mesh = Mesh(np.array(jax.devices()[:4]), ("tp",))
+    spec = P("tp", None)
+    rng = np.random.default_rng(7)
+    w0 = jnp.asarray(rng.standard_normal((8, 6)), dtype=jnp.float32)
+    grads = [
+        jnp.asarray(rng.standard_normal((8, 6)), dtype=jnp.float32) for _ in range(4)
+    ]
+
+    dense_tx = ax.adamw(learning_rate=0.05, weight_decay=weight_decay, caution=True)
+    sharded_tx = ax.adamw(
+        learning_rate=0.05,
+        weight_decay=weight_decay,
+        caution=True,
+        partition_axis_names="tp",
+    )
+
+    p_dense = {"w": w0}
+    s_dense = dense_tx.init(p_dense)
+    dense_updates = []
+    for g in grads:
+        u, s_dense = dense_tx.update({"w": g}, s_dense, p_dense)
+        dense_updates.append(u["w"])
+        p_dense = ax.apply_updates(p_dense, u, stochastic=False)
+
+    @jax.shard_map(
+        mesh=mesh,
+        in_specs=(spec, (spec,) * len(grads)),
+        out_specs=(spec, (spec,) * len(grads)),
+    )
+    def run_sharded(w_local, g_locals):
+        p = {"w": w_local}
+        s = sharded_tx.init(p)
+        outs = []
+        for g in g_locals:
+            u, s = sharded_tx.update({"w": g}, s, p)
+            outs.append(u["w"])
+            p = ax.apply_updates(p, u, stochastic=False)
+        return p["w"], tuple(outs)
+
+    sharding = NamedSharding(mesh, spec)
+    p_sharded_w, sharded_updates = jax.jit(run_sharded)(
+        jax.device_put(w0, sharding),
+        tuple(jax.device_put(g, sharding) for g in grads),
+    )
+
+    np.testing.assert_allclose(p_sharded_w, p_dense["w"], atol=1e-6, rtol=1e-6)
+    saw_partial_rejection = False
+    for step_idx, (u_s, u_d) in enumerate(
+        zip(sharded_updates, dense_updates, strict=True)
+    ):
+        np.testing.assert_allclose(u_s, u_d, atol=1e-6, rtol=1e-6)
+        assert int(jnp.sum(jnp.signbit(u_s))) == int(jnp.sum(jnp.signbit(u_d)))
+        if weight_decay == 0.0:
+            accepted_s = int(jnp.count_nonzero(u_s))
+            accepted_d = int(jnp.count_nonzero(u_d))
+            assert accepted_s == accepted_d
+            if step_idx > 0 and 0 < accepted_s < u_s.size:
+                saw_partial_rejection = True
+    if weight_decay == 0.0:
+        assert saw_partial_rejection
+
+
+@pytest.mark.skipif(jax.local_device_count() < 4, reason="requires a 4-device mesh")
+@pytest.mark.parametrize(
+    ("policy_mode", "force_multi_transform"),
+    [
+        ("tp", False),
+        ("tp", True),
+        ("dp_replicated", False),
+        ("dp_replicated", True),
+    ],
+)
+def test_plan_compiled_qat_cautious_adamw_shard_map_matches_dense(
+    policy_mode, force_multi_transform
+):
+    mesh_axis = "tp" if policy_mode == "tp" else "dp"
+    mesh = Mesh(np.array(jax.devices()[:4]), (mesh_axis,))
+    w_spec = P("tp", None) if policy_mode == "tp" else P(None, None)
+    s_spec = P(None, None)
+
+    rng = np.random.default_rng(13)
+    w0 = jnp.asarray(rng.standard_normal((8, 6)), dtype=jnp.float32)
+    s0 = jnp.ones((1, 6), dtype=jnp.float32)
+    w_grads = [
+        jnp.asarray(rng.standard_normal((8, 6)), dtype=jnp.float32) for _ in range(3)
+    ]
+    s_grads = [
+        jnp.full((1, 6), 5.0, dtype=jnp.float32),
+        jnp.full((1, 6), -1.0, dtype=jnp.float32),
+        jnp.full((1, 6), -1.0, dtype=jnp.float32),
+    ]
+
+    def _make_plan(w, s):
+        return TinyPlan(
+            trainable={"w": w, "scale": s},
+            labels={"w": "latent_w", "scale": "quant_scale"},
+            group_specs={
+                "latent_w": TinyGroup(
+                    "latent_w", "backbone", 0, 1.0, True, ("quant.latent",)
+                ),
+                "quant_scale": TinyGroup(
+                    "quant_scale", "backbone", 0, 1.0, False, ("quant.scale",)
+                ),
+            },
+        )
+
+    recipe = axft.qat_adamw(
+        total_steps=100,
+        base_lr=0.05,
+        caution=True,
+        freeze_scales_after_steps=100 if force_multi_transform else None,
+    )
+    schedule = axft.ScheduleConfig(kind="constant", total_steps=100)
+
+    # Single-device dense reference.
+    dense_plan = _make_plan(w0, s0)
+    dense_bundle = axft.compile_optimizer(
+        dense_plan,
+        recipe=recipe,
+        schedule=schedule,
+        gradient_policy=axft.GradientPolicy(clip_global_norm=None),
+    )
+    p_dense = dense_plan.trainable
+    st_dense = dense_bundle.init(p_dense)
+    dense_updates = []
+    for gw, gs in zip(w_grads, s_grads, strict=True):
+        u, st_dense = dense_bundle.update({"w": gw, "scale": gs}, st_dense, p_dense)
+        dense_updates.append(u)
+        p_dense = dense_bundle.apply_updates(p_dense, u)
+
+    # Sharded bundle using either TP partition axis or DP replicated axis.
+    sharded_policy = (
+        axft.GradientPolicy(clip_global_norm=None, axis_name="tp")
+        if policy_mode == "tp"
+        else axft.GradientPolicy(
+            clip_global_norm=None, axis_name="dp", replicated_axis_names="dp"
+        )
+    )
+    local_w_shape = (2, 6) if policy_mode == "tp" else (8, 6)
+    sharded_bundle = axft.compile_optimizer(
+        _make_plan(jnp.zeros(local_w_shape, dtype=jnp.float32), s0),
+        recipe=recipe,
+        schedule=schedule,
+        gradient_policy=sharded_policy,
+    )
+
+    @jax.shard_map(
+        mesh=mesh,
+        in_specs=(
+            w_spec,
+            s_spec,
+            (w_spec,) * len(w_grads),
+            (s_spec,) * len(s_grads),
+        ),
+        out_specs=(
+            w_spec,
+            s_spec,
+            (w_spec,) * len(w_grads),
+            (s_spec,) * len(s_grads),
+        ),
+    )
+    def run_sharded(w_loc, s_loc, gw_locs, gs_locs):
+        p = {"w": w_loc, "scale": s_loc}
+        st = sharded_bundle.init(p)
+        uw_list, us_list = [], []
+        for gw, gs in zip(gw_locs, gs_locs, strict=True):
+            u, st = sharded_bundle.update({"w": gw, "scale": gs}, st, p)
+            uw_list.append(u["w"])
+            us_list.append(u["scale"])
+            p = sharded_bundle.apply_updates(p, u)
+        return p["w"], p["scale"], tuple(uw_list), tuple(us_list)
+
+    w_sharding = NamedSharding(mesh, w_spec)
+    s_sharding = NamedSharding(mesh, s_spec)
+    p_sw, p_ss, uw_s, us_s = jax.jit(run_sharded)(
+        jax.device_put(w0, w_sharding),
+        jax.device_put(s0, s_sharding),
+        tuple(jax.device_put(g, w_sharding) for g in w_grads),
+        tuple(jax.device_put(g, s_sharding) for g in s_grads),
+    )
+
+    np.testing.assert_allclose(p_sw, p_dense["w"], atol=1e-6, rtol=1e-6)
+    np.testing.assert_allclose(p_ss, p_dense["scale"], atol=1e-6, rtol=1e-6)
+    for uw, us, u_d in zip(uw_s, us_s, dense_updates, strict=True):
+        np.testing.assert_allclose(uw, u_d["w"], atol=1e-6, rtol=1e-6)
+        np.testing.assert_allclose(us, u_d["scale"], atol=1e-6, rtol=1e-6)
+
+
+def test_dynamic_frozen_projection_matches_dense_across_gspmd_and_shard_map():
+    if jax.local_device_count() < 4:
+        pytest.skip("requires 4 devices")
+    mesh = Mesh(np.array(jax.devices()[:4]), ("tp",))
+    w_spec = P("tp", None)
+    b_spec = P("tp", None)
+
+    rng = np.random.default_rng(77)
+    w0 = jnp.asarray(rng.standard_normal((8, 6)), dtype=jnp.float32)
+    frozen_bound = jnp.asarray(rng.uniform(0.15, 0.4, size=(8, 1)), dtype=jnp.float32)
+
+    def _make_plan(w, bound):
+        return TinyPlan(
+            trainable={"w": w, "bound": None},
+            frozen={"w": None, "bound": bound},
+            labels={"w": "latent_w", "bound": None},
+            group_specs={
+                "latent_w": TinyGroup(
+                    "latent_w", "backbone", 0, 1.0, False, ("quant.latent",)
+                )
+            },
+        )
+
+    def dynamic_clip(params, frozen):
+        bound = frozen["bound"]
+        return {"w": jnp.clip(params["w"], -bound, bound), "bound": None}
+
+    def loss_fn(model, model_state, key):
+        del key
+        return -jnp.sum(model["w"]), model_state
+
+    # 1. Single-device dense reference.
+    dense_plan = _make_plan(w0, frozen_bound)
+    dense_bundle = axft.compile_optimizer(
+        dense_plan,
+        optimizer=axft.OptimizerConfig(base_lr=0.2, weight_decay=0.0),
+        schedule=axft.ScheduleConfig(kind="constant", total_steps=10),
+        gradient_policy=axft.GradientPolicy(clip_global_norm=None),
+        project_params_fn=dynamic_clip,
+        project_params_takes_frozen=True,
+    )
+    dense_step = jax.jit(axft.make_finetune_update_step(loss_fn, dense_bundle))
+    dense_ss = axft.init_finetune_step_state(dense_bundle, dense_plan.trainable)
+    p_dense, dense_ss, _ = dense_step(dense_plan.trainable, dense_ss, dense_plan.frozen)
+    p_dense, dense_ss, _ = dense_step(p_dense, dense_ss, dense_plan.frozen)
+
+    # 2. 4-device global GSPMD automatic sharding.
+    w_sharding = NamedSharding(mesh, w_spec)
+    b_sharding = NamedSharding(mesh, b_spec)
+    w_gspmd = jax.device_put(w0, w_sharding)
+    b_gspmd = jax.device_put(frozen_bound, b_sharding)
+    gspmd_plan = _make_plan(w_gspmd, b_gspmd)
+    gspmd_ss = axft.init_finetune_step_state(dense_bundle, gspmd_plan.trainable)
+    p_gspmd, gspmd_ss, _ = dense_step(gspmd_plan.trainable, gspmd_ss, gspmd_plan.frozen)
+    p_gspmd, gspmd_ss, _ = dense_step(p_gspmd, gspmd_ss, gspmd_plan.frozen)
+    np.testing.assert_allclose(p_gspmd["w"], p_dense["w"], atol=1e-6, rtol=1e-6)
+    assert p_gspmd["w"].sharding == w_sharding
+
+    # 3. 4-device manual shard_map (local shards of shape (2, 6) and (2, 1)).
+    local_plan = _make_plan(
+        jnp.zeros((2, 6), dtype=jnp.float32), jnp.ones((2, 1), dtype=jnp.float32)
+    )
+    sharded_bundle = axft.compile_optimizer(
+        local_plan,
+        optimizer=axft.OptimizerConfig(base_lr=0.2, weight_decay=0.0),
+        schedule=axft.ScheduleConfig(kind="constant", total_steps=10),
+        gradient_policy=axft.GradientPolicy(clip_global_norm=None, axis_name="tp"),
+        project_params_fn=dynamic_clip,
+        project_params_takes_frozen=True,
+    )
+    sharded_step = axft.make_finetune_update_step(loss_fn, sharded_bundle)
+
+    @jax.shard_map(
+        mesh=mesh,
+        in_specs=(w_spec, b_spec),
+        out_specs=w_spec,
+    )
+    def run_sharded(w_loc, b_loc):
+        p = {"w": w_loc, "bound": None}
+        fr = {"w": None, "bound": b_loc}
+        ss = axft.init_finetune_step_state(sharded_bundle, p)
+        p, ss, _ = sharded_step(p, ss, fr)
+        p, ss, _ = sharded_step(p, ss, fr)
+        return p["w"]
+
+    p_sm = jax.jit(run_sharded)(w_gspmd, b_gspmd)
+    np.testing.assert_allclose(p_sm, p_dense["w"], atol=1e-6, rtol=1e-6)

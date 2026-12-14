@@ -30,7 +30,11 @@ def _is_quantizer_specific_rule(group: PlanGroup, rule: GroupRule) -> bool:
         return True
     if rule.role is not None and rule.role.lower() in QUANT_PARAM_TERMS:
         return True
-    return rule.tag is not None and rule.tag.lower() in QUANT_PARAM_TERMS
+    if rule.tag is not None and rule.tag.lower() in QUANT_PARAM_TERMS:
+        return True
+    return bool(rule.terms_any) and all(
+        term.lower() in QUANT_PARAM_TERMS for term in rule.terms_any
+    )
 
 
 def compile_groups(
@@ -52,10 +56,23 @@ def compile_groups(
                 f"required group rule {rule.name or repr(rule)!r} matched no "
                 "trainable groups."
             )
+        if rule.forbidden:
+            offending = sorted(
+                label
+                for label, group in groups.items()
+                if group.leaf_count > 0 and matches_rule(group, rule)
+            )
+            if offending:
+                raise ValueError(
+                    f"forbidden group rule {rule.name or repr(rule)!r} matched "
+                    f"trainable groups: {', '.join(offending)}."
+                )
 
     compiled = []
     for label, group in sorted(groups.items()):
-        matched = tuple(rule for rule in rules if matches_rule(group, rule))
+        matched = tuple(
+            rule for rule in rules if not rule.forbidden and matches_rule(group, rule)
+        )
         is_quant_param = _group_matches_terms(group, QUANT_PARAM_TERMS)
         if is_quant_param:
             opt_wd_rules = tuple(
@@ -151,6 +168,10 @@ def matches_rule(group: PlanGroup, rule: GroupRule) -> bool:
         return False
     if rule.tag is not None and rule.tag not in group.tags:
         return False
+    if rule.terms_any and not _group_matches_terms(
+        group, frozenset(term.lower() for term in rule.terms_any)
+    ):
+        return False
     if rule.min_depth is not None and (
         group.depth is None or group.depth < rule.min_depth
     ):
@@ -194,7 +215,7 @@ def unmatched_rule_warnings(
     plan_groups = tuple(groups.values())
     warnings = []
     for rule in rules:
-        if not rule.name:
+        if not rule.name or rule.forbidden:
             continue
         if not any(matches_rule(group, rule) for group in plan_groups):
             warnings.append(f"group rule {rule.name!r} matched no groups.")

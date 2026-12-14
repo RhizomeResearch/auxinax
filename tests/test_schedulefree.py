@@ -575,7 +575,7 @@ def test_schedule_free_coupled_projection_no_drift_and_overflow_preservation():
         learning_rate=0.5,
         b1=0.9,
         averaging_mask=mask,
-        project_fn=coupled_project,
+        project_params_fn=coupled_project,
     )
     state = tx.init(params)
     p = params
@@ -587,7 +587,7 @@ def test_schedule_free_coupled_projection_no_drift_and_overflow_preservation():
     for _ in range(5):
         u, state = tx.update(grads, state, p)
         p = apply_updates(p, u, stochastic=False)
-        ev = schedule_free_eval_params(state, p, project_fn=coupled_project)
+        ev = schedule_free_eval_params(state, p, project_params_fn=coupled_project)
         assert float(p["raw_scale"][0]) >= 0.25 - 1e-6
         assert (
             float(jnp.max(jnp.abs(state.z["weight"])))
@@ -623,3 +623,131 @@ def test_schedule_free_eval_params_single_non_participating_leaf():
     p2 = apply_updates(p, u, stochastic=False)
     ev = schedule_free_eval_params(st, p2)
     assert jnp.array_equal(ev, p2)
+    # Extra `frozen` is ignored when project_params_fn is None.
+    assert jnp.array_equal(
+        schedule_free_eval_params(st, p2, frozen={"scale": jnp.array([2.0])}), p2
+    )
+
+
+def test_schedule_free_dynamic_frozen_projection_and_extra_arg_isolation():
+    params = {
+        "weight": jnp.array([0.8, -0.8], dtype=jnp.float32),
+        "raw_scale": jnp.array([0.5], dtype=jnp.float32),
+    }
+    mask = {"weight": True, "raw_scale": False}
+    seen_base_extra_args: list[dict] = []
+
+    def spy_init(p):
+        del p
+        return optax.EmptyState()
+
+    def spy_update(updates, state, params=None, **extra_args):
+        del params
+        seen_base_extra_args.append(dict(extra_args))
+        return jax.tree.map(lambda g: -g, updates), state
+
+    base_tx = optax.GradientTransformationExtraArgs(spy_init, spy_update)
+
+    def dynamic_project(tree, frozen):
+        bound = 2.0 * frozen["frozen_scale"]
+        return {
+            "weight": jnp.clip(tree["weight"], -bound, bound),
+            "raw_scale": jnp.maximum(tree["raw_scale"], frozen["min_scale"]),
+        }
+
+    with pytest.raises(TypeError, match="project_params_takes_frozen"):
+        schedule_free(
+            base_tx,
+            learning_rate=0.5,
+            project_params_fn=dynamic_project,
+            project_params_takes_frozen=1,  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError, match="project_params_fn"):
+        schedule_free(
+            base_tx,
+            learning_rate=0.5,
+            project_params_fn=None,
+            project_params_takes_frozen=True,
+        )
+    with pytest.raises(TypeError, match="callable"):
+        schedule_free(
+            base_tx,
+            learning_rate=0.5,
+            project_params_fn="not-callable",  # type: ignore[arg-type]
+        )
+
+    tx = schedule_free(
+        base_tx,
+        learning_rate=0.5,
+        b1=0.9,
+        averaging_mask=mask,
+        project_params_fn=dynamic_project,
+        project_params_takes_frozen=True,
+    )
+    state = tx.init(params)
+    grads = {
+        "weight": jnp.array([-5.0, 5.0], dtype=jnp.float32),
+        "raw_scale": jnp.array([1.0], dtype=jnp.float32),
+    }
+
+    with pytest.raises(ValueError, match="frozen"):
+        tx.update(grads, state, params)
+
+    p = params
+    for bound_scale, min_scale in ((0.2, 0.3), (0.1, 0.4)):
+        frozen = {
+            "frozen_scale": jnp.array([bound_scale], dtype=jnp.float32),
+            "min_scale": jnp.array([min_scale], dtype=jnp.float32),
+        }
+        u, state = tx.update(grads, state, p, frozen=frozen)
+        p = apply_updates(p, u, stochastic=False)
+        assert float(p["raw_scale"][0]) >= min_scale - 1e-6
+        assert float(jnp.max(jnp.abs(state.z["weight"]))) <= 2.0 * bound_scale + 1e-5
+        ev = schedule_free_eval_params(
+            state,
+            p,
+            project_params_fn=dynamic_project,
+            project_params_takes_frozen=True,
+            frozen=frozen,
+        )
+        assert float(jnp.max(jnp.abs(ev["weight"]))) <= 2.0 * bound_scale + 1e-5
+        assert jnp.array_equal(ev["raw_scale"], p["raw_scale"])
+
+    assert seen_base_extra_args
+    assert all("frozen" not in ea for ea in seen_base_extra_args)
+
+    with pytest.raises(ValueError, match="frozen"):
+        schedule_free_eval_params(
+            state,
+            p,
+            project_params_fn=dynamic_project,
+            project_params_takes_frozen=True,
+        )
+    with pytest.raises(ValueError, match="project_params_fn"):
+        schedule_free_eval_params(state, p, project_params_takes_frozen=True)
+
+    seen_none = {"called": False}
+
+    def accept_none(tree, frozen):
+        assert frozen is None
+        seen_none["called"] = True
+        return tree
+
+    tx_none = schedule_free(
+        optax.scale(-1.0),
+        learning_rate=0.1,
+        project_params_fn=accept_none,
+        project_params_takes_frozen=True,
+    )
+    st_none = tx_none.init(params)
+    u_none, st_none = tx_none.update(grads, st_none, params, frozen=None)
+    assert seen_none["called"] is True
+    seen_none["called"] = False
+    schedule_free_eval_params(
+        st_none,
+        apply_updates(params, u_none, stochastic=False),
+        project_params_fn=accept_none,
+        project_params_takes_frozen=True,
+        frozen=None,
+    )
+    assert seen_none["called"] is True

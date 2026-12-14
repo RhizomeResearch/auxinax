@@ -40,7 +40,10 @@ momentum-masked (`magma`) optimizers.
 
   - `adafactor` uses FP32 factored or dense second moments. With no learning rate override it uses
     `min(0.01, 1/sqrt(t))` starting at `t=1`. Its weight decay is a per-step fraction of the parameter.
-  - `ScaleByAdamState`, `scale_by_adam`, `adamw` (`[adam.py]`).
+  - `ScaleByAdamState`, `scale_by_adam`, `adamw` (`[adam.py]`). `adamw` accepts keyword-only `caution=False` (`C-AdamW`,
+    wrapping `scale_by_adam` in `cautious_preconditioner` prior to decoupled decay while leaving `ScaleByAdamState`
+    unchanged) and `partition_axis_names=None` (requires `caution=True`); `caution=True` rejects `use_magma=True`,
+    `axis_name is not None`, and complex parameters/`mu_dtype` (`ValueError`).
   - `DYNAMIC_SIGNED_CODEBOOK_ID`, `DYNAMIC_UNSIGNED_CODEBOOK_ID`, `SYMMETRIC_INT8_CODEBOOK_ID`, `BlockLayout`,
     `CodebookQuantizer`, `QuantizedBlocks`, `ScaleByAdam8State`, `quantize_blocks`, `dequantize_blocks`,
     `quantized_nbytes`, `tree_state_nbytes`, `estimate_quantized_moment_bytes`, `scale_by_adam8`, `adamw8`
@@ -97,9 +100,12 @@ momentum-masked (`magma`) optimizers.
   momentum buffer. Both share axis layout helpers in `_tensor_factors.py`. Shampoo floors inverse-root eigenvalues at
   the per-block FP32 resolution and respects the remaining diagonal prior after statistics decay.
 
-- `cautious_preconditioner` retains entries where the gradient and preconditioned direction have matching sign bits,
-  then divides by the retained fraction across the parameter's shards. Chain weight decay and the negative learning-rate
-  scale after the mask (`[cautious.py]`).
+- `cautious_preconditioner(inner, *, partition_axis_names=None, mask=None)` retains entries where the gradient and
+  preconditioned direction have matching sign bits, then divides by the retained fraction across the parameter's shards.
+  Optional `mask` supports prefix subtrees: static `False`/`None`/`MaskedNode` leaves pass `direction` through at trace
+  time with zero collectives, static `True` masks the subtree, traced 0-D `jnp.bool_` selects via `jnp.where`, and a
+  callable `mask(params)` requires `params` at `update`. Rejects complex trees at both `init` and `update` (both
+  `updates` and `direction`). Chain weight decay and the negative learning-rate scale after the mask (`[cautious.py]`).
 
 ## Invariants
 

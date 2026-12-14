@@ -156,19 +156,19 @@ optimizer-state checkpoint compatibility mismatch for 'optimiz
 optimizer-state checkpoint applied update mismatch.
 ```
 
-| Check                                                                                                                                                                          | Applies                    |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------- |
-| Format tag and `axft.SCHEMA_VERSION` (1); checkpoints written by Rollfast 1.x                                                                                                  | Always                     |
-| Every component the manifest lists is present, and the update-equation version matches                                                                                         | Always                     |
-| The state's tree, shapes and dtypes match the recorded `state_schema`, and `template=` when given                                                                              | Always                     |
-| Plan fingerprint and its format version ([fingerprint format v1](#fingerprint-format-v1))                                                                                      | `strict=True`              |
-| `model_checkpoint_id`                                                                                                                                                          | `strict=True`              |
-| Optimizer, schedule, gradient-policy, accumulation, precision, sharding, offload, quantization, method, EMA and SWA configs, `has_project_params_fn`, and the evaluation views | `strict=True`              |
-| The effective group table (including `freeze_after_steps`), the logical-ID table and the model-state structure                                                                 | `strict=True`              |
-| The external accumulation window's config                                                                                                                                      | `strict=True`              |
-| Schedule-Free state is present when the bundle needs it                                                                                                                        | `strict=True`              |
-| `base_model_value_hash` equals the recorded digest                                                                                                                             | `strict=True`, when passed |
-| `applied_updates` equals the recorded `counters["successful_update"]`                                                                                                          | `strict=True`, when passed |
+| Check                                                                                                                                                                                                                                                                                                     | Applies                    |
+| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------- |
+| Format tag and `axft.SCHEMA_VERSION` (1); checkpoints written by Rollfast 1.x                                                                                                                                                                                                                             | Always                     |
+| Every component the manifest lists is present, and the update-equation version matches                                                                                                                                                                                                                    | Always                     |
+| The state's tree, shapes and dtypes match the recorded `state_schema`, and `template=` when given                                                                                                                                                                                                         | Always                     |
+| Plan fingerprint and its format version ([fingerprint format v1](#fingerprint-format-v1))                                                                                                                                                                                                                 | `strict=True`              |
+| `model_checkpoint_id`                                                                                                                                                                                                                                                                                     | `strict=True`              |
+| Optimizer, schedule, gradient-policy, accumulation, precision, sharding, offload, quantization, method, EMA and SWA configs, `has_project_params_fn`, and the evaluation views (`project_params_takes_frozen` is informational so unary-closure QAT checkpoints resume under dynamic-`frozen` projection) | `strict=True`              |
+| The effective group table (including `freeze_after_steps`), the logical-ID table and the model-state structure                                                                                                                                                                                            | `strict=True`              |
+| The external accumulation window's config                                                                                                                                                                                                                                                                 | `strict=True`              |
+| Schedule-Free state is present when the bundle needs it                                                                                                                                                                                                                                                   | `strict=True`              |
+| `base_model_value_hash` equals the recorded digest                                                                                                                                                                                                                                                        | `strict=True`, when passed |
+| `applied_updates` equals the recorded `counters["successful_update"]`                                                                                                                                                                                                                                     | `strict=True`, when passed |
 
 Pass the training model's identity and successful-update count from an independently restored model artifact, not from
 the optimizer checkpoint itself. An evaluated EMA or SWA model is a distinct artifact from the training model.
@@ -401,7 +401,10 @@ Averaging, projection and Schedule-Free state is held inside the optimizer state
 `step_state_from_checkpoint` raises `OptimizerStateRestoreError` for a checkpoint that was not made from a step state.
 
 `RNGStreams`, `StepCounters`, and `FineTuneStepState` are registered PyTrees. The array checkpoint schema describes
-`RNGStreams` and `StepCounters` field by field.
+`RNGStreams` and `StepCounters` field by field. Other registered PyTrees—including 0-child registered PyTrees such as
+`lignax.DynamicQuantizer`, `eqx.nn.Identity`, and custom non-dataclass PyTree nodes—encode as `"registered_pytree"`
+without descending into non-serializable static fields (such as callable estimators), and restore symmetrically against
+2.x zero-array-leaf `"dataclass"` schemas using the caller-supplied template.
 
 ## Weighted accumulation windows
 
@@ -533,7 +536,12 @@ at zero.
 returns `(bundle, state, report)`. Pass either `new_recipe` and extra `compile_optimizer` keywords, or a `new_bundle`
 you compiled yourself. It matches parameter state by logical ID, optimizer family and buffer role, and transfers a
 projection or preconditioner together with its associated moments. With `strict=True` it raises `ValueError` for shared
-parameters or state leaves whose shape or dtype changed, and for a counter in the state that it cannot classify.
+parameters or state leaves whose shape or dtype changed, and for a counter in the state that it cannot classify. Once
+strict checks pass, both `reconfigure_optimizer` and `transfer_optimizer_state` emit a `UserWarning` (attributed to the
+caller's frame) if `project_params_fn` is dropped or if `project_params_takes_frozen` changes between stages. When
+transitioning from Stage-1 QAT (`LearnedQuantizer.raw_scale`) to Stage-2 EfficientQAT `E2E-QP` (`_FixedCodes.scale`),
+scale parameterization changes—initialize fresh optimizer moments with `new_bundle.init` rather than transferring
+moments.
 
 | `state_policy`                | Effect                                                                               |
 | ----------------------------- | ------------------------------------------------------------------------------------ |
@@ -622,8 +630,9 @@ nonfinite static floats raise `ValueError`.
 - **Checkpoints without `state_schema`.** Logical checkpoints that use fingerprint format v1 but record no
   `state_schema` remain loadable through the trusted pickle path. Pass `template=` to `restore_state_checkpoint` to
   qualify such a checkpoint's tree. The array reader does not load them.
-- **Fields added later.** Manifests written before the `parameter_rounding`, `min_loss_scale`, and `max_loss_scale`
-  precision fields or the newer schedule fields existed compare as if they held the defaults.
+- **Fields added later.** Manifests written before `OptimizerConfig.caution`, the `parameter_rounding`,
+  `min_loss_scale`, and `max_loss_scale` precision fields, `has_project_params_fn`, `freeze_after_steps`, or the newer
+  schedule fields existed compare as if they held the defaults (without mutating the checkpoint manifest in place).
 
 ## Related pages
 

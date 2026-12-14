@@ -1,3 +1,4 @@
+import os
 import sys
 from collections.abc import Callable
 from typing import Any, Literal, NamedTuple, cast
@@ -9,6 +10,17 @@ from optax._src import numerics
 
 MomentumAccumulator = Literal["ema", "heavy_ball"]
 MaskOrFn = Any | Callable[[optax.Params], Any] | None
+ProjectParamsFn = Callable[[Any], Any] | Callable[[Any, Any], Any]
+
+_UNSET = object()
+_AUXINAX_SKIP_FILE_PREFIXES = tuple(
+    dict.fromkeys(
+        (
+            os.path.dirname(os.path.abspath(__file__)) + os.sep,
+            os.path.dirname(os.path.realpath(__file__)) + os.sep,
+        )
+    )
+)
 
 
 def _safe_increment(count: jax.typing.ArrayLike) -> jax.Array:
@@ -115,13 +127,46 @@ def _require_trainable_tree(
         _check_lignax_frozen_leaves(tree, caller)
 
 
+def _validate_projection_mode(
+    project_params_fn: ProjectParamsFn | None,
+    project_params_takes_frozen: bool,
+    *,
+    caller: str,
+) -> None:
+    if type(project_params_takes_frozen) is not bool:
+        raise TypeError(
+            f"{caller}: project_params_takes_frozen must be a bool, "
+            f"got {type(project_params_takes_frozen).__name__}."
+        )
+    if project_params_fn is not None and not callable(project_params_fn):
+        raise TypeError(
+            f"{caller}: project_params_fn must be callable or None, "
+            f"got {type(project_params_fn).__name__}."
+        )
+    if project_params_takes_frozen and project_params_fn is None:
+        raise ValueError(
+            f"{caller}: project_params_takes_frozen=True requires "
+            "project_params_fn to be provided."
+        )
+
+
 def _apply_validated_projection(
-    project_fn: Callable[[Any], Any],
+    project_fn: ProjectParamsFn,
     candidate: Any,
     *,
     caller: str,
+    frozen: Any = _UNSET,
+    takes_frozen: bool = False,
 ) -> Any:
-    projected = project_fn(candidate)
+    if takes_frozen:
+        if frozen is _UNSET:
+            raise ValueError(
+                f"{caller}: frozen must be provided when "
+                "project_params_takes_frozen=True."
+            )
+        projected = cast(Callable[[Any, Any], Any], project_fn)(candidate, frozen)
+    else:
+        projected = cast(Callable[[Any], Any], project_fn)(candidate)
     raw_entries, raw_def = jax.tree_util.tree_flatten_with_path(
         candidate, is_leaf=_is_aux_leaf
     )

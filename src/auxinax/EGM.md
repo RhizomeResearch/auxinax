@@ -32,14 +32,16 @@ while organizing plan-based fine-tuning and third-party adapters into dedicated 
     `cosine_annealing_schedule`, `interval_schedule`, `power_decay_schedule`, `schedule_free`, `schedule_free_adam`,
     `schedule_free_aurora`, `schedule_free_eval_params`, `schedule_free_kron`, `schedule_free_prism`, `wsd_schedule`.
 - Shared Runtime Utilities (`[utils.py]`):
-  - `MomentumAccumulator`, `MaskOrFn`, `AxisName`, `FirstMomentRuntime` (`[utils.py:MomentumAccumulator]`,
-    `[utils.py:MaskOrFn]`, `[utils.py:AxisName]`, `[utils.py:FirstMomentRuntime]`).
+  - `MomentumAccumulator`, `MaskOrFn`, `AxisName`, `ProjectParamsFn`, `FirstMomentRuntime`
+    (`[utils.py:MomentumAccumulator]`, `[utils.py:MaskOrFn]`, `[utils.py:AxisName]`, `[utils.py:ProjectParamsFn]`,
+    `[utils.py:FirstMomentRuntime]`).
   - `add_tiny`, `with_reference_sharding`, `astype_preserving_sharding`, `zeros_like_preserving_sharding`,
     `dist_reduce`, `resolve_partition_norm_axis_name` (`[utils.py:add_tiny]`, `[utils.py:with_reference_sharding]`,
     `[utils.py:astype_preserving_sharding]`, `[utils.py:zeros_like_preserving_sharding]`, `[utils.py:dist_reduce]`,
-    `[utils.py:resolve_partition_norm_axis_name]`), plus internal trainable-tree and projection validators
-    `[utils.py:_check_lignax_frozen_leaves]`, `[utils.py:_require_trainable_tree]`, and
-    `[utils.py:_apply_validated_projection]`.
+    `[utils.py:resolve_partition_norm_axis_name]`), plus internal trainable-tree, projection, and warning helpers
+    `[utils.py:_check_lignax_frozen_leaves]`, `[utils.py:_require_trainable_tree]`, `[utils.py:_UNSET]`,
+    `[utils.py:_validate_projection_mode]`, `[utils.py:_apply_validated_projection]`, and
+    `[utils.py:_AUXINAX_SKIP_FILE_PREFIXES]`.
 - Subpackages:
   - [`finetune`](./finetune/EGM.md): Plan validation, parameter-group rules, recipes, optimizer/step compilation, paired
     adapter methods, AdaLoRA, Flora microbatch accumulation, evaluation views, diagnostics, host offload, state
@@ -60,15 +62,23 @@ while organizing plan-based fine-tuning and third-party adapters into dedicated 
   `sys.modules` after `import auxinax`. Fine-tuning and Meristax integrations have separate entry points.
 - Trainable-tree validation, passive `"quant.frozen"` guard, and overflow-preserving projection
   (`[utils.py:_require_trainable_tree]`, `[utils.py:_check_lignax_frozen_leaves]`,
-  `[utils.py:_apply_validated_projection]`, `[utils.py:apply_updates]`, `[utils.py:apply_updates_prefix]`):
+  `[utils.py:_validate_projection_mode]`, `[utils.py:_apply_validated_projection]`,
+  `[utils.py:_AUXINAX_SKIP_FILE_PREFIXES]`, `[utils.py:apply_updates]`, `[utils.py:apply_updates_prefix]`):
   `_require_trainable_tree` rejects all active non-inexact leaves uniformly (integer/boolean arrays, JAX extended PRNG
   key dtypes, and non-array Python leaves) with `TypeError` naming caller, PyTree path, and dtype/type, and passively
   inspects `sys.modules.get("lignax")` (never importing `lignax`) to reject active `"quant.frozen"` leaves with
   `ValueError` while allowing `"quant.scale"` / `"quant.zero_point"`. `apply_updates` and `apply_updates_prefix` reject
   active non-inexact leaves on updated positions while leaving `None`/`MaskedNode`-updated frozen integer leaves and
-  subtrees untouched. `_apply_validated_projection` enforces trace-time PyTreeDef, active-leaf position, shape, and
-  dtype invariants (`ValueError`) and preserves pre-projection non-finite values elementwise
+  subtrees untouched. `_validate_projection_mode` enforces `type(project_params_takes_frozen) is bool` (`TypeError`),
+  callable `project_params_fn` when provided (`TypeError`), and non-`None` `project_params_fn` when
+  `project_params_takes_frozen=True` (`ValueError`). `_apply_validated_projection` supports unary (`takes_frozen=False`)
+  and dynamic 2-argument `(candidate, frozen)` (`takes_frozen=True`, rejecting omitted `_UNSET` with `ValueError` while
+  accepting explicit `frozen=None`) modes, enforces trace-time PyTreeDef, active-leaf position, shape, and dtype
+  invariants (`ValueError`), and preserves pre-projection non-finite values elementwise
   (`jnp.where(jnp.isfinite(raw), projected, raw)`) so saturating projections never mask `+/-inf` or `NaN` overflows.
+  `_AUXINAX_SKIP_FILE_PREFIXES` provides package-root path prefixes for Python 3.12+
+  `warnings.warn(..., skip_file_prefixes=...)` external-frame attribution across `auxinax.finetune` and
+  `auxinax.integrations`.
 - Explicit stochastic-rounding PRNG ownership (`[utils.py:apply_updates]`, `[utils.py:apply_updates_prefix]`,
   `[utils.py:_stochastic_round_bf16]`): `apply_updates` and `apply_updates_prefix` raise `ValueError` when
   `stochastic=True` and `key is None`, skip `jax.random.split` when `stochastic=False`, accumulate `bfloat16` parameter

@@ -16,6 +16,8 @@ import optax
 
 from auxinax.optim.sam import add_perturbation, global_l2_norm, sam_perturbation
 from auxinax.utils import (
+    _AUXINAX_SKIP_FILE_PREFIXES,
+    _UNSET,
     _run_if,
     astype_preserving_sharding,
     with_reference_sharding,
@@ -423,13 +425,45 @@ def make_update_step(
     ``make_finetune_update_step`` to honor the bundle's precision policy.
     """
 
+    _require_unary_projection(optimizer, "make_update_step")
     _check_direct_precision(optimizer, "make_update_step")
     return _direct_update_step(loss_fn, optimizer, has_aux=has_aux)
+
+
+def _is_lignax_node(node: Any) -> bool:
+    mod = type(node).__module__
+    return mod == "lignax" or mod.startswith("lignax.")
+
+
+def _frozen_has_quantized_payload(frozen: Any) -> bool:
+    if frozen is None:
+        return False
+    for node in jax.tree_util.tree_leaves(frozen, is_leaf=_is_lignax_node):
+        if _is_lignax_node(node) and any(
+            hasattr(leaf, "shape") and hasattr(leaf, "dtype")
+            for leaf in jax.tree_util.tree_leaves(node)
+        ):
+            return True
+    return False
 
 
 def _plan_loss[T](
     plan: CombinableFineTunePlanProtocol, loss_fn: Callable[..., T]
 ) -> Callable[..., T]:
+    if _frozen_has_quantized_payload(getattr(plan, "frozen", None)):
+        warnings.warn(
+            "Closing over plan.frozen via plan.combine(trainable) embeds quantized "
+            "frozen arrays as XLA compile-time constants. Switch to "
+            "make_finetune_update_step or make_finetune_sam_step with "
+            "init_finetune_step_state(bundle, plan.trainable), "
+            "loss_fn(model, model_state, key, *batch) -> (loss, model_state), "
+            "and step(trainable, step_state, plan.frozen, *batch) under "
+            "jax.jit(..., donate_argnums=(0, 1)) so plan.frozen stays a dynamic "
+            "non-donated argument.",
+            UserWarning,
+            skip_file_prefixes=_AUXINAX_SKIP_FILE_PREFIXES,
+        )
+
     def loss(trainable, *args, **kwargs):
         return loss_fn(plan.combine(trainable), *args, **kwargs)
 
@@ -461,6 +495,7 @@ def make_plan_update_step(
     Like ``make_update_step``, it updates the supplied parameters directly.
     """
 
+    _require_unary_projection(optimizer, "make_plan_update_step")
     _check_direct_precision(optimizer, "make_plan_update_step")
 
     return _direct_update_step(_plan_loss(plan, loss_fn), optimizer, has_aux=has_aux)
@@ -691,6 +726,7 @@ def make_master_update_step(
     ``make_loss_scaled_master_update_step`` or ``make_finetune_update_step``.
     """
 
+    _require_unary_projection(optimizer, "make_master_update_step")
     _require_rng_free_rounding(optimizer, "make_master_update_step")
     value_and_grad = jax.value_and_grad(
         lambda master, visible_template, *args, **kwargs: loss_fn(
@@ -736,6 +772,7 @@ def _commit_update(
     grads_finite: jax.Array,
     *,
     sr_key: jax.Array | None,
+    frozen: Any = _UNSET,
 ) -> _Commit:
     """Commit parameters and optimizer state together only for a finite update.
 
@@ -750,8 +787,15 @@ def _commit_update(
         grads = _select_tree(grads_finite, grads, _tree_zeros_like(grads))
 
     def propose():
-        updates, candidate_state = optimizer.update(grads, opt_state, params)
-        candidate = _apply_parameter_updates(params, updates, optimizer, sr_key)
+        if optimizer.project_params_takes_frozen:
+            updates, candidate_state = optimizer.update(
+                grads, opt_state, params, frozen=frozen
+            )
+        else:
+            updates, candidate_state = optimizer.update(grads, opt_state, params)
+        candidate = _apply_parameter_updates(
+            params, updates, optimizer, sr_key, frozen=frozen
+        )
         candidate_visible = (
             candidate
             if master_params is None
@@ -806,6 +850,7 @@ def make_loss_scaled_master_update_step(
     microbatch discards its window.
     """
 
+    _require_unary_projection(optimizer, "make_loss_scaled_master_update_step")
     _require_rng_free_rounding(optimizer, "make_loss_scaled_master_update_step")
     _check_accumulation_guard(optimizer, "make_loss_scaled_master_update_step")
     scaled_value_and_grad = jax.value_and_grad(
@@ -896,6 +941,7 @@ def make_stateful_loss_scaled_master_update_step(
     ``rng.stochastic_rounding``, which advances only when parameters change.
     """
 
+    _require_unary_projection(optimizer, "make_stateful_loss_scaled_master_update_step")
     if (
         optimizer.accumulation_config.steps > 1
         and state_policy == "optimizer_step_aggregate"
@@ -933,6 +979,7 @@ def _make_stateful_master_step(
     helper: str,
     pass_quantization_key: bool = False,
     manage_model_state: bool = True,
+    takes_frozen_arg: bool = False,
 ) -> Callable[..., Any]:
     _check_state_policy(state_policy, model_state_aggregator)
     _check_accumulation_guard(optimizer, helper)
@@ -985,6 +1032,7 @@ def _make_stateful_master_step(
                 "got multiple values for keyword argument 'quantization_key' "
                 "when pass_quantization_key=True."
             )
+        frozen = args[0] if takes_frozen_arg else _UNSET
         precision = optimizer.precision_config
         master_params = _resolve_master_params(visible_params, master_params, precision)
         if loss_scale_state is None:
@@ -1016,6 +1064,7 @@ def _make_stateful_master_step(
             grads,
             grads_finite,
             sr_key=sr_key,
+            frozen=frozen,
         )
         grad_committed = jnp.logical_and(grads_finite, commit.accepted)
         if manage_model_state:
@@ -1102,6 +1151,7 @@ def make_finetune_update_step(
         helper="make_finetune_update_step",
         pass_quantization_key=pass_quantization_key,
         manage_model_state=False,
+        takes_frozen_arg=True,
     )
 
     return _composite_step(
@@ -1224,6 +1274,7 @@ def make_plan_loss_scaled_master_update_step(
 ) -> Callable[..., Any]:
     """Return a loss-scaled master step whose loss receives ``plan.combine``."""
 
+    _require_unary_projection(optimizer, "make_plan_loss_scaled_master_update_step")
     return make_loss_scaled_master_update_step(
         _plan_loss(plan, loss_fn),
         optimizer,
@@ -1240,6 +1291,7 @@ def make_plan_master_update_step(
 ) -> Callable[..., Any]:
     """Return a master-parameter step whose loss receives ``plan.combine``."""
 
+    _require_unary_projection(optimizer, "make_plan_master_update_step")
     return make_master_update_step(
         _plan_loss(plan, loss_fn), optimizer, has_aux=has_aux
     )
@@ -1258,6 +1310,7 @@ def make_loss_bundle_update_step(
     directly to the supplied parameters with round-to-nearest.
     """
 
+    _require_unary_projection(optimizer, "make_loss_bundle_update_step")
     _check_direct_precision(optimizer, "make_loss_bundle_update_step")
     return _direct_loss_bundle_step(
         loss_fn,
@@ -1308,6 +1361,7 @@ def make_accumulating_loss_bundle_update_step(
     Updates apply directly to the supplied parameters with round-to-nearest.
     """
 
+    _require_unary_projection(optimizer, "make_accumulating_loss_bundle_update_step")
     _check_direct_precision(optimizer, "make_accumulating_loss_bundle_update_step")
     if optimizer.accumulation_config.steps != 1:
         raise ValueError(
@@ -1462,6 +1516,7 @@ def make_plan_loss_bundle_update_step(
 ) -> Callable[..., Any]:
     """Return a ``LossBundle`` update step whose loss receives ``plan.combine``."""
 
+    _require_unary_projection(optimizer, "make_plan_loss_bundle_update_step")
     _check_direct_precision(optimizer, "make_plan_loss_bundle_update_step")
 
     return _direct_loss_bundle_step(
@@ -1493,6 +1548,7 @@ def make_sam_step(
     the supplied parameters with round-to-nearest.
     """
 
+    _require_unary_projection(base_optimizer, "make_sam_step")
     _check_direct_precision(base_optimizer, "make_sam_step")
     config = SAMConfig() if config is None else config
     adaptive = isinstance(config, ASAMConfig)
@@ -1611,6 +1667,7 @@ def make_stateful_sam_step(
     parameters and loss scaling.
     """
 
+    _require_unary_projection(base_optimizer, "make_stateful_sam_step")
     _check_direct_precision(
         base_optimizer, "make_stateful_sam_step", allows_stochastic_rounding=True
     )
@@ -1680,6 +1737,7 @@ def make_finetune_sam_step(
         master_aware=True,
         pass_quantization_key=pass_quantization_key,
         manage_model_state=False,
+        takes_frozen_arg=True,
     )
 
     return _composite_step(
@@ -1704,6 +1762,7 @@ def _make_sam_core(
     master_aware: bool,
     pass_quantization_key: bool = False,
     manage_model_state: bool = True,
+    takes_frozen_arg: bool = False,
 ) -> Callable[..., Any]:
     config = SAMConfig() if config is None else config
     _check_state_policy(state_policy, model_state_aggregator)
@@ -1760,6 +1819,7 @@ def _make_sam_core(
                 "got multiple values for keyword argument 'quantization_key' "
                 "when pass_quantization_key=True."
             )
+        frozen = args[0] if takes_frozen_arg else _UNSET
         if master_aware:
             master_params = _resolve_master_params(
                 visible_params, master_params, precision
@@ -1839,6 +1899,7 @@ def _make_sam_core(
             perturbed_grads,
             grads_finite,
             sr_key=sr_key,
+            frozen=frozen,
         )
         grad_committed = jnp.logical_and(grads_finite, commit.accepted)
         if manage_model_state:
@@ -2581,9 +2642,11 @@ def _apply_parameter_updates(
     updates: Any,
     optimizer: OptimizerBundle,
     key: jax.Array | None,
+    *,
+    frozen: Any = _UNSET,
 ) -> Any:
     if optimizer.precision_config.parameter_rounding != "stochastic":
-        return optimizer.apply_updates(params, updates, stochastic=False)
+        return optimizer.apply_updates(params, updates, stochastic=False, frozen=frozen)
     partition_axes = optimizer.gradient_policy.partition_axis_names
     if partition_axes is not None:
         # Parameter shards need independent noise; replicas share the key so
@@ -2591,7 +2654,9 @@ def _apply_parameter_updates(
         key = jax.random.fold_in(
             cast(jax.Array, key), jax.lax.axis_index(partition_axes)
         )
-    return optimizer.apply_updates(params, updates, key=key, stochastic=True)
+    return optimizer.apply_updates(
+        params, updates, key=key, stochastic=True, frozen=frozen
+    )
 
 
 def _guard_objective(optimizer, grads, objective):
@@ -3037,6 +3102,15 @@ def _promote_loss_bundle(bundle: LossBundle, dtype: Any) -> LossBundle:
         aux_sums=promote(bundle.aux_sums),
         aux_normalizers=promote(bundle.aux_normalizers),
     )
+
+
+def _require_unary_projection(optimizer: OptimizerBundle, caller: str) -> None:
+    if optimizer.project_params_takes_frozen:
+        raise ValueError(
+            f"{caller} does not accept a dynamic `frozen` argument, so it cannot "
+            "run a bundle with project_params_takes_frozen=True; use "
+            "make_finetune_update_step or make_finetune_sam_step instead."
+        )
 
 
 def _require_rng_free_rounding(optimizer: OptimizerBundle, helper: str) -> None:

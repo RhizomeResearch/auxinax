@@ -33,6 +33,8 @@ from auxinax.optim.psgd import (
 )
 from auxinax.schedules.wsd import _make_wsd_schedule_pair, wsd_schedule
 from auxinax.utils import (
+    _UNSET,
+    ProjectParamsFn,
     _apply_validated_projection,
     _fresh_prng_key,
     _is_aux_leaf,
@@ -42,6 +44,7 @@ from auxinax.utils import (
     _safe_increment,
     _stochastic_round_bf16,
     _validate_nonnegative_static_scalar,
+    _validate_projection_mode,
     astype_preserving_sharding,
     with_reference_sharding,
 )
@@ -198,7 +201,8 @@ def schedule_free(
     adamc_weight_decay: float = 0.0,
     adamc_weight_decay_mask: Any | Callable[[optax.Params], Any] | None = None,
     averaging_mask: Any | Callable[[optax.Params], Any] | None = None,
-    project_fn: Callable[[Any], Any] | None = None,
+    project_params_fn: ProjectParamsFn | None = None,
+    project_params_takes_frozen: bool = False,
 ) -> optax.GradientTransformationExtraArgs:
     """Schedule-Free wrapper with optional ScheduleFree+ components.
 
@@ -229,8 +233,13 @@ def schedule_free(
         raise ValueError("polyak_beta must satisfy 0 <= polyak_beta < 1.")
     if polyak and b1 <= 0.0:
         raise ValueError("polyak=True requires b1 > 0 to reconstruct the x sequence.")
+    _validate_projection_mode(
+        project_params_fn,
+        project_params_takes_frozen,
+        caller="schedule_free",
+    )
 
-    wrapper_extra_arg_names = frozenset(("function_value", "loss", "value"))
+    wrapper_extra_arg_names = frozenset(("function_value", "loss", "value", "frozen"))
 
     def _tree_scalar_like_params(value, params, active_mask=None):
         if active_mask is None:
@@ -665,7 +674,7 @@ def schedule_free(
             is_leaf=_is_aux_leaf,
         )
 
-        if project_fn is not None:
+        if project_params_fn is not None:
 
             def _candidate_leaf(p, z_new, base_u):
                 if _is_aux_leaf(p):
@@ -686,7 +695,11 @@ def schedule_free(
                 is_leaf=_is_aux_leaf,
             )
             projected_tree = _apply_validated_projection(
-                project_fn, candidate_tree, caller="schedule_free"
+                project_params_fn,
+                candidate_tree,
+                caller="schedule_free",
+                frozen=extra_args.get("frozen", _UNSET),
+                takes_frozen=project_params_takes_frozen,
             )
             z_next = jax.tree.map(
                 lambda z_new, proj: z_new if _is_aux_leaf(z_new) else proj,
@@ -1436,19 +1449,34 @@ def schedule_free_eval_params(
     state: optax.OptState,
     params: optax.Params,
     *,
-    project_fn: Callable[[Any], Any] | None = None,
+    project_params_fn: ProjectParamsFn | None = None,
+    project_params_takes_frozen: bool = False,
+    frozen: Any = _UNSET,
 ):
     """Params for evaluation from Auxinax's Schedule-Free state.
 
     Args:
         state: The optimizer state (must be a ScheduleFreeState).
         params: The current parameters (the 'y' sequence).
-        project_fn: Optional feasibility projection applied to reconstructed
-            evaluation parameters before restoring non-participating leaves.
+        project_params_fn: Optional feasibility projection applied to
+            reconstructed evaluation parameters before restoring
+            non-participating leaves.
+        project_params_takes_frozen: When True, invokes
+            ``project_params_fn(eval_tree, frozen)`` and requires ``frozen`` to
+            be supplied.
+        frozen: Dynamic frozen parameter tree passed as the second positional
+            argument to ``project_params_fn`` when
+            ``project_params_takes_frozen=True``. Ignored when
+            ``project_params_fn`` is ``None``.
 
     Returns:
         The parameters to use for evaluation (the 'x' sequence).
     """
+    _validate_projection_mode(
+        project_params_fn,
+        project_params_takes_frozen,
+        caller="schedule_free_eval_params",
+    )
     if (
         not (
             isinstance(state, ScheduleFreeState)
@@ -1473,9 +1501,13 @@ def schedule_free_eval_params(
         return astype_preserving_sharding(x_f32, yi.dtype, yi)
 
     eval_tree = jax.tree.map(_eval_leaf, params, z, is_leaf=_is_aux_leaf)
-    if project_fn is not None:
+    if project_params_fn is not None:
         projected = _apply_validated_projection(
-            project_fn, eval_tree, caller="schedule_free_eval_params"
+            project_params_fn,
+            eval_tree,
+            caller="schedule_free_eval_params",
+            frozen=frozen,
+            takes_frozen=project_params_takes_frozen,
         )
         eval_tree = jax.tree.map(
             lambda proj, yi, zi: yi if _is_aux_leaf(zi) else proj,

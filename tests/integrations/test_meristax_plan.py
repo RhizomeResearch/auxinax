@@ -405,3 +405,234 @@ def test_meristax_qat_e2eqp_and_qlora_plans_integrate_end_to_end():
         jax.tree.leaves(params), jax.tree.leaves(expected), strict=True
     ):
         assert jnp.allclose(actual, ref, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.integration
+def test_tier1_paretoq_c_adamw_dynamic_clip_latent_e2eqp_qlora_and_meristax_warning():
+    import gc
+    import warnings
+    import weakref
+
+    import optax
+
+    lignax = pytest.importorskip("lignax")
+    mxq = pytest.importorskip("meristax.quantize")
+    mxvm = pytest.importorskip("meristax.vision.models")
+
+    def _make_vit():
+        return mxvm.VisionTransformer(
+            img_size=32,
+            in_channels=3,
+            dim=32,
+            patch_size=8,
+            num_heads=[2],
+            depths=[2],
+            num_classes=4,
+            key=jax.random.key(0),
+        )
+
+    base_model = _make_vit()
+    images = jax.random.normal(jax.random.key(1), (4, 3, 32, 32))
+    targets = jnp.array([0, 1, 2, 3])
+
+    def qat_loss(m, model_state, forward_key, batch_x, batch_y, *, quantization_key):
+        del forward_key
+        logits = jax.vmap(
+            lambda x: mxq.call_resolved(
+                m, lambda mod: mod(x, inference=True), key=quantization_key
+            )
+        )(batch_x)
+        return (
+            optax.softmax_cross_entropy_with_integer_labels(logits, batch_y).mean(),
+            model_state,
+        )
+
+    # 1. Tier-1 ParetoQ/LSQ+ QAT: qat_adamw(..., caution=True) + dynamic lignax.clip_latent,
+    # zero frozen retention in OptimizerBundle, zero traced.consts capture, donate_argnums=(0, 1)
+    # + quantized_codes -> grid_flip_fraction + quantizer_health.
+    lsq_plus = lignax.QSpec(
+        encoding=lignax.Encoding(
+            format=lignax.IntFormat(bits=4, signed=True),
+            scales=(
+                lignax.ScaleLevel(
+                    granularity=lignax.Block(axis=-1, size=16),
+                    scale_dtype="float32",
+                    symmetric=False,
+                ),
+            ),
+        ),
+        range=lignax.Learned(init="minmax", grad_scale="lsq"),
+        rounding="stochastic",
+    )
+    qat_model = lignax.prepare(
+        base_model, mxq.weight_plan(base_model, lsq_plus, min_in_features=16)
+    )
+    qat_plan = mxft.prepare_finetune(
+        qat_model, trainable=mxft.TrainableSpec(mode="full")
+    )
+    qat_bundle = axft.compile_optimizer(
+        qat_plan,
+        recipe=axft.qat_adamw(
+            total_steps=6,
+            base_lr=1e-2,
+            caution=True,
+            latent_weight_decay=0.0,
+            scale_lr_multiplier=0.5,
+        ),
+        project_params_fn=lignax.clip_latent,
+        project_params_takes_frozen=True,
+    )
+    assert qat_bundle.report.warnings == ()
+
+    raw_step = axft.make_finetune_update_step(
+        qat_loss, qat_bundle, pass_quantization_key=True
+    )
+    step_state = axft.init_finetune_step_state(
+        qat_bundle, qat_plan.trainable, rng_seed=3
+    )
+    frozen_arrays, frozen_static = eqx.partition(qat_plan.frozen, eqx.is_array)
+
+    # Verify zero frozen-array constant capture.
+    traced, _, _ = eqx.filter_make_jaxpr(raw_step)(
+        qat_plan.trainable, step_state, qat_plan.frozen, images, targets
+    )
+    captured_ids = {id(x) for x in traced.consts}
+    assert not any(id(x) in captured_ids for x in jax.tree.leaves(frozen_arrays))
+
+    # Donation-safe step with jax.jit(..., donate_argnums=(0, 1)) and pre-step quantized_codes.
+    def _run_donated(tr, st, fr_arr, bx, by, *, _static=frozen_static):
+        return raw_step(tr, st, eqx.combine(fr_arr, _static), bx, by)
+
+    donated_step = jax.jit(_run_donated, donate_argnums=(0, 1))
+    codes_before = lignax.quantized_codes(qat_plan.trainable, qat_plan.frozen)
+    assert codes_before
+    trainable_next, step_state, info = donated_step(
+        qat_plan.trainable, step_state, frozen_arrays, images, targets
+    )
+    assert bool(info.update_applied)
+    assert jnp.isfinite(info.value)
+    flips = lignax.grid_flip_fraction(codes_before, trainable_next, qat_plan.frozen)
+    health = lignax.quantizer_health(trainable_next, qat_plan.frozen)
+    assert flips and all(bool(jnp.isfinite(v)) for v in jax.tree.leaves(flips))
+    assert health and all(bool(jnp.isfinite(v)) for v in jax.tree.leaves(health))
+
+    # Verify OptimizerBundle retains no strong reference to qat_plan.frozen.
+    frozen_ref = weakref.ref(qat_plan.frozen)
+    del (
+        qat_plan,
+        frozen_arrays,
+        frozen_static,
+        traced,
+        codes_before,
+        _run_donated,
+        donated_step,
+    )
+    gc.collect()
+    assert frozen_ref() is None
+    assert qat_bundle.project_params_takes_frozen is True
+
+    # 2. E2E-QP: prepare_fixed_codes + quant_scales_trainable_spec(train_norm=True, train_bias=True)
+    # + qat_scale_only_adamw, plus compile-time rejection of trainable FakeQuantized latent weights.
+    # Build fresh models because donated_step donated qat_plan.trainable buffers (shared with base_model).
+    stage2_base = _make_vit()
+    qat_model_stage2 = lignax.prepare(
+        stage2_base, mxq.weight_plan(stage2_base, lsq_plus, min_in_features=16)
+    )
+    qat_plan_full = mxft.prepare_finetune(
+        qat_model_stage2, trainable=mxft.TrainableSpec(mode="full")
+    )
+    with pytest.raises(ValueError, match="qat_scale_only:forbid_latent"):
+        axft.compile_optimizer(
+            qat_plan_full, recipe=axft.qat_scale_only_adamw(total_steps=4)
+        )
+
+    fixed_model = mxq.prepare_fixed_codes(
+        lignax.convert(qat_model_stage2), train_zero_points=True
+    )
+    e2e_plan = mxft.prepare_finetune(
+        fixed_model,
+        trainable=mxft.quant_scales_trainable_spec(train_norm=True, train_bias=True),
+    )
+    e2e_bundle = axft.compile_optimizer(
+        e2e_plan,
+        recipe=axft.qat_scale_only_adamw(
+            total_steps=4, base_lr=1e-3, zero_point_lr_multiplier=0.5
+        ),
+    )
+    e2e_step = eqx.filter_jit(
+        axft.make_finetune_update_step(qat_loss, e2e_bundle, pass_quantization_key=True)
+    )
+    e2e_state = axft.init_finetune_step_state(
+        e2e_bundle, e2e_plan.trainable, rng_seed=5
+    )
+    e2e_params, e2e_state, e2e_info = e2e_step(
+        e2e_plan.trainable, e2e_state, e2e_plan.frozen, images, targets
+    )
+    assert bool(e2e_info.update_applied)
+    assert jnp.isfinite(e2e_info.value)
+    assert all(bool(jnp.all(jnp.isfinite(x))) for x in jax.tree.leaves(e2e_params))
+
+    # 3. QLoRA: lora_adamw(..., eps=1e-8) + qat_group_rules(latent_weight_decay=None)
+    # + make_finetune_update_step with zero traced.consts capture.
+    nf4 = lignax.presets.make_nf4(block_size=16)
+    stage3_base = _make_vit()
+    q_model = lignax.convert(
+        lignax.prepare(
+            stage3_base, mxq.weight_plan(stage3_base, nf4, min_in_features=16)
+        )
+    )
+    qlora = mxft.apply_lora(
+        q_model, mxft.LoRAConfig(rank=4, alpha=8.0), key=jax.random.key(9)
+    )
+    qlora_plan = mxft.prepare_finetune(
+        qlora, trainable=mxft.TrainableSpec(mode="peft", method_name="lora")
+    )
+    qlora_recipe = axft.lora_adamw(total_steps=4, base_lr=1e-3, eps=1e-8)
+    qlora_bundle = axft.compile_optimizer(
+        qlora_plan,
+        recipe=qlora_recipe,
+        group_rules=(
+            *qlora_recipe.group_rules,
+            *axft.qat_group_rules(latent_weight_decay=None),
+        ),
+    )
+    assert qlora_bundle.optimizer_config.eps == 1e-8
+    qlora_dyn = axft.make_finetune_update_step(
+        qat_loss, qlora_bundle, pass_quantization_key=True
+    )
+    qlora_ss = axft.init_finetune_step_state(qlora_bundle, qlora_plan.trainable)
+    traced_qlora, _, _ = eqx.filter_make_jaxpr(qlora_dyn)(
+        qlora_plan.trainable, qlora_ss, qlora_plan.frozen, images, targets
+    )
+    captured_qlora = {id(x) for x in traced_qlora.consts}
+    assert not any(
+        id(x) in captured_qlora
+        for x in jax.tree.leaves(qlora_plan.frozen)
+        if eqx.is_array(x)
+    )
+
+    # 4. make_meristax_update_step emits quantized-closure UserWarning with external-frame attribution
+    # and rejects dynamic-frozen bundles with ValueError and zero preceding UserWarning.
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        meristax.make_meristax_update_step(
+            qlora_plan, lambda m: jnp.asarray(0.0), qlora_bundle
+        )
+    assert len(caught) == 1
+    assert caught[0].category is UserWarning
+    assert caught[0].filename == __file__
+    assert "make_finetune_update_step" in str(caught[0].message)
+
+    qlora_dyn_bundle = axft.compile_optimizer(
+        qlora_plan,
+        recipe=qlora_recipe,
+        project_params_fn=lambda p, f: p,
+        project_params_takes_frozen=True,
+    )
+    with warnings.catch_warnings(record=True) as caught_err:
+        warnings.simplefilter("always")
+        with pytest.raises(ValueError, match="make_finetune_update_step"):
+            meristax.make_meristax_update_step(
+                qlora_plan, lambda m: jnp.asarray(0.0), qlora_dyn_bundle
+            )
+    assert caught_err == []

@@ -252,16 +252,16 @@ transform ([wrappers](wrappers.md), [spectral optimizers](spectral.md)).
 Matrix optimizers operate on real matrix geometry. Route complex parameters to an Adam branch, or represent them as real
 tensors, before using a matrix branch. The policy per surface:
 
-| Surface                                                                          | Complex-parameter policy                        |
-| -------------------------------------------------------------------------------- | ----------------------------------------------- |
-| `ax.adamw`, `ax.scale_by_adam`, with or without Magma                            | Supported                                       |
-| Muon family, `ax.prism`, `ax.aurora`, `ax.riemannian_aurora`, `ax.pion` wrappers | Complex leaves route to the AdamW fallback      |
-| Direct matrix transforms                                                         | Rejected                                        |
-| SAM / ASAM and global-norm clipping                                              | Supported with Hermitian magnitude              |
-| Plain fine-tuning AdamW, including master parameters                             | Supported; complex leaves keep complex masters  |
-| `ax.adamw8`, APOLLO, GaLore, SODA, Schedule-Free and Hyperball                   | Rejected before real-only state or update casts |
-| `ax.adafactor`, `ax.soap`, `ax.shampoo`, `ax.cautious_preconditioner`            | Rejected at `init`                              |
-| `ax.dion`, `ax.dion2`, `ax.dion3`                                                | Complex matrices rejected at `init`             |
+| Surface                                                                                         | Complex-parameter policy                        |
+| ----------------------------------------------------------------------------------------------- | ----------------------------------------------- |
+| `ax.adamw` (`caution=False`), `ax.scale_by_adam`, with or without Magma                         | Supported                                       |
+| Muon family, `ax.prism`, `ax.aurora`, `ax.riemannian_aurora`, `ax.pion` wrappers                | Complex leaves route to the AdamW fallback      |
+| Direct matrix transforms                                                                        | Rejected                                        |
+| SAM / ASAM and global-norm clipping                                                             | Supported with Hermitian magnitude              |
+| Plain fine-tuning AdamW (`caution=False`), including master parameters                          | Supported; complex leaves keep complex masters  |
+| `ax.adamw8`, APOLLO, GaLore, SODA, Schedule-Free and Hyperball                                  | Rejected before real-only state or update casts |
+| `ax.adafactor`, `ax.soap`, `ax.shampoo`, `ax.adamw(caution=True)`, `ax.cautious_preconditioner` | Rejected at `init` (and `update` for cautious)  |
+| `ax.dion`, `ax.dion2`, `ax.dion3`                                                               | Complex matrices rejected at `init`             |
 
 ## Gradient clipping arguments
 
@@ -307,8 +307,9 @@ Notes on the columns:
 - **`use_magma`** comes with `magma_p`, `magma_tau` and `key` ([Magma](adam.md#magma)). `ax.adamw8` has the flag but
   raises `NotImplementedError` when it is `True`.
 - **`axis_name`** names a mapped device axis for cross-device reductions. On `ax.adamw` and `ax.muon` only Magma reads
-  it. The Dion family uses `replica_axis_name` instead, and `ax.cautious_preconditioner` uses `partition_axis_names`.
-  See [multi-device training](../distributed.md).
+  it (`ax.adamw(caution=True)` rejects `axis_name`). The Dion family uses `replica_axis_name` instead, and
+  `ax.adamw(caution=True)` and `ax.cautious_preconditioner` use `partition_axis_names`. See
+  [multi-device training](../distributed.md).
 - **`weight_decay_mask`** is a tree of booleans, or a function of the parameters returning one; `True` leaves decay.
   Optimizers without it decay every leaf they decay at all.
 

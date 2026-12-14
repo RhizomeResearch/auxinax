@@ -118,6 +118,9 @@ from .recipes import (
     no_decay_rules,
     partial_ft_adamw,
     prompts_adamw,
+    qat_adamw,
+    qat_group_rules,
+    qat_scale_only_adamw,
 )
 from .schedules import build_schedule, preview_schedule
 from .serialization import (
@@ -314,6 +317,9 @@ __all__ = (
     "preview_groups",
     "preview_schedule",
     "prompts_adamw",
+    "qat_adamw",
+    "qat_group_rules",
+    "qat_scale_only_adamw",
     "reconfigure_optimizer",
     "restore_offloaded_optimizer_state",
     "restore_state_checkpoint",

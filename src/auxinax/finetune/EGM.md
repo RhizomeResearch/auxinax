@@ -30,8 +30,9 @@ single-file or multi-host array checkpoints.
     `[__init__.py:__all__]`), plus module `Literal` type aliases `ScheduleKind`, `StepCounter`, `NonFinitePolicy`,
     `Normalization`, `SAMNorm`, `ParameterRounding`, `PrecisionMode`, and `OptimizerName` (`[config.py]`).
   - `DEFAULT_NO_DECAY_TAGS`, `FineTuneOptimizerRecipe`, `no_decay_rules`, `discriminative_adamw_rules`,
-    `head_backbone_adamw`, `full_ft_adamw`, `partial_ft_adamw`, `linear_probe_adamw`, `lora_adamw`, `adapters_adamw`,
-    `prompts_adamw`, `bitfit_adamw`, `bf16_mixed_precision`, `bf16_master_free_precision`, `fp16_mixed_precision`
+    `head_backbone_adamw`, `full_ft_adamw`, `partial_ft_adamw`, `linear_probe_adamw`, `lora_adamw` (with optional
+    `eps=1e-6`), `adapters_adamw`, `prompts_adamw`, `bitfit_adamw`, `qat_group_rules`, `qat_adamw`,
+    `qat_scale_only_adamw`, `bf16_mixed_precision`, `bf16_master_free_precision`, `fp16_mixed_precision`
     (`[recipes.py:__all__]`).
   - `build_schedule`, `preview_schedule` (`[schedules.py:__all__]`).
 
@@ -50,13 +51,14 @@ single-file or multi-host array checkpoints.
 - Optimizer Compilation, Transforms & Step Builders (`[builders.py]`, `[transforms.py]`, `[step.py]`,
   `[update_status.py]`):
 
-  - `compile_optimizer`, `optimizer_from_plan`, `adamw_from_plan`, `adamw8_from_plan`, `galore_adamw_from_plan`,
-    `apollo_adamw_from_plan`, `schedule_free_adam_from_plan`, `hybrid_aurora_adam_from_plan`,
+  - `compile_optimizer`, `optimizer_from_plan`, `adamw_from_plan` (with `caution=False`), `adamw8_from_plan`,
+    `galore_adamw_from_plan`, `apollo_adamw_from_plan`, `schedule_free_adam_from_plan`, `hybrid_aurora_adam_from_plan`,
     `hybrid_prism_adam_from_plan`, `hybrid_kron_adam_from_plan`, `muon_adam_from_plan`, `estimate_optimizer_state`
-    (`[builders.py:__all__]`). `compile_optimizer(..., project_params_fn=...)` binds an idempotent
-    `Trainable -> Trainable` feasibility projector on `OptimizerBundle.project_params_fn` (recorded via
-    `"has_project_params_fn"` in `bundle.manifest()`) and exposes `OptimizerBundle.apply_updates` as the canonical
-    projected parameter-update helper across custom loops and all 14 parameter-updating step builders.
+    (`[builders.py:__all__]`). `compile_optimizer(..., project_params_fn=..., project_params_takes_frozen=False)` binds
+    an idempotent `(Trainable) -> Trainable` or dynamic `(Trainable, Frozen) -> Trainable` feasibility projector on
+    `OptimizerBundle` (recording `"has_project_params_fn"` for strict restore and informational
+    `"project_params_takes_frozen"` in `bundle.manifest()`) and exposes `OptimizerBundle.apply_updates` as the canonical
+    projected parameter-update helper across custom loops and parameter-updating step builders.
   - `AlwaysSkipNonFiniteState`, `FreezeGroupsState`, `always_skip_nonfinite`, `clip_by_global_norm`, `freeze_groups`
     (`[transforms.py:__all__]`).
   - `init_finetune_step_state` (with optional `state_policy`), `init_accumulation_state` (with optional `bundle` or
@@ -79,7 +81,8 @@ single-file or multi-host array checkpoints.
     (`[adalora.py:__all__]`).
   - `AveragingState` (`[__init__.py:__all__]`), plus submodule exports `averaging_enabled`, `default_eval_view`,
     `eval_views`, `make_averaging_eval_fn`, `wrap_with_averaging` (`[averaging.py:__all__]`) and `EvalFn`
-    (`[averaging.py:EvalFn]`); `EvaluationView`, `bind_evaluation_view` (`[evaluation.py:__all__]`).
+    (`[config.py:EvalFn]`, imported by `[averaging.py]`); `EvaluationView`, `bind_evaluation_view`
+    (`[evaluation.py:__all__]`).
   - `StateLeafSummary`, `OptimizerStateMemorySummary`, `OptimizerStateMemoryEstimate`, `optimizer_state_memory_summary`,
     `estimate_optimizer_state_memory`, `low_precision_update_metrics` (`[diagnostics.py:__all__]`).
   - `with_state_offload`, `offload_optimizer_state`, `restore_offloaded_optimizer_state`, `state_offload_manifest`
@@ -145,13 +148,22 @@ single-file or multi-host array checkpoints.
   `optimizer`/`weight_decay` while honoring quantizer-specific rules, using `adam_b1` / `adam_nesterov` on hybrids and
   single-outer `averaging_mask` on `schedule_free_adam`, excluding them from Flora sketching and from SAM/ASAM
   perturbation unless `perturb_quant_params=True`, and reporting `"adamw_fp32_moments"` in
-  `OptimizerReport.state_policies` when overriding non-FP32/quantized/non-AdamW configs). `GroupRule.freeze_after_steps`
-  and `freeze_after_fraction` resolve against `total_updates` and insert one outer `freeze_groups` wrapper (pure
-  `jnp.where` upstream of clipping and `always_skip_nonfinite`, preserving `MultiTransformState`, `ScheduleFreeState`,
-  and `AdapterState`) only when at least one group freezes; paired `LoRA-FA`/`LoRA-Pro` factors cannot route to
-  `"adamw"` or carry mismatched `LoRA-Pro` freeze horizons (`ValueError`). The compiler permits complex trainable leaves
-  for plain AdamW and the Aurora, PRISM, Muon, NorMuon and Kron hybrids; matrix/Adam hybrids delegate complex leaves to
-  Adam; other compiler families reject complex trainable parameters during validation.
+  `OptimizerReport.state_policies` when overriding non-FP32/quantized/non-AdamW configs). `GroupRule` adds
+  `terms_any: tuple[str, ...] = ()` (case-insensitive multi-term matching, mutually exclusive with `role`/`tag`;
+  quantizer-specific iff every term is in `QUANT_PARAM_TERMS`), `forbidden: bool = False` (rejects active matching
+  groups in `compile_groups`, mutually exclusive with `required=True` and all modifiers, excluded from empty-group
+  `matched_rule_names` and `unmatched_rule_warnings`), and finite positive non-`bool` `lr_multiplier` validation.
+  `GroupRule.freeze_after_steps` and `freeze_after_fraction` resolve against `total_updates` and insert one outer
+  `freeze_groups` wrapper (pure `jnp.where` upstream of clipping and `always_skip_nonfinite`, preserving
+  `MultiTransformState`, `ScheduleFreeState`, and `AdapterState`) only when at least one group freezes; paired
+  `LoRA-FA`/`LoRA-Pro` factors cannot route to `"adamw"` or carry mismatched `LoRA-Pro` freeze horizons (`ValueError`).
+  `OptimizerConfig.caution=True` (`C-AdamW`) is restricted to plain `"adamw"` (mutually exclusive with `use_magma=True`,
+  rejecting complex trainable leaves and complex `precision.moment_dtype`), retains `_FactorizedAdamWState` on
+  FP32-moment plans via masked `cautious_preconditioner` excluding `group_forces_fp32_moments` groups, and excludes
+  quantizer groups on `multi_transform` while forwarding `axis_name` into `adamw` only when `use_magma=True`. The
+  compiler permits complex trainable leaves for plain AdamW (`caution=False`) and the Aurora, PRISM, Muon, NorMuon and
+  Kron hybrids; matrix/Adam hybrids delegate complex leaves to Adam; other compiler families reject complex trainable
+  parameters during validation.
 
 - Schedule clocks, fail-closed config variants, projected updates, and evaluation views (`[config.py:ScheduleConfig]`,
   `[config.py:OptimizerBundle]`, `[builders.py:_SCHEDULE_CLOCK_STATES]`,
@@ -167,12 +179,19 @@ single-file or multi-host array checkpoints.
   remainder/reduction/finite policies, `PrecisionConfig` with `update_compute_dtype != float32` or
   `cast_back != "nearest"`, `GaLoreConfig(basis_method != "svd")`, and non-`"adamw"` `fallback_optimizer` on
   `APOLLOConfig`/`MuonConfig`). `MuonConfig` and `NorMuonConfig` use `beta1` and `ns_iters`; `MuonConfig.from_dict` also
-  reads the earlier field names. `OptimizerBundle` never retains `plan.frozen`; `OptimizerBundle.apply_updates` resolves
-  default `stochastic` from `precision_config.parameter_rounding` and applies `_apply_validated_projection` when
-  `project_params_fn` is set and Schedule-Free is not active. Enabled EMA/SWA wrappers require current parameters on
-  `update`, project iterates at most once for `source_view in {None, "optimizer"}` when Schedule-Free is inactive, and
+  reads the earlier field names. `OptimizerBundle` never retains `plan.frozen`;
+  `(project_params_fn, project_params_takes_frozen)` is validated via `_validate_projection_mode` across
+  `compile_optimizer`, `OptimizerBundle`, `wrap_with_averaging`, and `make_averaging_eval_fn`. `OptimizerBundle.update`
+  (and `update_with_status`) pops `"frozen"`, forwards it only when `project_params_takes_frozen=True` and EMA/SWA or
+  Schedule-Free is active (raising `ValueError` if omitted), and discards it otherwise; `OptimizerBundle.apply_updates`
+  resolves default `stochastic` from `precision_config.parameter_rounding` and applies `_apply_validated_projection`
+  (threading `frozen` and `takes_frozen`) when `project_params_fn` is set and Schedule-Free is not active. Enabled
+  EMA/SWA wrappers require current parameters on `update`, forward `frozen` to inner `ScheduleFreeState` transforms when
+  active, project iterates at most once for `source_view in {None, "optimizer"}` when Schedule-Free is inactive, and
   project resolved `"ema"`/`"swa"` views in `eval_params` (which requires host execution outside `jax.jit` with
-  `count > 0`); `eval_params(..., view="optimizer")` returns `params` verbatim.
+  `count > 0`); `eval_params(..., view="optimizer")` returns `params` verbatim before calling `eval_fn`, custom 3-arg
+  `EvalFn` callbacks remain supported when `project_params_takes_frozen=False`, and `bind_evaluation_view` forwards
+  `frozen=plan.frozen`.
 
 - Precision, accumulation, quantization PRNG, window-atomic `model_state`, and CUDA-graph-safe step commits
   (`[_precision.py:validate_precision]`, `[transforms.py:always_skip_nonfinite]`, `[transforms.py:freeze_groups]`,
@@ -195,15 +214,22 @@ single-file or multi-host array checkpoints.
   `state_policy in (None, "optimizer_step_aggregate")`) and distinct zero counters/masters so `FineTuneStepState` is
   safely donatable via `donate_argnums`. BF16/FP16 observers have FP32 pending buffers, including on restore via
   `step_state_from_checkpoint`. Leaf reductions cast to the committed dtype at the boundary. Both composite factories
-  require the frozen tree as the third positional step input across JIT. Only SAM needs the plan at construction for its
-  perturbation mask. Window-atomic commits taint `acc.all_finite` on any rejected mid-window microbatch (rolling back
-  both gradient overflows—including frozen-group non-finite gradients—and observer-only non-finite
-  `proposed_model_state` without halving dynamic loss scale or desynchronizing `counters.loss_scale_growth_step`), reset
-  window-pending state only when the window actually closes (`next_microsteps == 0`) to stay aligned with
-  `optimizer_state` on boundary candidate-overflow rollback, and honor `freeze_model_state_after_steps`. Step commits,
-  `always_skip_nonfinite`, `freeze_groups`, `_LeafStateAggregator`, and EMA/SWA updates select via `jnp.where` without
-  top-level `jax.lax.cond` (and with zero `while` loops on `accumulation.steps == 1` projected steps). Finiteness and
-  acceptance require agreement across declared parameter-partition axes (`[step.py:_agree_across_axes]`).
+  (`make_finetune_update_step`, `make_finetune_sam_step`) require the frozen tree as the third positional step input
+  across JIT and thread it dynamically into `optimizer.update` / `optimizer.apply_updates` when
+  `project_params_takes_frozen=True` (via internal `takes_frozen_arg=True`); all 12 non-composite parameter-updating
+  step builders reject `project_params_takes_frozen=True` with `ValueError` via `_require_unary_projection` ahead of
+  precision or closure warnings. `_plan_loss` inspects `getattr(plan, "frozen", None)` via zero-import
+  `_frozen_has_quantized_payload` (`type(node).__module__` matching `"lignax"` with at least one concrete array leaf)
+  and emits a `UserWarning` (with `_AUXINAX_SKIP_FILE_PREFIXES`) advising composite steps when quantized arrays would be
+  closed over. Only SAM needs the plan at construction for its perturbation mask. Window-atomic commits taint
+  `acc.all_finite` on any rejected mid-window microbatch (rolling back both gradient overflows—including frozen-group
+  non-finite gradients—and observer-only non-finite `proposed_model_state` without halving dynamic loss scale or
+  desynchronizing `counters.loss_scale_growth_step`), reset window-pending state only when the window actually closes
+  (`next_microsteps == 0`) to stay aligned with `optimizer_state` on boundary candidate-overflow rollback, and honor
+  `freeze_model_state_after_steps`. Step commits, `always_skip_nonfinite`, `freeze_groups`, `_LeafStateAggregator`, and
+  EMA/SWA updates select via `jnp.where` without top-level `jax.lax.cond` (and with zero `while` loops on
+  `accumulation.steps == 1` projected steps). Finiteness and acceptance require agreement across declared
+  parameter-partition axes (`[step.py:_agree_across_axes]`).
 
 - Checkpoint trust boundaries and schema compatibility (`[serialization.py:load_state_checkpoint]`,
   `[serialization.py:make_step_state_checkpoint]`, `[serialization.py:_compatibility_view]`,
@@ -211,16 +237,22 @@ single-file or multi-host array checkpoints.
   `[array_storage.py:_reject_symlinked_parents]`, `[array_storage.py:_open_checkpoint_file]`): `load_state_checkpoint`
   refuses to unpickle unless `trusted=True` (`OptimizerStateRestoreError`); `make_step_state_checkpoint` stores optional
   `adalora_state`; `RNGStreams` (4 required fields, rejecting legacy 3-field payloads via `match_tree_schema`) and
-  `StepCounters` retain `"dataclass"` schema kind in `_FIELD_SCHEMA_DATACLASSES`; strict manifest restore validates
-  `"has_project_params_fn"` (defaulting `False` when absent on legacy `2.x` manifests), normalizes absent
-  `"freeze_after_steps"` on legacy `group_table` rows via non-mutating copies, preserves `kron_adam` `"adam_b1"` when
-  mixed `"adamw"` groups exist, and backfills `_PRECISION_FIELDS_ADDED_IN_1_3` and `_SCHEDULE_FIELDS_ADDED_AFTER_1_4`;
-  array checkpoint I/O rejects symlinked parent directories (`_reject_symlinked_parents`) and opens checkpoint files
-  with `O_NOFOLLOW` + `S_ISREG`, enforces `ArrayCheckpointLimits` and SHA-256 checksums before NPY header parsing,
-  requires gapless shard grids, and enforces cross-process generation agreement. Restoring to a concrete uncommitted
-  single-device template keeps the leaf movable for the next sharded JIT call. Array checkpoints index typed PRNG keys
-  by logical key coordinates. The trailing key-word dimension belongs to each shard's payload. Both concrete and
-  shape-only templates supply the typed key dtype for reconstruction.
+  `StepCounters` retain `"dataclass"` schema kind in `_FIELD_SCHEMA_DATACLASSES`; other registered PyTrees (including
+  0-child registered PyTrees such as `lignax.DynamicQuantizer`, `eqx.nn.Identity`, and custom non-dataclass PyTrees)
+  encode via one unified `definition.node_data() is not None` `"registered_pytree"` branch in `_checkpoint_tree.py`,
+  with symmetric `2.x` zero-array-leaf `"dataclass"` \<-> `"registered_pytree"` matching (strictly validated) and
+  `definition.unflatten([])` restoration; strict manifest restore validates `"has_project_params_fn"` (defaulting
+  `False` when absent on legacy `2.x` manifests; `"project_params_takes_frozen"` is informational), normalizes absent
+  `"freeze_after_steps"` on legacy `group_table` rows via non-mutating copies, backfills
+  `_OPTIMIZER_FIELDS_ADDED_IN_3_0` (`{"caution": False}`) ahead of `kron` `"b1"` normalization while preserving
+  `kron_adam` `"adam_b1"` when mixed `"adamw"` groups exist, and backfills `_PRECISION_FIELDS_ADDED_IN_1_3` and
+  `_SCHEDULE_FIELDS_ADDED_AFTER_1_4`; array checkpoint I/O rejects symlinked parent directories
+  (`_reject_symlinked_parents`) and opens checkpoint files with `O_NOFOLLOW` + `S_ISREG`, enforces
+  `ArrayCheckpointLimits` and SHA-256 checksums before NPY header parsing, requires gapless shard grids, and enforces
+  cross-process generation agreement. Restoring to a concrete uncommitted single-device template keeps the leaf movable
+  for the next sharded JIT call. Array checkpoints index typed PRNG keys by logical key coordinates. The trailing
+  key-word dimension belongs to each shard's payload. Both concrete and shape-only templates supply the typed key dtype
+  for reconstruction.
 
 - Historical checkpoints (`[serialization.py:_validate_checkpoint_schema]`,
   `[serialization.py:_validate_update_equations]`). Rollfast 1.x formats raise `OptimizerStateRestoreError`. For Auxinax
@@ -241,7 +273,10 @@ single-file or multi-host array checkpoints.
   and `AlwaysSkipNonFiniteState` survive adding/removing `freeze_after_steps`, emitting `"freeze_schedule"` in
   `report.clock_behavior` only when freeze horizons are observed and seeding newly added `freeze_count` via
   `_extract_global_step_counter` under `"continue_global_step"`. Clock reports distinguish groups that restart from
-  groups that keep their counts. The finite guard shares the step helpers' parameter-partition agreement rule.
+  groups that keep their counts. After all strict compatibility checks pass, `reconfigure_optimizer` (and delegating
+  `transfer_optimizer_state`) emits a `UserWarning` (via `_AUXINAX_SKIP_FILE_PREFIXES`) if `project_params_fn` is
+  dropped or `project_params_takes_frozen` changes between stages. The finite guard shares the step helpers'
+  parameter-partition agreement rule.
 
 ## Side Effects
 
@@ -259,11 +294,13 @@ single-file or multi-host array checkpoints.
   `[averaging.py:_require_initialized]`, `[update_status.py:validate_accumulation_complete]`,
   `[schedules.py:preview_schedule]`, `[adalora.py:AdaLoRAController.rank_report]`, `[step.py:_agree_across_axes]`,
   `[array_storage.py:save_array_state_checkpoint]`, `[array_storage.py:load_array_state_checkpoint]`,
-  `[step.py:_check_direct_precision]`, `[serialization.py:make_state_checkpoint]`): Transfers arrays/counters between
-  device and host via `jax.device_get` / `jax.device_put`, runs SPMD and multi-host collectives (`jax.lax.psum`,
-  `process_allgather`, `broadcast_one_to_all`), queries `importlib.metadata.version("auxinax")` in
-  `OptimizerBundle.manifest()`, and emits `UserWarning` via `warnings.warn` when master parameters or loss scaling are
-  bypassed.
+  `[step.py:_check_direct_precision]`, `[step.py:_plan_loss]`, `[state_migration.py:reconfigure_optimizer]`,
+  `[serialization.py:make_state_checkpoint]`): Transfers arrays/counters between device and host via `jax.device_get` /
+  `jax.device_put`, runs SPMD and multi-host collectives (`jax.lax.psum`, `process_allgather`, `broadcast_one_to_all`),
+  queries `importlib.metadata.version("auxinax")` in `OptimizerBundle.manifest()`, and emits `UserWarning` via
+  `warnings.warn` when master parameters or loss scaling are bypassed, when plan-closing step helpers close over
+  `lignax`-backed quantized `plan.frozen` arrays, or when staged reconfiguration drops or flips parameter projection
+  mode.
 
 ## Verification
 

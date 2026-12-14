@@ -81,7 +81,7 @@ def bind_evaluation_view(
         if int(jax.device_get(averaging_state.step)) != applied_updates:
             raise ValueError("applied_updates disagrees with the averaging step.")
 
-    selected = bundle.eval_params(trainable, state, view=view)
+    selected = bundle.eval_params(trainable, state, view=view, frozen=plan.frozen)
     average_updates = None
     if view == "ema" and averaging_state is not None:
         average_updates = int(jax.device_get(averaging_state.ema_count))

@@ -267,7 +267,12 @@ _KRON_DEFAULTS = {"preconditioner_update_probability"}
 @pytest.mark.parametrize(
     "wrapper, base, excluded, changed_defaults",
     [
-        (auxinax.adamw_hyperball, auxinax.adamw, set(), {"weight_decay"}),
+        (
+            auxinax.adamw_hyperball,
+            auxinax.adamw,
+            {"partition_axis_names"},
+            {"weight_decay"},
+        ),
         (
             auxinax.muon_hyperball,
             auxinax.muon,
@@ -284,7 +289,12 @@ _KRON_DEFAULTS = {"preconditioner_update_probability"}
             set(),
         ),
         (auxinax.kron_hyperball, auxinax.kron, {"verbose"}, _KRON_DEFAULTS),
-        (auxinax.soda_adam, auxinax.adamw, _DECAY | _MAGMA, set()),
+        (
+            auxinax.soda_adam,
+            auxinax.adamw,
+            _DECAY | _MAGMA | {"caution", "partition_axis_names"},
+            set(),
+        ),
         (auxinax.soda_muon, auxinax.muon, _DECAY | _MAGMA | {"axis_name"}, set()),
         (auxinax.soda_rmnp, auxinax.rmnp, _DECAY, set()),
         (auxinax.soda_prism, auxinax.prism, _DECAY | _MAGMA, set()),
@@ -297,7 +307,7 @@ _KRON_DEFAULTS = {"preconditioner_update_probability"}
         (
             auxinax.schedule_free_adam,
             auxinax.adamw,
-            _MAGMA | {"nesterov"},
+            _MAGMA | {"nesterov", "caution", "partition_axis_names"},
             {"b1", "b2", "weight_decay"},
         ),
         (
