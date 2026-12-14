@@ -7,15 +7,16 @@ Non-matrix leaves are routed to AdamW by the public ``trasmuon`` helper.
 """
 
 from collections.abc import Callable
-from typing import Any, NamedTuple, cast
+from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
 import optax
-from optax._src import numerics, utils
+from optax._src import numerics
 
 from auxinax.optim._tensor_factors import auto_partition_matrix_update
 from auxinax.optim.adam import adamw
+from auxinax.optim.codecs import MomentStorage, _resolve_moment_storage
 from auxinax.optim.dimension_numbers import (
     MatrixDimensionNumbers,
     WeightDimNumOrFn,
@@ -40,6 +41,7 @@ from auxinax.utils import (
     MomentumAccumulator,
     _fresh_prng_key,
     _has_nonzero_or_scheduled,
+    _init_first_moment_tree,
     _is_aux_leaf,
     _prepare_first_moment_runtime,
     _require_trainable_tree,
@@ -47,7 +49,6 @@ from auxinax.utils import (
     _validate_beta_static_scalar,
     _validate_nonnegative_static_scalar,
     _validate_positive_static_scalar,
-    _zeros_like_tree,
 )
 
 
@@ -241,7 +242,7 @@ def scale_by_trasmuon(
     mix: jax.typing.ArrayLike = 1.0,
     preconditioning: MuonPreconditioning = "frobenius",
     momentum_accumulator: MomentumAccumulator = "ema",
-    mu_dtype: jax.typing.DTypeLike | None = None,
+    mu_dtype: MomentStorage = None,
     weight_dimension_numbers: WeightDimNumOrFn | None = None,
     key: jax.Array | None = None,
 ) -> optax.GradientTransformation:
@@ -275,9 +276,11 @@ def scale_by_trasmuon(
     if isinstance(mix, (int, float)) and mix > 1.0:
         raise ValueError(f"mix must be <= 1, got {mix!r}.")
 
-    canonical_mu_dtype = cast(
-        jax.typing.DTypeLike,
-        jnp.float32 if mu_dtype is None else utils.canonicalize_dtype(mu_dtype),
+    resolved_mu_storage = _resolve_moment_storage(
+        mu_dtype,
+        allow_ema_codec=(momentum_accumulator == "ema"),
+        allow_split_codec=True,
+        caller="scale_by_trasmuon",
     )
 
     def resolve_dim_nums(params_or_updates):
@@ -289,7 +292,7 @@ def scale_by_trasmuon(
         dim_nums = resolve_dim_nums(params)
         return ScaleByTrasMuonState(
             count=jnp.zeros([], jnp.int32),
-            mu=_zeros_like_tree(params, canonical_mu_dtype),
+            mu=_init_first_moment_tree(params, resolved_mu_storage),
             v_row=jax.tree.map(
                 lambda p, d: _zeros_for_v_row(p, d, jnp.float32),
                 params,
@@ -338,10 +341,11 @@ def scale_by_trasmuon(
             state.count,
             state.key,
             beta1,
-            canonical_mu_dtype,
+            resolved_mu_storage,
             nesterov=False,
             bias_correction=False,
             momentum_accumulator=momentum_accumulator,
+            keep_mu_f32=False,
         )
         mu = runtime.direction
         count_inc = runtime.count
@@ -415,7 +419,7 @@ def trasmuon(
     mix: jax.typing.ArrayLike = 1.0,
     preconditioning: MuonPreconditioning = "frobenius",
     momentum_accumulator: MomentumAccumulator = "ema",
-    mu_dtype: jax.typing.DTypeLike | None = None,
+    mu_dtype: MomentStorage = None,
     adam_b1: jax.typing.ArrayLike = 0.9,
     adam_b2: jax.typing.ArrayLike = 0.999,
     adam_eps: jax.typing.ArrayLike | None = None,

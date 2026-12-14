@@ -17,15 +17,15 @@ their own tuning; the Adam fallback can use ``adam_learning_rate`` separately.
 """
 
 from collections.abc import Callable
-from typing import Any, NamedTuple, cast
+from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
 import optax
-from optax._src import utils
 
 from auxinax.optim._tensor_factors import auto_partition_matrix_update
 from auxinax.optim.adam import adamw
+from auxinax.optim.codecs import MomentStorage, _resolve_moment_storage
 from auxinax.optim.dimension_numbers import (
     MatrixDimensionNumbers,
     WeightDimNumOrFn,
@@ -40,12 +40,12 @@ from auxinax.utils import (
     MomentumAccumulator,
     _fresh_prng_key,
     _has_nonzero_or_scheduled,
+    _init_first_moment_tree,
     _is_aux_leaf,
     _prepare_first_moment_runtime,
     _require_trainable_tree,
     _validate_beta_static_scalar,
     _validate_positive_static_scalar,
-    _zeros_like_tree,
 )
 
 
@@ -88,7 +88,7 @@ def _rmnp_leaf_update(
 def scale_by_rmnp(
     beta: jax.typing.ArrayLike = 0.95,
     eps: jax.typing.ArrayLike = 1e-12,
-    mu_dtype: jax.typing.DTypeLike | None = None,
+    mu_dtype: MomentStorage = None,
     *,
     nesterov: bool = True,
     adaptive: bool = False,
@@ -106,9 +106,11 @@ def scale_by_rmnp(
     """
     _validate_beta_static_scalar("beta", beta)
     _validate_positive_static_scalar("eps", eps)
-    canonical_mu_dtype = cast(
-        jax.typing.DTypeLike,
-        jnp.float32 if mu_dtype is None else utils.canonicalize_dtype(mu_dtype),
+    resolved_mu_storage = _resolve_moment_storage(
+        mu_dtype,
+        allow_ema_codec=(momentum_accumulator == "ema"),
+        allow_split_codec=True,
+        caller="scale_by_rmnp",
     )
 
     def init_fn(params):
@@ -116,7 +118,7 @@ def scale_by_rmnp(
         state_key = _fresh_prng_key(key)
         return ScaleByRmnpState(
             count=jnp.zeros([], jnp.int32),
-            mu=_zeros_like_tree(params, canonical_mu_dtype),
+            mu=_init_first_moment_tree(params, resolved_mu_storage),
             key=state_key,
         )
 
@@ -141,11 +143,12 @@ def scale_by_rmnp(
             state.count,
             state.key,
             beta,
-            canonical_mu_dtype,
+            resolved_mu_storage,
             nesterov=nesterov,
             bias_correction=True,
             momentum_accumulator=momentum_accumulator,
             nesterov_moment_count_offset=1,
+            keep_mu_f32=False,
         )
         count_inc = runtime.count
         direction = runtime.direction
@@ -191,7 +194,7 @@ def _build_unscaled_rmnp_branch(
     *,
     beta: jax.typing.ArrayLike,
     eps: jax.typing.ArrayLike,
-    mu_dtype: jax.typing.DTypeLike | None,
+    mu_dtype: MomentStorage,
     nesterov: bool,
     adaptive: bool,
     momentum_accumulator: MomentumAccumulator,
@@ -224,7 +227,7 @@ def rmnp(
     eps: jax.typing.ArrayLike = 1e-12,
     weight_decay: optax.ScalarOrSchedule = 0.0,
     weight_decay_mask: Any | Callable[[optax.Params], Any] | None = None,
-    mu_dtype: jax.typing.DTypeLike | None = None,
+    mu_dtype: MomentStorage = None,
     *,
     nesterov: bool = True,
     adaptive: bool = False,

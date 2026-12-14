@@ -40,7 +40,10 @@ dependencies = [
 equinox = [
     "equinox>=0.13.6",
 ]
-# Enable once Meristax 3.0 is published on PyPI; until then the extra could not be resolved.
+# Enable once Meristax 3.0 and Lignax 0.1.2 are published on PyPI; until then these extras could not be resolved.
+# lignax = [
+#     "lignax>=0.1.2,<0.2.0",
+# ]
 # meristax = [
 #     "meristax>=3.0.0,<4.0.0",
 # ]
@@ -92,6 +95,7 @@ include = ["src/auxinax"]
 # Optional extras are imported lazily and may be absent from the checked environment.
 allowed-unresolved-imports = [
     "equinox.**",
+    "lignax.**",
     "meristax.**",
 ]
 

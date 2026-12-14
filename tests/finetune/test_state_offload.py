@@ -69,3 +69,28 @@ def test_optimizer_state_offload_and_restore_thresholds():
 
     assert isinstance(restored["large"], jax.Array)
     assert jnp.allclose(restored["large"], state["large"])
+
+
+def test_offload_keeps_encoded_state_leaf_buffers_atomic_across_min_bytes():
+    from auxinax import CompandedCodec
+    from auxinax.optim.codecs import EncodedStateLeaf
+
+    codec = CompandedCodec(group_size=32, min_size=0)
+    x = jnp.linspace(-0.5, 0.5, 64 * 32, dtype=jnp.float32).reshape(64, 32)
+    leaf = codec.encode_leaf(x, codec.init_leaf(x, role="mu"), role="mu")
+    assert isinstance(leaf, EncodedStateLeaf)
+    # Values buffer is 2048 B, scales buffer is 128 B; min_bytes=512 must offload BOTH atomically.
+    assert leaf.buffers[0].nbytes == 2048 and leaf.buffers[1].nbytes == 128
+    policy = axft.StateOffloadPolicy(enabled=True, target="host", min_bytes=512)
+    offloaded = axft.offload_optimizer_state({"m": leaf}, policy=policy)
+    assert isinstance(offloaded["m"], EncodedStateLeaf)
+    assert all(isinstance(b, np.ndarray) for b in offloaded["m"].buffers)
+    manifest = axft.state_offload_manifest(policy, {"m": leaf})
+    assert manifest["eligible_leaves"] == 1
+    assert manifest["eligible_bytes"] == leaf.nbytes
+
+    restored = axft.restore_offloaded_optimizer_state(offloaded, policy=policy)
+    assert isinstance(restored["m"], EncodedStateLeaf)
+    assert all(isinstance(b, jax.Array) for b in restored["m"].buffers)
+    for got, exp in zip(restored["m"].buffers, leaf.buffers, strict=True):
+        assert jnp.array_equal(got, exp)

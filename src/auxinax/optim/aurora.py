@@ -31,6 +31,7 @@ from auxinax.optim._matrix_runtime import (
 )
 from auxinax.optim._tensor_factors import auto_partition_matrix_update
 from auxinax.optim.adam import adamw
+from auxinax.optim.codecs import MomentStorage, StateCodec, _resolve_moment_storage
 from auxinax.optim.dimension_numbers import (
     MatrixDimensionNumbers,
     WeightDimNumOrFn,
@@ -436,7 +437,7 @@ def _scale_by_aurora_impl(
     shape_nesterov: bool = True,
     bias_correction: bool = False,
     momentum_accumulator: MomentumAccumulator = "ema",
-    mu_dtype: jax.typing.DTypeLike | None = None,
+    mu_dtype: MomentStorage = None,
     raw_global_grad_clip: float | None = None,
     permissive_spike_protection: bool = True,
     grad_clip_max_amps: float | tuple[float, float] | None = (2.0, 10.0),
@@ -470,10 +471,18 @@ def _scale_by_aurora_impl(
     if use_magma:
         validate_magma_args(magma_p, magma_tau)
 
-    canonical_mu_dtype = cast(
-        jax.typing.DTypeLike,
-        jnp.float32 if mu_dtype is None else utils.canonicalize_dtype(mu_dtype),
+    caller_name = "scale_by_riemannian_aurora" if riemannian else "scale_by_aurora"
+    resolved_mu_storage = _resolve_moment_storage(
+        mu_dtype,
+        allow_ema_codec=(momentum_accumulator == "ema"),
+        allow_split_codec=True,
+        caller=caller_name,
     )
+    if isinstance(resolved_mu_storage, StateCodec) and use_magma:
+        raise ValueError(
+            f"{caller_name} does not support use_magma=True with StateCodec "
+            f"{type(resolved_mu_storage).__name__}."
+        )
     polar_compute_dtype = cast(
         jax.typing.DTypeLike, utils.canonicalize_dtype(polar_compute_dtype)
     )
@@ -486,7 +495,7 @@ def _scale_by_aurora_impl(
         state_key = _fresh_prng_key(key)
         return ScaleByAuroraState(
             count=jnp.zeros([], jnp.int32),
-            mu=init_matrix_momentum_state(params, canonical_mu_dtype),
+            mu=init_matrix_momentum_state(params, resolved_mu_storage),
             magma_s=init_matrix_magma_state(params, use_magma),
             key=state_key,
         )
@@ -516,11 +525,12 @@ def _scale_by_aurora_impl(
             shape_nesterov=shape_nesterov,
             bias_correction=bias_correction,
             momentum_accumulator=momentum_accumulator,
-            mu_dtype=canonical_mu_dtype,
+            mu_dtype=resolved_mu_storage,
             raw_global_grad_clip=raw_global_grad_clip,
             permissive_spike_protection=permissive_spike_protection,
             use_magma=use_magma,
             axis_name=axis_name,
+            keep_mu_f32=(not shape_nesterov or use_magma),
         )
 
         aurora_out = jax.tree.map(
@@ -594,7 +604,7 @@ def scale_by_aurora(
     shape_nesterov: bool = True,
     bias_correction: bool = False,
     momentum_accumulator: MomentumAccumulator = "ema",
-    mu_dtype: jax.typing.DTypeLike | None = None,
+    mu_dtype: MomentStorage = None,
     raw_global_grad_clip: float | None = None,
     permissive_spike_protection: bool = True,
     grad_clip_max_amps: float | tuple[float, float] | None = (2.0, 10.0),
@@ -658,7 +668,7 @@ def scale_by_riemannian_aurora(
     shape_nesterov: bool = True,
     bias_correction: bool = False,
     momentum_accumulator: MomentumAccumulator = "ema",
-    mu_dtype: jax.typing.DTypeLike | None = None,
+    mu_dtype: MomentStorage = None,
     raw_global_grad_clip: float | None = None,
     permissive_spike_protection: bool = True,
     grad_clip_max_amps: float | tuple[float, float] | None = (2.0, 10.0),
@@ -733,7 +743,7 @@ def _build_unscaled_aurora_branch(
     grad_clip_max_amps: float | tuple[float, float] | None,
     raw_global_grad_clip: float | None,
     permissive_spike_protection: bool,
-    mu_dtype: jax.typing.DTypeLike | None,
+    mu_dtype: MomentStorage,
     axis_name: str | None,
     use_magma: bool,
     magma_p: float,
@@ -834,7 +844,7 @@ def _partitioned_aurora(
     grad_clip_max_amps: float | tuple[float, float] | None,
     raw_global_grad_clip: float | None,
     permissive_spike_protection: bool,
-    mu_dtype: jax.typing.DTypeLike | None,
+    mu_dtype: MomentStorage,
     axis_name: str | None,
     use_magma: bool,
     magma_p: float,
@@ -935,7 +945,7 @@ def aurora(
     grad_clip_max_amps: float | tuple[float, float] | None = (2.0, 10.0),
     raw_global_grad_clip: float | None = None,
     permissive_spike_protection: bool = True,
-    mu_dtype: jax.typing.DTypeLike | None = None,
+    mu_dtype: MomentStorage = None,
     axis_name: str | None = None,
     use_magma: bool = False,
     magma_p: float = 0.5,
@@ -1015,7 +1025,7 @@ def riemannian_aurora(
     grad_clip_max_amps: float | tuple[float, float] | None = (2.0, 10.0),
     raw_global_grad_clip: float | None = None,
     permissive_spike_protection: bool = True,
-    mu_dtype: jax.typing.DTypeLike | None = None,
+    mu_dtype: MomentStorage = None,
     axis_name: str | None = None,
     use_magma: bool = False,
     magma_p: float = 0.5,

@@ -28,6 +28,47 @@ def test_base_import_leaves_optional_modules_unloaded():
     assert not optional.intersection(loaded)
 
 
+def test_lazy_integrations_import_firewall():
+    for snippet, forbidden in (
+        (
+            "import auxinax.finetune, sys\nprint(*sys.modules, sep='\\n')",
+            {"equinox", "lignax", "meristax", "auxinax.integrations"},
+        ),
+        (
+            "import auxinax.integrations, sys\nprint(*sys.modules, sep='\\n')",
+            {
+                "equinox",
+                "lignax",
+                "meristax",
+                "auxinax.finetune",
+                "auxinax.integrations.lignax",
+                "auxinax.integrations.meristax",
+            },
+        ),
+        (
+            "import auxinax.integrations.lignax, sys\nprint(*sys.modules, sep='\\n')",
+            {
+                "equinox",
+                "lignax",
+                "meristax",
+                "auxinax.finetune",
+                "auxinax.integrations.meristax",
+            },
+        ),
+        (
+            "import auxinax.integrations.meristax, sys\nprint(*sys.modules, sep='\\n')",
+            {"lignax", "auxinax.integrations.lignax"},
+        ),
+    ):
+        loaded = subprocess.check_output(
+            [sys.executable, "-c", snippet],
+            text=True,
+        ).splitlines()
+        assert not forbidden.intersection(loaded), (
+            f"Unexpected modules loaded for {snippet!r}: {forbidden.intersection(loaded)}"
+        )
+
+
 def test_public_typing_aliases_preserve_runtime_introspection():
     assert get_origin(auxinax.MomentumAccumulator) is Literal
     assert get_args(auxinax.MomentumAccumulator) == ("ema", "heavy_ball")

@@ -30,7 +30,8 @@ built around Optax schedules and `GradientTransformationExtraArgs`.
   - `schedule_free_adam`, `schedule_free_aurora`, `schedule_free_kron`, `schedule_free_prism`
     (`[schedulefree.py:schedule_free_adam]`, `[schedulefree.py:schedule_free_aurora]`,
     `[schedulefree.py:schedule_free_kron]`, `[schedulefree.py:schedule_free_prism]`): Pre-configured WSD-scheduled
-    Schedule-Free (and Schedule-Free+) optimizer wrappers.
+    Schedule-Free (and Schedule-Free+) optimizer wrappers (`schedule_free_adam`, `schedule_free_aurora`, and
+    `schedule_free_prism` widen `mu_dtype` to `MomentStorage` while `state_dtype` accepts plain dtypes or `None`).
   - `schedule_free_eval_params(state, params, *, project_params_fn=None, project_params_takes_frozen=False, frozen=_UNSET) -> optax.Params`
     (`[schedulefree.py:schedule_free_eval_params]`): Reconstructs the averaged `x` evaluation sequence from training
     iterate `y` (`params`) and `ScheduleFreeState.z`, passing non-participating (`z is None`) leaves through verbatim
@@ -61,8 +62,9 @@ built around Optax schedules and `GradientTransformationExtraArgs`.
   (`ValueError`); calls `_require_trainable_tree` in `init` and rejects complex-valued PyTrees in `init` and `update`
   via `_reject_complex_tree`; requires `params is not None` on `update`; allows `None` and `optax.MaskedNode` auxiliary
   leaves; allows `None` learning-rate leaves while requiring every non-`None` learning-rate leaf to be scalar
-  (`shape == ()`); accumulates `z` updates in `float32` with stochastic `bfloat16` rounding when `z` leaves are
-  `bfloat16`; strips `{"function_value", "loss", "value", "frozen"}` from `extra_args` before calling
+  (`shape == ()`); rejects `StateCodec` on `state_dtype` via `_resolve_moment_storage(..., preserve_none=True)`;
+  accumulates `z` updates in `float32` with stochastic `bfloat16` rounding via `_storage._store_float_leaf` when `z`
+  leaves are `bfloat16`; strips `{"function_value", "loss", "value", "frozen"}` from `extra_args` before calling
   `base_optimizer.update` (requiring a loss key when `polyak=True` and requiring `frozen=` when
   `project_params_takes_frozen=True`). Validates `(project_params_fn, project_params_takes_frozen)` at entry via
   `_validate_projection_mode`. When `averaging_mask` marks leaves `False`, per-leaf state trees (`z`, `weight_sum`,

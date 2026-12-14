@@ -30,9 +30,11 @@ and in which direction, a plant grows. Auxinax shapes gradients to decide how pa
   [pass frozen arrays through JIT](docs/finetuning/training_steps.md#the-composite-step).
 - **See the run before it starts.** Every compiled optimizer reports each group's effective learning rate, weight decay
   and estimated state size, and exports a manifest for your experiment log.
-- **Low precision that keeps training.** BF16 and FP16 parameters with float32 masters or stochastic rounding, loss
-  scaling, and float32 math for the numerically sensitive parts of every optimizer
-  ([low precision](docs/low-precision.md), [precision policies](docs/finetuning/precision.md)).
+- **Low precision that keeps training.** BF16 and FP16 parameters with float32 masters, 24-bit `bf16+int8` split masters
+  (`bf16_split_master_precision`), or stochastic rounding, loss scaling, immutable `StateCodec` moment compression
+  (`CompandedCodec`, `SplitCodec`, `Blockwise8Codec`, lazy `LignaxQSpecCodec`), and float32 math for the numerically
+  sensitive parts of every optimizer ([low precision](docs/low-precision.md),
+  [precision policies](docs/finetuning/precision.md)).
 - **Built for scale.** Sharding-preserving optimizer state, partition-aware norms and clipping, 8-bit and low-rank
   optimizer state, host offload ([multi-device training](docs/distributed.md), [memory](docs/finetuning/memory.md)).
 - **Checkpoints that refuse the wrong model.** Optimizer state is saved with a plan fingerprint and restored strictly,
@@ -193,16 +195,16 @@ the other methods and tasks, and the limits of that comparison.
 
 ### Fine-tuning
 
-| You want to                                            | Use                                                                | Guide                                                                     |
-| ------------------------------------------------------ | ------------------------------------------------------------------ | ------------------------------------------------------------------------- |
-| Compile a plan into an optimizer                       | `axft.compile_optimizer`, recipes such as `axft.lora_adamw`        | [Choosing and switching optimizers](docs/finetuning/optimizers.md)        |
-| Set per-group rates, schedules, clipping, accumulation | `axft.GroupRule`, `axft.ScheduleConfig`, `axft.GradientPolicy`     | [Groups, schedules and gradient policy](docs/finetuning/configuration.md) |
-| Train adapters                                         | LoRA+, LoRA-FA, LoRA-Pro, AdaLoRA rank allocation                  | [Adapter fine-tuning](docs/finetuning/adapters.md)                        |
-| Get a jittable training step                           | `axft.make_plan_update_step`, `axft.make_finetune_update_step`     | [Training steps](docs/finetuning/training_steps.md)                       |
-| Improve generalization                                 | `axft.make_sam_step`, `axft.EMAConfig`, `axft.SWAConfig`           | [SAM](docs/finetuning/sam.md), [averaging](docs/finetuning/averaging.md)  |
-| Train in BF16 or FP16                                  | `axft.bf16_mixed_precision()`, `axft.bf16_master_free_precision()` | [Precision policies](docs/finetuning/precision.md)                        |
-| Save, resume, change stage (LP-FT)                     | `axft.make_state_checkpoint`, `axft.reconfigure_optimizer`         | [State and checkpoints](docs/finetuning/state_and_checkpoints.md)         |
-| Measure and reduce optimizer memory                    | `axft.estimate_optimizer_state_memory`, `axft.adamw8_from_plan`    | [Memory and diagnostics](docs/finetuning/memory.md)                       |
+| You want to                                            | Use                                                                            | Guide                                                                     |
+| ------------------------------------------------------ | ------------------------------------------------------------------------------ | ------------------------------------------------------------------------- |
+| Compile a plan into an optimizer                       | `axft.compile_optimizer`, recipes such as `axft.lora_adamw`                    | [Choosing and switching optimizers](docs/finetuning/optimizers.md)        |
+| Set per-group rates, schedules, clipping, accumulation | `axft.GroupRule`, `axft.ScheduleConfig`, `axft.GradientPolicy`                 | [Groups, schedules and gradient policy](docs/finetuning/configuration.md) |
+| Train adapters                                         | LoRA+, LoRA-FA, LoRA-Pro, AdaLoRA rank allocation                              | [Adapter fine-tuning](docs/finetuning/adapters.md)                        |
+| Get a jittable training step                           | `axft.make_plan_update_step`, `axft.make_finetune_update_step`                 | [Training steps](docs/finetuning/training_steps.md)                       |
+| Improve generalization                                 | `axft.make_sam_step`, `axft.EMAConfig`, `axft.SWAConfig`                       | [SAM](docs/finetuning/sam.md), [averaging](docs/finetuning/averaging.md)  |
+| Train in BF16 or FP16                                  | `axft.bf16_split_master_precision()`, `axft.bf16_mixed_precision()`            | [Precision policies](docs/finetuning/precision.md)                        |
+| Save, resume, change stage (LP-FT)                     | `axft.make_state_checkpoint`, `axft.reconfigure_optimizer`                     | [State and checkpoints](docs/finetuning/state_and_checkpoints.md)         |
+| Measure and reduce optimizer memory                    | `axft.StateQuantizationConfig`, `ax.CompandedCodec`, `axft.codec_state_health` | [Memory and diagnostics](docs/finetuning/memory.md)                       |
 
 ## Documentation
 

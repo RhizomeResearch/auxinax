@@ -120,8 +120,22 @@ def test_key_defaults_are_not_jax_arrays():
                 "scale_dtype",
                 "fallback_dtype",
                 "stochastic_rounding",
+                "caution",
+                "partition_axis_names",
             ),
             id="auxinax.adamw8",
+        ),
+        pytest.param(
+            auxinax.scale_by_adam,
+            (
+                "b1",
+                "b2",
+                "eps",
+                "eps_root",
+                "mu_dtype",
+                "leaf_storage",
+            ),
+            id="auxinax.scale_by_adam",
         ),
         pytest.param(
             axft.adamw_from_plan,
@@ -348,3 +362,10 @@ def test_wrapper_takes_the_arguments_of_its_base_optimizer(
 
     assert missing == excluded & set(based)
     assert changed == changed_defaults
+
+
+def test_adam8_removed_legacy_block_layout_parameter():
+    assert "block_layout" not in inspect.signature(auxinax.adamw8).parameters
+    assert (
+        "block_layout" not in inspect.signature(adam8_module.scale_by_adam8).parameters
+    )

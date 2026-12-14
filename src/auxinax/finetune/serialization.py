@@ -6,7 +6,7 @@ import os
 import pickle
 import tempfile
 import warnings
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -22,9 +22,6 @@ from ._checkpoint_tree import (
 )
 from ._fingerprint import FINGERPRINT_VERSION
 from .config import (
-    _OPTIMIZER_FIELDS_ADDED_IN_3_0,
-    _PRECISION_FIELDS_ADDED_IN_1_3,
-    _SCHEDULE_FIELDS_ADDED_AFTER_1_4,
     SCHEMA_VERSION,
     AccumulationState,
     FineTuneStepState,
@@ -34,40 +31,23 @@ from .config import (
 )
 
 _CHECKPOINT_FORMAT = "auxinax.finetune.optimizer_state"
-# Auxinax was published as rollfast before 2.0.0; those checkpoints name rollfast
-# formats and modules, which this package never restores.
-_LEGACY_CHECKPOINT_ERROR = (
-    "checkpoint was written by rollfast 1.x, which auxinax cannot restore; "
-    "restore it with rollfast 1.x."
-)
 _COMPATIBILITY_FIELDS = (
-    "optimizer_config",
-    "schedule_config",
+    "optimizer",
+    "schedule",
     "gradient_policy",
-    "accumulation_config",
-    "precision_config",
-    "sharding_config",
-    "offload_policy",
-    "quantization_metadata",
+    "accumulation",
+    "precision",
+    "sharding",
+    "state_offload",
+    "state_quantization",
     "method_config",
     "ema",
     "swa",
     "eval_params_kind",
     "eval_views",
     "default_eval_view",
+    "has_project_params_fn",
 )
-_COMPATIBILITY_ALIASES = {
-    "optimizer_config": "optimizer",
-    "schedule_config": "schedule",
-    "accumulation_config": "accumulation",
-    "precision_config": "precision",
-    "sharding_config": "sharding",
-    "offload_policy": "state_offload",
-    "quantization_metadata": "state_quantization",
-}
-_OPTIONAL_COMPATIBILITY_DEFAULTS: dict[str, Any] = {
-    "has_project_params_fn": False,
-}
 
 
 @dataclass(frozen=True)
@@ -97,12 +77,6 @@ class OptimizerStateRestoreError(ValueError):
     """Raised when an optimizer-state checkpoint cannot be restored safely."""
 
 
-def _is_legacy_name(name: object) -> bool:
-    return isinstance(name, str) and (
-        name == "rollfast" or name.startswith("rollfast.")
-    )
-
-
 def state_manifest(bundle: OptimizerBundle) -> dict[str, Any]:
     """Return the serializable optimizer manifest for ``bundle``."""
 
@@ -128,9 +102,13 @@ def make_state_checkpoint(
 
     if not model_checkpoint_id:
         raise ValueError("model_checkpoint_id is required for optimizer checkpoints.")
-    if bundle.precision_config.master_params == "always" and master_params is None:
+    if (
+        bundle.precision_config.master_params in {"always", "split"}
+        and master_params is None
+    ):
         raise ValueError(
-            "master_params are required when precision.master_params='always'."
+            "master_params are required when "
+            f"precision.master_params={bundle.precision_config.master_params!r}."
         )
     resolved = bundle.report.precision
     if master_params is None and resolved is not None and resolved.master_params:
@@ -315,7 +293,6 @@ def _validate_state_checkpoint(
             "model_checkpoint_id is required for optimizer checkpoint restore."
         )
     _validate_checkpoint_schema(checkpoint)
-    _validate_update_equations(checkpoint.manifest)
     if strict:
         version = checkpoint.manifest.get("plan_fingerprint_version")
         if type(version) is not int or version != FINGERPRINT_VERSION:
@@ -324,7 +301,7 @@ def _validate_state_checkpoint(
                 "regenerate checkpoints written with the old fingerprint algorithm."
             )
         expected = bundle.report.fingerprint
-        actual = checkpoint.manifest.get("fingerprint")
+        actual = checkpoint.manifest.get("plan_fingerprint")
         if actual != expected:
             raise OptimizerStateRestoreError(
                 "optimizer-state checkpoint fingerprint mismatch: "
@@ -338,18 +315,7 @@ def _validate_state_checkpoint(
             )
         _validate_manifest_compatibility(bundle, checkpoint.manifest)
         _validate_external_window(checkpoint, template)
-        group_table = checkpoint.manifest.get(
-            "group_table", checkpoint.manifest.get("groups")
-        )
-        if isinstance(group_table, Sequence) and not isinstance(
-            group_table, (str, bytes)
-        ):
-            group_table = [
-                {**row, "freeze_after_steps": row.get("freeze_after_steps", None)}
-                if isinstance(row, Mapping)
-                else row
-                for row in group_table
-            ]
+        group_table = checkpoint.manifest.get("groups")
         if _normalize_json(group_table) != _normalize_json(bundle.report.group_table()):
             raise OptimizerStateRestoreError(
                 "optimizer-state checkpoint effective group table mismatch."
@@ -479,15 +445,8 @@ def load_state_checkpoint(
             "by passing trusted=True."
         )
     with Path(path).open("rb") as handle:
-        try:
-            checkpoint = pickle.load(handle)
-        except ModuleNotFoundError as error:
-            if _is_legacy_name(error.name):
-                raise OptimizerStateRestoreError(_LEGACY_CHECKPOINT_ERROR) from error
-            raise
+        checkpoint = pickle.load(handle)
     if not isinstance(checkpoint, OptimizerStateCheckpoint):
-        if _is_legacy_name(type(checkpoint).__module__):
-            raise OptimizerStateRestoreError(_LEGACY_CHECKPOINT_ERROR)
         raise OptimizerStateRestoreError("file does not contain an Auxinax checkpoint.")
     if bundle is None:
         _validate_checkpoint_schema(checkpoint)
@@ -502,31 +461,7 @@ def load_state_checkpoint(
     )
 
 
-def _validate_update_equations(manifest: Mapping[str, Any]) -> None:
-    method = manifest.get("method_config", {})
-    if not isinstance(method, Mapping):
-        raise OptimizerStateRestoreError("checkpoint method_config must be a mapping.")
-    name = method.get("method")
-    if (name in ("muon", "aurora", "prism") and "adam_b1" not in method) or (
-        name == "schedule_free_adam" and "sf_b1" not in method.get("config", {})
-    ):
-        raise OptimizerStateRestoreError(
-            f"The older {name} checkpoint did not record all momentum or averaging settings. "
-            "Resume with its original environment or initialize a weights-only warm start."
-        )
-    if (
-        name in ("apollo", "apollo_mini", "galore")
-        and method.get("update_equation_version") != 2
-    ):
-        raise OptimizerStateRestoreError(
-            "Projected Adam update equations changed in 3.0. Load the model weights "
-            "and initialize a fresh optimizer for a weights-only warm start."
-        )
-
-
 def _validate_checkpoint_schema(checkpoint: OptimizerStateCheckpoint) -> None:
-    if _is_legacy_name(checkpoint.format):
-        raise OptimizerStateRestoreError(_LEGACY_CHECKPOINT_ERROR)
     if checkpoint.format != _CHECKPOINT_FORMAT:
         raise OptimizerStateRestoreError(
             f"unsupported optimizer-state format: {checkpoint.format!r}."
@@ -538,8 +473,10 @@ def _validate_checkpoint_schema(checkpoint: OptimizerStateCheckpoint) -> None:
         )
     if checkpoint.manifest.get("schema_version") != SCHEMA_VERSION:
         raise OptimizerStateRestoreError("checkpoint manifest schema version mismatch.")
-    if "fingerprint" not in checkpoint.manifest:
-        raise OptimizerStateRestoreError("checkpoint manifest is missing fingerprint.")
+    if "plan_fingerprint" not in checkpoint.manifest:
+        raise OptimizerStateRestoreError(
+            "checkpoint manifest is missing plan_fingerprint."
+        )
     if "model_checkpoint_id" not in checkpoint.manifest:
         raise OptimizerStateRestoreError(
             "checkpoint manifest is missing model_checkpoint_id."
@@ -555,7 +492,7 @@ def _validate_checkpoint_schema(checkpoint: OptimizerStateCheckpoint) -> None:
                 f"checkpoint {name} component presence mismatch."
             )
     precision = checkpoint.manifest.get("precision", {})
-    if precision.get("master_params") == "always" and not components.get(
+    if precision.get("master_params") in {"always", "split"} and not components.get(
         "master_params", False
     ):
         raise OptimizerStateRestoreError(
@@ -587,15 +524,15 @@ def _validate_manifest_compatibility(
 ) -> None:
     expected_view = _compatibility_view(bundle.manifest())
     saved_view = _compatibility_view(saved_manifest)
-    for key in (*_COMPATIBILITY_FIELDS, *_OPTIONAL_COMPATIBILITY_DEFAULTS):
+    for key in _COMPATIBILITY_FIELDS:
         expected = expected_view[key]
         saved = saved_view[key]
         if _normalize_json(saved) == _normalize_json(expected):
             continue
-        if key == "sharding_config":
-            mismatch = "sharding mismatch (sharding_config)"
-        elif key == "quantization_metadata":
-            mismatch = "quantization metadata mismatch (quantization_metadata)"
+        if key == "sharding":
+            mismatch = "sharding mismatch (sharding)"
+        elif key == "state_quantization":
+            mismatch = "quantization metadata mismatch (state_quantization)"
         else:
             mismatch = f"compatibility mismatch for {key!r}"
         raise OptimizerStateRestoreError(
@@ -607,48 +544,11 @@ def _validate_manifest_compatibility(
 def _compatibility_view(manifest: Mapping[str, Any]) -> dict[str, Any]:
     view: dict[str, Any] = {}
     for key in _COMPATIBILITY_FIELDS:
-        if key in manifest:
-            view[key] = manifest[key]
-            continue
-        alias = _COMPATIBILITY_ALIASES.get(key)
-        if alias is not None and alias in manifest:
-            view[key] = manifest[alias]
-            continue
-        raise OptimizerStateRestoreError(
-            f"checkpoint manifest is missing compatibility field {key!r}."
-        )
-    for key, default in _OPTIONAL_COMPATIBILITY_DEFAULTS.items():
-        view[key] = manifest.get(key, default)
-    view["precision_config"] = {
-        **_PRECISION_FIELDS_ADDED_IN_1_3,
-        **view["precision_config"],
-    }
-    view["schedule_config"] = {
-        **_SCHEDULE_FIELDS_ADDED_AFTER_1_4,
-        **view["schedule_config"],
-    }
-    view["optimizer_config"] = {
-        **_OPTIMIZER_FIELDS_ADDED_IN_3_0,
-        **view["optimizer_config"],
-    }
-    method = view["method_config"]
-    if method.get("method") == "kron":
-        method = dict(method)
-        method.setdefault("beta", view["optimizer_config"]["b1"])
-        if method.get("precond_dtype") is None:
-            method["precond_dtype"] = view["precision_config"]["preconditioner_dtype"]
-        view["method_config"] = method
-        if "adam_b1" in method:
-            view["optimizer_config"] = {
-                **view["optimizer_config"],
-                "b1": method["adam_b1"],
-            }
-        else:
-            # Kron has no Adam fallback. 2.x stored beta in the generic b1 field.
-            view["optimizer_config"] = {
-                **view["optimizer_config"],
-                "b1": method["beta"],
-            }
+        if key not in manifest:
+            raise OptimizerStateRestoreError(
+                f"checkpoint manifest is missing compatibility field {key!r}."
+            )
+        view[key] = manifest[key]
     return view
 
 

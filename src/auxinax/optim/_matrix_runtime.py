@@ -8,15 +8,24 @@ import jax.numpy as jnp
 import optax
 from optax._src import numerics
 
+from auxinax._storage import _needs_bf16_stochastic_key
+from auxinax.optim.codecs import (
+    MomentStorage,
+    StateCodec,
+    _is_state_or_aux_leaf,
+    _resolve_moment_storage,
+)
 from auxinax.optim.magma import apply_magma_internal
 from auxinax.utils import (
     MomentumAccumulator,
     _apply_weight_decay_tree,
     _cast_state_tree,
     _has_nonzero_or_scheduled,
+    _init_first_moment_tree,
     _init_magma_state,
     _is_aux_leaf,
     _map_non_aux,
+    _momentum_grad_scale,
     _resolve_mask,
     _resolve_scalar,
     _safe_increment,
@@ -24,9 +33,9 @@ from auxinax.utils import (
     _tree_momentum_lookahead,
     _tree_stochastic_cast,
     _tree_update_moment_f32,
+    _unzip_leaf_tuple_tree,
     _validate_grad_clip_max_amps,
     _validate_positive_static_scalar,
-    _zeros_like_tree,
     add_tiny,
     dist_reduce,
 )
@@ -101,12 +110,16 @@ def _clip_per_tensor_rms(
 def _split_runtime_keys(
     key: jax.Array,
     use_magma: bool,
-) -> tuple[jax.Array, jax.Array, jax.Array | None]:
+    *,
+    needs_sr: bool = True,
+) -> tuple[jax.Array, jax.Array | None, jax.Array | None]:
     if use_magma:
         next_key, sr_key, magma_key = jax.random.split(key, 3)
         return next_key, sr_key, magma_key
-    next_key, sr_key = jax.random.split(key, 2)
-    return next_key, sr_key, None
+    if needs_sr:
+        next_key, sr_key = jax.random.split(key, 2)
+        return next_key, sr_key, None
+    return key, None, None
 
 
 def init_matrix_magma_state(params: optax.Params, use_magma: bool) -> optax.Params:
@@ -116,10 +129,10 @@ def init_matrix_magma_state(params: optax.Params, use_magma: bool) -> optax.Para
 
 def init_matrix_momentum_state(
     params: optax.Params,
-    dtype: jax.typing.DTypeLike,
+    dtype: MomentStorage,
 ) -> optax.Params:
     """Initialize a masked-tree-safe first-moment state."""
-    return _zeros_like_tree(params, dtype)
+    return _init_first_moment_tree(params, dtype)
 
 
 def prepare_matrix_runtime_step(
@@ -133,15 +146,28 @@ def prepare_matrix_runtime_step(
     shape_nesterov: bool,
     bias_correction: bool,
     momentum_accumulator: MomentumAccumulator,
-    mu_dtype: jax.typing.DTypeLike,
+    mu_dtype: MomentStorage,
     raw_global_grad_clip: float | None,
     permissive_spike_protection: bool,
     use_magma: bool,
     axis_name: str | None,
+    keep_mu_f32: bool = True,
 ) -> MatrixRuntimeStep:
     """Prepare clipped gradients, momentum, and shaping targets for one step."""
     _validate_positive_static_scalar("raw_global_grad_clip", raw_global_grad_clip)
-    next_key, sr_key, magma_key = _split_runtime_keys(key, use_magma)
+    grad_scale = _momentum_grad_scale(beta, momentum_accumulator)
+    resolved_mu_storage = _resolve_moment_storage(
+        mu_dtype,
+        allow_ema_codec=(momentum_accumulator == "ema"),
+        allow_split_codec=True,
+        caller="prepare_matrix_runtime_step",
+    )
+    if isinstance(resolved_mu_storage, StateCodec) and use_magma:
+        raise ValueError(
+            "prepare_matrix_runtime_step does not support use_magma=True with "
+            f"StateCodec {type(resolved_mu_storage).__name__}."
+        )
+
     count_inc = _safe_increment(count)
 
     if raw_global_grad_clip is not None:
@@ -166,19 +192,113 @@ def prepare_matrix_runtime_step(
         updates,
     )
 
+    if isinstance(resolved_mu_storage, StateCodec):
+        beta32 = jnp.asarray(beta, dtype=jnp.float32)
+        if bias_correction and momentum_accumulator != "heavy_ball":
+            mu_corr = jnp.float32(1.0) - jnp.power(
+                beta32,
+                optax.safe_increment(count_inc) if nesterov else count_inc,
+            )
+            g_corr = jnp.float32(1.0) - jnp.power(beta32, count_inc)
+        else:
+            mu_corr = None
+            g_corr = None
+
+        mu_leaves, mu_treedef = jax.tree.flatten(mu, is_leaf=_is_state_or_aux_leaf)
+        any_bf16_fallback = any(
+            (not _is_state_or_aux_leaf(leaf))
+            and hasattr(leaf, "dtype")
+            and leaf.dtype == jnp.bfloat16
+            for leaf in mu_leaves
+        )
+        needs_sr = resolved_mu_storage.needs_prng_key("mu") or any_bf16_fallback
+        next_key, sr_key, magma_key = _split_runtime_keys(
+            key, use_magma=False, needs_sr=needs_sr
+        )
+        if needs_sr and mu_leaves:
+            leaf_keys = list(jax.random.split(cast(jax.Array, sr_key), len(mu_leaves)))
+        else:
+            leaf_keys = [None] * len(mu_leaves)
+        leaf_keys_tree = jax.tree.unflatten(mu_treedef, leaf_keys)
+
+        def _step_codec_leaf(g_eff, m_stored, leaf_key):
+            if _is_aux_leaf(g_eff) or _is_aux_leaf(m_stored):
+                return (
+                    g_eff if keep_mu_f32 else None,
+                    g_eff if shape_nesterov else None,
+                    m_stored,
+                )
+            m_prev = resolved_mu_storage.decode_leaf(m_stored, role="mu")
+            compute_dtype = (
+                jnp.complex64
+                if jnp.issubdtype(g_eff.dtype, jnp.complexfloating)
+                or jnp.issubdtype(m_prev.dtype, jnp.complexfloating)
+                else jnp.float32
+            )
+            g_c = g_eff.astype(compute_dtype)
+            m_prev_c = m_prev.astype(compute_dtype)
+            mu_cand = grad_scale * g_c + beta32 * m_prev_c
+            mu_leaf = jnp.where(should_skip, m_prev_c, mu_cand)
+            if mu_corr is not None:
+                mu_bc = mu_leaf / mu_corr
+                g_bc = g_c / cast(jax.Array, g_corr) if nesterov else g_c
+            else:
+                mu_bc = mu_leaf
+                g_bc = g_c
+            target_leaf = beta32 * mu_bc + grad_scale * g_bc if nesterov else mu_bc
+            mu_encoded = resolved_mu_storage.encode_leaf(
+                mu_leaf, m_stored, role="mu", key=leaf_key
+            )
+            mu_next = jax.tree.map(
+                lambda old, new: jnp.where(should_skip, old, new),
+                m_stored,
+                mu_encoded,
+            )
+            return (
+                mu_leaf if keep_mu_f32 else None,
+                target_leaf if shape_nesterov else None,
+                mu_next,
+            )
+
+        mapped = jax.tree.map(
+            _step_codec_leaf,
+            effective_updates,
+            mu,
+            leaf_keys_tree,
+            is_leaf=_is_state_or_aux_leaf,
+        )
+        mu_f32, target_for_shape, mu_cast = _unzip_leaf_tuple_tree(
+            mapped, 3, like=effective_updates, is_leaf=_is_state_or_aux_leaf
+        )
+        return MatrixRuntimeStep(
+            count=count_inc,
+            raw_gradients=updates,
+            effective_updates=effective_updates,
+            mu_f32=mu_f32,
+            target_for_shape=target_for_shape,
+            mu_cast=mu_cast,
+            should_skip=should_skip,
+            next_key=next_key,
+            magma_key=magma_key,
+        )
+
+    float_mu_dtype = cast(jnp.dtype, resolved_mu_storage)
+    needs_sr = _needs_bf16_stochastic_key(float_mu_dtype)
+    next_key, sr_key, magma_key = _split_runtime_keys(key, use_magma, needs_sr=needs_sr)
+
     mu_candidate = _tree_update_moment_f32(
         effective_updates,
         mu,
         beta,
         momentum_accumulator=momentum_accumulator,
     )
-    mu_f32 = _tree_where_scalar(should_skip, _tree_cast_f32(mu), mu_candidate)
+    mu_f32_full = _tree_where_scalar(should_skip, _tree_cast_f32(mu), mu_candidate)
 
-    mu_target = mu_f32
+    mu_target = mu_f32_full
     if nesterov:
         if bias_correction:
             mu_bc = _tree_bias_correction_momentum(
-                mu_f32,
+                mu_f32_full,
                 beta,
                 optax.safe_increment(count_inc),
                 momentum_accumulator=momentum_accumulator,
@@ -197,27 +317,34 @@ def prepare_matrix_runtime_step(
             )
         else:
             mu_target = _tree_momentum_lookahead(
-                mu_f32,
+                mu_f32_full,
                 effective_updates,
                 beta,
                 momentum_accumulator=momentum_accumulator,
             )
     elif bias_correction:
         mu_target = _tree_bias_correction_momentum(
-            mu_f32,
+            mu_f32_full,
             beta,
             count_inc,
             momentum_accumulator=momentum_accumulator,
         )
 
-    if mu_dtype == jnp.bfloat16:
-        mu_cast = _tree_stochastic_cast(mu_f32, mu_dtype, sr_key)
+    if needs_sr:
+        mu_cast = _tree_stochastic_cast(
+            mu_f32_full, float_mu_dtype, cast(jax.Array, sr_key)
+        )
     else:
-        mu_cast = _cast_state_tree(mu_f32, mu_dtype)
+        mu_cast = _cast_state_tree(mu_f32_full, float_mu_dtype)
 
     target_for_shape = (
         mu_target
         if shape_nesterov
+        else jax.tree.map(lambda _: None, effective_updates, is_leaf=_is_aux_leaf)
+    )
+    mu_f32_out = (
+        mu_f32_full
+        if keep_mu_f32
         else jax.tree.map(lambda _: None, effective_updates, is_leaf=_is_aux_leaf)
     )
 
@@ -225,7 +352,7 @@ def prepare_matrix_runtime_step(
         count=count_inc,
         raw_gradients=updates,
         effective_updates=effective_updates,
-        mu_f32=mu_f32,
+        mu_f32=mu_f32_out,
         target_for_shape=target_for_shape,
         mu_cast=mu_cast,
         should_skip=should_skip,

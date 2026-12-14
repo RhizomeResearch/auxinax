@@ -6,11 +6,21 @@ from numbers import Real
 import jax.numpy as jnp
 
 
-def moments(grad, mu, nu, b1, b2):
+def moments(grad, mu, nu, b1, b2, *, codec=None):
     grad = grad.astype(jnp.float32)
+    mu_f32 = (
+        codec.decode_leaf(mu, role="mu")
+        if codec is not None
+        else mu.astype(jnp.float32)
+    )
+    nu_f32 = (
+        codec.decode_leaf(nu, role="nu")
+        if codec is not None
+        else nu.astype(jnp.float32)
+    )
     return (
-        b1 * mu.astype(jnp.float32) + (1 - b1) * grad,
-        b2 * nu.astype(jnp.float32) + (1 - b2) * jnp.square(grad),
+        b1 * mu_f32 + (1 - b1) * grad,
+        b2 * nu_f32 + (1 - b2) * jnp.square(grad),
     )
 
 

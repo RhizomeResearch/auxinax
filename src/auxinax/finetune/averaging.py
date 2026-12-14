@@ -21,6 +21,7 @@ from auxinax.utils import (
     zeros_like_preserving_sharding,
 )
 
+from ._precision import reconstruct_split_params
 from .config import (
     AveragingSourceView,
     EMAConfig,
@@ -63,6 +64,7 @@ def _build_averaging(
     inner_default: str = "optimizer",
     project_params_fn: ProjectParamsFn | None = None,
     project_params_takes_frozen: bool = False,
+    requires_split_residuals: bool = False,
 ) -> _AveragingSetup:
     """Assemble parameter averaging and its matching evaluation views."""
     return _AveragingSetup(
@@ -76,6 +78,7 @@ def _build_averaging(
             source_eval_fn=inner_eval_fn,
             project_params_fn=project_params_fn,
             project_params_takes_frozen=project_params_takes_frozen,
+            requires_split_residuals=requires_split_residuals,
         ),
         eval_fn=make_averaging_eval_fn(
             ema=ema,
@@ -108,6 +111,7 @@ def wrap_with_averaging(
     source_eval_fn: EvalFn | None = None,
     project_params_fn: ProjectParamsFn | None = None,
     project_params_takes_frozen: bool = False,
+    requires_split_residuals: bool = False,
 ) -> optax.GradientTransformationExtraArgs:
     """Wrap an optimizer and maintain EMA/SWA params after applied updates."""
 
@@ -146,6 +150,14 @@ def wrap_with_averaging(
         if params is None:
             raise ValueError("EMA/SWA averaging requires params in optimizer.update.")
         frozen = extra_args.pop("frozen", _UNSET)
+        master_residuals = extra_args.pop("master_residuals", _UNSET)
+        if requires_split_residuals:
+            if master_residuals is _UNSET or master_residuals is None:
+                raise ValueError(
+                    "wrap_with_averaging requires master_residuals=... when "
+                    "requires_split_residuals=True."
+                )
+            extra_args["master_residuals"] = master_residuals
         schedule_free_active = any(
             isinstance(node, ScheduleFreeState)
             for node in _wrapped_states(state.inner_state)
@@ -167,7 +179,12 @@ def wrap_with_averaging(
         else:
             base_updates, inner_state = tx.update(updates, state.inner_state, params)
 
-        next_params = apply_updates(params, base_updates, stochastic=False)
+        base_params = (
+            reconstruct_split_params(params, master_residuals)
+            if requires_split_residuals
+            else params
+        )
+        next_params = apply_updates(base_params, base_updates, stochastic=False)
         applied = _update_status(state.inner_state, inner_state).update_applied
         next_step = state.step + applied.astype(jnp.int32)
 
@@ -370,6 +387,29 @@ def default_eval_view(
     if swa.enabled:
         return "swa"
     return inner_default
+
+
+def _reseed_averaging_state(
+    opt_state: Any,
+    params_24: Any,
+    *,
+    ema: EMAConfig,
+    swa: SWAConfig,
+) -> Any:
+    """Seed step-0 EMA/SWA buffers from 24-bit reconstructed split parameters."""
+    if not isinstance(opt_state, AveragingState):
+        return opt_state
+    ema_params = (
+        _copy_cast_tree(params_24, ema.state_dtype)
+        if ema.enabled and not ema.debias and opt_state.ema_params is not None
+        else opt_state.ema_params
+    )
+    swa_params = (
+        _copy_cast_tree(params_24, swa.state_dtype)
+        if swa.enabled and opt_state.swa_params is not None
+        else opt_state.swa_params
+    )
+    return opt_state._replace(ema_params=ema_params, swa_params=swa_params)
 
 
 def _init_ema_params(params: Any, ema: EMAConfig) -> Any:

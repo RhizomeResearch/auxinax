@@ -65,22 +65,24 @@ static estimates exclude wrapper counters, finite guards, RNG keys, schedule-fre
 There are two estimates, and they answer different questions:
 
 - `optim.report.estimated_state_bytes` is one integer in the compile report. For single-step, unmixed, unfrozen AdamW
-  (without forced-FP32 quantizer-scale overrides over non-FP32 moments) and 8-bit AdamW it counts the two moments per
-  trainable parameter analytically. For all other bundles—Kron, Muon/NorMuon/Aurora/PRISM, Schedule-Free, GaLore,
-  APOLLO, Dion, Adafactor, SOAP, Shampoo, paired adapters, or any bundle using accumulation, Flora, convolution routes,
-  mixed group optimizers, `freeze_after_steps`, or forced-FP32 quantizer-scale moments over non-FP32 `moment_dtype`—it
-  traces the final wrapped initializer with `jax.eval_shape`, counting every state leaf including outer guards and
-  counters.
+  without enabled `StateQuantizationConfig` (and without forced-FP32 quantizer-scale overrides over non-FP32 moments) it
+  counts the two moments per trainable parameter analytically. For all other bundles—any enabled
+  `StateQuantizationConfig` codec (`CompandedCodec`, `SplitCodec`, `Blockwise8Codec`, `LignaxQSpecCodec`), Kron,
+  Muon/NorMuon/Aurora/PRISM, Schedule-Free, GaLore, APOLLO, Dion, Adafactor, SOAP, Shampoo, paired adapters, or any
+  bundle using accumulation, Flora, convolution routes, mixed group optimizers, `freeze_after_steps`, or forced-FP32
+  quantizer-scale moments over non-FP32 `moment_dtype`—it traces the final wrapped initializer with `jax.eval_shape`,
+  counting every state leaf including outer guards and counters.
 - `axft.estimate_optimizer_state_memory(plan, optim)` shares that exact analytic-vs-traced rule and returns an
   `OptimizerStateMemoryEstimate` with a breakdown by category, by plan group and by placement, and one row per state
   leaf. It raises `ValueError` when `plan` is not the plan the bundle was compiled from.
 
-Only plain single-step AdamW and 8-bit AdamW (and hypothetical conflicting `preconditioner_dtype` overrides on plain
-Kron) use the per-leaf model, and their `warnings` field says what the model leaves out. For every traced bundle,
-`optim.report.estimated_state_bytes` matches `estimate.total_bytes` and `measured.total_bytes`, without allocating
-arrays. That matters where the state is not two moments per parameter: Muon, Aurora and PRISM keep no second moment for
-their matrix leaves, Kron keeps preconditioner factors, and Schedule-Free keeps one more copy of the parameters. Read
-`warnings` every time: it is where the estimate states its own limits.
+Only plain single-step unmixed AdamW without enabled `StateQuantizationConfig` (and plain single-step unmixed Kron when
+a `preconditioner_dtype` override differs from the compiled dtype) uses the per-leaf model, and its `warnings` field
+says what the model leaves out. For every traced bundle, `optim.report.estimated_state_bytes` matches
+`estimate.total_bytes` and `measured.total_bytes`, without allocating arrays. That matters where the state is not two
+moments per parameter: Muon, Aurora and PRISM keep no second moment for their matrix leaves, Kron keeps preconditioner
+factors, and Schedule-Free keeps one more copy of the parameters. Read `warnings` every time: it is where the estimate
+states its own limits.
 
 ## Measure an initialized state
 
@@ -109,16 +111,26 @@ per-group breakdown.
 Because the estimate needs only a plan and a bundle, comparing candidates costs a compile each:
 
 ```python docs-test:requires=meristax,equinox
-quantization = axft.StateQuantizationConfig(
-    block_size=256, min_size=256
-)  # small blocks for the toy model
+import auxinax as ax
+
+companded = axft.StateQuantizationConfig(
+    enabled=True,
+    codec=ax.CompandedCodec(group_size=32, min_size=256),
+)
+blockwise = axft.StateQuantizationConfig(
+    enabled=True,
+    codec=ax.Blockwise8Codec(block_size=256, min_size=256),
+)
 bundles = {
     "AdamW": optim,
     "AdamW, BF16 moments": axft.adamw_from_plan(
         plan, total_steps=20, base_lr=3e-3, moment_dtype=jnp.bfloat16
     ),
-    "AdamW, 8-bit moments": axft.adamw8_from_plan(
-        plan, total_steps=20, base_lr=3e-3, state_quantization=quantization
+    "AdamW, Companded": axft.adamw_from_plan(
+        plan, total_steps=20, base_lr=3e-3, state_quantization=companded
+    ),
+    "AdamW, 8-bit blocks": axft.adamw8_from_plan(
+        plan, total_steps=20, base_lr=3e-3, state_quantization=blockwise
     ),
     "Kron": axft.compile_optimizer(plan, recipe=recipe, method=axft.KronConfig()),
     "GaLore, rank 4": axft.compile_optimizer(
@@ -136,7 +148,8 @@ for name, bundle in bundles.items():
 ```text
 AdamW                  256800  256800  256830
 AdamW, BF16 moments    128400  128400  128430
-AdamW, 8-bit moments   110112  110112  110270
+AdamW, Companded       112446  112446  112446
+AdamW, 8-bit blocks    110142  110142  110142
 Kron                   181667  181667  181667
 GaLore, rank 4         144210  144210  144210
 ```
@@ -144,8 +157,8 @@ GaLore, rank 4         144210  144210  144210
 The columns are the report's integer, the estimate and the measurement, in bytes, for 128,400 bytes of trainable
 parameters. Three things to read from it:
 
-- The measurement exceeds a static estimate by the counters, guards and keys the warning lists. A traced estimate (Kron
-  and GaLore here) matches both the compile report and the measurement.
+- The measurement exceeds a static estimate by the counters, guards and keys the warning lists. A traced estimate
+  (Companded, 8-bit blocks, Kron and GaLore here) matches both the compile report and the measurement.
 - For Kron, `preconditioner_bytes` is 52,900 and `preconditioner_aux_bytes` 209, and `preconditioner_factors` lists each
   factor with its shape and storage kind.
 - The ranking on this toy model does not transfer. Factor and projection sizes depend on each layer's shape, so run the
@@ -155,8 +168,9 @@ Two keywords adjust the estimate. `preconditioner_dtype=jnp.bfloat16` prices the
 (it halves Kron's 52,900 bytes to 26,450 using the per-leaf model on plain single-step unmixed Kron bundles without
 accumulation, Flora, freeze rules, or `convolution_spec`; combining a conflicting override with those features raises
 `ValueError`). `include_master_params=True` adds a `"master_params"` category when the bundle's
-[precision policy](precision.md) keeps FP32 masters; when it does and you leave the keyword off, `warnings` says that
-masters are excluded. For a measured state, pass `master_params=` to the summary.
+[precision policy](precision.md) keeps FP32 masters or 1 B/elem split `int8` residuals (`master_params="split"`); when
+it does and you leave the keyword off, `warnings` says that masters are excluded. For a measured state, pass
+`master_params=` to the summary.
 
 The per-leaf model also leaves out what wrappers add: an EMA or SWA average ([averaging](averaging.md)) stores one more
 copy of the trainable parameters, and gradient accumulation stores one gradient-sized buffer. A traced estimate counts
@@ -175,47 +189,40 @@ temporaries are reported separately ([benchmark notes](../../benchmarks/finetuni
 
 ## Store moments in 8 bits
 
-`axft.adamw8_from_plan` is AdamW whose large moment tensors are stored as one byte per element with a scale per block
-([how the blocks work](../optimizers/adam.md#adamw-with-8-bit-moments)). It takes the arguments of `adamw_from_plan`
-except `moment_dtype`, plus `state_quantization=`; the builder always enables quantization.
-`compile_optimizer(plan, recipe=recipe, state_quantization=axft.StateQuantizationConfig(enabled=True))` compiles the
-same optimizer from a recipe. The `state_policy` column of the group table shows which groups are eligible:
+`axft.StateQuantizationConfig` compresses optimizer moments with any `ax.StateCodec` across AdamW, Muon/NorMuon, Aurora,
+PRISM, Kron, Schedule-Free, GaLore, and APOLLO plans (keeping `optimizer.name` intact, so `caution=True` and factorized
+AdamW state work directly with codecs). The default codec is `"companded"` (`ax.CompandedCodec`, 1.0625 B/elem with ND
+GSPMD sharding); `"split"` selects 24-bit `ax.SplitCodec`, and `"blockwise"` (or `axft.adamw8_from_plan`) selects
+`ax.Blockwise8Codec` ([how the codecs work](../optimizers/adam.md#adamw-with-8-bit-moments)). The `state_policy` column
+of the group table shows which groups are eligible:
 
 ```python docs-test:requires=meristax,equinox
-adamw8 = bundles["AdamW, 8-bit moments"]
+adamw8 = bundles["AdamW, 8-bit blocks"]
 for row in adamw8.report.group_table()[:5]:
     print(row["label"], row["state_policy"])
+
+comp_state = bundles["AdamW, Companded"].init(plan.trainable)
+health = axft.codec_state_health(comp_state)
+print("nonfinite scales:", int(health["nonfinite_scale_count"]))
 ```
 
-```text
-block_00_decay blockwise_int8_moments
-block_00_no_decay float32_fallback_moments
-block_01_decay blockwise_int8_moments
-block_01_no_decay float32_fallback_moments
-embed_decay float32_fallback_moments
-```
+Eligibility has two levels. A group keeps unquantized FP32 moments when it matches `QUANT_PARAM_TERMS` (`"quant.scale"`,
+`"quant.zero_point"`) or when any of `keep_fp32_tags` appears in its label, its role, or its tags, which is why
+`embed_decay` stays FP32. Inside an eligible group, each codec decides eligibility per leaf (`min_size` and shape
+divisibility); when a codec's `fallback_dtype` is `None` (the default), non-encoded leaves inherit
+`precision.moment_dtype`. `StateLeafSummary` reports `codec_id`, `group_axis`, and `fallback_reason` for every leaf.
 
-Eligibility has two levels. A group keeps unquantized moments when any of `keep_fp32_tags` appears in its label, its
-role or its tags, which is why `embed_decay` stays FP32. Inside an eligible group, a leaf is quantized only when it has
-at least `min_size` elements. On a model this small the default `min_size=4096` would quantize only the four MLP
-weights, which is why the example lowers it. `adamw8.report.precision` summarizes the result as
-`moments=blockwise_int8+float32_fallback`.
+| `StateQuantizationConfig` field | Default                                                                  | Meaning                                                                                                  |
+| ------------------------------- | ------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------- |
+| `enabled`                       | `False`                                                                  | Enable codec moment compression; `adamw8_from_plan` requires `enabled=True` with `Blockwise8Codec`       |
+| `codec`                         | `"companded"`                                                            | `"companded"`, `"split"`, `"blockwise"`, or any `ax.StateCodec` (`PairedStateCodec`, `LignaxQSpecCodec`) |
+| `keep_fp32_tags`                | `("bias", "norm", "embed", "embedding", "prompt", "ia3", "scale_shift")` | Groups whose label, role or tags contain one of these keep FP32 moments                                  |
 
-| `StateQuantizationConfig` field | Default                                                                  | Meaning                                                                        |
-| ------------------------------- | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------ |
-| `enabled`                       | `False`                                                                  | Quantize moments; `adamw8_from_plan` sets it for you                           |
-| `bits`                          | `8`                                                                      | The only supported width                                                       |
-| `block_size`                    | `2048`                                                                   | Elements per block; each block has its own scale                               |
-| `block_layout`                  | `"shard_local"`                                                          | `"shard_local"` or `"logical_global"`; a label recorded with the state         |
-| `min_size`                      | `4096`                                                                   | Leaves with fewer elements keep moments in `fallback_dtype`                    |
-| `scale_dtype`                   | `jnp.float32`                                                            | Dtype of the per-block scales                                                  |
-| `fallback_dtype`                | `jnp.float32`                                                            | Dtype of unquantized moments; `precision.moment_dtype` must match it           |
-| `stochastic_rounding`           | `False`                                                                  | Round moments to a neighboring code at random instead of to the nearest        |
-| `keep_fp32_tags`                | `("bias", "norm", "embed", "embedding", "prompt", "ia3", "scale_shift")` | Groups whose label, role or tags contain one of these keep unquantized moments |
-
-BF16 moments are the smaller change: `moment_dtype=jnp.bfloat16` on `adamw_from_plan`, or
+BF16 moments are the simpler non-codec option: `moment_dtype=jnp.bfloat16` on `adamw_from_plan`, or
 `PrecisionConfig(moment_dtype=jnp.bfloat16)` in a recipe, stores AdamW's two moments in BF16 and halves them
-([precision policies](precision.md)).
+([precision policies](precision.md)). Host offloading (`offload_optimizer_state` / `restore_offloaded_optimizer_state`)
+treats each `EncodedStateLeaf` atomically against its total `nbytes` and restores each child buffer onto its own
+reference sharding.
 
 ## Check that updates survive low precision
 
@@ -305,9 +312,9 @@ sharding rather than to the default device.
   `enabled=True`, or both calls return the state unchanged.
 - **`with_state_offload` is a record, not a switch.** It adds the policy to the bundle's manifest; you still call the
   two functions yourself.
-- **The report's integer is one number.** For AdamW and 8-bit AdamW it counts the moments only. Use
-  `estimate_optimizer_state_memory` for the breakdown by category, group and placement, and the measured summary for
-  what is allocated.
+- **The report's integer is one number.** For plain single-step unquantized AdamW it counts the moments only; for
+  codec-enabled and other traced bundles it counts the full wrapped state tree. Use `estimate_optimizer_state_memory`
+  for the breakdown by category, group and placement, and the measured summary for what is allocated.
 - **None of these reports sees activations.** Peak memory during an update also includes compiler temporaries, which the
   benchmark linked above reports.
 
@@ -329,9 +336,10 @@ Fields of the two results. Both also have `to_dict()` for logs.
 | `bytes_by_addressable_device`                                   | no       | yes     | Physical bytes per device, replicas included                                |
 
 A `StateLeafSummary` has `path`, `category`, `shape`, `dtype`, `bytes`, `group` (`None` when unknown), `storage`
-(`"array"`, `"blockwise_int8"`, `"matrix_factor"`, `"diagonal_factor"` or `"scalar_lipschitz"`) and `placement`.
-Categories are `first_moment`, `second_moment`, `preconditioner`, `preconditioner_aux`, `accumulation`, `counter`,
-`rng`, `finite_guard`, `master_params` and `other`.
+(`"array"`, `"encoded"`, `"matrix_factor"`, `"diagonal_factor"` or `"scalar_lipschitz"`), `placement` (including
+`"mixed_placement"` when multi-buffer encoded leaves shard values and replicate reduced scales), `codec_id`,
+`group_axis`, and `fallback_reason`. Categories are `first_moment`, `second_moment`, `preconditioner`,
+`preconditioner_aux`, `accumulation`, `counter`, `rng`, `finite_guard`, `master_params` and `other`.
 
 ## Related pages
 

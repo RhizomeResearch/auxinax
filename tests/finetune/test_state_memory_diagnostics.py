@@ -7,12 +7,12 @@ import numpy as np
 import pytest
 
 import auxinax.finetune as axft
-from auxinax.optim.adam8 import quantize_blocks
+from auxinax import Blockwise8Codec
 
 from .helpers import large_plan, leaf_estimation_plan, tiny_plan
 
 
-def test_state_paths_keep_quantized_blocks_atomic_and_ignore_masked_nodes():
+def test_state_paths_keep_encoded_leaves_atomic_and_ignore_masked_nodes():
     class State(NamedTuple):
         mu: Any
         count: Any
@@ -23,11 +23,9 @@ def test_state_paths_keep_quantized_blocks_atomic_and_ignore_masked_nodes():
 
     plan = tiny_plan()
     bundle = axft.adamw_from_plan(plan, total_steps=8)
-    blocks = quantize_blocks(
-        jnp.arange(4, dtype=jnp.float32),
-        block_size=4,
-        stochastic_rounding=False,
-    )
+    codec = Blockwise8Codec(block_size=4, min_size=0, stochastic_rounding=False)
+    x = jnp.arange(4, dtype=jnp.float32)
+    blocks = codec.encode_leaf(x, codec.init_leaf(x, role="mu"), role="mu")
     summary = axft.optimizer_state_memory_summary(
         bundle,
         State({"head_decay": (blocks, None, MaskedNode())}, jnp.asarray(3, jnp.int32)),
@@ -36,10 +34,9 @@ def test_state_paths_keep_quantized_blocks_atomic_and_ignore_masked_nodes():
         "attr:mu/key:head_decay/idx:0",
         "attr:count",
     ]
-    assert summary.leaves[0].storage == "blockwise_int8"
-    assert summary.by_group == {
-        "head_decay": blocks.values.nbytes + blocks.scales.nbytes
-    }
+    assert summary.leaves[0].storage == "encoded"
+    assert summary.leaves[0].codec_id == "blockwise8"
+    assert summary.by_group == {"head_decay": blocks.nbytes}
     assert summary.total_bytes == sum(summary.by_category.values())
 
 
@@ -111,9 +108,11 @@ def test_state_memory_summary_accounts_for_blockwise_int8_state():
     plan = large_plan()
     quantization = axft.StateQuantizationConfig(
         enabled=True,
-        block_size=512,
-        min_size=1024,
-        stochastic_rounding=False,
+        codec=Blockwise8Codec(
+            block_size=512,
+            min_size=1024,
+            stochastic_rounding=False,
+        ),
     )
     fp32_bundle = axft.adamw_from_plan(
         plan,
@@ -138,7 +137,10 @@ def test_state_memory_summary_accounts_for_blockwise_int8_state():
     )
 
     assert q_summary.total_bytes < fp32_summary.total_bytes
-    assert any(leaf.storage == "blockwise_int8" for leaf in q_summary.leaves)
+    assert any(
+        leaf.storage == "encoded" and leaf.codec_id == "blockwise8"
+        for leaf in q_summary.leaves
+    )
     assert (
         q_summary.by_category["first_moment"] < fp32_summary.by_category["first_moment"]
     )
@@ -329,29 +331,32 @@ def test_state_memory_summary_serializes_quantized_leaf_metadata():
         clip_global_norm=None,
         state_quantization=axft.StateQuantizationConfig(
             enabled=True,
-            block_size=512,
-            min_size=1024,
-            stochastic_rounding=False,
+            codec=Blockwise8Codec(
+                block_size=512,
+                min_size=1024,
+                stochastic_rounding=False,
+            ),
         ),
     )
     summary = axft.optimizer_state_memory_summary(bundle, bundle.init(plan.trainable))
-    first_quantized = next(
-        leaf for leaf in summary.leaves if leaf.storage == "blockwise_int8"
-    )
+    first_quantized = next(leaf for leaf in summary.leaves if leaf.storage == "encoded")
 
-    assert "scale" in first_quantized.dtype
+    assert first_quantized.codec_id == "blockwise8"
     assert isinstance(first_quantized.bytes, int)
     assert first_quantized.shape == (128, 64)
-    assert jnp.dtype("int8").name in first_quantized.dtype
+    assert "uint8" in first_quantized.dtype
+    assert "float32" in first_quantized.dtype
 
 
 def test_adamw8_static_estimate_uses_real_leaf_shapes_and_storage():
     plan = leaf_estimation_plan(mixed=True)
     quantization = axft.StateQuantizationConfig(
         enabled=True,
-        block_size=512,
-        min_size=4096,
-        stochastic_rounding=False,
+        codec=Blockwise8Codec(
+            block_size=512,
+            min_size=4096,
+            stochastic_rounding=False,
+        ),
     )
     bundle = axft.adamw8_from_plan(
         plan,
@@ -369,20 +374,35 @@ def test_adamw8_static_estimate_uses_real_leaf_shapes_and_storage():
     measured_moments = (
         measured.by_category["first_moment"] + measured.by_category["second_moment"]
     )
-    leaves_by_path = {leaf.path: leaf for leaf in estimate.leaves}
     quantized_bytes = (9 * 512 + 9 * 4) * 2
     fallback_bytes = (2048 + 33 + 5000) * 4 * 2
 
     assert estimate.moment_bytes == quantized_bytes + fallback_bytes
-    assert estimate.moment_bytes == bundle.report.estimated_state_bytes
+    assert (
+        estimate.total_bytes
+        == bundle.report.estimated_state_bytes
+        == measured.total_bytes
+    )
     assert estimate.moment_bytes == measured_moments
-    assert leaves_by_path["key:large/moment:mu"].shape == (4097,)
-    assert leaves_by_path["key:large/moment:mu"].storage == "blockwise_int8"
-    assert leaves_by_path["key:small_a/moment:mu"].storage == "array"
-    assert leaves_by_path["key:small_b/moment:nu"].storage == "array"
-    assert leaves_by_path["key:sensitive/moment:nu"].storage == "array"
-    assert estimate.by_group["shared"] == quantized_bytes + (2048 + 33) * 4 * 2
-    assert estimate.by_group["sensitive"] == 5000 * 4 * 2
+    mu_leaves = {
+        leaf.path.split("/")[-1]: leaf
+        for leaf in estimate.leaves
+        if leaf.category == "first_moment"
+    }
+    nu_leaves = {
+        leaf.path.split("/")[-1]: leaf
+        for leaf in estimate.leaves
+        if leaf.category == "second_moment"
+    }
+    assert mu_leaves["key:large"].shape == (4097,)
+    assert mu_leaves["key:large"].storage == "encoded"
+    assert mu_leaves["key:large"].codec_id == "blockwise8"
+    assert mu_leaves["key:small_a"].storage == "array"
+    assert mu_leaves["key:small_a"].fallback_reason == "below_min_size"
+    assert nu_leaves["key:small_b"].storage == "array"
+    assert nu_leaves["key:small_b"].fallback_reason == "below_min_size"
+    assert nu_leaves["key:sensitive"].storage == "array"
+    assert nu_leaves["key:sensitive"].fallback_reason == "keep_fp32_tags"
 
 
 def test_state_memory_counts_master_parameters_when_requested():
@@ -431,3 +451,28 @@ def test_low_precision_update_metrics_count_updates_rounding_would_discard():
         ],
         2 / 3,
     )
+
+    # Split BF16+INT8 master residuals stay exact across subnormal and boundary
+    # exponents under jax.jit (immune to DAZ/FTZ and LLVM bitcast->fcmp rewrites).
+    jit_metrics = jax.jit(metrics)
+    for p_val, u_val, expected in (
+        (0.0, 2.0**-149, 1.0),
+        (0.0, 2.0**-130, 0.0),
+        (2.0**-120, 1e-42, 1.0),
+        (2.0**-126, 1e-43, 1.0),
+        (2.0**-111, 2.0**-127, 1.0),
+        (2.0**-111, 2.0**-126, 0.0),
+        (2.0**-110, 2.0**-126, 1.0),
+        (2.0**-110, 2.0**-125, 0.0),
+        (1.0, 2.0**-16, 1.0),
+        (1.0, 2.0**-15, 0.0),
+        (1.0, 0.0, 0.0),
+        (1.0, float("nan"), 0.0),
+        (1.0, float("inf"), 0.0),
+    ):
+        res = jit_metrics(
+            {"w": jnp.full((8,), p_val, dtype=jnp.bfloat16)},
+            {"w": jnp.full((8,), u_val, dtype=jnp.float32)},
+            master_residuals={"w": jnp.zeros((8,), dtype=jnp.int8)},
+        )
+        np.testing.assert_allclose(res["below_half_spacing_fraction"], expected)

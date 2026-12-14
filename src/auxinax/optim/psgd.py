@@ -1,3 +1,4 @@
+import math
 import string
 from collections.abc import Callable
 from enum import Enum
@@ -13,7 +14,16 @@ from optax import tree_utils as otu
 from optax._src import numerics
 from optax._src.utils import canonicalize_dtype
 
+from auxinax._storage import _needs_bf16_stochastic_key
 from auxinax.optim._matrix_runtime import _tree_where_scalar
+from auxinax.optim.codecs import (
+    EncodedStateLeaf,
+    MomentStorage,
+    StateCodec,
+    _is_state_or_aux_leaf,
+    _resolve_moment_storage,
+    tree_state_nbytes,
+)
 from auxinax.optim.magma import apply_magma_internal, validate_magma_args
 from auxinax.utils import (
     _apply_weight_decay_tree,
@@ -21,6 +31,7 @@ from auxinax.utils import (
     _has_nonzero_or_scheduled,
     _init_magma_state,
     _is_aux_leaf,
+    _reject_complex_tree,
     _require_trainable_tree,
     _resolve_mask,
     _resolve_scalar,
@@ -28,6 +39,7 @@ from auxinax.utils import (
     _safe_increment,
     _tree_stochastic_cast,
     _tree_update_moment_f32,
+    _unzip_leaf_tuple_tree,
     _validate_grad_clip_max_amps,
     _validate_positive_static_scalar,
     add_tiny,
@@ -827,7 +839,7 @@ def scale_by_kron(
     preconditioner_lr: float = 0.1,
     preconditioner_init_scale: float | None = None,
     update_preconditioner_first: bool = True,
-    mu_dtype: jax.typing.DTypeLike | None = None,
+    mu_dtype: MomentStorage = None,
     precond_dtype: jax.typing.DTypeLike | None = None,
     precond_update_precision: str | None = "tensorfloat32",
     precond_grads_precision: str | None = None,
@@ -916,12 +928,17 @@ def scale_by_kron(
     _validate_positive_static_scalar("raw_global_grad_clip", raw_global_grad_clip)
     _validate_grad_clip_max_amps(grad_clip_max_amps)
 
-    if mu_dtype is None:
-        mu_dtype = jnp.float32
-    else:
-        mu_dtype = canonicalize_dtype(mu_dtype)
-
-    mu_dtype = canonicalize_dtype(mu_dtype)
+    resolved_mu_storage = _resolve_moment_storage(
+        mu_dtype,
+        allow_ema_codec=True,
+        allow_split_codec=True,
+        caller="scale_by_kron",
+    )
+    if isinstance(resolved_mu_storage, StateCodec) and use_magma:
+        raise ValueError(
+            "scale_by_kron does not support use_magma=True with StateCodec "
+            f"{type(resolved_mu_storage).__name__}."
+        )
     precond_dtype = canonicalize_dtype(precond_dtype)
 
     if not whiten_grad and b1 <= 0:
@@ -974,6 +991,8 @@ def scale_by_kron(
 
     def init_fn(params):
         _require_trainable_tree(params, caller="scale_by_kron")
+        if isinstance(resolved_mu_storage, StateCodec):
+            _reject_complex_tree(params, "scale_by_kron with a StateCodec")
         state_key = _fresh_prng_key(key)
         _is_psgd_leaf = lambda x: isinstance(x, optax.MaskedNode) or x is None
 
@@ -985,11 +1004,31 @@ def scale_by_kron(
 
         mu = None
         if b1 > 0:
-            mu = jax.tree.map(
-                lambda x: x if _is_psgd_leaf(x) else jnp.zeros_like(x, dtype=mu_dtype),
-                params,
-                is_leaf=_is_psgd_leaf,
-            )
+            if isinstance(resolved_mu_storage, StateCodec):
+                mu = jax.tree.map(
+                    lambda x, s: (
+                        x
+                        if _is_psgd_leaf(x)
+                        else resolved_mu_storage.init_leaf(
+                            x,
+                            role="mu",
+                            forbidden_axes=(0,) if s else (),
+                        )
+                    ),
+                    params,
+                    scanned_layers_,
+                    is_leaf=_is_psgd_leaf,
+                )
+            else:
+                mu = jax.tree.map(
+                    lambda x: (
+                        x
+                        if _is_psgd_leaf(x)
+                        else jnp.zeros_like(x, dtype=resolved_mu_storage)
+                    ),
+                    params,
+                    is_leaf=_is_psgd_leaf,
+                )
 
         leaves_params, treedef = jax.tree.flatten(params, is_leaf=_is_psgd_leaf)
         leaves_scanned, _ = jax.tree.flatten(scanned_layers_, is_leaf=_is_psgd_leaf)
@@ -1069,11 +1108,16 @@ def scale_by_kron(
         if mu is not None:
             valid_mu = [
                 p
-                for p in jax.tree.leaves(mu, is_leaf=_is_psgd_leaf)
+                for p in jax.tree.leaves(mu, is_leaf=_is_state_or_aux_leaf)
                 if not _is_psgd_leaf(p)
             ]
-            mu_n_elements = sum([p.size for p in valid_mu])
-            mu_size_MB = sum([p.size * p.dtype.itemsize / (2**20) for p in valid_mu])
+            mu_n_elements = sum(
+                math.prod(p.logical_shape)
+                if isinstance(p, EncodedStateLeaf)
+                else int(p.size)
+                for p in valid_mu
+            )
+            mu_size_MB = tree_state_nbytes(mu) / (2**20)
             if verbose and jax.process_index() == 0:
                 print(
                     f"PSGD Momentum size: {mu_n_elements} elements, {mu_size_MB:.2f} MB"
@@ -1128,20 +1172,71 @@ def scale_by_kron(
         mu_f32 = None
         momentum_updates = updates
         if state.mu is not None:
-            key, sr_key = jax.random.split(key)
             beta = jnp.minimum(
                 state.count.astype(jnp.float32)
                 / (1.0 + state.count.astype(jnp.float32)),
                 b1,
             )
-            # Enforce strict FP32 momentum accumulation to prevent truncation
-            mu_f32 = _tree_update_moment_f32(updates, state.mu, beta)
-            momentum_updates = mu_f32
+            if isinstance(resolved_mu_storage, StateCodec):
+                _reject_complex_tree(updates, "scale_by_kron with a StateCodec")
+                mu_leaves, mu_treedef = jax.tree.flatten(
+                    state.mu, is_leaf=_is_state_or_aux_leaf
+                )
+                any_bf16_fallback = any(
+                    (not _is_state_or_aux_leaf(leaf))
+                    and hasattr(leaf, "dtype")
+                    and leaf.dtype == jnp.bfloat16
+                    for leaf in mu_leaves
+                )
+                needs_sr = resolved_mu_storage.needs_prng_key("mu") or any_bf16_fallback
+                if needs_sr and mu_leaves:
+                    key, sr_key = jax.random.split(key)
+                    leaf_keys = list(jax.random.split(sr_key, len(mu_leaves)))
+                else:
+                    leaf_keys = [None] * len(mu_leaves)
+                leaf_keys_tree = jax.tree.unflatten(mu_treedef, leaf_keys)
 
-            if mu_dtype == jnp.bfloat16:
-                mu_to_save = _tree_stochastic_cast(mu_f32, mu_dtype, sr_key)
+                def _update_kron_mu_leaf(g, m_stored, leaf_key):
+                    if _is_aux_leaf(g) or _is_aux_leaf(m_stored):
+                        return g, m_stored
+                    m_prev = resolved_mu_storage.decode_leaf(m_stored, role="mu")
+                    compute_dtype = (
+                        jnp.complex64
+                        if jnp.issubdtype(g.dtype, jnp.complexfloating)
+                        or jnp.issubdtype(m_prev.dtype, jnp.complexfloating)
+                        else jnp.float32
+                    )
+                    m_new = (jnp.float32(1.0) - beta) * g.astype(
+                        compute_dtype
+                    ) + beta * m_prev.astype(compute_dtype)
+                    m_next = resolved_mu_storage.encode_leaf(
+                        m_new, m_stored, role="mu", key=leaf_key
+                    )
+                    return m_new, m_next
+
+                mapped_mu = jax.tree.map(
+                    _update_kron_mu_leaf,
+                    updates,
+                    state.mu,
+                    leaf_keys_tree,
+                    is_leaf=_is_state_or_aux_leaf,
+                )
+                mu_f32, mu_to_save = _unzip_leaf_tuple_tree(
+                    mapped_mu, 2, like=updates, is_leaf=_is_state_or_aux_leaf
+                )
+                momentum_updates = mu_f32
             else:
-                mu_to_save = otu.tree_cast(mu_f32, mu_dtype)
+                key, sr_key = jax.random.split(key)
+                # Enforce strict FP32 momentum accumulation to prevent truncation
+                mu_f32 = _tree_update_moment_f32(updates, state.mu, beta)
+                momentum_updates = mu_f32
+
+                if _needs_bf16_stochastic_key(resolved_mu_storage):
+                    mu_to_save = _tree_stochastic_cast(
+                        mu_f32, resolved_mu_storage, sr_key
+                    )
+                else:
+                    mu_to_save = otu.tree_cast(mu_f32, resolved_mu_storage)
         else:
             # Defensive fallback: use raw grads as surrogate first moment
             _is_psgd_leaf = lambda x: isinstance(x, optax.MaskedNode) or x is None
@@ -1354,7 +1449,7 @@ def scale_by_kron(
                 new_Qs = [r[0] for r in results]
                 new_Ls = [r[1] for r in results] if track_lipschitz else None
 
-                if precond_dtype == jnp.bfloat16:
+                if _needs_bf16_stochastic_key(precond_dtype):
                     new_Qs = _tree_stochastic_cast(new_Qs, precond_dtype, key_sr_q)
                 else:
                     new_Qs = otu.tree_cast(new_Qs, precond_dtype)
@@ -1547,7 +1642,7 @@ def kron(
     update_preconditioner_first: bool = True,
     preconditioner_lr: float = 0.1,
     preconditioner_init_scale: float | None = None,
-    mu_dtype: str | jnp.dtype | None = None,
+    mu_dtype: MomentStorage = None,
     precond_dtype: str | jnp.dtype | None = None,
     precond_update_precision: str | None = "tensorfloat32",
     precond_grads_precision: str | None = None,

@@ -7,12 +7,11 @@ inverse-root coefficients.
 """
 
 from collections.abc import Callable
-from typing import Any, NamedTuple, cast
+from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
 import optax
-from optax._src import utils
 
 from auxinax.optim._matrix_runtime import (
     apply_matrix_post_shape_lookahead,
@@ -23,6 +22,7 @@ from auxinax.optim._matrix_runtime import (
 )
 from auxinax.optim._tensor_factors import auto_partition_matrix_update
 from auxinax.optim.adam import adamw
+from auxinax.optim.codecs import MomentStorage, StateCodec, _resolve_moment_storage
 from auxinax.optim.convolution import ConvLayout, calibrate_kernel, fourier_direction
 from auxinax.optim.dimension_numbers import (
     DimNumsTree,
@@ -448,7 +448,7 @@ def scale_by_prism(
     shape_nesterov: bool = True,
     bias_correction: bool = False,
     momentum_accumulator: MomentumAccumulator = "ema",
-    mu_dtype: jax.typing.DTypeLike | None = None,
+    mu_dtype: MomentStorage = None,
     raw_global_grad_clip: float | None = None,
     permissive_spike_protection: bool = True,
     grad_clip_max_amps: float | tuple[float, float] | None = (2.0, 10.0),
@@ -527,17 +527,24 @@ def scale_by_prism(
     if use_magma:
         validate_magma_args(magma_p, magma_tau)
 
-    canonical_mu_dtype = cast(
-        jax.typing.DTypeLike,
-        jnp.float32 if mu_dtype is None else utils.canonicalize_dtype(mu_dtype),
+    resolved_mu_storage = _resolve_moment_storage(
+        mu_dtype,
+        allow_ema_codec=(momentum_accumulator == "ema"),
+        allow_split_codec=True,
+        caller="scale_by_prism",
     )
+    if isinstance(resolved_mu_storage, StateCodec) and use_magma:
+        raise ValueError(
+            "scale_by_prism does not support use_magma=True with StateCodec "
+            f"{type(resolved_mu_storage).__name__}."
+        )
 
     def init_fn(params):
         _require_trainable_tree(params, caller="scale_by_prism")
         state_key = _fresh_prng_key(key)
         return ScaleByPrismState(
             count=jnp.zeros([], jnp.int32),
-            mu=init_matrix_momentum_state(params, canonical_mu_dtype),
+            mu=init_matrix_momentum_state(params, resolved_mu_storage),
             magma_s=init_matrix_magma_state(params, use_magma),
             key=state_key,
         )
@@ -567,11 +574,12 @@ def scale_by_prism(
             shape_nesterov=shape_nesterov,
             bias_correction=bias_correction,
             momentum_accumulator=momentum_accumulator,
-            mu_dtype=canonical_mu_dtype,
+            mu_dtype=resolved_mu_storage,
             raw_global_grad_clip=raw_global_grad_clip,
             permissive_spike_protection=permissive_spike_protection,
             use_magma=use_magma,
             axis_name=axis_name,
+            keep_mu_f32=True,
         )
 
         resolved_ns_coeffs = resolve_ns_coeffs(ns_coeffs, ns_iters)
@@ -651,7 +659,7 @@ def _build_unscaled_prism_branch(
     shape_nesterov: bool,
     bias_correction: bool,
     momentum_accumulator: MomentumAccumulator,
-    mu_dtype: jax.typing.DTypeLike | None,
+    mu_dtype: MomentStorage,
     raw_global_grad_clip: float | None,
     permissive_spike_protection: bool,
     grad_clip_max_amps: float | tuple[float, float] | None,
@@ -729,7 +737,7 @@ def prism(
     grad_clip_max_amps: float | tuple[float, float] | None = (2.0, 10.0),
     raw_global_grad_clip: float | None = None,
     permissive_spike_protection: bool = True,
-    mu_dtype: jax.typing.DTypeLike | None = None,
+    mu_dtype: MomentStorage = None,
     axis_name: str | None = None,
     use_magma: bool = False,
     magma_p: float = 0.5,

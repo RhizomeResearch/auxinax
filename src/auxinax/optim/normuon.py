@@ -10,15 +10,16 @@ import math
 from collections.abc import Callable
 from functools import partial
 from numbers import Real
-from typing import Any, Literal, NamedTuple, cast
+from typing import Any, Literal, NamedTuple
 
 import jax
 import jax.numpy as jnp
 import optax
-from optax._src import numerics, utils
+from optax._src import numerics
 
 from auxinax.optim._tensor_factors import auto_partition_matrix_update, factor_sharding
 from auxinax.optim.adam import adamw
+from auxinax.optim.codecs import MomentStorage, _resolve_moment_storage
 from auxinax.optim.convolution import ConvLayout, calibrate_kernel
 from auxinax.optim.dimension_numbers import (
     MatrixDimensionNumbers,
@@ -45,13 +46,13 @@ from auxinax.utils import (
     MomentumAccumulator,
     _fresh_prng_key,
     _has_nonzero_or_scheduled,
+    _init_first_moment_tree,
     _is_aux_leaf,
     _prepare_first_moment_runtime,
     _require_trainable_tree,
     _unzip_leaf_tuple_tree,
     _validate_beta_static_scalar,
     _validate_positive_static_scalar,
-    _zeros_like_tree,
 )
 
 NorMuonNormalizationAxis = Literal["row", "reduction", "column", "output", "auto"]
@@ -270,7 +271,7 @@ def scale_by_normuon(
     normalization_rms: jax.typing.ArrayLike = 0.2,
     preconditioning: MuonPreconditioning = "frobenius",
     momentum_accumulator: MomentumAccumulator = "ema",
-    mu_dtype: jax.typing.DTypeLike | None = None,
+    mu_dtype: MomentStorage = None,
     nesterov: bool = True,
     bias_correction: bool = False,
     weight_dimension_numbers: WeightDimNumOrFn | None = None,
@@ -307,9 +308,11 @@ def scale_by_normuon(
             f"normalization_rms must be positive, got {normalization_rms!r}"
         )
 
-    canonical_mu_dtype = cast(
-        jax.typing.DTypeLike,
-        jnp.float32 if mu_dtype is None else utils.canonicalize_dtype(mu_dtype),
+    resolved_mu_storage = _resolve_moment_storage(
+        mu_dtype,
+        allow_ema_codec=(momentum_accumulator == "ema"),
+        allow_split_codec=True,
+        caller="scale_by_normuon",
     )
 
     contra_enabled = not isinstance(contra_coeff, Real) or bool(contra_coeff != 0.0)
@@ -323,7 +326,7 @@ def scale_by_normuon(
         dim_nums = resolve_dim_nums(params)
         return ScaleByNorMuonState(
             count=jnp.zeros([], jnp.int32),
-            mu=_zeros_like_tree(params, canonical_mu_dtype),
+            mu=_init_first_moment_tree(params, resolved_mu_storage),
             nu=None
             if beta2 is None
             else jax.tree.map(
@@ -355,10 +358,11 @@ def scale_by_normuon(
             state.count,
             state.key,
             beta1,
-            canonical_mu_dtype,
+            resolved_mu_storage,
             nesterov=nesterov,
             bias_correction=bias_correction,
             momentum_accumulator=momentum_accumulator,
+            keep_mu_f32=False,
         )
         count_inc = runtime.count
         direction = runtime.direction
@@ -437,7 +441,7 @@ def _partitioned_muon_variant(
     normalization_rms: jax.typing.ArrayLike,
     preconditioning: MuonPreconditioning,
     momentum_accumulator: MomentumAccumulator,
-    mu_dtype: jax.typing.DTypeLike | None,
+    mu_dtype: MomentStorage,
     nesterov: bool,
     bias_correction: bool,
     adam_nesterov: bool | None = None,
@@ -521,7 +525,7 @@ def normuon(
     ns_iters: int = 5,
     ns_coeffs: MuonNsCoeffs = MUON_NS_COEFFS,
     *,
-    mu_dtype: jax.typing.DTypeLike | None = None,
+    mu_dtype: MomentStorage = None,
     normalization_axis: NorMuonNormalizationAxis = "row",
     normalization_rescale: NorMuonRescale = "preserve_update_norm",
     normalization_rms: jax.typing.ArrayLike = 0.2,
@@ -592,7 +596,7 @@ def contramuon(
     *,
     contra_coeff: jax.typing.ArrayLike = 0.4,
     contra_power_iters: int = 5,
-    mu_dtype: jax.typing.DTypeLike | None = None,
+    mu_dtype: MomentStorage = None,
     preconditioning: MuonPreconditioning = "frobenius",
     momentum_accumulator: MomentumAccumulator = "ema",
     nesterov: bool = True,
@@ -658,7 +662,7 @@ def contranormuon(
     *,
     contra_coeff: jax.typing.ArrayLike = 0.4,
     contra_power_iters: int = 5,
-    mu_dtype: jax.typing.DTypeLike | None = None,
+    mu_dtype: MomentStorage = None,
     normalization_axis: NorMuonNormalizationAxis = "row",
     normalization_rescale: NorMuonRescale = "preserve_update_norm",
     normalization_rms: jax.typing.ArrayLike = 0.2,

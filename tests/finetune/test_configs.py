@@ -286,8 +286,8 @@ def test_config_validation_rejects_invalid_values():
         axft.SWAConfig(source_view="ema")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="SAM rho"):
         axft.SAMConfig(rho=0.0)
-    with pytest.raises(ValueError, match="block_layout"):
-        axft.StateQuantizationConfig(block_layout="per_device")
+    with pytest.raises(ValueError, match="codec"):
+        axft.StateQuantizationConfig(codec="unknown_codec")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="APOLLO scale"):
         axft.APOLLOConfig(scale=0.0)
     with pytest.raises(ValueError, match="disjoint"):

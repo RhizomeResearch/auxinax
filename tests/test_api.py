@@ -20,6 +20,41 @@ def test_root_exports_direct_adam_and_kron_transforms():
     assert auxinax.scale_by_kron is scale_by_kron
 
 
+def test_codec_and_split_exports_and_removed_legacy_adam8_symbols():
+    import auxinax.finetune as axft
+    import auxinax.optim.adam8 as adam8_mod
+    import auxinax.optim.codecs as codecs_mod
+
+    for name in (
+        "Blockwise8Codec",
+        "CompandedCodec",
+        "PairedStateCodec",
+        "SplitCodec",
+        "StateCodec",
+    ):
+        assert getattr(auxinax, name) is getattr(codecs_mod, name)
+
+    for name in (
+        "bf16_split_master_precision",
+        "codec_state_health",
+        "reconstruct_split_params",
+        "split_bf16_params",
+    ):
+        assert hasattr(axft, name)
+
+    for removed in (
+        "QuantizedBlocks",
+        "ScaleByAdam8State",
+        "BlockLayout",
+        "CodebookQuantizer",
+        "quantize_blocks",
+        "dequantize_blocks",
+        "quantized_nbytes",
+        "estimate_quantized_moment_bytes",
+    ):
+        assert not hasattr(adam8_mod, removed)
+
+
 def test_root_and_schedule_exports_public_config_helpers():
     assert auxinax.PreconditionerMode is PreconditionerMode
     assert auxinax.GradClipMode is GradClipMode

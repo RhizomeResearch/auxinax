@@ -282,9 +282,10 @@ with Flora, or perturb during SAM. Whenever a plan group's exact `role` or `tags
   ignored for `optimizer` and `weight_decay` unless a quantizer-specific rule explicitly targets `"quant.scale"`,
   `"quant.zero_point"`, a `terms_any` tuple where **every** term is in `QUANT_PARAM_TERMS`, or the exact group `label`.
   `validate_plan` rejects any group that mixes quantizer parameters with `"quant.latent"` / `"latent_weight"`.
-- **Forced FP32 moments:** Even under `PrecisionConfig(moment_dtype=jnp.bfloat16)` or `adamw8`, quantizer-parameter
-  groups keep FP32 moments (`state_policy="adamw_fp32_moments"` in `group_table()`), while non-quantized groups keep
-  their configured precision.
+- **Forced FP32 moments:** Even under `PrecisionConfig(moment_dtype=jnp.bfloat16)`, `StateQuantizationConfig` codecs
+  (`CompandedCodec`, `SplitCodec`, `Blockwise8Codec`, `LignaxQSpecCodec`), or `adamw8`, quantizer-parameter groups keep
+  FP32 moments (`state_policy="adamw_fp32_moments"` in `group_table()`), while non-quantized groups keep their
+  configured precision or codec.
 - **Per-group freeze horizons:** Set `freeze_after_steps` or `freeze_after_fraction` on a `GroupRule` to freeze
   quantizer scales during cooldown while latent weights finish settling. When any group sets a freeze horizon, Auxinax
   inserts one pure-`jnp.where` outer freeze layer upstream of gradient clipping and the nonfinite guard—keeping
@@ -764,9 +765,10 @@ field names and schema version 1 are unaffected.
 | `PrecisionConfig.update_compute_dtype`         | `float32`                                                                                            | Other dtypes                         |
 
 `cast_back="nearest"` describes how float32 master parameters are cast back to the model dtype; the masters keep the
-residual updates, so the cast needs no stochastic rounding. For BF16 parameter storage without masters, set
-`parameter_rounding="stochastic"` with `master_params="never"`. [Precision policies](precision.md) describes the
-precision modes, the remaining `PrecisionConfig` validation, and which step helpers honor each field.
+residual updates, so the cast needs no stochastic rounding. For BF16 parameter storage without float32 masters, set
+`parameter_rounding="stochastic"` with `master_params="never"` (or `master_params="split"` for 24-bit split residuals).
+[Precision policies](precision.md) describes the precision modes, the remaining `PrecisionConfig` validation, and which
+step helpers honor each field.
 
 ## Related pages
 

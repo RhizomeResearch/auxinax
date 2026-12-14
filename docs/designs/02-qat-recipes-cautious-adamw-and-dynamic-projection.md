@@ -459,10 +459,9 @@ See [src/auxinax/finetune/EGM.md](../../src/auxinax/finetune/EGM.md) for array-c
 `describe_tree` unifies registered-PyTree encoding ahead of the dataclass branch whenever
 `definition.node_data() is not None` (outside `_FIELD_SCHEMA_DATACLASSES`), handling 0-child registered PyTrees
 (`lignax.DynamicQuantizer`, `eqx.nn.Identity`, custom non-dataclass PyTrees) without walking non-serializable static
-fields like `QSpec.estimator`. To preserve `2.x` strict restore of `eqx.nn.Identity` and stateless `eqx.Module` leaves,
-`match_tree_schema` symmetrically accepts a strictly validated zero-array-leaf `"dataclass"` schema against a 0-child
-`"registered_pytree"` schema of the same `"type"`, and `restore_tree` reconstructs via `definition.unflatten([])` using
-the caller-supplied local template.
+fields like `QSpec.estimator`, and `restore_tree` reconstructs via `definition.unflatten(...)` using the caller-supplied
+local template. (The pre-PyPI `2.x` zero-array `"dataclass"` schema shim originally added here was subsequently removed
+under Spec `03`'s clean `3.0.0` `SCHEMA_VERSION = 1` baseline.)
 
 ### 6. Public API and Checkpoint Schema Summary
 
@@ -722,12 +721,12 @@ ______________________________________________________________________
 
 ## Future Improvements
 
-- **Spec `03` (`03-low-precision-storage-and-codecs.md`):** Introduce `_LeafStorageSpec`, public immutable `StateCodec`
-  / `EncodedStateLeaf`, innermost-axis `Companded` 8-bit EMA moments, non-QAT BF16 `Split` (`bf16+int8`) parameter
-  residuals, PEP 562 lazy `auxinax.integrations`, `[project.optional-dependencies].lignax`, and
-  `LignaxQSpecCodec(spec)`.
-- **Direct latent-free grid parameter updates:** Plug `lignax.grids(model)` + `lignax.round_to` into Spec `03`'s
-  `_LeafStorageSpec` projector slot once upstream `lignax` ships `grids()`.
+- **Spec `03` ([03-low-precision-storage-and-codecs.md](03-low-precision-storage-and-codecs.md), Implemented):**
+  Consolidated leaf storage (`src/auxinax/_storage.py`), public immutable `StateCodec` / `EncodedStateLeaf`,
+  logical-axis `CompandedCodec` 8-bit EMA moments, `SplitCodec`, zero-gather `Blockwise8Codec`, non-QAT BF16 `Split`
+  (`bf16+int8`) master residuals, PEP 562 lazy `auxinax.integrations`, and `LignaxQSpecCodec(spec)`.
+- **Direct latent-free grid parameter updates:** Plug `lignax.grids(model)` + `lignax.round_to` into a per-leaf
+  grid-projector hook in `src/auxinax/_storage.py` / `_MasterStoragePolicy` once upstream `lignax` ships `grids()`.
 - **Conditional `update_applied` gating for multi-microstep projection:** If profiling on large-`k` blockwise-FP32 QAT
   workloads shows significant HBM overhead from unconditional per-microstep projection, explore gating
   `project_params_fn` on `update_applied` without copying donated `trainable` buffers.

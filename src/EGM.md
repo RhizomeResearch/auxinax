@@ -14,12 +14,12 @@ diagnostics and checkpoint I/O run on the host. The supported runtime is Python 
   `apply_updates` and `apply_updates_prefix`. The shared PyTree, sharding, collective and stochastic-rounding helpers
   live in `utils.py`.
   - `auxinax/optim`: [`./auxinax/optim/EGM.md`](./auxinax/optim/EGM.md) - First-order (`adam`, `adam8`, `adafactor`),
-    subspace-projected (`galore`, `apollo`), spectral/orthogonalized matrix (the Dion family, `muon`, `normuon`,
-    `trasmuon`, `pion`, `prism`, `aurora`, `rmnp`, `orthogonalization`), tensor-preconditioned (`soap`, `shampoo`,
-    `psgd`), per-matrix norm-projected (`hyperball`, including Track 3 recipes), initialization-anchored (`soda`),
-    sharpness-aware (`sam`), and momentum-masked (`magma`) Optax transformations. `convolution` supplies explicit kernel
-    layouts and groupwise matrix routing. `cautious_preconditioner` filters an inner transform's direction by agreement
-    with the gradient sign.
+    immutable optimizer-state codecs (`codecs`), subspace-projected (`galore`, `apollo`), spectral/orthogonalized matrix
+    (the Dion family, `muon`, `normuon`, `trasmuon`, `pion`, `prism`, `aurora`, `rmnp`, `orthogonalization`),
+    tensor-preconditioned (`soap`, `shampoo`, `psgd`), per-matrix norm-projected (`hyperball`, including Track 3
+    recipes), initialization-anchored (`soda`), sharpness-aware (`sam`), and momentum-masked (`magma`) Optax
+    transformations. `convolution` supplies explicit kernel layouts and groupwise matrix routing.
+    `cautious_preconditioner` filters an inner transform's direction by agreement with the gradient sign.
   - `auxinax/schedules`: [`./auxinax/schedules/EGM.md`](./auxinax/schedules/EGM.md) - Learning-rate schedules
     (`wsd_schedule`, `power_decay_schedule`, `cosine_annealing_schedule`, `interval_schedule`) and Schedule-Free /
     Schedule-Free+ iterate-averaging wrappers (`schedulefree.py`).
@@ -27,8 +27,8 @@ diagnostics and checkpoint I/O run on the host. The supported runtime is Python 
     rules, recipes, optimizer/step compilation, paired adapter updates, AdaLoRA controllers, Flora gradient
     accumulation, EMA/SWA/Schedule-Free evaluation views, memory/precision diagnostics, host offload, state migration,
     and single-file pickle or multi-host NPY array checkpoints.
-  - `auxinax/integrations`: [`./auxinax/integrations/EGM.md`](./auxinax/integrations/EGM.md) - Optional duck-typed
-    third-party plan adapters (`meristax.py`) isolated from core imports.
+  - `auxinax/integrations`: [`./auxinax/integrations/EGM.md`](./auxinax/integrations/EGM.md) - Optional lazy PEP 562
+    third-party plan (`meristax.py`) and state-codec (`lignax.py`) adapters isolated from core imports.
 
 ## Global Invariants
 
@@ -53,8 +53,8 @@ diagnostics and checkpoint I/O run on the host. The supported runtime is Python 
 
 ## Global Side Effects
 
-- Global JAX PyTree Registration (`[auxinax/optim/adam8.py]`, `[auxinax/optim/apollo.py]`, `[auxinax/optim/galore.py]`,
-  `[auxinax/finetune/config.py]`): Registers `QuantizedBlocks`, `APOLLOLeafState`, `GaLoreLeafState`, `LossBundle`,
+- Global JAX PyTree Registration (`[auxinax/optim/codecs.py]`, `[auxinax/optim/apollo.py]`, `[auxinax/optim/galore.py]`,
+  `[auxinax/finetune/config.py]`): Registers `EncodedStateLeaf`, `APOLLOLeafState`, `GaLoreLeafState`, `LossBundle`,
   `AccumulationState`, `StepCounters`, `RNGStreams`, and `FineTuneStepState` in JAX's process-wide PyTree registry at
   module import time.
 - SPMD & Multi-Host Collectives (`[auxinax/utils.py:dist_reduce]`, `[auxinax/optim/magma.py:apply_magma_internal]`,

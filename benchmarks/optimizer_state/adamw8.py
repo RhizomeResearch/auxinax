@@ -1,4 +1,4 @@
-"""Compare fp32 AdamW state bytes with blockwise 8-bit AdamW state bytes."""
+"""Compare FP32 AdamW state bytes with Companded, Split, and Blockwise8 codecs."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import jax
 import jax.numpy as jnp
 
 import auxinax
-from auxinax.optim.adam8 import tree_state_nbytes
+from auxinax.optim.codecs import tree_state_nbytes
 
 
 def main() -> None:
@@ -18,37 +18,46 @@ def main() -> None:
         "bias": jnp.ones((1024,), dtype=jnp.float32),
     }
     grads = jax.tree.map(jnp.ones_like, params)
-    fp32 = auxinax.adamw(learning_rate=1e-3, weight_decay=0.01)
-    q8 = auxinax.adamw8(
-        learning_rate=1e-3,
-        weight_decay=0.01,
-        block_size=2048,
-        min_size=4096,
-        stochastic_rounding=False,
-    )
+    optimizers = {
+        "fp32": auxinax.adamw(learning_rate=1e-3, weight_decay=0.01),
+        "companded": auxinax.adamw(
+            learning_rate=1e-3,
+            weight_decay=0.01,
+            mu_dtype=auxinax.CompandedCodec(group_size=32, min_size=4096),
+        ),
+        "split": auxinax.adamw(
+            learning_rate=1e-3,
+            weight_decay=0.01,
+            mu_dtype=auxinax.SplitCodec(stochastic_rounding=False, min_size=4096),
+        ),
+        "adamw8": auxinax.adamw8(
+            learning_rate=1e-3,
+            weight_decay=0.01,
+            block_size=2048,
+            min_size=4096,
+            stochastic_rounding=False,
+        ),
+    }
 
-    fp32_state = fp32.init(params)
-    q8_state = q8.init(params)
+    states = {name: tx.init(params) for name, tx in optimizers.items()}
     print(
         {
-            "fp32_state_bytes": tree_state_nbytes(fp32_state),
-            "adamw8_state_bytes": tree_state_nbytes(q8_state),
+            f"{name}_state_bytes": tree_state_nbytes(state)
+            for name, state in states.items()
         }
     )
 
-    fp32_step = jax.jit(lambda s, p: fp32.update(grads, s, p))
-    q8_step = jax.jit(lambda s, p: q8.update(grads, s, p))
-    fp32_updates, fp32_state = fp32_step(fp32_state, params)
-    q8_updates, q8_state = q8_step(q8_state, params)
-    jax.block_until_ready(jax.tree.leaves(fp32_updates)[0])
-    jax.block_until_ready(jax.tree.leaves(q8_updates)[0])
+    steps = {
+        name: jax.jit(lambda s, p, tx=tx: tx.update(grads, s, p))
+        for name, tx in optimizers.items()
+    }
+    for name, step in steps.items():
+        updates, states[name] = step(states[name], params)
+        jax.block_until_ready(jax.tree.leaves(updates)[0])
 
-    for name, step, state in (
-        ("fp32", fp32_step, fp32_state),
-        ("adamw8", q8_step, q8_state),
-    ):
+    for name, step in steps.items():
         started = time.perf_counter()
-        updates, next_state = step(state, params)
+        updates, next_state = step(states[name], params)
         jax.block_until_ready(jax.tree.leaves(updates)[0])
         elapsed = time.perf_counter() - started
         print({f"{name}_step_seconds": elapsed})

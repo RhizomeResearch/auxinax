@@ -9,8 +9,8 @@ from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
 import auxinax.finetune as axft
-from auxinax import apply_updates
-from auxinax.optim.adam8 import QuantizedBlocks
+from auxinax import Blockwise8Codec, apply_updates
+from auxinax.optim.codecs import EncodedStateLeaf
 
 from .helpers import TinyGroup, TinyPlan
 
@@ -110,20 +110,22 @@ def test_adamw8_quantized_blocks_preserve_named_sharding():
         clip_global_norm=None,
         state_quantization=axft.StateQuantizationConfig(
             enabled=True,
-            block_size=4,
-            min_size=1,
-            stochastic_rounding=False,
+            codec=Blockwise8Codec(
+                block_size=4,
+                min_size=1,
+                stochastic_rounding=False,
+            ),
         ),
     )
     state = bundle.init(plan.trainable)
     blocks = [
         leaf
         for leaf in jax.tree.leaves(
-            state, is_leaf=lambda x: isinstance(x, QuantizedBlocks)
+            state, is_leaf=lambda x: isinstance(x, EncodedStateLeaf)
         )
-        if isinstance(leaf, QuantizedBlocks)
+        if isinstance(leaf, EncodedStateLeaf)
     ]
 
     assert blocks
-    assert all(block.values.sharding == sharding for block in blocks)
-    assert all(block.scales.sharding == sharding for block in blocks)
+    assert all(block.buffers[0].sharding == sharding for block in blocks)
+    assert all(block.buffers[1].sharding == sharding for block in blocks)

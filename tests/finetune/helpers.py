@@ -236,6 +236,22 @@ def assert_rng_equal(left, right):
         np.testing.assert_allclose(getattr(left, name), getattr(right, name))
 
 
+def find_adam_mu(state: Any) -> dict[str, Any]:
+    """Return the first Adam ``mu`` dict found in a compiled optimizer state."""
+    stack = [state]
+    while stack:
+        node = stack.pop()
+        if hasattr(node, "mu") and hasattr(node, "nu") and isinstance(node.mu, dict):
+            return node.mu
+        if isinstance(node, dict):
+            stack.extend(node.values())
+        elif isinstance(node, (tuple, list)):
+            stack.extend(node)
+        elif hasattr(node, "__dict__"):
+            stack.extend(vars(node).values())
+    raise AssertionError("ScaleByAdamState not found in compiled state.")
+
+
 def large_plan() -> TinyPlan:
     trainable = {
         "w": jnp.linspace(-1.0, 1.0, 8192, dtype=jnp.float32).reshape(128, 64),

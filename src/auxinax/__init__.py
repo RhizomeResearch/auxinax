@@ -21,6 +21,21 @@ from .optim.aurora import (
     scale_by_riemannian_aurora as scale_by_riemannian_aurora,
 )
 from .optim.cautious import cautious_preconditioner as cautious_preconditioner
+from .optim.codecs import (
+    Blockwise8Codec as Blockwise8Codec,
+)
+from .optim.codecs import (
+    CompandedCodec as CompandedCodec,
+)
+from .optim.codecs import (
+    PairedStateCodec as PairedStateCodec,
+)
+from .optim.codecs import (
+    SplitCodec as SplitCodec,
+)
+from .optim.codecs import (
+    StateCodec as StateCodec,
+)
 from .optim.convolution import (
     ConvLayout,
     equinox_convolution_spec,
@@ -168,6 +183,8 @@ from .utils import (
 __all__ = [
     "MUON_NS_COEFFS",
     "AuroraDimensionNumbers",
+    "Blockwise8Codec",
+    "CompandedCodec",
     "ConvLayout",
     "GradClipMode",
     "MatrixDimensionNumbers",
@@ -176,8 +193,11 @@ __all__ = [
     "MuonNsCoeffs",
     "MuonState",
     "NsCoeffs",
+    "PairedStateCodec",
     "PreconditionerMode",
     "PrismDimensionNumbers",
+    "SplitCodec",
+    "StateCodec",
     "WeightDimNumOrFn",
     "WeightingMode",
     "__version__",

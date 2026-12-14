@@ -1,9 +1,10 @@
-"""Compile Auxinax AdamW with blockwise 8-bit state for a Meristax plan."""
+"""Compile Auxinax AdamW with low-precision state codecs for a Meristax plan."""
 
 import jax
 import meristax.finetune as mxft
 import meristax.vision.models as mxvm
 
+import auxinax
 import auxinax.finetune as axft
 
 key = jax.random.PRNGKey(0)
@@ -21,8 +22,7 @@ optim = axft.adamw8_from_plan(
     weight_decay=0.05,
     state_quantization=axft.StateQuantizationConfig(
         enabled=True,
-        block_size=2048,
-        min_size=4096,
+        codec=auxinax.Blockwise8Codec(block_size=2048, min_size=4096),
     ),
 )
 opt_state = optim.init(plan.trainable)

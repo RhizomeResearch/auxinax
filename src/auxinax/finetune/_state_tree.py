@@ -4,7 +4,7 @@ from typing import Any
 
 import jax
 
-from auxinax.optim.adam8 import QuantizedBlocks
+from auxinax.optim.codecs import _is_encoded_state_leaf
 
 
 def _path_leaves(tree: Any) -> list[tuple[Any, Any]]:
@@ -12,7 +12,7 @@ def _path_leaves(tree: Any) -> list[tuple[Any, Any]]:
 
 
 def _is_state_leaf(leaf: Any) -> bool:
-    return leaf is None or isinstance(leaf, QuantizedBlocks) or _is_masked_node(leaf)
+    return leaf is None or _is_encoded_state_leaf(leaf) or _is_masked_node(leaf)
 
 
 def _is_masked_node(leaf: Any) -> bool:

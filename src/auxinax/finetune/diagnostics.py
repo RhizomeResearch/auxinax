@@ -1,4 +1,4 @@
-"""Measured diagnostics for fine-tuning optimizer state."""
+"""Measured diagnostics and codec-state health metrics for fine-tuning optimizers."""
 
 from __future__ import annotations
 
@@ -8,11 +8,20 @@ from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
+from jax.sharding import NamedSharding, PartitionSpec
 
-from auxinax.optim.adam8 import (
-    QuantizedBlocks,
-    quantized_nbytes,
+from auxinax._storage import (
+    _exp2_int32,
+    _half_shifted_log_ulp,
+    split_bf16_int8_decode,
 )
+from auxinax.optim._tensor_factors import _parameter_sharding
+from auxinax.optim.codecs import (
+    EncodedStateLeaf,
+    _is_encoded_state_leaf,
+    _reshard_for_grouping,
+)
+from auxinax.utils import AxisName, dist_reduce
 
 from ._precision import master_leaf_dtype, uses_master_params
 from ._state_tree import _format_tokens, _is_masked_node, _path_leaves, _path_tokens
@@ -23,10 +32,23 @@ from .config import (
 )
 from .state_estimation import (
     adam_moment_dtypes,
-    estimate_adamw8_moment_leaves,
     group_forces_fp32_moments,
 )
 from .validation import validate_plan
+
+_MOMENT_PATH_MARKERS = frozenset(
+    {
+        "attr:mu",
+        "attr:ema",
+        "attr:momentum",
+        "attr:graft_momentum",
+        "attr:nu",
+        "attr:variance",
+        "attr:v_row",
+        "attr:v_col",
+        "attr:v",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -41,6 +63,9 @@ class StateLeafSummary:
     group: str | None = None
     storage: str = "array"
     placement: str = "unsharded"
+    codec_id: str | None = None
+    group_axis: int | None = None
+    fallback_reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -52,6 +77,9 @@ class StateLeafSummary:
             "group": self.group,
             "storage": self.storage,
             "placement": self.placement,
+            "codec_id": self.codec_id,
+            "group_axis": self.group_axis,
+            "fallback_reason": self.fallback_reason,
         }
 
 
@@ -142,10 +170,17 @@ class _StateMemoryTotals(NamedTuple):
     by_category: dict[str, int]
     by_group: dict[str, int]
     by_placement: dict[str, int]
+    replicated_bytes: int
+    globally_sharded_bytes: int
+    unsharded_bytes: int
     preconditioner_factors: tuple[StateLeafSummary, ...]
 
 
-def _state_memory_totals(leaves: tuple[StateLeafSummary, ...]) -> _StateMemoryTotals:
+def _state_memory_totals(
+    leaves: tuple[StateLeafSummary, ...],
+    *,
+    placement_buckets: tuple[int, int, int] | None = None,
+) -> _StateMemoryTotals:
     by_category: dict[str, int] = {}
     by_group: dict[str, int] = {}
     by_placement: dict[str, int] = {}
@@ -157,11 +192,20 @@ def _state_memory_totals(leaves: tuple[StateLeafSummary, ...]) -> _StateMemoryTo
     preconditioner_factors = tuple(
         leaf for leaf in leaves if leaf.category == "preconditioner"
     )
+    if placement_buckets is None:
+        replicated_bytes = by_placement.get("replicated", 0)
+        globally_sharded_bytes = by_placement.get("globally_sharded", 0)
+        unsharded_bytes = by_placement.get("unsharded", 0)
+    else:
+        replicated_bytes, globally_sharded_bytes, unsharded_bytes = placement_buckets
     return _StateMemoryTotals(
         total_bytes=sum(leaf.bytes for leaf in leaves),
         by_category=dict(sorted(by_category.items())),
         by_group=dict(sorted(by_group.items())),
         by_placement=dict(sorted(by_placement.items())),
+        replicated_bytes=replicated_bytes,
+        globally_sharded_bytes=globally_sharded_bytes,
+        unsharded_bytes=unsharded_bytes,
         preconditioner_factors=preconditioner_factors,
     )
 
@@ -176,6 +220,26 @@ def _bytes_by_addressable_device(tree: Any) -> dict[str, int]:
     return sizes
 
 
+def _child_placement_bytes(leaf: Any) -> tuple[int, int, int]:
+    """Return ``(replicated_bytes, globally_sharded_bytes, unsharded_bytes)`` per buffer."""
+    replicated = 0
+    sharded = 0
+    unsharded = 0
+    buffers = leaf.buffers if isinstance(leaf, EncodedStateLeaf) else (leaf,)
+    for buf in buffers:
+        if not (hasattr(buf, "shape") and hasattr(buf, "dtype")):
+            continue
+        nbytes = int(buf.size * buf.dtype.itemsize)
+        placement = _placement_from_array(buf)
+        if placement == "replicated":
+            replicated += nbytes
+        elif placement == "globally_sharded":
+            sharded += nbytes
+        else:
+            unsharded += nbytes
+    return replicated, sharded, unsharded
+
+
 def optimizer_state_memory_summary(
     bundle: OptimizerBundle,
     state: Any,
@@ -188,16 +252,41 @@ def optimizer_state_memory_summary(
     ``"master_params"`` category.
     """
 
-    leaves = tuple(
-        summary
-        for path, leaf in _path_leaves(state)
-        if (summary := _summarize_leaf(path, leaf)) is not None
-    ) + tuple(
-        replace(summary, path=f"master_params/{summary.path}", category="master_params")
-        for path, leaf in _path_leaves(master_params)
-        if (summary := _summarize_leaf(path, leaf)) is not None
+    plans = bundle.codec_leaf_plans
+    state_leaves: list[StateLeafSummary] = []
+    rep_bytes = 0
+    sharded_bytes = 0
+    unsharded_bytes = 0
+
+    for path, leaf in _path_leaves(state):
+        summary = _summarize_leaf(path, leaf, codec_leaf_plans=plans)
+        if summary is not None:
+            state_leaves.append(summary)
+            r, s, u = _child_placement_bytes(leaf)
+            rep_bytes += r
+            sharded_bytes += s
+            unsharded_bytes += u
+
+    for path, leaf in _path_leaves(master_params):
+        summary = _summarize_leaf(path, leaf)
+        if summary is not None:
+            state_leaves.append(
+                replace(
+                    summary,
+                    path=f"master_params/{summary.path}",
+                    category="master_params",
+                )
+            )
+            r, s, u = _child_placement_bytes(leaf)
+            rep_bytes += r
+            sharded_bytes += s
+            unsharded_bytes += u
+
+    leaves = tuple(state_leaves)
+    totals = _state_memory_totals(
+        leaves,
+        placement_buckets=(rep_bytes, sharded_bytes, unsharded_bytes),
     )
-    totals = _state_memory_totals(leaves)
     return OptimizerStateMemorySummary(
         schema_version=SCHEMA_VERSION,
         optimizer=bundle.optimizer_config.name,
@@ -206,9 +295,9 @@ def optimizer_state_memory_summary(
         by_category=totals.by_category,
         by_group=totals.by_group,
         by_placement=totals.by_placement,
-        replicated_bytes=totals.by_placement.get("replicated", 0),
-        globally_sharded_bytes=totals.by_placement.get("globally_sharded", 0),
-        unsharded_bytes=totals.by_placement.get("unsharded", 0),
+        replicated_bytes=totals.replicated_bytes,
+        globally_sharded_bytes=totals.globally_sharded_bytes,
+        unsharded_bytes=totals.unsharded_bytes,
         preconditioner_bytes=totals.by_category.get("preconditioner", 0),
         preconditioner_factors=totals.preconditioner_factors,
         leaves=leaves,
@@ -230,8 +319,8 @@ def estimate_optimizer_state_memory(
     ``preconditioner_dtype`` should match the value passed to
     ``hybrid_kron_adam_from_plan``. ``None`` matches PSGD/Kron's default fp32
     factor initialization for non-scalar factors. With
-    ``include_master_params``, the estimate adds the master parameters the
-    precision policy keeps, under the ``"master_params"`` category.
+    ``include_master_params``, the estimate adds the master parameters (or split
+    ``int8`` residuals) the precision policy keeps, under ``"master_params"``.
     """
 
     normalized = validate_plan(plan)
@@ -248,7 +337,8 @@ def estimate_optimizer_state_memory(
     include_masters = include_master_params and uses_master_params(
         normalized.trainable, bundle.precision_config
     )
-    leaves = []
+    is_split_masters = bundle.precision_config.master_params == "split"
+    leaves: list[StateLeafSummary] = []
     has_convolution_spec = "convolution_routes" in bundle.method_config
     conflicting_kron_precond = (
         bundle.optimizer_config.name == "kron_adam"
@@ -261,6 +351,7 @@ def estimate_optimizer_state_memory(
             bundle.accumulation_config.steps == 1
             and bundle.accumulation_config.flora_rank is None
             and not has_convolution_spec
+            and not bundle.quantization_config.enabled
             and all(group.optimizer == "kron_adam" for group in bundle.report.groups)
             and all(group.freeze_after_steps is None for group in bundle.report.groups)
         )
@@ -268,7 +359,7 @@ def estimate_optimizer_state_memory(
             raise ValueError(
                 "conflicting preconditioner_dtype override is only supported for "
                 "plain single-step unmixed kron_adam bundles without freeze rules, "
-                "Flora, or convolution_spec."
+                "Flora, state quantization, or convolution_spec."
             )
         traced = False
     else:
@@ -278,24 +369,22 @@ def estimate_optimizer_state_memory(
             precision=bundle.precision_config,
             accumulation=bundle.accumulation_config,
             has_convolution_spec=has_convolution_spec,
+            state_quantization=bundle.quantization_config,
         )
     if traced:
         abstract_state = jax.eval_shape(bundle.init, normalized.trainable)
         leaves.extend(
             summary
             for path, leaf in _path_leaves(abstract_state)
-            if (summary := _summarize_leaf(path, leaf)) is not None
-        )
-    if not traced and bundle.optimizer_config.name == "adamw8":
-        leaves.extend(
-            _estimate_adamw8_moment_leaves(
-                normalized.trainable,
-                normalized.labels,
-                bundle,
+            if (
+                summary := _summarize_leaf(
+                    path, leaf, codec_leaf_plans=bundle.codec_leaf_plans
+                )
             )
+            is not None
         )
     for path, leaf, label in plan_leaves:
-        if not traced and bundle.optimizer_config.name != "adamw8":
+        if not traced:
             leaves.extend(_estimate_moment_leaves(path, leaf, label, bundle))
         if not traced and bundle.optimizer_config.name == "kron_adam":
             leaves.extend(
@@ -307,19 +396,32 @@ def estimate_optimizer_state_memory(
                 )
             )
         if include_masters:
-            dtype = master_leaf_dtype(
-                leaf.dtype, bundle.precision_config.master_param_dtype
-            )
-            leaves.append(
-                StateLeafSummary(
-                    path=f"master_params/{_format_tokens(_path_tokens(path))}",
-                    category="master_params",
-                    shape=tuple(int(dim) for dim in leaf.shape),
-                    dtype=dtype.name,
-                    bytes=int(leaf.size * dtype.itemsize),
-                    group=label,
+            if is_split_masters:
+                if jnp.dtype(leaf.dtype) == jnp.dtype(jnp.bfloat16):
+                    leaves.append(
+                        StateLeafSummary(
+                            path=f"master_params/{_format_tokens(_path_tokens(path))}",
+                            category="master_params",
+                            shape=tuple(int(dim) for dim in leaf.shape),
+                            dtype="int8",
+                            bytes=int(leaf.size),
+                            group=label,
+                        )
+                    )
+            else:
+                dtype = master_leaf_dtype(
+                    leaf.dtype, bundle.precision_config.master_param_dtype
                 )
-            )
+                leaves.append(
+                    StateLeafSummary(
+                        path=f"master_params/{_format_tokens(_path_tokens(path))}",
+                        category="master_params",
+                        shape=tuple(int(dim) for dim in leaf.shape),
+                        dtype=dtype.name,
+                        bytes=int(leaf.size * dtype.itemsize),
+                        group=label,
+                    )
+                )
 
     leaves = [_with_estimated_placement(leaf, bundle) for leaf in leaves]
     totals = _state_memory_totals(tuple(leaves))
@@ -357,9 +459,9 @@ def estimate_optimizer_state_memory(
         by_category=totals.by_category,
         by_group=totals.by_group,
         by_placement=totals.by_placement,
-        replicated_bytes=totals.by_placement.get("replicated", 0),
-        globally_sharded_bytes=totals.by_placement.get("globally_sharded", 0),
-        unsharded_bytes=totals.by_placement.get("unsharded", 0),
+        replicated_bytes=totals.replicated_bytes,
+        globally_sharded_bytes=totals.globally_sharded_bytes,
+        unsharded_bytes=totals.unsharded_bytes,
         preconditioner_factors=totals.preconditioner_factors,
         leaves=tuple(leaves),
         warnings=tuple(warnings),
@@ -371,17 +473,18 @@ def low_precision_update_metrics(
     updates: Any,
     *,
     storage_dtype: Any | None = None,
+    master_residuals: Any | None = None,
 ) -> dict[str, jax.Array]:
     """Return float32 metrics on how parameter updates survive rounding.
 
     ``below_half_spacing_fraction`` is the fraction of nonzero update elements
     smaller than half the spacing between representable ``storage_dtype``
     values at the parameter; a round-to-nearest store in that dtype discards
-    them. ``storage_dtype`` defaults to each leaf's dtype. With master
-    parameters, pass the masters and the visible dtype to see how much of each
-    update only the masters retain. ``update_to_param_ratio`` is the update RMS
-    over the parameter RMS. Complex leaves count their real and imaginary parts
-    as separate elements.
+    them. ``storage_dtype`` defaults to each leaf's dtype. With split BF16+INT8
+    master residuals, pass ``master_residuals`` to reconstruct 24-bit weights
+    and evaluate survival against split ULP spacing ``2**ls / 127.0``.
+    ``update_to_param_ratio`` is the update RMS over the parameter RMS. Complex
+    leaves count their real and imaginary parts as separate elements.
 
     The function is JIT-compatible. Inside ``shard_map`` or ``pmap`` the values
     cover the local shard only.
@@ -392,31 +495,71 @@ def low_precision_update_metrics(
     below = jnp.asarray(0.0, dtype=jnp.float32)
     changed = jnp.asarray(0.0, dtype=jnp.float32)
     count = 0
-    for param, update in zip(
-        jax.tree.leaves(params, is_leaf=lambda x: x is None),
-        jax.tree.leaves(updates, is_leaf=lambda x: x is None),
+    param_leaves = jax.tree.leaves(params, is_leaf=lambda x: x is None)
+    update_leaves = jax.tree.leaves(updates, is_leaf=lambda x: x is None)
+    residual_leaves = (
+        [None] * len(param_leaves)
+        if master_residuals is None
+        else jax.tree.leaves(master_residuals, is_leaf=lambda x: x is None)
+    )
+    for param, update, residual in zip(
+        param_leaves,
+        update_leaves,
+        residual_leaves,
         strict=True,
     ):
         if param is None or update is None or _is_masked_node(update):
             continue
-        dtype = jnp.dtype(param.dtype if storage_dtype is None else storage_dtype)
-        param_values = _real_components_f32(param)
         update_values = _real_components_f32(update)
-        info = jnp.finfo(dtype)
-        smallest = jnp.asarray(info.smallest_subnormal, dtype=jnp.float32)
-        _, exponent = jnp.frexp(param_values)
-        spacing = jnp.maximum(
-            jnp.ldexp(jnp.ones_like(param_values), exponent - 1 - int(info.nmant)),
-            smallest,
-        )
-        spacing = jnp.where(param_values == 0.0, smallest, spacing)
-        nonzero = update_values != 0.0
+        if residual is not None:
+            param_values = split_bf16_int8_decode(param, residual)
+            ls = _half_shifted_log_ulp(param)
+            # Keep every float op and comparison strictly in normal FP32 range so
+            # XLA CPU/GPU DAZ/FTZ and LLVM bitcast->fcmp rewrites cannot flush
+            # subnormal updates or subnormal half-spacings (ls <= -119) to zero.
+            update_u32 = jax.lax.bitcast_convert_type(update_values, jnp.uint32)
+            is_sub = ((update_u32 >> jnp.uint32(23)) & jnp.uint32(0xFF)) == jnp.uint32(
+                0
+            )
+            sub_2p126 = jax.lax.bitcast_convert_type(
+                jnp.uint32(0x3F800000) | (update_u32 & jnp.uint32(0x007FFFFF)),
+                jnp.float32,
+            ) - jnp.float32(1.0)
+            nonzero_sub = sub_2p126 > jnp.float32(0.0)
+            ls_sub = ls <= jnp.int32(-119)
+            half_spacing_2p126 = jnp.float32(0.5 / 127.0) * _exp2_int32(
+                jnp.clip(ls + jnp.int32(126), -8, 7)
+            )
+            half_spacing_norm = jnp.float32(0.5 / 127.0) * _exp2_int32(
+                jnp.clip(ls, -118, 119)
+            )
+            nonzero = jnp.where(is_sub, nonzero_sub, True)
+            below_sub = jnp.logical_and(
+                nonzero_sub,
+                jnp.where(ls_sub, sub_2p126 < half_spacing_2p126, True),
+            )
+            below_norm = jnp.logical_and(
+                ~ls_sub, jnp.abs(update_values) < half_spacing_norm
+            )
+            below_leaf = jnp.where(is_sub, below_sub, below_norm)
+        else:
+            dtype = jnp.dtype(param.dtype if storage_dtype is None else storage_dtype)
+            param_values = _real_components_f32(param)
+            info = jnp.finfo(dtype)
+            smallest = jnp.asarray(info.smallest_subnormal, dtype=jnp.float32)
+            _, exponent = jnp.frexp(param_values)
+            spacing = jnp.maximum(
+                jnp.ldexp(jnp.ones_like(param_values), exponent - 1 - int(info.nmant)),
+                smallest,
+            )
+            spacing = jnp.where(param_values == 0.0, smallest, spacing)
+            nonzero = update_values != 0.0
+            below_leaf = jnp.logical_and(
+                nonzero, jnp.abs(update_values) < 0.5 * spacing
+            )
         param_sq = param_sq + jnp.sum(jnp.square(param_values))
         update_sq = update_sq + jnp.sum(jnp.square(update_values))
-        below = below + jnp.sum(
-            jnp.logical_and(nonzero, jnp.abs(update_values) < 0.5 * spacing),
-            dtype=jnp.float32,
-        )
+        below = below + jnp.sum(below_leaf, dtype=jnp.float32)
         changed = changed + jnp.sum(nonzero, dtype=jnp.float32)
         count += int(param_values.size)
     size = jnp.asarray(max(count, 1), dtype=jnp.float32)
@@ -431,6 +574,206 @@ def low_precision_update_metrics(
     }
 
 
+def _scale_floor_f32(dtype: Any) -> jax.Array:
+    try:
+        floor = float(jnp.finfo(dtype).smallest_normal)
+    except (ValueError, TypeError):
+        floor = float(jnp.finfo(jnp.float32).tiny)
+    return jnp.asarray(floor, dtype=jnp.float32)
+
+
+def codec_state_health(
+    state: Any,
+    *,
+    master_residuals: Any | None = None,
+    partition_axes: AxisName | None = None,
+) -> dict[str, jax.Array]:
+    """Return JIT-safe, SPMD-aware health telemetry for codec and split-master state."""
+
+    zero = jnp.asarray(0.0, dtype=jnp.float32)
+    nonfinite_value_count = zero
+    nonfinite_scale_count = zero
+    zero_scale_num = zero
+    floor_clamped_num = zero
+    scale_denom = zero
+    zero_group_num = zero
+    zero_group_denom = zero
+
+    for leaf in jax.tree.leaves(state, is_leaf=_is_encoded_state_leaf):
+        if not isinstance(leaf, EncodedStateLeaf):
+            continue
+        values = leaf.buffers[0]
+        if jnp.issubdtype(jnp.dtype(values.dtype), jnp.inexact):
+            nonfinite_value_count = nonfinite_value_count + jnp.sum(
+                ~jnp.isfinite(values), dtype=jnp.float32
+            )
+        if leaf.codec_id == "split" or len(leaf.buffers) < 2:
+            continue
+
+        scales = leaf.buffers[1]
+        scales_f32 = scales.astype(jnp.float32)
+        finite_scales = jnp.isfinite(scales_f32)
+        nonfinite_scale_count = nonfinite_scale_count + jnp.sum(
+            ~finite_scales, dtype=jnp.float32
+        )
+        zero_scale_num = zero_scale_num + jnp.sum(
+            finite_scales & (scales_f32 == jnp.float32(0.0)), dtype=jnp.float32
+        )
+        s_floor = _scale_floor_f32(scales.dtype)
+        floor_clamped_num = floor_clamped_num + jnp.sum(
+            finite_scales & (scales_f32 <= s_floor), dtype=jnp.float32
+        )
+        scale_denom = scale_denom + jnp.asarray(float(scales.size), dtype=jnp.float32)
+
+        meta = leaf.metadata()
+        zero_code = meta.get("zero_code", 0)
+        if (
+            leaf.codec_id == "companded"
+            and "group_axis" in meta
+            and "group_size" in meta
+        ):
+            ax = int(meta["group_axis"])
+            group_size = int(meta["group_size"])
+            shape = leaf.logical_shape
+            grouped_shape = (
+                *shape[:ax],
+                shape[ax] // group_size,
+                group_size,
+                *shape[ax + 1 :],
+            )
+            values_g = _reshard_for_grouping(values, ax, scales)
+            grouped = values_g.reshape(grouped_shape)
+            all_zero = jnp.all(
+                grouped == jnp.asarray(zero_code, dtype=values.dtype), axis=ax + 1
+            )
+            zero_group_num = zero_group_num + jnp.sum(all_zero, dtype=jnp.float32)
+            zero_group_denom = zero_group_denom + jnp.asarray(
+                float(all_zero.size), dtype=jnp.float32
+            )
+        elif leaf.codec_id == "blockwise8" and values.ndim == 2:
+            all_zero = jnp.all(
+                values == jnp.asarray(zero_code, dtype=values.dtype), axis=1
+            )
+            zero_group_num = zero_group_num + jnp.sum(all_zero, dtype=jnp.float32)
+            zero_group_denom = zero_group_denom + jnp.asarray(
+                float(all_zero.size), dtype=jnp.float32
+            )
+        elif scales.size > 0 and values.size > 0 and values.size % scales.size == 0:
+            if meta.get("packed") and values.dtype == jnp.uint8:
+                pad_last = int(meta.get("pad_last", 0))
+                if leaf.logical_shape and values.shape[-1] > 0:
+                    lanes = max(
+                        1, (leaf.logical_shape[-1] + pad_last) // values.shape[-1]
+                    )
+                else:
+                    lanes = 2
+                width = 8 // lanes
+                lane_mask = (1 << width) - 1
+                zc = int(zero_code) & lane_mask
+                full_byte = 0
+                for lane in range(lanes):
+                    full_byte |= zc << (lane * width)
+                is_zero = values == jnp.uint8(full_byte)
+                if pad_last > 0 and values.ndim > 0 and values.shape[-1] > 0:
+                    valid_lanes = max(0, lanes - pad_last)
+                    tail_byte = 0
+                    for lane in range(valid_lanes):
+                        tail_byte |= zc << (lane * width)
+                    is_zero = is_zero.at[..., -1].set(
+                        values[..., -1] == jnp.uint8(tail_byte)
+                    )
+            else:
+                is_zero = values == jnp.asarray(zero_code, dtype=values.dtype)
+            if scales.ndim == values.ndim and all(
+                v_dim % s_dim == 0
+                for v_dim, s_dim in zip(values.shape, scales.shape, strict=True)
+            ):
+                if jax.sharding.get_abstract_mesh().explicit_axes:
+                    v_sh = _parameter_sharding(is_zero)
+                    s_sh = _parameter_sharding(scales)
+                    if isinstance(v_sh, NamedSharding) and isinstance(
+                        s_sh, NamedSharding
+                    ):
+                        new_spec = tuple(
+                            None
+                            if (
+                                i < len(v_sh.spec)
+                                and v_sh.spec[i] is not None
+                                and (i >= len(s_sh.spec) or s_sh.spec[i] is None)
+                            )
+                            else part
+                            for i, part in enumerate(v_sh.spec)
+                        )
+                        if new_spec != v_sh.spec:
+                            is_zero = jax.sharding.reshard(
+                                is_zero, PartitionSpec(*new_spec)
+                            )
+                interleaved = []
+                reduce_axes = []
+                for axis_idx, (v_dim, s_dim) in enumerate(
+                    zip(values.shape, scales.shape, strict=True)
+                ):
+                    interleaved.extend((s_dim, v_dim // s_dim))
+                    reduce_axes.append(2 * axis_idx + 1)
+                all_zero = jnp.all(
+                    is_zero.reshape(tuple(interleaved)), axis=tuple(reduce_axes)
+                )
+            else:
+                if jax.sharding.get_abstract_mesh().explicit_axes:
+                    is_zero = jax.sharding.reshard(is_zero, PartitionSpec())
+                all_zero = jnp.all(is_zero.reshape(scales.size, -1), axis=1)
+            zero_group_num = zero_group_num + jnp.sum(all_zero, dtype=jnp.float32)
+            zero_group_denom = zero_group_denom + jnp.asarray(
+                float(all_zero.size), dtype=jnp.float32
+            )
+
+    if partition_axes is not None:
+        nonfinite_value_count = dist_reduce(
+            nonfinite_value_count, partition_axes, "sum"
+        )
+        nonfinite_scale_count = dist_reduce(
+            nonfinite_scale_count, partition_axes, "sum"
+        )
+        zero_scale_num = dist_reduce(zero_scale_num, partition_axes, "sum")
+        floor_clamped_num = dist_reduce(floor_clamped_num, partition_axes, "sum")
+        scale_denom = dist_reduce(scale_denom, partition_axes, "sum")
+        zero_group_num = dist_reduce(zero_group_num, partition_axes, "sum")
+        zero_group_denom = dist_reduce(zero_group_denom, partition_axes, "sum")
+
+    def _safe_ratio(num: jax.Array, denom: jax.Array) -> jax.Array:
+        return jnp.where(
+            denom > jnp.float32(0.0),
+            num / jnp.maximum(denom, jnp.float32(1.0)),
+            jnp.float32(0.0),
+        )
+
+    metrics: dict[str, jax.Array] = {
+        "nonfinite_value_count": nonfinite_value_count,
+        "nonfinite_scale_count": nonfinite_scale_count,
+        "zero_scale_fraction": _safe_ratio(zero_scale_num, scale_denom),
+        "floor_clamped_scale_fraction": _safe_ratio(floor_clamped_num, scale_denom),
+        "all_zero_group_fraction": _safe_ratio(zero_group_num, zero_group_denom),
+    }
+
+    if master_residuals is not None:
+        sat_num = zero
+        sat_denom = zero
+        for residual in jax.tree.leaves(master_residuals, is_leaf=lambda x: x is None):
+            if residual is None or not hasattr(residual, "dtype"):
+                continue
+            sat_num = sat_num + jnp.sum(
+                jnp.abs(residual.astype(jnp.int32)) == jnp.int32(127),
+                dtype=jnp.float32,
+            )
+            sat_denom = sat_denom + jnp.asarray(float(residual.size), dtype=jnp.float32)
+        if partition_axes is not None:
+            sat_num = dist_reduce(sat_num, partition_axes, "sum")
+            sat_denom = dist_reduce(sat_denom, partition_axes, "sum")
+        metrics["split_residual_saturation_fraction"] = _safe_ratio(sat_num, sat_denom)
+
+    return metrics
+
+
 def _real_components_f32(value: Any) -> jax.Array:
     value = jnp.asarray(value)
     if jnp.issubdtype(value.dtype, jnp.complexfloating):
@@ -438,7 +781,36 @@ def _real_components_f32(value: Any) -> jax.Array:
     return value.astype(jnp.float32)
 
 
-def _summarize_leaf(path: tuple[Any, ...], leaf: Any) -> StateLeafSummary | None:
+def _lookup_codec_plan(
+    tokens: tuple[str, ...],
+    category: str,
+    codec_leaf_plans: Mapping[str, Any] | None,
+) -> Mapping[str, Any] | None:
+    if not codec_leaf_plans or category not in ("first_moment", "second_moment"):
+        return None
+    role = "mu" if category == "first_moment" else "nu"
+    for idx, tok in enumerate(tokens):
+        if tok in _MOMENT_PATH_MARKERS:
+            param_key = _format_tokens(tokens[idx + 1 :])
+            entry = codec_leaf_plans.get(param_key)
+            if entry is not None:
+                return entry.get(role)
+    return None
+
+
+def _encoded_leaf_placement(leaf: EncodedStateLeaf) -> str:
+    placements = {_placement_from_array(buf) for buf in leaf.buffers}
+    if len(placements) == 1:
+        return next(iter(placements))
+    return "mixed_placement"
+
+
+def _summarize_leaf(
+    path: tuple[Any, ...],
+    leaf: Any,
+    *,
+    codec_leaf_plans: Mapping[str, Any] | None = None,
+) -> StateLeafSummary | None:
     if leaf is None or _is_masked_node(leaf):
         return None
     tokens = _path_tokens(path)
@@ -446,19 +818,28 @@ def _summarize_leaf(path: tuple[Any, ...], leaf: Any) -> StateLeafSummary | None
     group = _group_from_tokens(tokens)
     category = _category_from_tokens(tokens)
     storage = _storage_from_tokens(tokens, leaf)
-    if isinstance(leaf, QuantizedBlocks):
+    if isinstance(leaf, EncodedStateLeaf):
+        meta = leaf.metadata()
+        raw_axis = meta.get("group_axis")
+        group_axis = int(raw_axis) if raw_axis is not None else None
+        buf_dtypes = ",".join(buf.dtype.name for buf in leaf.buffers)
         return StateLeafSummary(
             path=path_text,
             category=category,
-            shape=leaf.shape,
-            dtype=f"{leaf.values.dtype.name}+scale:{leaf.scales.dtype.name}",
-            bytes=quantized_nbytes(leaf),
+            shape=leaf.logical_shape,
+            dtype=f"{leaf.codec_id}({buf_dtypes})",
+            bytes=leaf.nbytes,
             group=group,
             storage=storage,
-            placement=_placement_from_array(leaf.values),
+            placement=_encoded_leaf_placement(leaf),
+            codec_id=leaf.codec_id,
+            group_axis=group_axis,
+            fallback_reason=None,
         )
     if not hasattr(leaf, "shape") or not hasattr(leaf, "dtype"):
         return None
+    plan_entry = _lookup_codec_plan(tokens, category, codec_leaf_plans)
+    fallback_reason = None if plan_entry is None else plan_entry.get("fallback_reason")
     return StateLeafSummary(
         path=path_text,
         category=category,
@@ -468,6 +849,9 @@ def _summarize_leaf(path: tuple[Any, ...], leaf: Any) -> StateLeafSummary | None
         group=group,
         storage=storage,
         placement=_placement_from_array(leaf),
+        codec_id=None,
+        group_axis=None,
+        fallback_reason=fallback_reason,
     )
 
 
@@ -475,16 +859,7 @@ def _with_estimated_placement(
     leaf: StateLeafSummary,
     bundle: OptimizerBundle,
 ) -> StateLeafSummary:
-    return StateLeafSummary(
-        path=leaf.path,
-        category=leaf.category,
-        shape=leaf.shape,
-        dtype=leaf.dtype,
-        bytes=leaf.bytes,
-        group=leaf.group,
-        storage=leaf.storage,
-        placement=_estimated_placement(leaf.bytes, bundle),
-    )
+    return replace(leaf, placement=_estimated_placement(leaf.bytes, bundle))
 
 
 def _placement_from_array(value: Any) -> str:
@@ -522,38 +897,6 @@ def _plan_trainable_leaves(
         )
         if leaf is not None
     )
-
-
-def _estimate_adamw8_moment_leaves(
-    trainable: Any,
-    labels: Any,
-    bundle: OptimizerBundle,
-) -> tuple[StateLeafSummary, ...]:
-    quantization = bundle.quantization_config
-    leaves = []
-    for estimate in estimate_adamw8_moment_leaves(
-        trainable,
-        labels,
-        bundle.report.groups,
-        quantization,
-    ):
-        path_text = _format_tokens(_path_tokens(estimate.path))
-        for category, suffix in (
-            ("first_moment", "mu"),
-            ("second_moment", "nu"),
-        ):
-            leaves.append(
-                StateLeafSummary(
-                    path=f"{path_text}/moment:{suffix}",
-                    category=category,
-                    shape=estimate.shape,
-                    dtype=estimate.dtype,
-                    bytes=estimate.bytes,
-                    group=estimate.group,
-                    storage=estimate.storage,
-                )
-            )
-    return tuple(leaves)
 
 
 def _estimate_moment_leaves(
@@ -752,8 +1095,8 @@ def _category_from_tokens(tokens: tuple[str, ...]) -> str:
 
 
 def _storage_from_tokens(tokens: tuple[str, ...], leaf: Any) -> str:
-    if isinstance(leaf, QuantizedBlocks):
-        return "blockwise_int8"
+    if _is_encoded_state_leaf(leaf):
+        return "encoded"
     if "attr:Qs_preconditioners" in tokens:
         if len(leaf.shape) == 1:
             return "diagonal_factor"
@@ -790,6 +1133,7 @@ __all__ = (
     "OptimizerStateMemoryEstimate",
     "OptimizerStateMemorySummary",
     "StateLeafSummary",
+    "codec_state_health",
     "estimate_optimizer_state_memory",
     "low_precision_update_metrics",
     "optimizer_state_memory_summary",

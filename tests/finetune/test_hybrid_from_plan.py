@@ -238,9 +238,6 @@ def test_muon_config_round_trip():
     encoded = muon.to_dict()
     assert {"ns_iters", "beta1"} <= encoded.keys()
     assert axft.MuonConfig.from_dict(encoded) == muon
-    encoded["ns_steps"] = encoded.pop("ns_iters")
-    encoded["beta"] = encoded.pop("beta1")
-    assert axft.MuonConfig.from_dict(encoded) == muon
 
 
 def test_muon_manifest_marks_auxinax_profile_and_benchmark_gate():

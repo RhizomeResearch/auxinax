@@ -239,7 +239,7 @@ work out of the box; pass `state_policy="frozen"` (or `"microbatch_sequential"` 
 | ------------------------- | ----------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
 | `optimizer_state`         | The bundle's Optax state                                                                              | `bundle.init` on the masters when they exist, else on `trainable` |
 | `model_state`             | Mutable model state such as BatchNorm statistics                                                      | `None`                                                            |
-| `master_params`           | Float32 masters; `None` when the policy keeps none                                                    | `axft.make_master_params(trainable, bundle.precision_config)`     |
+| `master_params`           | Float32 masters (`"auto"` / `"always"`), `int8` residuals (`"split"`), or `None` (`"never"`)          | `axft.make_master_params(trainable, bundle.precision_config)`     |
 | `accumulation`            | An `axft.AccumulationState` that tracks the window position only; the optimizer state holds gradients | Empty window                                                      |
 | `loss_scale`              | `axft.LossScaleState(loss_scale, growth_tracker)`, or `None` without loss scaling                     | `axft.init_loss_scale_state(bundle.precision_config)`             |
 | `counters`                | `axft.StepCounters`                                                                                   | `axft.init_step_counters()`, all zero                             |

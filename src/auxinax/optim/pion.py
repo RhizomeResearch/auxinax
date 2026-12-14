@@ -28,10 +28,17 @@ from typing import Any, NamedTuple, cast
 import jax
 import jax.numpy as jnp
 import optax
-from optax._src import utils
 
+from auxinax._storage import _needs_bf16_stochastic_key
 from auxinax.optim._tensor_factors import auto_partition_matrix_update, factor_sharding
 from auxinax.optim.adam import adamw
+from auxinax.optim.codecs import (
+    MomentStorage,
+    StateCodec,
+    _is_encoded_state_leaf,
+    _is_state_or_aux_leaf,
+    _resolve_moment_storage,
+)
 from auxinax.optim.dimension_numbers import (
     MatrixDimensionNumbers,
     WeightDimNumOrFn,
@@ -70,7 +77,7 @@ class ScaleByPionState(NamedTuple):
 def _zeros_for_pion(
     param: Any,
     dim_nums: MatrixDimensionNumbers | None,
-    dtype: jax.typing.DTypeLike,
+    mu_storage: MomentStorage,
     second_moment: bool,
 ) -> tuple[Any, Any, Any, Any]:
     if isinstance(param, optax.MaskedNode):
@@ -86,12 +93,32 @@ def _zeros_for_pion(
     reshape_fn, _ = _compute_matrix_reshape(param, dim_nums)
     matrix = reshape_fn(param)
     batch, rows, cols = matrix.shape
+    if isinstance(mu_storage, StateCodec):
+        in_struct = jax.ShapeDtypeStruct(
+            (batch, cols, cols),
+            jnp.float32,
+            sharding=factor_sharding(matrix, 0, 2, None),
+        )
+        out_struct = jax.ShapeDtypeStruct(
+            (batch, rows, rows),
+            jnp.float32,
+            sharding=factor_sharding(matrix, 0, 1, None),
+        )
+        m_in = mu_storage.init_leaf(in_struct, role="mu")
+        v_in = mu_storage.init_leaf(in_struct, role="nu") if second_moment else None
+        m_out = mu_storage.init_leaf(out_struct, role="mu")
+        v_out = mu_storage.init_leaf(out_struct, role="nu") if second_moment else None
+        return m_in, v_in, m_out, v_out
     m_in = jnp.zeros(
-        (batch, cols, cols), dtype=dtype, device=factor_sharding(matrix, 0, 2, None)
+        (batch, cols, cols),
+        dtype=mu_storage,
+        device=factor_sharding(matrix, 0, 2, None),
     )
     v_in = jnp.zeros_like(m_in) if second_moment else None
     m_out = jnp.zeros(
-        (batch, rows, rows), dtype=dtype, device=factor_sharding(matrix, 0, 1, None)
+        (batch, rows, rows),
+        dtype=mu_storage,
+        device=factor_sharding(matrix, 0, 1, None),
     )
     v_out = jnp.zeros_like(m_out) if second_moment else None
     return m_in, v_in, m_out, v_out
@@ -163,6 +190,11 @@ def _pion_matrix_update(
     count: jax.Array,
     precision: jax.lax.PrecisionLike,
     momentum_accumulator: MomentumAccumulator,
+    codec: StateCodec | None = None,
+    key_m_in: jax.Array | None = None,
+    key_v_in: jax.Array | None = None,
+    key_m_out: jax.Array | None = None,
+    key_v_out: jax.Array | None = None,
 ) -> tuple[Any, Any, Any, Any, Any]:
     if isinstance(param, optax.MaskedNode) or isinstance(grad, optax.MaskedNode):
         node = optax.MaskedNode()
@@ -180,13 +212,33 @@ def _pion_matrix_update(
     G_out = G_out - jnp.swapaxes(G_out, -1, -2)
 
     grad_scale = _momentum_grad_scale(b1, momentum_accumulator)
-    m_in = b1 * m_in_prev.astype(jnp.float32) + grad_scale * G_in
-    m_out = b1 * m_out_prev.astype(jnp.float32) + grad_scale * G_out
+    m_in_prev_f32 = (
+        codec.decode_leaf(m_in_prev, role="mu")
+        if codec is not None
+        else m_in_prev.astype(jnp.float32)
+    )
+    m_out_prev_f32 = (
+        codec.decode_leaf(m_out_prev, role="mu")
+        if codec is not None
+        else m_out_prev.astype(jnp.float32)
+    )
+    m_in = b1 * m_in_prev_f32 + grad_scale * G_in
+    m_out = b1 * m_out_prev_f32 + grad_scale * G_out
     v_in = v_out = None
     A_in, A_out = -m_in, -m_out
     if b2 is not None:
-        v_in = b2 * v_in_prev.astype(jnp.float32) + (1.0 - b2) * jnp.square(G_in)
-        v_out = b2 * v_out_prev.astype(jnp.float32) + (1.0 - b2) * jnp.square(G_out)
+        v_in_prev_f32 = (
+            codec.decode_leaf(v_in_prev, role="nu")
+            if codec is not None
+            else v_in_prev.astype(jnp.float32)
+        )
+        v_out_prev_f32 = (
+            codec.decode_leaf(v_out_prev, role="nu")
+            if codec is not None
+            else v_out_prev.astype(jnp.float32)
+        )
+        v_in = b2 * v_in_prev_f32 + (1.0 - b2) * jnp.square(G_in)
+        v_out = b2 * v_out_prev_f32 + (1.0 - b2) * jnp.square(G_out)
         A_in /= jnp.sqrt(v_in) + eps
         A_out /= jnp.sqrt(v_out) + eps
 
@@ -220,11 +272,27 @@ def _pion_matrix_update(
     def finish(W_new):
         return inverse_fn(W_new - W).astype(param.dtype)
 
+    if codec is not None:
+        m_in_out = codec.encode_leaf(m_in, m_in_prev, role="mu", key=key_m_in)
+        m_out_out = codec.encode_leaf(m_out, m_out_prev, role="mu", key=key_m_out)
+        v_in_out = (
+            codec.encode_leaf(v_in, v_in_prev, role="nu", key=key_v_in)
+            if v_in is not None
+            else None
+        )
+        v_out_out = (
+            codec.encode_leaf(v_out, v_out_prev, role="nu", key=key_v_out)
+            if v_out is not None
+            else None
+        )
+    else:
+        m_in_out, v_in_out, m_out_out, v_out_out = m_in, v_in, m_out, v_out
+
     if alternating:
         # The update is completed for all leaves at once by _alternate_sides.
         step = _AlternatingStep(W, out_step, in_step, finish)
-        return step, m_in, v_in, m_out, v_out
-    return finish(bilateral_step()), m_in, v_in, m_out, v_out
+        return step, m_in_out, v_in_out, m_out_out, v_out_out
+    return finish(bilateral_step()), m_in_out, v_in_out, m_out_out, v_out_out
 
 
 def scale_by_pion(
@@ -234,7 +302,7 @@ def scale_by_pion(
     rms_constant: float = 0.2,
     eps: float = 1e-8,
     alternating: bool = False,
-    mu_dtype: jax.typing.DTypeLike | None = None,
+    mu_dtype: MomentStorage = None,
     momentum_accumulator: MomentumAccumulator = "ema",
     weight_dimension_numbers: WeightDimNumOrFn | None = None,
     precision: jax.lax.PrecisionLike = jax.lax.Precision.HIGHEST,
@@ -253,17 +321,21 @@ def scale_by_pion(
         _validate_beta_static_scalar("b2", b2)
     _validate_positive_static_scalar("rms_constant", rms_constant)
     _validate_positive_static_scalar("eps", eps)
-    canonical_mu_dtype = cast(
-        jax.typing.DTypeLike,
-        jnp.float32 if mu_dtype is None else utils.canonicalize_dtype(mu_dtype),
+    resolved_mu_storage = _resolve_moment_storage(
+        mu_dtype,
+        allow_ema_codec=False,
+        allow_split_codec=True,
+        caller="pion",
     )
+    codec = resolved_mu_storage if isinstance(resolved_mu_storage, StateCodec) else None
+    is_pion_leaf = lambda x: _is_dimension_numbers_leaf(x) or _is_encoded_state_leaf(x)
 
     def init_fn(params):
         _require_trainable_tree(params, caller="scale_by_pion")
         state_key = _fresh_prng_key(key)
         dim_nums = _get_dimension_numbers(weight_dimension_numbers, params)
         states = jax.tree.map(
-            lambda p, d: _zeros_for_pion(p, d, canonical_mu_dtype, b2 is not None),
+            lambda p, d: _zeros_for_pion(p, d, resolved_mu_storage, b2 is not None),
             params,
             dim_nums,
             is_leaf=_is_dimension_numbers_leaf,
@@ -305,6 +377,104 @@ def scale_by_pion(
                 "a `weight_dimension_numbers` tree that marks every updated leaf."
             )
 
+        if codec is not None:
+            m_in_leaves, treedef = jax.tree.flatten(state.m_in, is_leaf=is_pion_leaf)
+            n_leaves = len(m_in_leaves)
+
+            def _has_bf16_fallback(tree: Any) -> bool:
+                return any(
+                    (not _is_state_or_aux_leaf(leaf))
+                    and hasattr(leaf, "dtype")
+                    and leaf.dtype == jnp.bfloat16
+                    for leaf in jax.tree.leaves(tree, is_leaf=is_pion_leaf)
+                )
+
+            need_m_key = (
+                codec.needs_prng_key("mu")
+                or _has_bf16_fallback(state.m_in)
+                or _has_bf16_fallback(state.m_out)
+            )
+            need_v_key = b2 is not None and (
+                codec.needs_prng_key("nu")
+                or _has_bf16_fallback(state.v_in)
+                or _has_bf16_fallback(state.v_out)
+            )
+            active_slots = (2 if need_m_key else 0) + (2 if need_v_key else 0)
+            if active_slots > 0 and n_leaves > 0:
+                splits = jax.random.split(cast(jax.Array, state.key), 1 + active_slots)
+                next_key = splits[0]
+                cursor = 1
+                if need_m_key:
+                    km_in = list(jax.random.split(splits[cursor], n_leaves))
+                    km_out = list(jax.random.split(splits[cursor + 1], n_leaves))
+                    cursor += 2
+                else:
+                    km_in = km_out = [None] * n_leaves
+                if need_v_key:
+                    kv_in = list(jax.random.split(splits[cursor], n_leaves))
+                    kv_out = list(jax.random.split(splits[cursor + 1], n_leaves))
+                else:
+                    kv_in = kv_out = [None] * n_leaves
+            else:
+                next_key = state.key
+                km_in = km_out = kv_in = kv_out = [None] * n_leaves
+
+            km_in_tree = jax.tree.unflatten(treedef, km_in)
+            kv_in_tree = jax.tree.unflatten(treedef, kv_in)
+            km_out_tree = jax.tree.unflatten(treedef, km_out)
+            kv_out_tree = jax.tree.unflatten(treedef, kv_out)
+
+            out = jax.tree.map(
+                lambda g, p, mi, vi, mo, vo, d, kmi, kvi, kmo, kvo: _pion_matrix_update(
+                    g,
+                    p,
+                    mi,
+                    vi,
+                    mo,
+                    vo,
+                    d,
+                    learning_rate,
+                    b1,
+                    b2,
+                    rms_constant,
+                    eps,
+                    alternating,
+                    state.count,
+                    precision,
+                    momentum_accumulator,
+                    codec=codec,
+                    key_m_in=kmi,
+                    key_v_in=kvi,
+                    key_m_out=kmo,
+                    key_v_out=kvo,
+                ),
+                updates,
+                params,
+                state.m_in,
+                state.v_in,
+                state.m_out,
+                state.v_out,
+                dim_nums,
+                km_in_tree,
+                kv_in_tree,
+                km_out_tree,
+                kv_out_tree,
+                is_leaf=is_pion_leaf,
+            )
+            new_updates, m_in, v_in, m_out, v_out = _unzip_leaf_tuple_tree(
+                out, 5, like=updates, is_leaf=is_pion_leaf
+            )
+            if alternating:
+                new_updates = _alternate_sides(new_updates, count_inc)
+            return new_updates, ScaleByPionState(
+                count=count_inc,
+                m_in=m_in,
+                v_in=v_in,
+                m_out=m_out,
+                v_out=v_out,
+                key=next_key,
+            )
+
         out = jax.tree.map(
             lambda g, p, mi, vi, mo, vo, d: _pion_matrix_update(
                 g,
@@ -331,29 +501,30 @@ def scale_by_pion(
             state.m_out,
             state.v_out,
             dim_nums,
-            is_leaf=_is_dimension_numbers_leaf,
+            is_leaf=is_pion_leaf,
         )
 
         new_updates, m_in, v_in, m_out, v_out = _unzip_leaf_tuple_tree(
-            out, 5, like=updates, is_leaf=_is_dimension_numbers_leaf
+            out, 5, like=updates, is_leaf=is_pion_leaf
         )
         if alternating:
             new_updates = _alternate_sides(new_updates, count_inc)
 
-        if canonical_mu_dtype == jnp.bfloat16:
-            key, sr_in, sr_vin, sr_out, sr_vout = jax.random.split(
+        float_mu_dtype = cast(jnp.dtype, resolved_mu_storage)
+        if _needs_bf16_stochastic_key(float_mu_dtype):
+            next_key, sr_in, sr_vin, sr_out, sr_vout = jax.random.split(
                 cast(jax.Array, state.key), 5
             )
-            m_in = _tree_stochastic_cast(m_in, canonical_mu_dtype, sr_in)
-            v_in = _tree_stochastic_cast(v_in, canonical_mu_dtype, sr_vin)
-            m_out = _tree_stochastic_cast(m_out, canonical_mu_dtype, sr_out)
-            v_out = _tree_stochastic_cast(v_out, canonical_mu_dtype, sr_vout)
+            m_in = _tree_stochastic_cast(m_in, float_mu_dtype, sr_in)
+            v_in = _tree_stochastic_cast(v_in, float_mu_dtype, sr_vin)
+            m_out = _tree_stochastic_cast(m_out, float_mu_dtype, sr_out)
+            v_out = _tree_stochastic_cast(v_out, float_mu_dtype, sr_vout)
         else:
-            key = state.key
-            m_in = _cast_state_tree(m_in, canonical_mu_dtype)
-            v_in = _cast_state_tree(v_in, canonical_mu_dtype)
-            m_out = _cast_state_tree(m_out, canonical_mu_dtype)
-            v_out = _cast_state_tree(v_out, canonical_mu_dtype)
+            next_key = state.key
+            m_in = _cast_state_tree(m_in, float_mu_dtype)
+            v_in = _cast_state_tree(v_in, float_mu_dtype)
+            m_out = _cast_state_tree(m_out, float_mu_dtype)
+            v_out = _cast_state_tree(v_out, float_mu_dtype)
 
         return new_updates, ScaleByPionState(
             count=count_inc,
@@ -361,7 +532,7 @@ def scale_by_pion(
             v_in=v_in,
             m_out=m_out,
             v_out=v_out,
-            key=key,
+            key=next_key,
         )
 
     return optax.GradientTransformation(init_fn, update_fn)
@@ -374,7 +545,7 @@ def pion(
     rms_constant: float = 0.2,
     eps: float = 1e-8,
     alternating: bool = False,
-    mu_dtype: jax.typing.DTypeLike | None = None,
+    mu_dtype: MomentStorage = None,
     momentum_accumulator: MomentumAccumulator = "ema",
     weight_decay: optax.ScalarOrSchedule = 0.0,
     weight_decay_mask: Any | Callable[[optax.Params], Any] | None = None,

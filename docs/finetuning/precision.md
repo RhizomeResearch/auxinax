@@ -127,14 +127,169 @@ The rounding keys come from a checkpointed RNG stream in the step state that adv
 resumed run continues exactly. `axft.fp16_mixed_precision()` is the third preset: FP16 parameters with float32 masters
 and dynamic [loss scaling](#loss-scaling).
 
+## BF16 parameters with 24-bit split masters and companded moments
+
+When 4 B/param float32 masters are too large, but pure 2 B/param BF16 stochastic rounding needs extra precision or
+deterministic replay, use `axft.bf16_split_master_precision()` (`master_params="split"`). Each BF16 weight keeps only a
+1 B `int8` half-shifted ULP error-compensation residual in `FineTuneStepState.master_params` (3 B/param total for 24-bit
+effective precision, while `>= float32` leaves like norms/biases keep `None` residuals). Pair it with
+`axft.StateQuantizationConfig(enabled=True, codec="companded")` (~1.0625 B/elem per moment) to drop AdamW
+parameter+master+state storage from **14 B/param** down to **~5.125 B/param**:
+
+```python docs-test:requires=meristax,equinox
+import auxinax as ax
+
+# Convert original float32 weights into (visible BF16, int8 residual) without losing step-0 precision.
+split_visible, split_residuals = axft.split_bf16_params(
+    fp32_plan.trainable, template=plan.trainable
+)
+split_optim = axft.adamw_from_plan(
+    plan,
+    total_steps=20,
+    base_lr=3e-3,
+    precision=axft.bf16_split_master_precision(stochastic_rounding=False),
+    state_quantization=axft.StateQuantizationConfig(
+        enabled=True,
+        codec=ax.CompandedCodec(group_size=32, min_size=256),
+    ),
+)
+print(split_optim.report.precision)
+
+split_state = axft.init_finetune_step_state(
+    split_optim,
+    split_visible,
+    master_params=split_residuals,
+    rng_seed=0,
+)
+split_step = eqx.filter_jit(axft.make_finetune_update_step(loss_fn, split_optim))
+trainable_s = split_visible
+split_losses = []
+for _ in range(20):
+    trainable_s, split_state, info_s = split_step(
+        trainable_s, split_state, plan.frozen, images, labels
+    )
+    split_losses.append(float(info_s.value))
+
+# Reconstruct 24-bit weights for export/eval and inspect codec + split residual health.
+weights_24 = axft.reconstruct_split_params(trainable_s, split_state.master_params)
+health = axft.codec_state_health(
+    split_state.optimizer_state, master_residuals=split_state.master_params
+)
+print(
+    f"split+companded loss {split_losses[0]:.3f} -> {split_losses[-1]:.3f}",
+    f"sat={float(health['split_residual_saturation_fraction']):.3f}",
+)
+assert split_losses[-1] < split_losses[0]
+assert int(health["nonfinite_scale_count"]) == 0
+```
+
+Pass `stochastic_rounding=True` to `bf16_split_master_precision` when training with tiny learning-rate tails where
+sub-24-bit updates benefit from unbiased stochastic residual rounding. Note that `master_params="split"` is rejected on
+BF16 QAT latent weights (`FakeQuantized` / `"quant.latent"` tags—keep QAT latent weights in FP32) and on
+`ScheduleFreeConfig`, while QLoRA setups (frozen quantized base + BF16 LoRA adapters) are fully supported.
+
+### Loading real vision datasets
+
+In production fine-tuning, replace the synthetic `(images, labels)` tensors above with batches streamed from your
+dataset loader and cast input batches to BF16 on device. The helper below shows the batch-iterator pattern runnable on
+NumPy/JAX arrays, followed by drop-in loaders for HuggingFace `datasets` (e.g., CIFAR-10 / Fashion-MNIST / Food-101 /
+ImageNet) and Google `grain` (see also the local CIFAR-10 / Fashion-MNIST benchmark setup in
+[benchmark notes](../../benchmarks/finetuning/README.md#cifar-10-convolution-comparisons)):
+
+```python docs-test:requires=meristax,equinox
+import numpy as np
+
+
+def iter_array_batches(x_np, y_np, *, batch_size, seed=0):
+    rng = np.random.default_rng(seed)
+    order = rng.permutation(len(x_np))
+    for start in range(0, len(order) - batch_size + 1, batch_size):
+        idx = order[start : start + batch_size]
+        yield (
+            jnp.asarray(x_np[idx], dtype=jnp.bfloat16),
+            jnp.asarray(y_np[idx], dtype=jnp.int32),
+        )
+
+
+x_host = np.asarray(images, dtype=np.float32)
+y_host = np.asarray(labels, dtype=np.int32)
+for batch_x, batch_y in iter_array_batches(x_host, y_host, batch_size=8, seed=0):
+    trainable_s, split_state, info_s = split_step(
+        trainable_s, split_state, plan.frozen, batch_x, batch_y
+    )
+assert bool(info_s.update_applied)
+```
+
+```python docs-test:skip
+# Example 1: HuggingFace `datasets` (e.g., CIFAR-10 or ImageNet-1k) with CHW normalization.
+from datasets import load_dataset
+import numpy as np
+
+MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)[:, None, None]
+STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)[:, None, None]
+
+
+def preprocess_one(image):
+    arr = np.asarray(image.convert("RGB").resize((224, 224)), dtype=np.float32) / 255.0
+    return (arr.transpose(2, 0, 1) - MEAN) / STD  # CHW for Meristax ViTs
+
+
+def preprocess_hf(batch):
+    imgs = np.stack([preprocess_one(im) for im in batch["img"]])
+    return {"image": imgs, "label": np.asarray(batch["label"], dtype=np.int32)}
+
+
+raw_ds = load_dataset("uoft-cs/cifar10", split="train")
+hf_ds = raw_ds.with_transform(preprocess_hf)
+for batch in hf_ds.shuffle(seed=0).iter(batch_size=64, drop_last_batch=True):
+    imgs = jnp.asarray(batch["image"], dtype=jnp.bfloat16)
+    lbls = jnp.asarray(batch["label"], dtype=jnp.int32)
+    trainable_s, split_state, info_s = split_step(
+        trainable_s, split_state, plan.frozen, imgs, lbls
+    )
+
+# Example 2: Google `grain` deterministic multi-worker loader (per-example MapTransform + Batch).
+import grain.python as grain
+
+
+class PreprocessImage(grain.MapTransform):
+    def map(self, record):
+        return {
+            "image": preprocess_one(record["img"]),
+            "label": np.int32(record["label"]),
+        }
+
+
+sampler = grain.IndexSampler(
+    num_records=len(raw_ds),
+    shuffle=True,
+    seed=0,
+    num_epochs=1,
+    shard_options=grain.NoSharding(),
+)
+loader = grain.DataLoader(
+    data_source=raw_ds,
+    sampler=sampler,
+    operations=[PreprocessImage(), grain.Batch(batch_size=64, drop_remainder=True)],
+    worker_count=4,
+)
+for batch in loader:
+    imgs = jnp.asarray(batch["image"], dtype=jnp.bfloat16)
+    lbls = jnp.asarray(batch["label"], dtype=jnp.int32)
+    trainable_s, split_state, info_s = split_step(
+        trainable_s, split_state, plan.frozen, imgs, lbls
+    )
+```
+
 ## Modes
 
-| `report.precision.mode`  | Trainable storage    | Where updates accumulate                                                    | Extra bytes per parameter | Preset                                             |
-| ------------------------ | -------------------- | --------------------------------------------------------------------------- | ------------------------- | -------------------------------------------------- |
-| `full_precision`         | float32 or wider     | The parameters                                                              | 0                         | `PrecisionConfig()`                                |
-| `master_mixed_precision` | BF16/FP16 model copy | Float32 masters, cast back to the model dtype with round-to-nearest         | 4                         | `bf16_mixed_precision()`, `fp16_mixed_precision()` |
-| `master_free_stochastic` | BF16                 | The BF16 parameters, through stochastic rounding of each float32 update sum | 0                         | `bf16_master_free_precision()`                     |
-| `master_free_nearest`    | BF16/FP16            | The parameters with round-to-nearest; updates below half a spacing vanish   | 0                         | `PrecisionConfig(master_params="never")`           |
+| `report.precision.mode`  | Trainable storage    | Where updates accumulate                                                                 | Extra bytes per parameter (masters + AdamW moments) | Preset                                                                    |
+| ------------------------ | -------------------- | ---------------------------------------------------------------------------------------- | --------------------------------------------------- | ------------------------------------------------------------------------- |
+| `full_precision`         | float32 or wider     | The parameters                                                                           | 0 + 8 = 8 B (12 B total)                            | `PrecisionConfig()`                                                       |
+| `master_mixed_precision` | BF16/FP16 model copy | Float32 masters, cast back to the model dtype with round-to-nearest                      | 4 + 8 = 12 B (14 B total)                           | `bf16_mixed_precision()`, `fp16_mixed_precision()`                        |
+| `master_split_bf16`      | BF16                 | 24-bit `(bf16, int8)` split weights (1 B `int8` residuals; optional stochastic rounding) | 1 + 2.125 = 3.125 B (~5.125 B total with companded) | `bf16_split_master_precision()` + `StateQuantizationConfig(enabled=True)` |
+| `master_free_stochastic` | BF16                 | The BF16 parameters, through stochastic rounding of each float32 update sum              | 0 + 2.125 = 2.125 B (~4.125 B total with companded) | `bf16_master_free_precision()`                                            |
+| `master_free_nearest`    | BF16/FP16            | The parameters with round-to-nearest; updates below half a spacing vanish                | 0 + 8 = 8 B (10 B total)                            | `PrecisionConfig(master_params="never")`                                  |
 
 With float32 masters, the cast-back does not need stochastic rounding: the masters keep every residual update, and the
 model copy is only a rounded view of them, so `cast_back` supports only `"nearest"`. Stochastic rounding replaces the
@@ -252,18 +407,18 @@ policy keeps masters but the checkpoint omits them, and requires the RNG streams
 
 ## Field semantics
 
-| Field                          | Effect                                                                                                                                                                     |
-| ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `expected_model_compute_dtype` | Recorded metadata. Auxinax never casts the model; the trainable tree's dtypes define the model copy.                                                                       |
-| `gradient_dtype`               | Gradients are cast to this dtype after unscaling, before the optimizer.                                                                                                    |
-| `accumulation_dtype`           | Must equal `AccumulationConfig.accumulate_dtype`.                                                                                                                          |
-| `master_params`                | `"auto"`, `"always"`, or `"never"`.                                                                                                                                        |
-| `master_param_dtype`           | At least float32 when masters are kept.                                                                                                                                    |
-| `moment_dtype`                 | Moment storage (overridden to FP32 on `"quant.scale"` / `"quant.zero_point"` groups). `report.precision.moment_rounding` states whether BF16 moments round stochastically. |
-| `preconditioner_dtype`         | Kron preconditioner storage; other optimizers reject a non-float32 value.                                                                                                  |
-| `update_compute_dtype`         | Float32 only; Auxinax optimizers compute updates in float32.                                                                                                               |
-| `cast_back`                    | `"nearest"` only.                                                                                                                                                          |
-| `parameter_rounding`           | `"nearest"` or `"stochastic"`; `"stochastic"` requires `master_params="never"` and BF16 parameters.                                                                        |
+| Field                          | Effect                                                                                                                                    |
+| ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `expected_model_compute_dtype` | Recorded metadata. Auxinax never casts the model; the trainable tree's dtypes define the model copy.                                      |
+| `gradient_dtype`               | Gradients are cast to this dtype after unscaling, before the optimizer.                                                                   |
+| `accumulation_dtype`           | Must equal `AccumulationConfig.accumulate_dtype`.                                                                                         |
+| `master_params`                | `"auto"`, `"always"`, `"never"`, or `"split"` (`int8` residuals on BF16 leaves, `None` on `>= float32`).                                  |
+| `master_param_dtype`           | At least float32 when masters are kept (must be `float32` under `"split"`).                                                               |
+| `moment_dtype`                 | Moment storage (overridden to FP32 on `"quant.scale"` / `"quant.zero_point"` groups; inherited by codecs whose `fallback_dtype is None`). |
+| `preconditioner_dtype`         | Kron preconditioner storage; other optimizers reject a non-float32 value.                                                                 |
+| `update_compute_dtype`         | Float32 only; Auxinax optimizers compute updates in float32.                                                                              |
+| `cast_back`                    | `"nearest"` (`report.precision.cast_back` reports `"split_bf16_int8"` under `master_params="split"`).                                     |
+| `parameter_rounding`           | `"nearest"` or `"stochastic"`; `"stochastic"` requires `master_params in {"never", "split"}` and BF16 parameters.                         |
 
 Builders accept a full `precision=PrecisionConfig(...)`. Their `moment_dtype` and `preconditioner_dtype` arguments are
 shorthands for the same fields and must agree with `precision` when both are given.
@@ -271,10 +426,14 @@ shorthands for the same fields and must agree with `precision` when both are giv
 ## Diagnostics
 
 - `optimizer_state_memory_summary(optim, state, master_params=state.master_params)` and
-  `estimate_optimizer_state_memory(plan, optim, include_master_params=True)` count masters under `"master_params"`.
-- `low_precision_update_metrics(params, updates, storage_dtype=None)` returns parameter and update RMS, their ratio, and
-  `below_half_spacing_fraction`: the fraction of nonzero updates that round-to-nearest storage would discard. It is
-  JIT-compatible.
+  `estimate_optimizer_state_memory(plan, optim, include_master_params=True)` count masters (including `1 B/elem` split
+  `int8` residuals) under `"master_params"`.
+- `low_precision_update_metrics(params, updates, storage_dtype=None, master_residuals=None)` returns parameter and
+  update RMS, their ratio, and `below_half_spacing_fraction` (using 24-bit split spacing when `master_residuals` is
+  supplied). It is JIT-compatible.
+- `codec_state_health(state, master_residuals=None, partition_axes=None)` reports non-finite value/scale counts,
+  zero/floor-clamped scale fractions, all-zero group fraction, and `split_residual_saturation_fraction` (`|r| == 127`)
+  when `master_residuals` is supplied.
 
 [`examples/finetuning/low_precision.py`](../../examples/finetuning/low_precision.py) compares the BF16 modes on a small
 problem and resumes a run from a step-state checkpoint.

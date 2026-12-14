@@ -12,11 +12,16 @@ import jax.numpy as jnp
 import optax
 
 from auxinax.optim.adam import ScaleByAdamState
-from auxinax.optim.adam8 import QuantizedBlocks, tree_state_nbytes
+from auxinax.optim.codecs import (
+    EncodedStateLeaf,
+    _is_encoded_state_leaf,
+    tree_state_nbytes,
+)
 from auxinax.optim.muon import MuonState
 from auxinax.schedules.schedulefree import ScheduleFreeState
 from auxinax.utils import _AUXINAX_SKIP_FILE_PREFIXES
 
+from ._checkpoint_tree import _strict_json_equal
 from ._protocols import FineTunePlanProtocol
 from ._state_tree import _format_tokens, _is_state_leaf, _path_leaves, _path_tokens
 from .adapter_optim import AdapterState
@@ -51,6 +56,7 @@ class _MigratedState(NamedTuple):
     incompatible: tuple[str, ...]
     reset_params: tuple[str, ...]
     clocks: dict[str, str]
+    mismatch_reasons: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -75,6 +81,7 @@ class OptimizerMigrationReport:
     schedule_counter_behavior: str
     clock_behavior: Mapping[str, str] = field(default_factory=dict)
     reset_param_leaves: tuple[str, ...] = ()
+    mismatch_reasons: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -250,6 +257,7 @@ def reconfigure_optimizer(
         new_state_bytes=tree_state_nbytes(transfer.state),
         schedule_counter_behavior=_counter_behavior(counter_policy, state_policy),
         clock_behavior=transfer.clocks,
+        mismatch_reasons=transfer.mismatch_reasons,
     )
     if (
         old_bundle.project_params_fn is not None
@@ -576,9 +584,19 @@ def _shared_clock(
     return first
 
 
+def _leaf_storage_descriptor(leaf: Any) -> str:
+    if isinstance(leaf, EncodedStateLeaf):
+        buf_dtypes = ",".join(buf.dtype.name for buf in leaf.buffers)
+        return f"{leaf.codec_id}({buf_dtypes})"
+    if hasattr(leaf, "dtype"):
+        return str(jnp.dtype(leaf.dtype).name)
+    return type(leaf).__name__
+
+
 def _match_parameter_buffers(before, after, *, same_method, same_projection):
     migrated = {}
     incompatible = []
+    mismatch_reasons: list[str] = []
     owned = set()
     for owner, fields in after.items():
         paths = [path for path, _ in fields.values()]
@@ -597,10 +615,23 @@ def _match_parameter_buffers(before, after, *, same_method, same_projection):
             for key, (_, leaf) in fields.items()
         ):
             incompatible.extend(paths)
+            for key, (path, leaf) in fields.items():
+                prev_entry = previous.get(key)
+                if prev_entry is None:
+                    continue
+                prev_leaf = prev_entry[1]
+                if not _compatible_leaf(prev_leaf, leaf) and (
+                    _is_encoded_state_leaf(prev_leaf) or _is_encoded_state_leaf(leaf)
+                ):
+                    mismatch_reasons.append(
+                        f"reset {_format_tokens(path)}: codec mismatch "
+                        f"({_leaf_storage_descriptor(prev_leaf)} -> "
+                        f"{_leaf_storage_descriptor(leaf)})"
+                    )
             continue
         migrated.update({path: previous[key][0] for key, (path, _) in fields.items()})
 
-    return migrated, incompatible, owned
+    return migrated, incompatible, owned, mismatch_reasons
 
 
 def _migrate_state_tree(
@@ -627,12 +658,10 @@ def _migrate_state_tree(
     same_method = old_layout.bundle.method_config == new_layout.bundle.method_config
     origins = _source_groups(old_layout, new_layout)
     normalize_adamw_core = (
-        old_layout.bundle.optimizer_config.name == "adamw"
-        and new_layout.bundle.optimizer_config.name == "adamw"
+        old_layout.bundle.optimizer_config.name in ("adamw", "adamw8")
+        and new_layout.bundle.optimizer_config.name in ("adamw", "adamw8")
         and not old_layout.bundle.optimizer_config.use_magma
         and not new_layout.bundle.optimizer_config.use_magma
-        and not old_layout.bundle.quantization_config.enabled
-        and not new_layout.bundle.quantization_config.enabled
     )
     same_layout = (
         same_method
@@ -649,7 +678,7 @@ def _migrate_state_tree(
             )
         )
     )
-    migrated, incompatible, owned = _match_parameter_buffers(
+    migrated, incompatible, owned, mismatch_reasons = _match_parameter_buffers(
         before,
         after,
         same_method=same_method,
@@ -812,6 +841,14 @@ def _migrate_state_tree(
                 migrated[path] = candidate
             else:
                 incompatible.append(path)
+                if _is_encoded_state_leaf(old[candidate]) or _is_encoded_state_leaf(
+                    new[path]
+                ):
+                    mismatch_reasons.append(
+                        f"reset {_format_tokens(path)}: codec mismatch "
+                        f"({_leaf_storage_descriptor(old[candidate])} -> "
+                        f"{_leaf_storage_descriptor(new[path])})"
+                    )
 
     if restart_groups:
         # A merged group has one clock for all moments and basis refreshes.
@@ -864,6 +901,7 @@ def _migrate_state_tree(
         names(incompatible),
         names(reset_params),
         _clock_behavior(counter_policy, clock_outcomes),
+        tuple(sorted(set(mismatch_reasons))),
     )
 
 
@@ -931,27 +969,25 @@ def _array_state_paths(tree: Any) -> tuple[str, ...]:
 
 
 def _state_leaf_has_storage(leaf: Any) -> bool:
-    return isinstance(leaf, QuantizedBlocks) or (
+    return _is_encoded_state_leaf(leaf) or (
         hasattr(leaf, "shape") and hasattr(leaf, "dtype")
     )
 
 
 def _compatible_leaf(old: Any, new: Any) -> bool:
-    if isinstance(old, QuantizedBlocks) or isinstance(new, QuantizedBlocks):
+    if _is_encoded_state_leaf(old) or _is_encoded_state_leaf(new):
         return (
-            isinstance(old, QuantizedBlocks)
-            and isinstance(new, QuantizedBlocks)
-            and old.shape == new.shape
-            and old.block_size == new.block_size
-            and old.block_layout == new.block_layout
-            and old.codebook_id == new.codebook_id
-            and old.qmin == new.qmin
-            and old.qmax == new.qmax
-            and old.zero_point == new.zero_point
-            and old.values.shape == new.values.shape
-            and old.scales.shape == new.scales.shape
-            and old.values.dtype == new.values.dtype
-            and old.scales.dtype == new.scales.dtype
+            isinstance(old, EncodedStateLeaf)
+            and isinstance(new, EncodedStateLeaf)
+            and old.codec_id == new.codec_id
+            and old.role == new.role
+            and old.logical_shape == new.logical_shape
+            and _strict_json_equal(old.metadata(), new.metadata())
+            and len(old.buffers) == len(new.buffers)
+            and all(
+                tuple(ob.shape) == tuple(nb.shape) and ob.dtype == nb.dtype
+                for ob, nb in zip(old.buffers, new.buffers, strict=True)
+            )
         )
     return (
         hasattr(old, "shape")
@@ -1070,6 +1106,7 @@ def _transfer_warnings(
         warnings.append("optimizer state for removed trainable parameters was dropped.")
     if report.incompatible_state_leaves:
         warnings.append("incompatible optimizer-state leaves could not be preserved.")
+    warnings.extend(report.mismatch_reasons)
     if report.counter_policy != "continue_global_step":
         warnings.append(report.schedule_counter_behavior)
     return tuple(dict.fromkeys(warnings))

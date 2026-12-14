@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 from numbers import Integral, Real
-from typing import Any
+from typing import Any, Literal
 
 import jax.numpy as jnp
 
@@ -34,6 +34,7 @@ from .config import (
     ShampooConfig,
     ShardingPolicy,
     SOAPConfig,
+    StateQuantizationConfig,
     SWAConfig,
 )
 
@@ -72,6 +73,7 @@ class FineTuneOptimizerRecipe:
     method: FineTuneMethod | None = None
     lora_plus: LoRAPlusConfig | None = None
     sharding: ShardingPolicy | None = None
+    state_quantization: StateQuantizationConfig | None = None
 
 
 # Mirrors meristax.core.parameters.DEFAULT_NO_DECAY_TAGS except "quant.scale"
@@ -176,12 +178,14 @@ def full_ft_adamw(
     total_steps: int | None = None,
     base_lr: float = 5e-4,
     weight_decay: float = 0.05,
+    state_quantization: StateQuantizationConfig | None = None,
 ) -> FineTuneOptimizerRecipe:
     """Return AdamW defaults for full-model fine-tuning."""
 
     return FineTuneOptimizerRecipe(
         optimizer=OptimizerConfig(base_lr=base_lr, weight_decay=weight_decay),
         schedule=ScheduleConfig(kind="warmup_cosine", total_steps=total_steps),
+        state_quantization=state_quantization,
     )
 
 
@@ -220,6 +224,7 @@ def lora_adamw(
     weight_decay: float = 0.0,
     eps: float = 1e-6,
     lora_b_lr_ratio: float | None = None,
+    state_quantization: StateQuantizationConfig | None = None,
 ) -> FineTuneOptimizerRecipe:
     """Return AdamW defaults for LoRA or LoRA+ fine-tuning."""
 
@@ -232,6 +237,7 @@ def lora_adamw(
             lora_b_lr_ratio=lora_b_lr_ratio,
         ),
         schedule=ScheduleConfig(kind="warmup_cosine", total_steps=total_steps),
+        state_quantization=state_quantization,
     )
 
 
@@ -362,6 +368,7 @@ def qat_adamw(
     zero_point_lr_multiplier: float | None = None,
     freeze_scales_after_steps: int | None = None,
     freeze_scales_after_fraction: float | None = None,
+    state_quantization: StateQuantizationConfig | None = None,
 ) -> FineTuneOptimizerRecipe:
     """Return AdamW defaults for Quantization-Aware Training (ParetoQ / LSQ+)."""
 
@@ -389,6 +396,7 @@ def qat_adamw(
         ),
         schedule=ScheduleConfig(kind="warmup_cosine", total_steps=resolved_total_steps),
         group_rules=rules,
+        state_quantization=state_quantization,
     )
 
 
@@ -398,6 +406,7 @@ def qat_scale_only_adamw(
     base_lr: float = 5e-5,
     eps: float = 1e-8,
     zero_point_lr_multiplier: float | None = None,
+    state_quantization: StateQuantizationConfig | None = None,
 ) -> FineTuneOptimizerRecipe:
     """Return FP32-moment, zero-decay AdamW defaults for EfficientQAT E2E-QP."""
 
@@ -439,6 +448,34 @@ def qat_scale_only_adamw(
         schedule=ScheduleConfig(kind="warmup_cosine", total_steps=resolved_total_steps),
         precision=PrecisionConfig(moment_dtype=jnp.float32),
         group_rules=tuple(rules),
+        state_quantization=state_quantization,
+    )
+
+
+def bf16_split_master_precision(
+    *,
+    moment_dtype: Any = jnp.float32,
+    loss_scale: Literal["none", "static", "dynamic"] = "none",
+    stochastic_rounding: bool = False,
+) -> PrecisionConfig:
+    """Return BF16 parameter storage paired with 1 B/elem ``int8`` split residuals.
+
+    Preserves 24-bit FP32 precision at 3 B/param total instead of 6 B/param for
+    separate FP32 master copies. Pass ``stochastic_rounding=True`` to apply
+    unbiased stochastic residual rounding on the ``int8`` low byte.
+    """
+
+    if type(stochastic_rounding) is not bool:
+        raise TypeError(
+            "stochastic_rounding must be a bool, "
+            f"got {type(stochastic_rounding).__name__}."
+        )
+    return PrecisionConfig(
+        master_params="split",
+        master_param_dtype=jnp.float32,
+        moment_dtype=moment_dtype,
+        loss_scale=loss_scale,
+        parameter_rounding="stochastic" if stochastic_rounding else "nearest",
     )
 
 
@@ -544,6 +581,7 @@ __all__ = (
     "adapters_adamw",
     "bf16_master_free_precision",
     "bf16_mixed_precision",
+    "bf16_split_master_precision",
     "bitfit_adamw",
     "discriminative_adamw_rules",
     "fp16_mixed_precision",

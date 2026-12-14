@@ -1,5 +1,9 @@
 """Plan-aware optimization utilities for fine-tuning."""
 
+from ._precision import (
+    reconstruct_split_params,
+    split_bf16_params,
+)
 from ._protocols import (
     CombinableFineTunePlanProtocol,
     FineTunePlanProtocol,
@@ -85,6 +89,7 @@ from .diagnostics import (
     OptimizerStateMemoryEstimate,
     OptimizerStateMemorySummary,
     StateLeafSummary,
+    codec_state_health,
     estimate_optimizer_state_memory,
     low_precision_update_metrics,
     optimizer_state_memory_summary,
@@ -108,6 +113,7 @@ from .recipes import (
     adapters_adamw,
     bf16_master_free_precision,
     bf16_mixed_precision,
+    bf16_split_master_precision,
     bitfit_adamw,
     discriminative_adamw_rules,
     fp16_mixed_precision,
@@ -261,9 +267,11 @@ __all__ = (
     "apollo_adamw_from_plan",
     "bf16_master_free_precision",
     "bf16_mixed_precision",
+    "bf16_split_master_precision",
     "bind_evaluation_view",
     "bitfit_adamw",
     "build_schedule",
+    "codec_state_health",
     "compile_groups",
     "compile_optimizer",
     "discriminative_adamw_rules",
@@ -321,12 +329,14 @@ __all__ = (
     "qat_group_rules",
     "qat_scale_only_adamw",
     "reconfigure_optimizer",
+    "reconstruct_split_params",
     "restore_offloaded_optimizer_state",
     "restore_state_checkpoint",
     "sam_cost_report",
     "save_array_state_checkpoint",
     "save_state_checkpoint",
     "schedule_free_adam_from_plan",
+    "split_bf16_params",
     "state_manifest",
     "state_offload_manifest",
     "step_state_from_checkpoint",

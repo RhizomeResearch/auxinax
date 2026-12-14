@@ -132,7 +132,7 @@ because `ax.pion` rotates a weight and cannot move one that is zero.
 the top-level package. Every optimizer also stores a step counter, and most a PRNG key.
 
 Everything else on this page is exported from `auxinax` itself. The same objects are grouped by family in the public
-submodules of `auxinax.optim`: `adafactor`, `adam`, `adam8`, `apollo`, `aurora`, `cautious`, `convolution`,
+submodules of `auxinax.optim`: `adafactor`, `adam`, `adam8`, `apollo`, `aurora`, `cautious`, `codecs`, `convolution`,
 `dimension_numbers`, `dion`, `galore`, `hyperball`, `magma`, `muon`, `normuon`, `orthogonalization`, `pion`, `prism`,
 `psgd` (Kron), `rmnp`, `sam`, `shampoo`, `soap`, `soda` and `trasmuon`.
 
@@ -254,11 +254,12 @@ tensors, before using a matrix branch. The policy per surface:
 
 | Surface                                                                                         | Complex-parameter policy                        |
 | ----------------------------------------------------------------------------------------------- | ----------------------------------------------- |
-| `ax.adamw` (`caution=False`), `ax.scale_by_adam`, with or without Magma                         | Supported                                       |
+| `ax.adamw` (`caution=False`, plain dtype `mu_dtype`), `ax.scale_by_adam`, with or without Magma | Supported                                       |
 | Muon family, `ax.prism`, `ax.aurora`, `ax.riemannian_aurora`, `ax.pion` wrappers                | Complex leaves route to the AdamW fallback      |
 | Direct matrix transforms                                                                        | Rejected                                        |
 | SAM / ASAM and global-norm clipping                                                             | Supported with Hermitian magnitude              |
-| Plain fine-tuning AdamW (`caution=False`), including master parameters                          | Supported; complex leaves keep complex masters  |
+| Plain fine-tuning AdamW (`caution=False`, without `StateQuantizationConfig`), including masters | Supported; complex leaves keep complex masters  |
+| Any optimizer or plan with a `StateCodec` (`CompandedCodec`, `SplitCodec`, `Blockwise8Codec`)   | Rejected (`ValueError`)                         |
 | `ax.adamw8`, APOLLO, GaLore, SODA, Schedule-Free and Hyperball                                  | Rejected before real-only state or update casts |
 | `ax.adafactor`, `ax.soap`, `ax.shampoo`, `ax.adamw(caution=True)`, `ax.cautious_preconditioner` | Rejected at `init` (and `update` for cautious)  |
 | `ax.dion`, `ax.dion2`, `ax.dion3`                                                               | Complex matrices rejected at `init`             |
@@ -287,29 +288,29 @@ builder or with `axft.GradientPolicy` ([gradient policy](../finetuning/configura
 
 Which shared arguments each factory accepts, read from the signatures:
 
-| Optimizer                                                                   | `mu_dtype` | `use_magma` | `axis_name` | `weight_decay_mask` | Layout argument                                                                |
-| --------------------------------------------------------------------------- | ---------- | ----------- | ----------- | ------------------- | ------------------------------------------------------------------------------ |
-| `ax.adamw`                                                                  | yes        | yes         | yes         | yes                 |                                                                                |
-| `ax.adamw8`                                                                 |            | rejected    |             | yes                 |                                                                                |
-| `ax.adafactor`                                                              |            |             |             |                     |                                                                                |
-| `ax.muon`                                                                   | yes        | yes         | yes         | yes                 | `muon_weight_dimension_numbers`                                                |
-| `ax.normuon`, `ax.contramuon`, `ax.contranormuon`, `ax.trasmuon`, `ax.rmnp` | yes        |             |             | yes                 | `<name>_weight_dimension_numbers`, for example `rmnp_weight_dimension_numbers` |
-| `ax.pion`                                                                   | yes        |             |             | yes                 | `pion_weight_dimension_numbers`                                                |
-| `ax.prism`                                                                  | yes        | yes         | yes         | yes                 | `prism_weight_dimension_numbers`                                               |
-| `ax.aurora`, `ax.riemannian_aurora`                                         | yes        | yes         | yes         | yes                 | `aurora_weight_dimension_numbers`                                              |
-| `ax.kron`                                                                   | yes        | yes         | yes         | yes                 |                                                                                |
-| `ax.soap`, `ax.shampoo`                                                     |            |             |             |                     |                                                                                |
-| `ax.dion`, `ax.dion2`, `ax.dion3`                                           |            |             |             |                     |                                                                                |
-| `galore_adamw`, `apollo_adamw`                                              | yes        |             |             | yes                 |                                                                                |
+| Optimizer                                                                   | `mu_dtype` | `use_magma`      | `axis_name` | `weight_decay_mask` | Layout argument                                                                |
+| --------------------------------------------------------------------------- | ---------- | ---------------- | ----------- | ------------------- | ------------------------------------------------------------------------------ |
+| `ax.adamw`                                                                  | yes        | yes              | yes         | yes                 |                                                                                |
+| `ax.adamw8`                                                                 |            | `quantize=False` | yes         | yes                 |                                                                                |
+| `ax.adafactor`                                                              |            |                  |             |                     |                                                                                |
+| `ax.muon`                                                                   | yes        | yes              | yes         | yes                 | `muon_weight_dimension_numbers`                                                |
+| `ax.normuon`, `ax.contramuon`, `ax.contranormuon`, `ax.trasmuon`, `ax.rmnp` | yes        |                  |             | yes                 | `<name>_weight_dimension_numbers`, for example `rmnp_weight_dimension_numbers` |
+| `ax.pion`                                                                   | yes        |                  |             | yes                 | `pion_weight_dimension_numbers`                                                |
+| `ax.prism`                                                                  | yes        | yes              | yes         | yes                 | `prism_weight_dimension_numbers`                                               |
+| `ax.aurora`, `ax.riemannian_aurora`                                         | yes        | yes              | yes         | yes                 | `aurora_weight_dimension_numbers`                                              |
+| `ax.kron`                                                                   | yes        | yes              | yes         | yes                 |                                                                                |
+| `ax.soap`, `ax.shampoo`                                                     |            |                  |             |                     |                                                                                |
+| `ax.dion`, `ax.dion2`, `ax.dion3`                                           |            |                  |             |                     |                                                                                |
+| `galore_adamw`, `apollo_adamw`                                              | yes        |                  |             | yes                 |                                                                                |
 
 Notes on the columns:
 
-- **`use_magma`** comes with `magma_p`, `magma_tau` and `key` ([Magma](adam.md#magma)). `ax.adamw8` has the flag but
-  raises `NotImplementedError` when it is `True`.
-- **`axis_name`** names a mapped device axis for cross-device reductions. On `ax.adamw` and `ax.muon` only Magma reads
-  it (`ax.adamw(caution=True)` rejects `axis_name`). The Dion family uses `replica_axis_name` instead, and
-  `ax.adamw(caution=True)` and `ax.cautious_preconditioner` use `partition_axis_names`. See
-  [multi-device training](../distributed.md).
+- **`use_magma`** comes with `magma_p`, `magma_tau` and `key` ([Magma](adam.md#magma)). Passing `use_magma=True`
+  together with a `StateCodec` (including quantized `ax.adamw8`) raises `ValueError`.
+- **`axis_name`** names a mapped device axis for cross-device reductions. On `ax.adamw`, `ax.adamw8` (`quantize=False`),
+  and `ax.muon` only Magma reads it (`caution=True` rejects `axis_name`). The Dion family uses `replica_axis_name`
+  instead, and `ax.adamw(caution=True)`, `ax.adamw8(caution=True)`, and `ax.cautious_preconditioner` use
+  `partition_axis_names`. See [multi-device training](../distributed.md).
 - **`weight_decay_mask`** is a tree of booleans, or a function of the parameters returning one; `True` leaves decay.
   Optimizers without it decay every leaf they decay at all.
 
@@ -335,11 +336,16 @@ assert not accepts(ax.dion, "mu_dtype") and accepts(
 
 ## Low-precision state
 
-`mu_dtype` controls how momentum-like state is stored, not how it is computed: reductions, moments and matrix iterations
-run in FP32 whatever the parameter dtype. `mu_dtype=jnp.bfloat16` stores the selected state in BF16 with stochastic
-rounding. Which state that is differs by optimizer (both Adam moments, only the first momentum of a matrix optimizer,
-all of Pion's moments), and GaLore and APOLLO cast deterministically. [Low precision](../low-precision.md) has the
-table, together with `ax.apply_updates` and stochastic rounding of BF16 parameters.
+`mu_dtype` (`MomentStorage`) accepts either a JAX floating dtype or an immutable `ax.StateCodec` (`ax.CompandedCodec`,
+`ax.SplitCodec`, `ax.Blockwise8Codec`, `ax.PairedStateCodec`, or `auxinax.integrations.lignax.LignaxQSpecCodec`). It
+controls how momentum-like state is stored, not how it is computed: reductions, moments and matrix iterations run in
+FP32 whatever the parameter or state storage format. `mu_dtype=jnp.bfloat16` stores the selected state in BF16 with
+stochastic rounding; `ax.CompandedCodec()` stores 8-bit groupwise companded EMA moments (1.06 B/elem); `ax.SplitCodec()`
+stores 24-bit `bf16+int8` moments (3 B/elem, supported on both EMA and heavy-ball/Lie-algebra/projected accumulators);
+`ax.Blockwise8Codec()` backs `ax.adamw8`. Heavy-ball accumulators, `ax.pion`, `galore_adamw`, and `apollo_adamw` reject
+EMA-only 8-bit codecs and accept `ax.SplitCodec` (deterministic only for GaLore and APOLLO).
+[Low precision](../low-precision.md) has the full compatibility table, together with `ax.apply_updates`, split
+`bf16+int8` master parameters, and stochastic rounding of BF16 parameters.
 
 ## Related pages
 

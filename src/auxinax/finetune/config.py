@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from importlib import metadata as importlib_metadata
 from numbers import Integral, Real
@@ -14,11 +14,12 @@ import jax.numpy as jnp
 import optax
 
 from auxinax.optim._dion_polar import PolarDType
-from auxinax.optim.adam8 import (
-    DYNAMIC_SIGNED_CODEBOOK_ID as ADAM8_FIRST_MOMENT_CODEBOOK_ID,
-)
-from auxinax.optim.adam8 import (
-    DYNAMIC_UNSIGNED_CODEBOOK_ID as ADAM8_SECOND_MOMENT_CODEBOOK_ID,
+from auxinax.optim.codecs import (
+    Blockwise8Codec,
+    CompandedCodec,
+    PairedStateCodec,
+    SplitCodec,
+    StateCodec,
 )
 from auxinax.optim.magma import validate_magma_args
 from auxinax.schedules.cosine_annealing import AfterEnd
@@ -57,9 +58,11 @@ ParameterRounding = Literal["nearest", "stochastic"]
 PrecisionMode = Literal[
     "full_precision",
     "master_mixed_precision",
+    "master_split_bf16",
     "master_free_stochastic",
     "master_free_nearest",
 ]
+StateCodecShorthand = Literal["companded", "split", "blockwise"]
 AveragingSourceView = Literal["optimizer", "schedule_free_eval"]
 OptimizerName = Literal[
     "adamw",
@@ -279,20 +282,6 @@ class ScheduleConfig:
         )
 
 
-# Fields added to ``ScheduleConfig.to_dict`` after 1.4.0, within schema version 1.
-# Restores compare older manifests as if they held these defaults.
-_SCHEDULE_FIELDS_ADDED_AFTER_1_4 = {
-    "warmup_shape": "linear",
-    "decay_shape": "linear",
-    "warmup_power": 1.0,
-    "decay_power": 1.0,
-    "exponential_rate": 5.0,
-    "steps_per_interval": 1,
-    "t_max": None,
-    "after_end": "clamp",
-}
-
-
 @dataclass(frozen=True)
 class OptimizerConfig:
     """Optimizer-family defaults before plan group multipliers are applied."""
@@ -333,15 +322,15 @@ class OptimizerConfig:
             )
         if self.caution and self.use_magma:
             raise ValueError("caution=True cannot be combined with use_magma=True.")
-        if self.caution and self.name != "adamw":
+        if self.caution and self.name not in ("adamw", "adamw8"):
             hint = (
                 " Use SOAPConfig(caution=True) for cautious SOAP."
                 if self.name == "soap"
                 else ""
             )
             raise ValueError(
-                f"OptimizerConfig(caution=True) is only supported for name='adamw', "
-                f"got {self.name!r}.{hint}"
+                "OptimizerConfig(caution=True) is only supported for name='adamw' "
+                f"or name='adamw8', got {self.name!r}.{hint}"
             )
 
     def to_dict(self) -> dict[str, Any]:
@@ -379,13 +368,6 @@ class OptimizerConfig:
             lora_b_lr_ratio=data.get("lora_b_lr_ratio"),
             caution=data.get("caution", False),
         )
-
-
-# Fields added to ``OptimizerConfig.to_dict`` in 3.0.0, within schema version 1.
-# Restores compare older manifests as if they held these defaults.
-_OPTIMIZER_FIELDS_ADDED_IN_3_0 = {
-    "caution": False,
-}
 
 
 @dataclass(frozen=True)
@@ -569,7 +551,7 @@ class PrecisionConfig:
     expected_model_compute_dtype: Any | None = None
     gradient_dtype: Any = jnp.float32
     accumulation_dtype: Any = jnp.float32
-    master_params: Literal["auto", "always", "never"] = "auto"
+    master_params: Literal["auto", "always", "never", "split"] = "auto"
     master_param_dtype: Any = jnp.float32
     moment_dtype: Any = jnp.float32
     preconditioner_dtype: Any = jnp.float32
@@ -602,13 +584,20 @@ class PrecisionConfig:
                 f"got {_dtype_name(self.update_compute_dtype)!r}. Auxinax "
                 "optimizers compute updates in float32."
             )
-        if self.master_params not in {"auto", "always", "never"}:
+        if self.master_params not in {"auto", "always", "never", "split"}:
             raise ValueError(
-                "PrecisionConfig.master_params must be 'auto', 'always', or "
-                f"'never'; got {self.master_params!r}."
+                "PrecisionConfig.master_params must be 'auto', 'always', 'never', "
+                f"or 'split'; got {self.master_params!r}."
+            )
+        if self.master_params == "split" and _canonical_dtype(
+            self.master_param_dtype
+        ) != jnp.dtype(jnp.float32):
+            raise ValueError(
+                "PrecisionConfig.master_params='split' requires "
+                "master_param_dtype='float32'."
             )
         if (
-            self.master_params != "never"
+            self.master_params not in {"never", "split"}
             and _canonical_dtype(self.master_param_dtype).itemsize < 4
         ):
             raise ValueError(
@@ -620,18 +609,21 @@ class PrecisionConfig:
             raise NotImplementedError(
                 "PrecisionConfig.cast_back supports only 'nearest'; "
                 f"got {self.cast_back!r}. For stochastic BF16 parameter storage, "
-                "use parameter_rounding='stochastic' with master_params='never'."
+                "use parameter_rounding='stochastic' with master_params='never' "
+                "or master_params='split'."
             )
         if self.parameter_rounding not in {"nearest", "stochastic"}:
             raise ValueError(
                 "PrecisionConfig.parameter_rounding must be 'nearest' or "
                 f"'stochastic'; got {self.parameter_rounding!r}."
             )
-        if self.parameter_rounding == "stochastic" and self.master_params != "never":
+        if self.parameter_rounding == "stochastic" and self.master_params not in {
+            "never",
+            "split",
+        }:
             raise ValueError(
-                "parameter_rounding='stochastic' rounds master-free parameter "
-                "storage; set master_params='never'. FP32 masters already keep "
-                "small updates."
+                "parameter_rounding='stochastic' requires master_params='never' "
+                "or master_params='split'. FP32 masters already keep small updates."
             )
         if self.loss_scale not in {"none", "static", "dynamic"}:
             raise ValueError(
@@ -715,92 +707,137 @@ class PrecisionConfig:
         )
 
 
-# Fields added to ``PrecisionConfig.to_dict`` in 1.3.0, within schema version 1.
-# Restores compare older manifests as if they held these defaults.
-_PRECISION_FIELDS_ADDED_IN_1_3 = {
-    "parameter_rounding": "nearest",
-    "min_loss_scale": 1.0,
-    "max_loss_scale": 2.0**24,
+_DEFAULT_KEEP_FP32_TAGS: tuple[str, ...] = (
+    "bias",
+    "norm",
+    "embed",
+    "embedding",
+    "prompt",
+    "ia3",
+    "scale_shift",
+)
+
+
+_CODEC_SHORTHANDS: dict[StateCodecShorthand, Callable[[], StateCodec]] = {
+    "companded": CompandedCodec,
+    "split": SplitCodec,
+    "blockwise": Blockwise8Codec,
 }
+
+
+def _resolve_codec(codec: Any) -> StateCodec:
+    if isinstance(codec, StateCodec):
+        return codec
+    if isinstance(codec, str) and codec in _CODEC_SHORTHANDS:
+        return _CODEC_SHORTHANDS[cast(StateCodecShorthand, codec)]()
+    raise ValueError(
+        "StateQuantizationConfig.codec must be a StateCodec instance or one of "
+        f"'companded', 'split', or 'blockwise'; got {codec!r}."
+    )
+
+
+def _codec_from_manifest(raw: Any) -> StateCodec | StateCodecShorthand:
+    if isinstance(raw, StateCodec):
+        return raw
+    if isinstance(raw, str):
+        if raw in _CODEC_SHORTHANDS:
+            return cast(StateCodecShorthand, raw)
+        if raw == "blockwise8":
+            return Blockwise8Codec()
+        return _resolve_codec(raw)
+    if isinstance(raw, Mapping):
+        codec_id = raw.get("codec_id")
+        if codec_id == "companded":
+            fb = raw.get("fallback_dtype")
+            return CompandedCodec(
+                group_size=raw.get("group_size", 32),
+                scale_dtype=_dtype_from_name(raw.get("scale_dtype", "bfloat16")),
+                min_size=raw.get("min_size", 4096),
+                fallback_dtype=None if fb is None else _dtype_from_name(fb),
+                forbidden_axes=tuple(raw.get("forbidden_axes", ())),
+            )
+        if codec_id == "split":
+            fb = raw.get("fallback_dtype")
+            return SplitCodec(
+                stochastic_rounding=bool(raw.get("stochastic_rounding", False)),
+                min_size=raw.get("min_size", 0),
+                fallback_dtype=None if fb is None else _dtype_from_name(fb),
+            )
+        if codec_id == "blockwise8":
+            fb = raw.get("fallback_dtype")
+            return Blockwise8Codec(
+                block_size=raw.get("block_size", 2048),
+                min_size=raw.get("min_size", 4096),
+                scale_dtype=_dtype_from_name(raw.get("scale_dtype", "float32")),
+                fallback_dtype=None if fb is None else _dtype_from_name(fb),
+                stochastic_rounding=bool(raw.get("stochastic_rounding", False)),
+                quantizer=raw.get("quantizer", "dynamic"),
+            )
+        if codec_id == "paired":
+            if "mu" not in raw or "nu" not in raw:
+                raise ValueError(
+                    "PairedStateCodec manifest descriptor requires both 'mu' and 'nu'."
+                )
+            return PairedStateCodec(
+                mu=_resolve_codec(_codec_from_manifest(raw["mu"])),
+                nu=_resolve_codec(_codec_from_manifest(raw["nu"])),
+            )
+        if codec_id == "lignax_qspec":
+            raise ValueError(
+                "Cannot deserialize codec_id='lignax_qspec' via "
+                "StateQuantizationConfig.from_dict(); reconstruct "
+                "LignaxQSpecCodec(QSpec.from_dict(...)) explicitly and pass it "
+                "to StateQuantizationConfig(codec=...)."
+            )
+        raise ValueError(
+            f"Unsupported codec_id {codec_id!r} in StateQuantizationConfig.from_dict(); "
+            "instantiate the custom StateCodec directly and pass it to "
+            "StateQuantizationConfig(codec=...)."
+        )
+    raise TypeError(
+        "StateQuantizationConfig.codec must be a StateCodec, shorthand string, "
+        f"or codec descriptor mapping; got {type(raw).__name__}."
+    )
 
 
 @dataclass(frozen=True)
 class StateQuantizationConfig:
-    """Blockwise low-precision state policy for AdamW moments."""
+    """Codec-first low-precision storage policy for optimizer moments."""
 
     enabled: bool = False
-    bits: int = 8
-    block_size: int = 2048
-    block_layout: Literal["shard_local", "logical_global"] = "shard_local"
-    min_size: int = 4096
-    scale_dtype: Any = jnp.float32
-    fallback_dtype: Any = jnp.float32
-    stochastic_rounding: bool = False
-    keep_fp32_tags: tuple[str, ...] = (
-        "bias",
-        "norm",
-        "embed",
-        "embedding",
-        "prompt",
-        "ia3",
-        "scale_shift",
-    )
+    codec: StateCodec | StateCodecShorthand = "companded"
+    keep_fp32_tags: tuple[str, ...] = _DEFAULT_KEEP_FP32_TAGS
 
     def __post_init__(self) -> None:
-        if self.bits != 8:
-            raise ValueError("only 8-bit optimizer-state quantization is supported.")
-        if self.block_size <= 0:
-            raise ValueError("block_size must be positive.")
-        if self.block_layout not in {"shard_local", "logical_global"}:
-            raise ValueError("block_layout must be 'shard_local' or 'logical_global'.")
-        if self.min_size < 0:
-            raise ValueError("min_size must be non-negative.")
-        _canonical_dtype(self.scale_dtype)
-        _canonical_dtype(self.fallback_dtype)
+        if type(self.enabled) is not bool:
+            raise TypeError(
+                "StateQuantizationConfig.enabled must be a bool, "
+                f"got {type(self.enabled).__name__}."
+            )
+        self.resolved_codec()
+        object.__setattr__(
+            self, "keep_fp32_tags", tuple(str(tag) for tag in self.keep_fp32_tags)
+        )
+
+    def resolved_codec(self) -> StateCodec:
+        """Resolve shorthand names or return the supplied ``StateCodec``."""
+        return _resolve_codec(self.codec)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema_version": SCHEMA_VERSION,
             "enabled": self.enabled,
-            "bits": self.bits,
-            "block_size": self.block_size,
-            "block_layout": self.block_layout,
-            "min_size": self.min_size,
-            "scale_dtype": _dtype_name(self.scale_dtype),
-            "fallback_dtype": _dtype_name(self.fallback_dtype),
-            "stochastic_rounding": self.stochastic_rounding,
-            "first_moment_quantizer": "dynamic_signed",
-            "second_moment_quantizer": "dynamic_unsigned",
-            "first_moment_codebook_id": ADAM8_FIRST_MOMENT_CODEBOOK_ID,
-            "second_moment_codebook_id": ADAM8_SECOND_MOMENT_CODEBOOK_ID,
-            "keep_fp32_tags": self.keep_fp32_tags,
+            "codec": self.resolved_codec().to_dict(),
+            "keep_fp32_tags": list(self.keep_fp32_tags),
         }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> StateQuantizationConfig:
+        raw_codec = data.get("codec", "companded")
         return cls(
-            enabled=data.get("enabled", False),
-            bits=data.get("bits", 8),
-            block_size=data.get("block_size", 2048),
-            block_layout=data.get("block_layout", "shard_local"),
-            min_size=data.get("min_size", 4096),
-            scale_dtype=_dtype_from_name(data.get("scale_dtype", "float32")),
-            fallback_dtype=_dtype_from_name(data.get("fallback_dtype", "float32")),
-            stochastic_rounding=data.get("stochastic_rounding", False),
-            keep_fp32_tags=tuple(
-                data.get(
-                    "keep_fp32_tags",
-                    (
-                        "bias",
-                        "norm",
-                        "embed",
-                        "embedding",
-                        "prompt",
-                        "ia3",
-                        "scale_shift",
-                    ),
-                )
-            ),
+            enabled=bool(data.get("enabled", False)),
+            codec=_codec_from_manifest(raw_codec),
+            keep_fp32_tags=tuple(data.get("keep_fp32_tags", _DEFAULT_KEEP_FP32_TAGS)),
         )
 
 
@@ -1665,8 +1702,8 @@ class MuonConfig:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> MuonConfig:
         return cls(
-            ns_iters=data.get("ns_iters", data.get("ns_steps", 5)),
-            beta1=data.get("beta1", data.get("beta", 0.95)),
+            ns_iters=data.get("ns_iters", 5),
+            beta1=data.get("beta1", 0.95),
             eps=data.get("eps", 1e-8),
             preconditioning=data.get("preconditioning", "frobenius"),
             nesterov=data.get("nesterov", True),
@@ -1913,6 +1950,7 @@ class OptimizerBundle:
     project_params_fn: ProjectParamsFn | None = None
     flora_exclude_mask: Any | None = None
     project_params_takes_frozen: bool = False
+    codec_leaf_plans: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         _validate_projection_mode(
@@ -1932,6 +1970,7 @@ class OptimizerBundle:
         **extra_args: Any,
     ) -> tuple[Any, optax.OptState]:
         frozen = extra_args.pop("frozen", _UNSET)
+        master_residuals = extra_args.pop("master_residuals", _UNSET)
         needs_frozen = self.project_params_takes_frozen and (
             self.ema_config.enabled
             or self.swa_config.enabled
@@ -1944,7 +1983,62 @@ class OptimizerBundle:
                     "project_params_takes_frozen=True with EMA/SWA or Schedule-Free."
                 )
             extra_args["frozen"] = frozen
+        if self.precision_config.master_params == "split":
+            if master_residuals is _UNSET or master_residuals is None:
+                raise ValueError(
+                    "OptimizerBundle.update requires master_residuals=... when "
+                    "precision_config.master_params == 'split'."
+                )
+            extra_args["master_residuals"] = master_residuals
         return self.tx.update(grads, state, params, **extra_args)
+
+    def apply_split_updates(
+        self,
+        visible_params: Any,
+        master_residuals: Any,
+        updates: Any,
+        *,
+        key: jax.Array | None = None,
+        stochastic: bool | None = None,
+        frozen: Any = _UNSET,
+    ) -> tuple[Any, Any]:
+        """Apply updates to split ``(visible_bf16, int8_residual)`` parameters."""
+        if self.precision_config.master_params != "split":
+            raise ValueError(
+                "OptimizerBundle.apply_split_updates requires "
+                "precision_config.master_params == 'split'."
+            )
+        from ._precision import _MasterStoragePolicy
+
+        use_stochastic = (
+            self.precision_config.parameter_rounding == "stochastic"
+            if stochastic is None
+            else stochastic
+        )
+        if use_stochastic and key is None:
+            raise ValueError(
+                "OptimizerBundle.apply_split_updates requires a PRNG `key` when "
+                "stochastic=True."
+            )
+        policy = _MasterStoragePolicy.from_precision(
+            visible_params, self.precision_config
+        )
+        return policy.commit_per_leaf(
+            visible_params,
+            master_residuals,
+            updates,
+            stochastic=use_stochastic,
+            key=key,
+            partition_axes=self.gradient_policy.partition_axis_names,
+            project_params_fn=(
+                self.project_params_fn
+                if "schedule_free" not in self.eval_views
+                else None
+            ),
+            project_params_takes_frozen=self.project_params_takes_frozen,
+            frozen=frozen,
+            caller="OptimizerBundle.apply_split_updates",
+        )
 
     def apply_updates(
         self,
@@ -2012,28 +2106,20 @@ class OptimizerBundle:
             "auxinax_revision": _auxinax_revision(),
             "plan_fingerprint_version": FINGERPRINT_VERSION,
             "plan_fingerprint": self.report.fingerprint,
-            "fingerprint": self.report.fingerprint,
             "model_checkpoint_id": None,
             "base_model_value_hash": None,
             "optimizer_profiles": optimizer_profiles,
             "optimizer": self.optimizer_config.to_dict(),
-            "optimizer_config": self.optimizer_config.to_dict(),
             "schedule": self.schedule_config.to_dict(),
-            "schedule_config": self.schedule_config.to_dict(),
             "gradient_policy": self.gradient_policy.to_dict(),
             "accumulation": self.accumulation_config.to_dict(),
-            "accumulation_config": self.accumulation_config.to_dict(),
             "precision": self.precision_config.to_dict(),
-            "precision_config": self.precision_config.to_dict(),
             "resolved_precision": None
             if self.report.precision is None
             else self.report.precision.to_dict(),
             "sharding": self.sharding_policy.to_dict(),
-            "sharding_config": self.sharding_policy.to_dict(),
             "state_offload": self.offload_policy.to_dict(),
-            "offload_policy": self.offload_policy.to_dict(),
             "state_quantization": self.quantization_config.to_dict(),
-            "quantization_metadata": self.quantization_config.to_dict(),
             "method_config": dict(self.method_config),
             "ema": self.ema_config.to_dict(),
             "swa": self.swa_config.to_dict(),
@@ -2043,7 +2129,6 @@ class OptimizerBundle:
             "has_project_params_fn": self.project_params_fn is not None,
             "project_params_takes_frozen": self.project_params_takes_frozen,
             "groups": self.report.group_table(),
-            "group_table": self.report.group_table(),
             "logical_id_table_hash": self.report.logical_id_table_hash,
             "model_state_structure_hash": self.report.model_state_structure_hash,
             "counters": {},

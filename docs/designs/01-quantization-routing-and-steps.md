@@ -22,9 +22,9 @@ recipes (`qat_group_rules`, `qat_adamw`, `qat_scale_only_adamw`), `adamw`-scoped
 `project_params_takes_frozen=True` projection, quantized-closure warnings, and 0-child registered PyTree checkpointing
 live in companion Spec `02`
 ([02-qat-recipes-cautious-adamw-and-dynamic-projection.md](02-qat-recipes-cautious-adamw-and-dynamic-projection.md),
-implemented). Low-precision storage codecs (`_LeafStorageSpec`, `StateCodec`, `Companded`, `Split`), optional lazy
-`auxinax.integrations.lignax`, and `LignaxQSpecCodec` live in companion Spec `03`
-(`03-low-precision-storage-and-codecs.md`).
+implemented). Low-precision leaf storage (`_storage.py`), immutable `StateCodec` (`CompandedCodec`, `SplitCodec`,
+`Blockwise8Codec`), split BF16+INT8 masters, optional lazy `auxinax.integrations.lignax`, and `LignaxQSpecCodec` live in
+companion Spec `03` ([03-low-precision-storage-and-codecs.md](03-low-precision-storage-and-codecs.md), implemented).
 
 ## The Problem
 
@@ -144,10 +144,11 @@ fine-tuning (`auxinax.finetune`) and standalone optimizer usage (`auxinax.optim`
   and 0-child registered PyTree checkpointing belong in companion Spec `02`
   ([02-qat-recipes-cautious-adamw-and-dynamic-projection.md](02-qat-recipes-cautious-adamw-and-dynamic-projection.md),
   implemented).
-- **Low-precision storage refactor, state codecs, and optional `lignax` integration:** `_LeafStorageSpec`, public
-  `StateCodec` / `EncodedStateLeaf`, `_checkpoint_tree.py` codec `metadata()`, `Companded` 8-bit moments, non-QAT BF16
-  `Split` (`bf16+int8`) parameter residuals, lazy `auxinax.integrations.lignax`, `LignaxQSpecCodec`, and optional
-  `lignax` extra declarations belong in companion Spec `03` (`03-low-precision-storage-and-codecs.md`).
+- **Low-precision storage refactor, state codecs, and optional `lignax` integration:** Private `_storage.py`, public
+  `StateCodec` / `EncodedStateLeaf`, `_checkpoint_tree.py` codec `metadata()`, `CompandedCodec` 8-bit moments, non-QAT
+  BF16 `Split` (`bf16+int8`) parameter residuals, lazy `auxinax.integrations.lignax`, `LignaxQSpecCodec`, and optional
+  `lignax` extra declarations belong in companion Spec `03`
+  ([03-low-precision-storage-and-codecs.md](03-low-precision-storage-and-codecs.md), implemented).
 - **Direct latent-free grid parameter updates and delayed FP8 scaling:** Deferred until upstream Lignax ships
   `lignax.grids(model)` and Lignax Design 03 XLA FP8 lowered GEMM (`xla_fp8`) clears its `>= 5%` GPU step-time gate.
   Spec `01` locks only the forward-compatible `RNGStreams.quantization` and window-atomic `model_state` seams.
@@ -828,10 +829,11 @@ ______________________________________________________________________
   state via masked `cautious_preconditioner`, fail-closed dynamic `project_params_takes_frozen=True` projection unified
   across `schedule_free*` / `OptimizerBundle` / `EMA` / `SWA` / composite steps, zero-import quantized-closure warnings,
   and 0-child registered PyTree checkpointing.
-- **Companion Spec `03` (`03-low-precision-storage-and-codecs.md`):** Consolidates existing BF16 moment branches behind
-  projector-capable `_LeafStorageSpec`, public immutable `StateCodec` / `EncodedStateLeaf`, innermost-axis `Companded`
-  8-bit EMA moments, non-QAT BF16 `Split` (`bf16+int8`) residuals behind target-GPU memory and convergence gates, and
-  optional lazy `auxinax.integrations.lignax` / `LignaxQSpecCodec`.
+- **Companion Spec `03` ([03-low-precision-storage-and-codecs.md](03-low-precision-storage-and-codecs.md),
+  Implemented):** Consolidates BF16 storage and DAZ/FTZ-safe `bf16+int8` split primitives in `src/auxinax/_storage.py`,
+  ships public immutable `StateCodec` / `EncodedStateLeaf`, logical-axis `CompandedCodec` 8-bit EMA moments,
+  `SplitCodec`, zero-gather `Blockwise8Codec`, non-QAT BF16 `Split` (`bf16+int8`) master residuals, and optional lazy
+  `auxinax.integrations.lignax` / `LignaxQSpecCodec`.
 - **Lignax Design 03 & Backlog Readiness:** `RNGStreams.quantization` and window-atomic two-stage
   `make_leaf_state_aggregator` support future Lignax `"noise"` QAT rounding, NVFP4 backward stochastic rounding / random
   Hadamard transforms, and delayed FP8 `amax` windows (if delayed scaling clears its `>= 5%` GPU step-time gate) without

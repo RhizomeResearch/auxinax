@@ -44,23 +44,27 @@ require workload-specific validation.
 
 Auxinax 3.0 requires Python 3.12+, JAX 0.11.1+ and Optax `>=0.2.8,<0.3.0`. Base `import auxinax` loads only `jax` and
 `optax`—optional packages (`equinox`, `meristax`, `lignax`) and `auxinax.finetune` / `auxinax.integrations` are never
-imported eagerly. CI runs the optimizer and Meristax integration suites on both the minimum JAX/Optax pair and the
-current resolver. A separate import check installs only the base dependencies.
+imported eagerly. `auxinax.optim.codecs` (including `EncodedStateLeaf`) and its top-level codec re-exports
+(`StateCodec`, `PairedStateCodec`, `CompandedCodec`, `SplitCodec`, `Blockwise8Codec`) are part of the stable 3.x base
+surface. `auxinax.integrations` loads `meristax` and `lignax` (`LignaxQSpecCodec`) lazily via PEP 562 so importing
+`auxinax.integrations` or `auxinax.integrations.lignax` never pulls optional libraries into `sys.modules`. CI runs the
+optimizer and Meristax integration suites on both the minimum JAX/Optax pair and the current resolver. A separate import
+check installs only the base dependencies.
 
 Collective behavior is tested with multiple CPU devices. GPU-specific kernels, performance, memory use, and production
 sharding must be validated on the target accelerator; they are not implied by a green CPU test suite.
 
 ## Checkpoints
 
-`auxinax.finetune.SCHEMA_VERSION` identifies the manifest/checkpoint schema. Compatible restores validate the schema,
-plan fingerprint, method metadata, state structure, and sharding policy. Raw Optax state created by a different Auxinax
+`auxinax.finetune.SCHEMA_VERSION` (`1`) identifies the manifest/checkpoint schema. Prior to first PyPI publication,
+Auxinax 3.0 establishes a clean `SCHEMA_VERSION = 1` (and array checkpoint `_VERSION = 1`) baseline without carrying
+pre-release Rollfast 1.x or internal 2.x manifest backfill shims (`tests/compat/public_api_v2.json` is retained only for
+historical API diffing). Compatible restores validate the schema, plan fingerprint, method metadata, state structure
+(including `"encoded_state_leaf"` codec metadata), and sharding policy. Raw Optax state created by a different Auxinax
 major version is not automatically portable.
 
-The 2.x compatibility rules distinguish exact continuation from a weights-only warm start; see
-[resuming a 2.x run](finetuning/compatibility.md#resuming-a-2x-run).
-
-Auxinax was published as Rollfast until 1.7.1, the last Rollfast release. Auxinax rejects checkpoints written by
-Rollfast 1.x with an error that names the rename; restore them with Rollfast 1.x.
+See [checkpoint compatibility](finetuning/compatibility.md) for the 3.0 schema, split-master, and codec checkpoint
+rules.
 
 Pickle helpers are for trusted local files only. The versioned array checkpoint helpers use numeric NumPy files and a
 trusted local template for non-executable restoration. Strict restoration validates the effective group table and state

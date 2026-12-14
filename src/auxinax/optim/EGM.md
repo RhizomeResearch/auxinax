@@ -12,9 +12,33 @@ momentum-masked (`magma`) optimizers.
 
 - Exported Submodule Namespaces (`[__init__.py:__all__]`):
 
-  - `adafactor`, `dion`, `adam`, `adam8`, `apollo`, `aurora`, `convolution`, `dimension_numbers`, `galore`, `hyperball`,
-    `magma`, `muon`, `normuon`, `orthogonalization`, `pion`, `prism`, `psgd`, `rmnp`, `sam`, `shampoo`, `soap`,
-    `cautious`, `soda`, `trasmuon`.
+  - `adafactor`, `dion`, `adam`, `adam8`, `apollo`, `aurora`, `codecs`, `convolution`, `dimension_numbers`, `galore`,
+    `hyperball`, `magma`, `muon`, `normuon`, `orthogonalization`, `pion`, `prism`, `psgd`, `rmnp`, `sam`, `shampoo`,
+    `soap`, `cautious`, `soda`, `trasmuon`.
+
+- State Codecs & Flat Encoded Storage (`[codecs.py]`):
+
+  - `CodecRole`, `CodecLeafPlan`, `EncodedStateLeaf`, `StateCodec`, `PairedStateCodec`, `CompandedCodec`, `SplitCodec`,
+    `Blockwise8Codec`, `MomentStorage`, `DYNAMIC_SIGNED_CODEBOOK_ID`, `DYNAMIC_UNSIGNED_CODEBOOK_ID`,
+    `SYMMETRIC_INT8_CODEBOOK_ID`, `tree_state_nbytes` (`[codecs.py:__all__]`).
+  - `EncodedStateLeaf` stores flat JAX array buffers (`buffers: tuple[jax.Array, ...]`) with static PyTree aux metadata
+    (`codec_id`, `role`, `logical_shape`, sorted `metadata_items`, JSON-canonical `metadata()`, `nbytes`), registered
+    via `jax.tree_util.register_pytree_with_keys` and deliberately omitting `.shape`/`.dtype` so array-assuming code
+    never mistakes an encoded leaf for a plain tensor.
+  - `CompandedCodec(group_size=32, scale_dtype=jnp.bfloat16, min_size=4096, fallback_dtype=None, forbidden_axes=())`
+    stores 8-bit EMA moments (signed softsign `int8` `mu`, pre-absmax `sqrt` `uint8` `nu`) along the rightmost
+    non-forbidden logical axis divisible by `group_size`, preserving ND GSPMD shardings (`_scale_sharding_like`) and
+    Explicit-mesh halo compatibility (`_reshard_for_grouping`), widening BF16/FP16 scales via `_widen_scale_f32` to
+    prevent XLA GPU downcast elision.
+  - `SplitCodec(stochastic_rounding=False, min_size=0, fallback_dtype=None)` stores 24-bit half-shifted ULP
+    `(bf16_hi, int8_lo)` moments for any accumulator (EMA or heavy-ball).
+  - `Blockwise8Codec(block_size=2048, min_size=4096, scale_dtype=jnp.float32, fallback_dtype=None, stochastic_rounding=False, quantizer="dynamic")`
+    stores flat blockwise 8-bit moments using a zero-gather, zero-transcendental FP32-exponent algebraic encoder
+    (`_encode_dynamic_codebook`) instead of `jnp.searchsorted` (falling back on 0-element leaves via `below_min_size`),
+    with bit-exact checkpoint decoding via `_dynamic_codebook`, zero-gather `_decode_dynamic_codebook_fast`, and
+    elementwise Threefry-2x32 sampling (`_storage._elementwise_uniform_f32`) for stochastic rounding probabilities.
+  - `PairedStateCodec(mu=..., nu=...)` routes `mu` and `nu` to distinct codecs (`ema_only` is `True` when either side is
+    EMA-only; passing bare 2-tuples to `mu_dtype` raises `TypeError`).
 
 - Dimension Routing & Orthogonalization (`[dimension_numbers.py]`, `[convolution.py]`, `[orthogonalization.py]`):
 
@@ -44,10 +68,9 @@ momentum-masked (`magma`) optimizers.
     wrapping `scale_by_adam` in `cautious_preconditioner` prior to decoupled decay while leaving `ScaleByAdamState`
     unchanged) and `partition_axis_names=None` (requires `caution=True`); `caution=True` rejects `use_magma=True`,
     `axis_name is not None`, and complex parameters/`mu_dtype` (`ValueError`).
-  - `DYNAMIC_SIGNED_CODEBOOK_ID`, `DYNAMIC_UNSIGNED_CODEBOOK_ID`, `SYMMETRIC_INT8_CODEBOOK_ID`, `BlockLayout`,
-    `CodebookQuantizer`, `QuantizedBlocks`, `ScaleByAdam8State`, `quantize_blocks`, `dequantize_blocks`,
-    `quantized_nbytes`, `tree_state_nbytes`, `estimate_quantized_moment_bytes`, `scale_by_adam8`, `adamw8`
-    (`[adam8.py]`).
+  - `DYNAMIC_SIGNED_CODEBOOK_ID`, `DYNAMIC_UNSIGNED_CODEBOOK_ID`, `SYMMETRIC_INT8_CODEBOOK_ID`, `tree_state_nbytes`,
+    `scale_by_adam8`, `adamw8` (`[adam8.py]`). `scale_by_adam8` and `adamw8` delegate to `scale_by_adam` / `adamw` with
+    `mu_dtype=Blockwise8Codec(...)` (supporting `caution=True` and `partition_axis_names`).
   - `GaLoreLeafState`, `ScaleByGaLoreState`, `galore_adamw`, `projected_state_nbytes` (`[galore.py:__all__]`), plus
     module type aliases `Projection` and `StateOnRefresh` (`[galore.py:Projection]`, `[galore.py:StateOnRefresh]`).
   - `APOLLOLeafState`, `ScaleByAPOLLOState`, `apollo_adamw`, `apollo_state_nbytes` (`[apollo.py:__all__]`), plus module
@@ -139,31 +162,44 @@ momentum-masked (`magma`) optimizers.
   `while_loop` gates for periodic refreshes (`galore`, `apollo`), alternating sides (`pion`), and probabilistic
   preconditioner updates (`scale_by_kron`), and keeping `lax.cond` inside unrolled-false `fori_loop` bodies (`aurora`).
 
-- Working precision and low-precision state (`[_matrix_runtime.py]`, `[adam.py:scale_by_adam]`,
-  `[adam8.py:quantize_blocks]`, `[adam8.py:scale_by_adam8]`, `[psgd.py:scale_by_kron]`,
+- Working precision, `StateCodec` routing, and low-precision state (`[codecs.py:_resolve_moment_storage]`,
+  `[codecs.py:_widen_scale_f32]`, `[_matrix_runtime.py]`, `[adam.py:scale_by_adam]`, `[adam8.py:scale_by_adam8]`,
+  `[psgd.py:scale_by_kron]`, `[pion.py:scale_by_pion]`, `[galore.py:galore_adamw]`, `[apollo.py:apollo_adamw]`,
   `[orthogonalization.py:quintic_newton_schulz]`, `[aurora.py:_simple_quintic_polar]`): Reductions, norms, moment
   updates and bias correction for low-precision real parameters use `float32`. The quintic iteration uses `float32` for
   real matrices and `complex64` for Fourier channel matrices. Aurora's polar iteration defaults to BF16 arithmetic with
-  an FP32 Frobenius norm and FP32 output. Adam stores both moments in FP32 by default for real parameters. Complex Adam
-  keeps a real squared-magnitude moment from initialization. AdamW8 encodes each block against its stored scale,
-  saturating finite FP16/BF16 scales into range. Setting `mu_dtype` to BF16 enables stochastic moment storage. GaLore
-  and APOLLO cast their moments deterministically. Direct stochastic quantization with `quantize_blocks` requires a key.
-  AdamW8 owns its rounding key in optimizer state (`[adam8.py:_round_scaled]`, `[adam8.py:_quantize_to_codebook]`).
+  an FP32 Frobenius norm and FP32 output. Adam stores both moments in FP32 by default for real parameters, and widens
+  `mu_dtype: MomentStorage` to accept dtypes or `StateCodec` instances (`CompandedCodec`, `SplitCodec`,
+  `Blockwise8Codec`, `PairedStateCodec`, or custom codecs) with fused decode -> FP32 update -> encode and zero PRNG
+  splits for deterministic codecs. Complex Adam keeps a real squared-magnitude moment from initialization and rejects
+  `StateCodec`. Matrix optimizers (`muon`, `normuon`, `contramuon`, `contranormuon`, `trasmuon`, `aurora`,
+  `riemannian_aurora`, `prism`, `rmnp`), `kron` (forwarding `forbidden_axes=(0,)` for `scanned_layers` and rejecting
+  complex leaves with a `StateCodec`), `hyperball`, and `soda` accept `StateCodec` on `mu_dtype` (while `soda` rejects
+  `StateCodec` on `state_dtype`); heavy-ball accumulators reject `ema_only` codecs (`CompandedCodec`, `Blockwise8Codec`,
+  `LignaxQSpecCodec`), and `use_magma=True` rejects `StateCodec` across all optimizers. `pion` accepts `SplitCodec`
+  (deterministic or stochastic); `galore_adamw` and `apollo_adamw` accept deterministic `SplitCodec` (rejecting
+  `ema_only` and stochastic codecs, using buffer-level `jnp.where` for `"reset"` and decode -> rotate -> encode for
+  `"transport"`). `CompandedCodec` and `Blockwise8Codec` widen stored BF16/FP16 scales via `_widen_scale_f32`
+  (`_widen_bf16_exact` for BF16, `optimization_barrier` for FP16) so XLA GPU cannot elide intermediate scale rounding
+  before code assignment. Setting `mu_dtype` to BF16 enables stochastic moment storage via `_storage._store_float_leaf`;
+  GaLore and APOLLO cast plain float moments deterministically. `adamw8` owns its rounding key in `ScaleByAdamState.key`
+  when `stochastic_rounding=True`.
 
 - Weight-decay, `params`, and terminal-wrapper ownership (`[adam.py:adamw]`, `[muon.py:scale_by_muon]`,
   `[muon.py:_build_unscaled_muon_branch]`, `[prism.py:_build_unscaled_prism_branch]`,
   `[aurora.py:_build_unscaled_aurora_branch]`, `[psgd.py:kron]`, `[pion.py:scale_by_pion]`, `[pion.py:pion]`,
   `[galore.py:galore_adamw]`, `[apollo.py:apollo_adamw]`, `[hyperball.py:apply_hyperball]`,
   `[hyperball.py:_partitioned_matrix_hyperball]`, `[soda.py:soda]`, `[sam.py:sam_perturbation]`): When `use_magma=True`,
-  weight decay is fused inside `scale_by_*` prior to Magma masking (`adamw8` raises `NotImplementedError` for
-  `use_magma=True`); when `use_magma=False`, `scale_by_muon` rejects nonzero/scheduled `weight_decay` (`ValueError`) and
-  outer wrappers chain `optax.add_decayed_weights` once, while `galore_adamw` and `apollo_adamw` fuse weight decay and
-  `-learning_rate` per leaf (`params` required whenever weight decay is nonzero/scheduled). `scale_by_pion.update`,
-  `apply_hyperball.update` (and all `*_hyperball` wrappers), `soda.update`, and `sam_perturbation(adaptive=True)` always
-  require `params is not None`. `apply_hyperball` and `scale_by_pion` are terminal transforms returning scaled parameter
-  deltas; `pion` omits weight decay on the Pion branch; `*_hyperball` wrappers disable inner branch weight decay so
-  `apply_hyperball` owns sphere-projected decay; `soda_*` wrappers take `(learning_rate, total_steps, ...)` to build
-  internal WSD schedules and force `weight_decay=0.0` and `use_magma=False`.
+  weight decay is fused inside `scale_by_*` prior to Magma masking (`adamw8` raises `ValueError` for `use_magma=True`
+  when `quantize=True`, via `scale_by_adam`'s `StateCodec` guard); when `use_magma=False`, `scale_by_muon` rejects
+  nonzero/scheduled `weight_decay` (`ValueError`) and outer wrappers chain `optax.add_decayed_weights` once, while
+  `galore_adamw` and `apollo_adamw` fuse weight decay and `-learning_rate` per leaf (`params` required whenever weight
+  decay is nonzero/scheduled). `scale_by_pion.update`, `apply_hyperball.update` (and all `*_hyperball` wrappers),
+  `soda.update`, and `sam_perturbation(adaptive=True)` always require `params is not None`. `apply_hyperball` and
+  `scale_by_pion` are terminal transforms returning scaled parameter deltas; `pion` omits weight decay on the Pion
+  branch; `*_hyperball` wrappers disable inner branch weight decay so `apply_hyperball` owns sphere-projected decay;
+  `soda_*` wrappers take `(learning_rate, total_steps, ...)` to build internal WSD schedules and force
+  `weight_decay=0.0` and `use_magma=False`.
 
 - Wrapper signatures (`[hyperball.py]`, `[soda.py]`, `[../schedules/schedulefree.py]`): a wrapper takes every argument
   of the optimizer it wraps except the ones its method replaces, and keeps the base defaults. The allowed exclusions and
@@ -181,12 +217,12 @@ momentum-masked (`magma`) optimizers.
 ## Side Effects
 
 - Eager submodule imports, schedule closures & PyTree/cache registration (`[__init__.py:__all__]`,
-  `[adam8.py:QuantizedBlocks]`, `[apollo.py:APOLLOLeafState]`, `[galore.py:GaLoreLeafState]`,
+  `[codecs.py:EncodedStateLeaf]`, `[apollo.py:APOLLOLeafState]`, `[galore.py:GaLoreLeafState]`,
   `[psgd.py:_DEFAULT_SCALE_BY_KRON_SCHEDULE]`, `[psgd.py:_DEFAULT_KRON_SCHEDULE]`,
   `[hyperball.py:_DEFAULT_KRON_HYPERBALL_SCHEDULE]`, `[soda.py:_DEFAULT_SODA_KRON_SCHEDULE]`): Importing `auxinax.optim`
   imports the submodules in `__all__`, creates default probability schedule closures and registers the three state types
-  in JAX's PyTree registry. Adam8 codebooks and small-kernel DFT matrices are cached on demand
-  (`[adam8.py:_dynamic_codebook_values]`, `[adam8.py:_zero_code_for_quantizer]`, `[convolution.py:_small_dft]`).
+  in JAX's PyTree registry. Blockwise8 dynamic codebooks and small-kernel DFT matrices are cached on demand
+  (`[codecs.py:_dynamic_codebook_values]`, `[codecs.py:_dynamic_zero_code]`, `[convolution.py:_small_dft]`).
 
 - Distributed SPMD collectives (`[_matrix_runtime.py:_tree_global_norm]`, `[magma.py:apply_magma_internal]`,
   `[psgd.py:scale_by_kron]`, `[hyperball.py:_norm]`, `[sam.py:global_l2_norm]`): Emits cross-device reductions

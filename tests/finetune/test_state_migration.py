@@ -1465,3 +1465,56 @@ def test_reconfigure_and_transfer_warn_on_projection_drop_or_mode_change_only_af
                 strict=True,
             )
     assert caught_err == []
+
+
+def test_reconfigure_transfers_same_codec_state_verbatim_without_leaf_swap():
+    """Verify same-codec stage transfer preserves exact next-update parity on
+    two same-shaped parameters with distinct gradients."""
+    from auxinax import CompandedCodec
+
+    params = {
+        "a": jnp.linspace(-0.4, 0.4, 64 * 32, dtype=jnp.float32).reshape(64, 32),
+        "b": jnp.linspace(0.2, -0.6, 64 * 32, dtype=jnp.float32).reshape(64, 32),
+    }
+    plan = TinyPlan(
+        trainable=params,
+        labels={"a": "backbone", "b": "backbone"},
+        group_specs={"backbone": TinyGroup("backbone", "backbone", 0, 1.0, True, ())},
+        frozen={"a": None, "b": None},
+    )
+    sq = axft.StateQuantizationConfig(
+        enabled=True, codec=CompandedCodec(group_size=32, min_size=64)
+    )
+    b1 = axft.adamw_from_plan(
+        plan, total_steps=10, schedule="constant", state_quantization=sq
+    )
+    b2 = axft.adamw_from_plan(
+        plan, total_steps=20, schedule="constant", state_quantization=sq
+    )
+    st = b1.init(params)
+    g1 = {
+        "a": jnp.full((64, 32), 0.15, dtype=jnp.float32),
+        "b": jnp.full((64, 32), -0.35, dtype=jnp.float32),
+    }
+    _, st = jax.jit(b1.update)(g1, st, params)
+
+    _, migrated, report = axft.reconfigure_optimizer(
+        old_plan=plan,
+        old_bundle=b1,
+        old_state=st,
+        new_plan=plan,
+        new_bundle=b2,
+        state_policy="preserve_shared",
+        counter_policy="continue_global_step",
+        strict=True,
+    )
+    assert not report.incompatible_state_leaves
+
+    g2 = {
+        "a": jnp.full((64, 32), -0.05, dtype=jnp.float32),
+        "b": jnp.full((64, 32), 0.25, dtype=jnp.float32),
+    }
+    u_ref, _ = jax.jit(b1.update)(g2, st, params)
+    u_mig, _ = jax.jit(b2.update)(g2, migrated, params)
+    for k in ("a", "b"):
+        assert jnp.array_equal(u_mig[k], u_ref[k])

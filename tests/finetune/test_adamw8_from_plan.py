@@ -2,13 +2,13 @@ import jax
 import jax.numpy as jnp
 
 import auxinax.finetune as axft
-from auxinax import apply_updates
+from auxinax import Blockwise8Codec, apply_updates
 from auxinax.optim.adam8 import (
     DYNAMIC_SIGNED_CODEBOOK_ID,
     DYNAMIC_UNSIGNED_CODEBOOK_ID,
-    QuantizedBlocks,
     tree_state_nbytes,
 )
+from auxinax.optim.codecs import EncodedStateLeaf
 
 from .helpers import large_plan, leaf_estimation_plan, ones_like_trainable
 
@@ -18,9 +18,9 @@ def _quantized_leaves(tree):
         leaf
         for leaf in jax.tree.leaves(
             tree,
-            is_leaf=lambda x: isinstance(x, QuantizedBlocks),
+            is_leaf=lambda x: isinstance(x, EncodedStateLeaf),
         )
-        if isinstance(leaf, QuantizedBlocks)
+        if isinstance(leaf, EncodedStateLeaf)
     ]
 
 
@@ -28,9 +28,11 @@ def test_adamw8_from_plan_quantizes_eligible_group_state_and_reports_bytes():
     plan = large_plan()
     quantization = axft.StateQuantizationConfig(
         enabled=True,
-        block_size=512,
-        min_size=1024,
-        stochastic_rounding=False,
+        codec=Blockwise8Codec(
+            block_size=512,
+            min_size=1024,
+            stochastic_rounding=False,
+        ),
     )
     bundle = axft.adamw8_from_plan(
         plan,
@@ -52,29 +54,21 @@ def test_adamw8_from_plan_quantizes_eligible_group_state_and_reports_bytes():
     groups = {group.source_label: group for group in bundle.report.groups}
 
     assert bundle.optimizer_config.name == "adamw8"
-    assert bundle.manifest()["state_quantization"]["enabled"] is True
-    assert bundle.manifest()["state_quantization"]["block_layout"] == "shard_local"
-    assert (
-        bundle.manifest()["state_quantization"]["first_moment_codebook_id"]
-        == DYNAMIC_SIGNED_CODEBOOK_ID
-    )
-    assert (
-        bundle.manifest()["state_quantization"]["second_moment_codebook_id"]
-        == DYNAMIC_UNSIGNED_CODEBOOK_ID
-    )
-    assert (
-        axft.StateQuantizationConfig.from_dict(bundle.manifest()["state_quantization"])
-        == quantization
-    )
+    sq_manifest = bundle.manifest()["state_quantization"]
+    assert sq_manifest["enabled"] is True
+    assert sq_manifest["codec"]["codec_id"] == "blockwise8"
+    assert sq_manifest["codec"]["block_size"] == 512
+    assert sq_manifest["codec"]["quantizer"] == "dynamic"
+    assert axft.StateQuantizationConfig.from_dict(sq_manifest) == quantization
     group_rows = {row["label"]: row for row in bundle.report.group_table()}
     assert groups["large_decay"].optimizer == "adamw8"
     assert groups["bias_no_decay"].optimizer == "adamw8"
-    assert group_rows["large_decay"]["state_policy"] == "blockwise_int8_moments"
+    assert group_rows["large_decay"]["state_policy"] == "blockwise8_moments"
     assert group_rows["embed_decay"]["state_policy"] == "float32_fallback_moments"
     assert group_rows["bias_no_decay"]["state_policy"] == "float32_fallback_moments"
     quantized_leaves = _quantized_leaves(state)
     assert quantized_leaves
-    assert {leaf.codebook_id for leaf in quantized_leaves} == {
+    assert {leaf.metadata()["codebook_id"] for leaf in quantized_leaves} == {
         DYNAMIC_SIGNED_CODEBOOK_ID,
         DYNAMIC_UNSIGNED_CODEBOOK_ID,
     }
@@ -93,17 +87,24 @@ def test_adamw8_keeps_sensitive_tagged_group_in_fp32_state():
         clip_global_norm=None,
         state_quantization=axft.StateQuantizationConfig(
             enabled=True,
-            block_size=512,
-            min_size=1,
-            stochastic_rounding=False,
+            codec=Blockwise8Codec(
+                block_size=512,
+                min_size=1,
+                stochastic_rounding=False,
+            ),
         ),
     )
     state = bundle.init(plan.trainable)
-    quantized_shapes = {leaf.shape for leaf in _quantized_leaves(state)}
+    quantized_shapes = {leaf.logical_shape for leaf in _quantized_leaves(state)}
     fp32_shapes = {
         tuple(leaf.shape)
-        for leaf in jax.tree.leaves(state)
-        if hasattr(leaf, "dtype") and leaf.dtype == jnp.float32 and leaf.shape
+        for leaf in jax.tree.leaves(
+            state, is_leaf=lambda x: isinstance(x, EncodedStateLeaf)
+        )
+        if not isinstance(leaf, EncodedStateLeaf)
+        and hasattr(leaf, "dtype")
+        and leaf.dtype == jnp.float32
+        and leaf.shape
     }
 
     assert (128, 64) in quantized_shapes
@@ -119,9 +120,11 @@ def test_adamw8_report_estimates_subthreshold_leaves_individually():
         clip_global_norm=None,
         state_quantization=axft.StateQuantizationConfig(
             enabled=True,
-            block_size=512,
-            min_size=4096,
-            stochastic_rounding=False,
+            codec=Blockwise8Codec(
+                block_size=512,
+                min_size=4096,
+                stochastic_rounding=False,
+            ),
         ),
     )
     state = bundle.init(plan.trainable)
@@ -129,7 +132,7 @@ def test_adamw8_report_estimates_subthreshold_leaves_individually():
     expected_moment_bytes = 3 * 2048 * 4 * 2
 
     assert not _quantized_leaves(state)
-    assert bundle.report.estimated_state_bytes == expected_moment_bytes
+    assert bundle.report.estimated_state_bytes == tree_state_nbytes(state)
     assert (
         summary.by_category["first_moment"] + summary.by_category["second_moment"]
         == expected_moment_bytes
@@ -140,9 +143,11 @@ def test_adamw8_from_plan_update_stays_close_to_fp32_after_quantized_storage():
     plan = large_plan()
     quantization = axft.StateQuantizationConfig(
         enabled=True,
-        block_size=512,
-        min_size=1024,
-        stochastic_rounding=False,
+        codec=Blockwise8Codec(
+            block_size=512,
+            min_size=1024,
+            stochastic_rounding=False,
+        ),
     )
     fp32_bundle = axft.adamw_from_plan(
         plan,

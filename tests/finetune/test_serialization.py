@@ -107,12 +107,12 @@ def test_state_checkpoint_rejects_mismatched_model_checkpoint_id():
 @pytest.mark.parametrize(
     ("case", "field"),
     (
-        ("adamw_to_schedule_free", "optimizer_config"),
-        ("schedule_free_to_adamw", "optimizer_config"),
-        ("schedule_kind", "schedule_config"),
-        ("schedule_length", "schedule_config"),
-        ("accumulation", "accumulation_config"),
-        ("moment_dtype", "precision_config"),
+        ("adamw_to_schedule_free", "optimizer"),
+        ("schedule_free_to_adamw", "optimizer"),
+        ("schedule_kind", "schedule"),
+        ("schedule_length", "schedule"),
+        ("accumulation", "accumulation"),
+        ("moment_dtype", "precision"),
         ("ema", "ema"),
         ("swa", "swa"),
         ("structured_method", "method_config"),
@@ -243,7 +243,7 @@ def test_state_checkpoint_rejects_missing_compatibility_field():
         )
 
 
-def test_state_checkpoint_normalizes_legacy_compatibility_aliases():
+def test_state_checkpoint_rejects_missing_has_project_params_fn():
     plan = tiny_plan()
     bundle = axft.adamw_from_plan(plan, total_steps=10, schedule="constant")
     checkpoint = axft.make_state_checkpoint(
@@ -251,30 +251,20 @@ def test_state_checkpoint_normalizes_legacy_compatibility_aliases():
         bundle.init(plan.trainable),
         model_checkpoint_id="model-step-1",
     )
-    legacy_manifest = dict(checkpoint.manifest)
-    for field in (
-        "optimizer_config",
-        "schedule_config",
-        "accumulation_config",
-        "precision_config",
-        "sharding_config",
-        "offload_policy",
-        "quantization_metadata",
+    incomplete_manifest = {
+        k: v for k, v in checkpoint.manifest.items() if k != "has_project_params_fn"
+    }
+    incomplete = replace(checkpoint, manifest=incomplete_manifest)
+
+    with pytest.raises(
+        axft.OptimizerStateRestoreError,
+        match="missing compatibility field 'has_project_params_fn'",
     ):
-        del legacy_manifest[field]
-    legacy = axft.OptimizerStateCheckpoint(
-        manifest=legacy_manifest,
-        state=checkpoint.state,
-        metadata=checkpoint.metadata,
-    )
-
-    restored = axft.restore_state_checkpoint(
-        bundle,
-        legacy,
-        model_checkpoint_id="model-step-1",
-    )
-
-    assert restored is checkpoint.state
+        axft.restore_state_checkpoint(
+            bundle,
+            incomplete,
+            model_checkpoint_id="model-step-1",
+        )
 
 
 def test_state_checkpoint_rejects_mismatched_sharding_policy():
@@ -333,6 +323,8 @@ def test_state_checkpoint_rejects_mismatched_logical_id_table_hash():
 
 
 def test_state_checkpoint_rejects_mismatched_quantization_metadata():
+    from auxinax import Blockwise8Codec
+
     plan = tiny_plan()
     bundle = axft.adamw8_from_plan(
         plan,
@@ -340,9 +332,11 @@ def test_state_checkpoint_rejects_mismatched_quantization_metadata():
         schedule="constant",
         state_quantization=axft.StateQuantizationConfig(
             enabled=True,
-            block_size=16,
-            min_size=1,
-            stochastic_rounding=False,
+            codec=Blockwise8Codec(
+                block_size=16,
+                min_size=1,
+                stochastic_rounding=False,
+            ),
         ),
     )
     checkpoint = axft.make_state_checkpoint(
@@ -353,9 +347,12 @@ def test_state_checkpoint_rejects_mismatched_quantization_metadata():
     incompatible = axft.OptimizerStateCheckpoint(
         manifest={
             **checkpoint.manifest,
-            "quantization_metadata": {
-                **checkpoint.manifest["quantization_metadata"],
-                "block_layout": "logical_global",
+            "state_quantization": {
+                **checkpoint.manifest["state_quantization"],
+                "codec": {
+                    **checkpoint.manifest["state_quantization"]["codec"],
+                    "block_size": 32,
+                },
             },
         },
         state=checkpoint.state,
@@ -476,7 +473,9 @@ def test_state_checkpoint_save_and_load(tmp_path):
         trusted=True,
     )
 
-    assert loaded.manifest["fingerprint"] == checkpoint.manifest["fingerprint"]
+    assert (
+        loaded.manifest["plan_fingerprint"] == checkpoint.manifest["plan_fingerprint"]
+    )
     assert loaded.manifest["model_checkpoint_id"] == "model-step-1"
     assert loaded.manifest["components"]["schedule_free"] is True
     assert restored is not None
@@ -493,18 +492,7 @@ def test_state_checkpoint_rejects_wrong_object_after_trusted_load(tmp_path):
         axft.load_state_checkpoint(path, trusted=True)
 
 
-def test_state_checkpoint_rejects_rollfast_pickle_with_rename_hint(tmp_path):
-    path = tmp_path / "rollfast.axopt"
-    # A protocol-0 GLOBAL opcode naming the rollfast 1.x checkpoint class.
-    path.write_bytes(b"crollfast.finetune.serialization\nOptimizerStateCheckpoint\n.")
-
-    with pytest.raises(
-        axft.OptimizerStateRestoreError, match="written by rollfast 1.x"
-    ):
-        axft.load_state_checkpoint(path, trusted=True)
-
-
-def test_state_checkpoint_rejects_rollfast_format_with_rename_hint():
+def test_state_checkpoint_rejects_unknown_format_deterministically():
     plan = tiny_plan()
     bundle = axft.adamw_from_plan(plan, total_steps=10, schedule="constant")
     checkpoint = replace(
@@ -517,7 +505,7 @@ def test_state_checkpoint_rejects_rollfast_format_with_rename_hint():
     )
 
     with pytest.raises(
-        axft.OptimizerStateRestoreError, match="written by rollfast 1.x"
+        axft.OptimizerStateRestoreError, match="unsupported optimizer-state format"
     ):
         axft.restore_state_checkpoint(
             bundle, checkpoint, model_checkpoint_id="model-step-1"
@@ -627,19 +615,30 @@ def test_state_manifest_contains_eval_views_and_averaging_configs():
     )
     manifest = axft.state_manifest(bundle)
 
-    assert manifest["fingerprint"] == bundle.report.fingerprint
     assert manifest["plan_fingerprint"] == bundle.report.fingerprint
     assert manifest["auxinax_revision"]
     assert manifest["model_checkpoint_id"] is None
     assert manifest["base_model_value_hash"] is None
     assert manifest["optimizer_profiles"] == ("adamw",)
-    assert manifest["optimizer_config"] == manifest["optimizer"]
-    assert manifest["schedule_config"] == manifest["schedule"]
-    assert manifest["accumulation_config"] == manifest["accumulation"]
-    assert manifest["precision_config"] == manifest["precision"]
-    assert manifest["sharding_config"] == manifest["sharding"]
-    assert manifest["quantization_metadata"] == manifest["state_quantization"]
-    assert manifest["group_table"] == manifest["groups"]
+    for removed_alias in (
+        "fingerprint",
+        "optimizer_config",
+        "schedule_config",
+        "accumulation_config",
+        "precision_config",
+        "sharding_config",
+        "offload_policy",
+        "quantization_metadata",
+        "group_table",
+    ):
+        assert removed_alias not in manifest
+    assert manifest["optimizer"] == bundle.optimizer_config.to_dict()
+    assert manifest["schedule"] == bundle.schedule_config.to_dict()
+    assert manifest["accumulation"] == bundle.accumulation_config.to_dict()
+    assert manifest["precision"] == bundle.precision_config.to_dict()
+    assert manifest["state_offload"] == bundle.offload_policy.to_dict()
+    assert manifest["state_quantization"] == bundle.quantization_config.to_dict()
+    assert manifest["groups"] == bundle.report.group_table()
     assert manifest["logical_id_table_hash"] == bundle.report.logical_id_table_hash
     assert manifest["model_state_structure_hash"] is None
     assert manifest["counters"] == {}
@@ -782,94 +781,6 @@ def test_low_precision_checkpoints_require_rounding_rng_and_warn_without_masters
         )
 
 
-def test_restore_accepts_manifests_written_before_newer_precision_fields():
-    plan = tiny_plan()
-    bundle = axft.adamw_from_plan(plan, total_steps=10, schedule="constant")
-    checkpoint = axft.make_state_checkpoint(
-        bundle, bundle.init(plan.trainable), model_checkpoint_id="model-step-1"
-    )
-    precision = dict(checkpoint.manifest["precision_config"])
-    for field in ("parameter_rounding", "min_loss_scale", "max_loss_scale"):
-        del precision[field]
-    older_manifest = {**checkpoint.manifest, "precision_config": precision}
-    del older_manifest["resolved_precision"]
-    older = replace(checkpoint, manifest=older_manifest)
-
-    restored = axft.restore_state_checkpoint(
-        bundle, older, model_checkpoint_id="model-step-1"
-    )
-
-    assert restored is checkpoint.state
-    changed = replace(
-        checkpoint,
-        manifest={
-            **older_manifest,
-            "precision_config": {**precision, "max_loss_scale": 2.0**10},
-        },
-    )
-    with pytest.raises(axft.OptimizerStateRestoreError, match="precision_config"):
-        axft.restore_state_checkpoint(
-            bundle, changed, model_checkpoint_id="model-step-1"
-        )
-
-
-@pytest.mark.parametrize(
-    ("added", "changed"),
-    (
-        (
-            (
-                "warmup_shape",
-                "decay_shape",
-                "warmup_power",
-                "decay_power",
-                "exponential_rate",
-            ),
-            {"decay_shape": "cosine"},
-        ),
-        (("steps_per_interval", "t_max", "after_end"), {"steps_per_interval": 2}),
-    ),
-    ids=("wsd_shape_fields", "interval_fields"),
-)
-def test_restore_accepts_manifests_written_before_newer_schedule_fields(added, changed):
-    plan = tiny_plan()
-    bundle = axft.adamw_from_plan(
-        plan,
-        total_steps=10,
-        schedule=axft.ScheduleConfig(kind="wsd", total_steps=10),
-    )
-    checkpoint = axft.make_state_checkpoint(
-        bundle, bundle.init(plan.trainable), model_checkpoint_id="model-step-1"
-    )
-    schedule = {
-        key: value
-        for key, value in checkpoint.manifest["schedule_config"].items()
-        if key not in added
-    }
-    older = replace(
-        checkpoint,
-        manifest={
-            **checkpoint.manifest,
-            "schedule_config": schedule,
-            "schedule": schedule,
-        },
-    )
-
-    restored = axft.restore_state_checkpoint(
-        bundle, older, model_checkpoint_id="model-step-1"
-    )
-
-    assert restored is checkpoint.state
-    different = axft.adamw_from_plan(
-        plan,
-        total_steps=10,
-        schedule=axft.ScheduleConfig(kind="wsd", total_steps=10, **changed),
-    )
-    with pytest.raises(axft.OptimizerStateRestoreError, match="schedule_config"):
-        axft.restore_state_checkpoint(
-            different, older, model_checkpoint_id="model-step-1"
-        )
-
-
 def test_rank_controller_arrays_survive_a_step_checkpoint(tmp_path):
     plan = tiny_plan()
     bundle = axft.adamw_from_plan(plan, total_steps=6)
@@ -906,61 +817,7 @@ def test_rank_controller_arrays_survive_a_step_checkpoint(tmp_path):
     _assert_tree_allclose(next_rank, ctl.update(state.adalora_state, factors, factors))
 
 
-@pytest.mark.parametrize(
-    "method, missing",
-    [
-        (axft.GaLoreConfig(rank=1), "update_equation_version"),
-        (axft.APOLLOConfig(rank=1), "update_equation_version"),
-        (axft.MuonConfig(), "adam_b1"),
-        (axft.AuroraConfig(), "adam_b1"),
-        (axft.PrismConfig(), "adam_b1"),
-        (axft.ScheduleFreeConfig(), "sf_b1"),
-    ],
-)
-@pytest.mark.parametrize("strict", [True, False])
-def test_incompatible_legacy_methods_require_a_weights_only_warm_start(
-    method, missing, strict
-):
-    plan = tiny_plan()
-    bundle = axft.compile_optimizer(plan, method=method)
-    checkpoint = axft.make_state_checkpoint(
-        bundle, bundle.init(plan.trainable), model_checkpoint_id="projection"
-    )
-    legacy = dict(checkpoint.manifest["method_config"])
-    if missing == "sf_b1":
-        legacy["config"] = dict(legacy["config"])
-        del legacy["config"][missing]
-    else:
-        del legacy[missing]
-    old = replace(checkpoint, manifest={**checkpoint.manifest, "method_config": legacy})
-    with pytest.raises(axft.OptimizerStateRestoreError, match="weights-only"):
-        axft.restore_state_checkpoint(
-            bundle, old, model_checkpoint_id="projection", strict=strict
-        )
-
-
-def test_restore_maps_legacy_kron_beta_and_preconditioner_dtype():
-    plan = tiny_plan()
-    bundle = axft.compile_optimizer(plan, method=axft.KronConfig(beta=0.8))
-    checkpoint = axft.make_state_checkpoint(
-        bundle, bundle.init(plan.trainable), model_checkpoint_id="kron"
-    )
-    manifest = dict(checkpoint.manifest)
-    method = dict(manifest["method_config"])
-    beta = method.pop("beta")
-    manifest["optimizer_config"] = {**manifest["optimizer_config"], "b1": beta}
-    manifest["method_config"] = {**method, "precond_dtype": None}
-    legacy = replace(checkpoint, manifest=manifest)
-    assert (
-        axft.restore_state_checkpoint(bundle, legacy, model_checkpoint_id="kron")
-        is checkpoint.state
-    )
-    other = axft.compile_optimizer(plan, method=axft.KronConfig(beta=0.9))
-    with pytest.raises(axft.OptimizerStateRestoreError, match="compatibility mismatch"):
-        axft.restore_state_checkpoint(other, legacy, model_checkpoint_id="kron")
-
-
-def test_quant_routing_serialization_roundtrip_legacy_compat_and_rng_schema(tmp_path):
+def test_quant_routing_serialization_roundtrip_and_rng_schema(tmp_path):
     from dataclasses import dataclass
 
     from .helpers import TinyGroup, TinyPlan
@@ -1059,33 +916,10 @@ def test_quant_routing_serialization_roundtrip_legacy_compat_and_rng_schema(tmp_
                     other_b1, ckpt, model_checkpoint_id=f"ckpt-{name}"
                 )
 
-    # 3. Legacy 2.x group_table (without freeze_after_steps) and missing has_project_params_fn
-    # restore cleanly WITHOUT mutating checkpoint.manifest in place.
+    # 3. A 3-field RNGStreams payload is rejected by strict schema matching.
     plain_plan = tiny_plan()
     plain_bundle = axft.adamw_from_plan(plain_plan, total_steps=5, schedule="constant")
-    plain_ckpt = axft.make_state_checkpoint(
-        plain_bundle, plain_bundle.init(plain_plan.trainable), model_checkpoint_id="m1"
-    )
-    legacy_rows = [
-        {k: v for k, v in row.items() if k != "freeze_after_steps"}
-        for row in plain_ckpt.manifest["group_table"]
-    ]
-    legacy_manifest = {
-        k: v for k, v in plain_ckpt.manifest.items() if k != "has_project_params_fn"
-    }
-    legacy_manifest["group_table"] = legacy_rows
-    legacy_ckpt = replace(plain_ckpt, manifest=legacy_manifest)
-    restored_plain = axft.restore_state_checkpoint(
-        plain_bundle, legacy_ckpt, model_checkpoint_id="m1"
-    )
-    assert restored_plain is plain_ckpt.state
-    # Verify legacy_ckpt.manifest was NOT mutated in place!
-    assert "has_project_params_fn" not in legacy_ckpt.manifest
-    assert all(
-        "freeze_after_steps" not in row for row in legacy_ckpt.manifest["group_table"]
-    )
 
-    # 4. A 3-field RNGStreams payload is rejected by strict schema matching.
     @dataclass(frozen=True)
     class _Legacy3RNG:
         forward: object
@@ -1111,7 +945,7 @@ def test_quant_routing_serialization_roundtrip_legacy_compat_and_rng_schema(tmp_
         )
 
 
-def test_restore_backfills_optimizer_caution_from_2x_manifest_without_mutating():
+def test_restore_validates_optimizer_caution_strictly():
     plan = tiny_plan()
     bundle_off = axft.adamw_from_plan(plan, total_steps=5, schedule="constant")
     bundle_on = axft.adamw_from_plan(
@@ -1124,36 +958,14 @@ def test_restore_backfills_optimizer_caution_from_2x_manifest_without_mutating()
         bundle_on, bundle_on.init(plan.trainable), model_checkpoint_id="m-caution"
     )
 
-    # Strip "caution" from a saved manifest to simulate a 2.x checkpoint.
-    legacy_opt = {
-        k: v for k, v in ckpt_off.manifest["optimizer_config"].items() if k != "caution"
-    }
-    legacy_manifest = {
-        **ckpt_off.manifest,
-        "optimizer_config": legacy_opt,
-        "optimizer": dict(legacy_opt),
-    }
-    legacy_ckpt = replace(ckpt_off, manifest=legacy_manifest)
-
-    assert (
+    with pytest.raises(axft.OptimizerStateRestoreError, match="'optimizer'"):
         axft.restore_state_checkpoint(
-            bundle_off, legacy_ckpt, model_checkpoint_id="m-caution"
+            bundle_on, ckpt_off, model_checkpoint_id="m-caution"
         )
-        is ckpt_off.state
-    )
-    # Manifest must not be mutated in place.
-    assert "caution" not in legacy_ckpt.manifest["optimizer_config"]
-
-    # Strict restore rejects mismatched caution=True vs 2.x default False, and vice versa.
-    with pytest.raises(axft.OptimizerStateRestoreError, match="optimizer_config"):
-        axft.restore_state_checkpoint(
-            bundle_on, legacy_ckpt, model_checkpoint_id="m-caution"
-        )
-    with pytest.raises(axft.OptimizerStateRestoreError, match="optimizer_config"):
+    with pytest.raises(axft.OptimizerStateRestoreError, match="'optimizer'"):
         axft.restore_state_checkpoint(
             bundle_off, ckpt_on, model_checkpoint_id="m-caution"
         )
-    # Saved caution=True restores strictly against caution=True bundle.
     assert (
         axft.restore_state_checkpoint(
             bundle_on, ckpt_on, model_checkpoint_id="m-caution"

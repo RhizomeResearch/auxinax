@@ -8,6 +8,12 @@ import jax.numpy as jnp
 import optax
 from optax._src import numerics
 
+from auxinax._storage import (
+    _needs_bf16_stochastic_key,
+    _stochastic_round_bf16,  # noqa: F401
+    _store_float_leaf,
+)
+
 MomentumAccumulator = Literal["ema", "heavy_ball"]
 MaskOrFn = Any | Callable[[optax.Params], Any] | None
 ProjectParamsFn = Callable[[Any], Any] | Callable[[Any, Any], Any]
@@ -48,7 +54,15 @@ def _is_aux_leaf(x: Any) -> bool:
     return x is None or isinstance(x, optax.MaskedNode)
 
 
-def _check_lignax_frozen_leaves(tree: Any, caller: str) -> None:
+def _check_lignax_roles(
+    tree: Any,
+    caller: str,
+    *,
+    forbidden_roles: frozenset[str],
+    leaf_predicate: Callable[[Any], bool] | None = None,
+    message_fn: Callable[[str, tuple[Any, ...], Any, str], str] | None = None,
+) -> None:
+    """Passively inspect ``lignax.roles`` without importing ``lignax``."""
     lignax_mod = sys.modules.get("lignax")
     if lignax_mod is None:
         return
@@ -77,13 +91,27 @@ def _check_lignax_frozen_leaves(tree: Any, caller: str) -> None:
     for (path, leaf), role in zip(clean_entries, role_leaves, strict=True):
         if leaf is None:
             continue
-        if role == "quant.frozen":
+        if role in forbidden_roles and (leaf_predicate is None or leaf_predicate(leaf)):
+            if message_fn is not None:
+                raise ValueError(message_fn(caller, path, leaf, role))
             raise ValueError(
-                f"{caller} received an active frozen quantization leaf at "
-                f"{jax.tree_util.keystr(path)} (role='quant.frozen'). "
-                "Partition frozen leaves (e.g., via lignax.trainable_mask or "
-                "equinox.partition) before optimizer initialization."
+                f"{caller} received a forbidden leaf at {jax.tree_util.keystr(path)} "
+                f"(role={role!r})."
             )
+
+
+def _check_lignax_frozen_leaves(tree: Any, caller: str) -> None:
+    _check_lignax_roles(
+        tree,
+        caller,
+        forbidden_roles=frozenset({"quant.frozen"}),
+        message_fn=lambda caller, path, _leaf, role: (
+            f"{caller} received an active frozen quantization leaf at "
+            f"{jax.tree_util.keystr(path)} (role={role!r}). "
+            "Partition frozen leaves (e.g., via lignax.trainable_mask or "
+            "equinox.partition) before optimizer initialization."
+        ),
+    )
 
 
 def _is_inexact_array_leaf(leaf: Any) -> bool:
@@ -602,47 +630,6 @@ def _squared_magnitude_f32(x: jax.Array) -> jax.Array:
     return jnp.square(x.astype(jnp.float32))
 
 
-def _stochastic_round_bf16(x: jax.Array, key: jax.Array) -> jax.Array:
-    """Stochastic rounding from FP32 → BF16 via uint32 bit manipulation.
-
-    A finite value rounds away from zero with probability equal to its distance
-    from the truncated BF16 value, in units of the BF16 spacing. Exactly
-    representable values, signed zeros, and infinities are unchanged. Finite
-    values above the largest finite BF16 value treat infinity as the next
-    representable value, so they may round to infinity.
-
-    Infinities receive no noise, so the mask (& 0xFFFF0000) keeps their
-    encoding. A NaN whose payload lies only in the discarded low bits would
-    truncate to infinity; setting the quiet bit keeps every NaN a NaN.
-
-    randint() internally upcasts raw PRNG output to float32 for range
-    scaling, producing float intermediates that break XLA's integer-only
-    fusion chain and force HBM spills. bits() emits a single Threefry
-    kernel in uint32, keeping the full pipeline integer-typed and fusible.
-
-    Args:
-        x: The input array to be rounded.
-        key: A PRNG key for generating noise.
-
-    Returns:
-        The stochastically rounded array in bfloat16.
-    """
-    if x.dtype == jnp.bfloat16:
-        return x
-
-    x_f32 = x.astype(jnp.float32)
-    noise = jax.random.bits(key, x_f32.shape, dtype=jnp.uint32) & jnp.uint32(0xFFFF)
-    x_u32 = jax.lax.bitcast_convert_type(x_f32, jnp.uint32)
-    abs_u32 = x_u32 & jnp.uint32(0x7FFFFFFF)
-    is_special = abs_u32 >= jnp.uint32(0x7F800000)
-    noise = jnp.where(is_special, jnp.uint32(0), noise)
-    x_u32 = jnp.where(
-        abs_u32 > jnp.uint32(0x7F800000), x_u32 | jnp.uint32(0x00400000), x_u32
-    )
-    rounded = (x_u32 + noise) & jnp.uint32(0xFFFF0000)
-    return jax.lax.bitcast_convert_type(rounded, jnp.float32).astype(jnp.bfloat16)
-
-
 def _tree_stochastic_cast(
     tree: optax.Params, target_dtype: Any, key: jax.Array
 ) -> optax.Params:
@@ -667,15 +654,14 @@ def _tree_stochastic_cast(
         # This completely replaces the unsafe `optax.tree.cast` fast-path.
         if _is_aux_leaf(leaf) or not hasattr(leaf, "dtype"):
             return leaf
-
-        if jnp.issubdtype(leaf.dtype, jnp.complexfloating) and not jnp.issubdtype(
-            canonical_target_dtype, jnp.complexfloating
-        ):
-            return leaf.astype(jnp.complex64)
-
-        if canonical_target_dtype == jnp.dtype(jnp.bfloat16):
-            return _stochastic_round_bf16(leaf, k)
-        return leaf.astype(canonical_target_dtype)
+        return _store_float_leaf(
+            leaf,
+            canonical_target_dtype,
+            key=k,
+            stochastic=True,
+            preserve_complex=True,
+            reference=leaf,
+        )
 
     rounded_leaves = [_cast_leaf(leaf, k) for leaf, k in zip(leaves, keys)]
     return jax.tree.unflatten(treedef, rounded_leaves)
@@ -690,7 +676,7 @@ def _store_moment_tree(
 ) -> tuple[optax.Params, jax.Array | None]:
     """Store a moment tree, using stochastic rounding for BF16 state."""
     target_dtype = jnp.dtype(dtype)
-    if target_dtype == jnp.dtype(jnp.bfloat16):
+    if _needs_bf16_stochastic_key(target_dtype):
         if sr_key is None:
             key, sr_key = jax.random.split(cast(jax.Array, key), 2)
         return _tree_stochastic_cast(tree, target_dtype, sr_key), key
@@ -823,15 +809,46 @@ class FirstMomentRuntime(NamedTuple):
     extra_keys: tuple[jax.Array, ...]
 
 
+def _init_first_moment_tree(
+    params: optax.Params,
+    mu_dtype: Any,
+    *,
+    forbidden_axes: tuple[int, ...] = (),
+    resolved_fallback: jax.typing.DTypeLike = jnp.float32,
+) -> optax.Params:
+    """Initialize first-moment storage for float dtypes or a ``StateCodec``."""
+    from auxinax.optim.codecs import StateCodec
+
+    if isinstance(mu_dtype, StateCodec):
+        return jax.tree.map(
+            lambda x: (
+                x
+                if _is_aux_leaf(x)
+                else mu_dtype.init_leaf(
+                    x,
+                    role="mu",
+                    forbidden_axes=forbidden_axes,
+                    resolved_fallback=resolved_fallback,
+                )
+            ),
+            params,
+            is_leaf=_is_aux_leaf,
+        )
+    return _zeros_like_tree(params, mu_dtype)
+
+
 def _split_first_moment_keys(
     key: jax.Array | None,
-    dtype: jax.typing.DTypeLike,
+    dtype: Any,
     *,
     reserve_sr_key: bool,
     extra_key_count: int,
+    needs_sr_override: bool | None = None,
 ) -> tuple[jax.Array | None, jax.Array | None, tuple[jax.Array, ...]]:
-    target_dtype = jnp.dtype(dtype)
-    needs_sr_key = target_dtype == jnp.dtype(jnp.bfloat16) or reserve_sr_key
+    if needs_sr_override is not None:
+        needs_sr_key = needs_sr_override or reserve_sr_key
+    else:
+        needs_sr_key = _needs_bf16_stochastic_key(dtype) or reserve_sr_key
     split_count = 1 + int(needs_sr_key) + extra_key_count
     if split_count == 1:
         return key, None, ()
@@ -849,7 +866,7 @@ def _prepare_first_moment_runtime(
     count: jax.Array,
     key: jax.Array | None,
     decay: jax.typing.ArrayLike,
-    mu_dtype: jax.typing.DTypeLike,
+    mu_dtype: Any,
     *,
     nesterov: bool,
     bias_correction: bool,
@@ -857,9 +874,96 @@ def _prepare_first_moment_runtime(
     nesterov_moment_count_offset: int = 0,
     reserve_sr_key: bool = False,
     extra_key_count: int = 0,
+    keep_mu_f32: bool = True,
 ) -> FirstMomentRuntime:
     """Update first moment, form the direction, store state, and advance keys."""
+    from auxinax.optim.codecs import StateCodec, _is_state_or_aux_leaf
+
     count_inc = _safe_increment(count)
+
+    if isinstance(mu_dtype, StateCodec):
+        decay32 = jnp.asarray(decay, dtype=jnp.float32)
+        grad_scale = _momentum_grad_scale(decay32, momentum_accumulator)
+        if bias_correction and momentum_accumulator != "heavy_ball":
+            moment_count = count_inc
+            if nesterov:
+                for _ in range(nesterov_moment_count_offset):
+                    moment_count = _safe_increment(moment_count)
+            mu_corr = jnp.float32(1.0) - jnp.power(decay32, moment_count)
+            g_corr = jnp.float32(1.0) - jnp.power(decay32, count_inc)
+        else:
+            mu_corr = None
+            g_corr = None
+
+        moment_leaves, moment_treedef = jax.tree.flatten(
+            moments, is_leaf=_is_state_or_aux_leaf
+        )
+        any_bf16_fallback = any(
+            (not _is_state_or_aux_leaf(leaf))
+            and hasattr(leaf, "dtype")
+            and leaf.dtype == jnp.bfloat16
+            for leaf in moment_leaves
+        )
+        needs_codec_key = mu_dtype.needs_prng_key("mu") or any_bf16_fallback
+        next_key, sr_key, extra_keys = _split_first_moment_keys(
+            key,
+            mu_dtype,
+            reserve_sr_key=reserve_sr_key,
+            extra_key_count=extra_key_count,
+            needs_sr_override=needs_codec_key,
+        )
+        if needs_codec_key and moment_leaves:
+            leaf_keys = list(
+                jax.random.split(cast(jax.Array, sr_key), len(moment_leaves))
+            )
+        else:
+            leaf_keys = [None] * len(moment_leaves)
+        leaf_keys_tree = jax.tree.unflatten(moment_treedef, leaf_keys)
+
+        def _update_codec_leaf(g, m_stored, leaf_key):
+            if _is_aux_leaf(g) or _is_aux_leaf(m_stored):
+                return (None if not keep_mu_f32 else g, g, m_stored)
+            m_prev = mu_dtype.decode_leaf(m_stored, role="mu")
+            compute_dtype = (
+                jnp.complex64
+                if jnp.issubdtype(g.dtype, jnp.complexfloating)
+                or jnp.issubdtype(m_prev.dtype, jnp.complexfloating)
+                else jnp.float32
+            )
+            g_c = g.astype(compute_dtype)
+            mu_leaf = grad_scale * g_c + decay32 * m_prev.astype(compute_dtype)
+            if mu_corr is not None:
+                mu_target = mu_leaf / mu_corr
+                g_target = g_c / cast(jax.Array, g_corr) if nesterov else g_c
+            else:
+                mu_target = mu_leaf
+                g_target = g_c
+            dir_leaf = (
+                decay32 * mu_target + grad_scale * g_target if nesterov else mu_target
+            )
+            mu_next = mu_dtype.encode_leaf(mu_leaf, m_stored, role="mu", key=leaf_key)
+            return (mu_leaf if keep_mu_f32 else None, dir_leaf, mu_next)
+
+        mapped = jax.tree.map(
+            _update_codec_leaf,
+            updates,
+            moments,
+            leaf_keys_tree,
+            is_leaf=_is_state_or_aux_leaf,
+        )
+        mu_out, direction, mu_stored = _unzip_leaf_tuple_tree(
+            mapped, 3, like=updates, is_leaf=_is_state_or_aux_leaf
+        )
+        return FirstMomentRuntime(
+            count=count_inc,
+            mu=mu_out,
+            direction=direction,
+            mu_stored=mu_stored,
+            key=next_key,
+            sr_key=sr_key,
+            extra_keys=extra_keys,
+        )
+
     mu = _tree_update_moment_f32(
         updates,
         moments,
@@ -914,10 +1018,15 @@ def _prepare_first_moment_runtime(
         next_key,
         sr_key=sr_key,
     )
+    mu_out = (
+        mu
+        if keep_mu_f32
+        else jax.tree.map(lambda _: None, updates, is_leaf=_is_aux_leaf)
+    )
 
     return FirstMomentRuntime(
         count=count_inc,
-        mu=mu,
+        mu=mu_out,
         direction=direction,
         mu_stored=mu_stored,
         key=next_key,
@@ -951,9 +1060,13 @@ def _apply_update_leaf(
 
     if p_arr.dtype == jnp.bfloat16:
         sum_f32 = p_arr.astype(jnp.float32) + u_arr.astype(jnp.float32)
-        if stochastic:
-            return _stochastic_round_bf16(sum_f32, cast(jax.Array, k))
-        return sum_f32.astype(jnp.bfloat16)
+        return _store_float_leaf(
+            sum_f32,
+            jnp.bfloat16,
+            key=k,
+            stochastic=stochastic,
+            preserve_complex=False,
+        )
 
     return jnp.asarray(p_arr + u_arr).astype(p_arr.dtype)
 

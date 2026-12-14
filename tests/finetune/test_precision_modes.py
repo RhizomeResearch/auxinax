@@ -436,7 +436,7 @@ def test_precision_report_describes_moment_rounding():
     )
     assert galore.report.precision.moment_rounding == "nearest"
     quantized = axft.adamw8_from_plan(plan, total_steps=4)
-    assert quantized.report.precision.moment_storage.startswith("blockwise_int8")
+    assert quantized.report.precision.moment_storage == "blockwise8+float32_fallback"
 
 
 def test_builders_accept_precision_and_reject_conflicting_shorthands():
@@ -497,12 +497,6 @@ def test_builders_accept_precision_and_reject_conflicting_shorthands():
             {},
             "must match",
         ),
-        (
-            jnp.bfloat16,
-            axft.PrecisionConfig(moment_dtype=jnp.bfloat16),
-            {"state_quantization": axft.StateQuantizationConfig(enabled=True)},
-            "fallback_dtype",
-        ),
     ),
 )
 def test_compile_rejects_precision_the_plan_cannot_honor(
@@ -510,6 +504,22 @@ def test_compile_rejects_precision_the_plan_cannot_honor(
 ):
     with pytest.raises(ValueError, match=match):
         _bundle(_plan(dtype), precision, **kwargs)
+
+
+def test_compile_inherits_moment_dtype_for_state_quantization_fallback():
+    plan = _plan(jnp.bfloat16)
+    bundle = _bundle(
+        plan,
+        axft.PrecisionConfig(moment_dtype=jnp.bfloat16),
+        state_quantization=axft.StateQuantizationConfig(enabled=True),
+    )
+    state = bundle.init(plan.trainable)
+    mu_w = next(
+        x
+        for x in jax.tree.leaves(state)
+        if hasattr(x, "shape") and x.shape == plan.trainable["w"].shape
+    )
+    assert mu_w.dtype == jnp.bfloat16
 
 
 def test_stochastic_rounding_noise_differs_across_partitions_not_replicas():

@@ -92,6 +92,9 @@ print(
 modes = {
     "nearest, no masters": axft.PrecisionConfig(master_params="never"),
     "float32 masters": axft.bf16_mixed_precision(),
+    "split masters (24-bit)": axft.bf16_split_master_precision(
+        stochastic_rounding=False
+    ),
     "stochastic, no masters": axft.bf16_master_free_precision(),
 }
 for name, precision in modes.items():

@@ -48,25 +48,27 @@ against actual saved artifacts and compare the next update and random state befo
 
 ## Resuming a 2.x run
 
-Keep the original model and optimizer checkpoints together. Rebuild the 3.0 bundle with the same plan, precision policy,
-schedule, group settings and model checkpoint ID. Load with a template and strict validation. The logical and array
-formats remain at version 1: absent `has_project_params_fn` defaults to `False`, absent `freeze_after_steps` normalizes
-to `None` on legacy 2.x manifests, absent `OptimizerConfig.caution` backfills to `False` (without mutating the loaded
-manifest in place), `"project_params_takes_frozen"` is recorded as informational metadata (so unary-closure QAT
-checkpoints resume cleanly under dynamic-`frozen` projection when `has_project_params_fn` matches), and 2.x
-zero-array-leaf `"dataclass"` schemas for 0-child registered PyTrees such as `eqx.nn.Identity` or static-only
-`eqx.Module` leaves restore symmetrically against 3.0 `"registered_pytree"` schemas. Checkpoint compatibility also
-depends on the update equations and saved settings. A 2.x checkpoint that stores `RNGStreams`, as every step-state
-checkpoint does, holds five streams where 3.0 has four (`forward`, `sam`, `stochastic_rounding`, `quantization`) and
-fails the schema check: resume it from the optimizer state with new streams, or finish on 2.x.
+Prior to first PyPI publication, Auxinax 3.0 establishes a clean `SCHEMA_VERSION = 1` (and array-checkpoint
+`_VERSION = 1`) baseline and drops internal Rollfast 1.x and pre-release 2.x manifest backfill shims. Treat earlier
+pre-release 2.x checkpoints as weights-only warm starts: restore the saved model or adapter weights with their producer,
+then initialize a fresh 3.0 optimizer bundle, master parameters (or split residuals), counters, and RNG streams.
 
-| 2.x state                                          | 3.0 behavior                                                                                                                                                                                                                                                                                                                                                                                           |
-| -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Grouped AdamW, AdamW8, PSGD/Kron                   | Compatible state can resume. A local CPU replay loaded actual 2.x array checkpoints and reproduced the next update bit for bit with the same parameters, gradient and settings. Kron's historical generic first-moment coefficient maps to its method beta. The restore template still checks factor shapes and dtypes.                                                                                |
-| Runs with Magma enabled                            | Use the original runtime for bitwise replay. The 3.0 cosine preserves the direction of tiny gradients, and explicitly mapped shards now draw from replica zero's complete key.                                                                                                                                                                                                                         |
-| GaLore, APOLLO, APOLLO-Mini                        | Use the saved model weights and initialize a fresh optimizer in 3.0. The projected Adam step size, decay and profile semantics changed. The reader diagnoses the incompatible equation version before reconstructing arrays.                                                                                                                                                                           |
-| Grouped Muon, Aurora, PRISM and Schedule-Free Adam | 2.x omitted the fallback first-moment coefficient or the complete averaging settings from its manifest. For exact continuation, use the original environment. The 3.0 reader reports a weights-only warm start for those older manifests. Schedule-Free on an AdamW recipe also compiles without the recipe's `b1` and decay in 3.0, and the prebuilt Schedule-Free optimizers changed their cooldown. |
-| External AdaLoRA allocation and raw Optax states   | Keep the original application reader for exact continuation. Per-rank EMAs cannot reconstruct the new per-weight sensitivity and uncertainty history. Pion and RMNP also changed matrix defaults.                                                                                                                                                                                                      |
+Within Auxinax 3.0, keep the model and optimizer checkpoints together and rebuild the bundle with the same plan,
+precision policy, `StateQuantizationConfig` codec, schedule, group settings, and `model_checkpoint_id`:
+
+- **Encoded codec states (`"encoded_state_leaf"`):** Array and logical checkpoints persist `codec_id`, `role`,
+  `logical_shape`, and JSON-canonical codec `metadata()` with type-strict equality (`1 != True`), and serialize
+  `ml_dtypes` sub-byte/FP8 buffers cleanly. Restoring a checkpoint encoded with one codec (for example `CompandedCodec`)
+  into a template compiled with another codec (`SplitCodec` or `Blockwise8Codec`) fails strict validation; use
+  `reconfigure_optimizer(..., strict=False)` to reset mismatched moments intentionally.
+- **Split master weights (`master_params="split"`):** `make_state_checkpoint` and `make_step_state_checkpoint` require
+  `master_params` (the `int8` residuals) under `master_params="split"` and `"always"`, and require `rng` whenever
+  `parameter_rounding="stochastic"`.
+- **Dynamic projection metadata:** `"has_project_params_fn"` is checked strictly on restore while
+  `"project_params_takes_frozen"` is recorded as informational metadata, so unary-closure QAT checkpoints resume cleanly
+  under dynamic-`frozen` projection.
+- **0-child registered PyTrees:** Registered PyTrees outside the field-schema dataclasses (`RNGStreams`, `StepCounters`)
+  serialize uniformly under `"registered_pytree"` and restore through the trusted local template.
 
 For a weights-only warm start, restore the model or adapter tensors with their producer, then initialize the 3.0 bundle,
 masters, counters, RNG streams and controller as a new training run. A 3.0 composite step checkpoint can include

@@ -127,7 +127,8 @@ Shared arguments:
 | `clip_global_norm`             | `1.0`             | Global-norm clipping; `None` disables it                                             |
 | `accumulation_steps`           | `1`               | Microbatches per applied update                                                      |
 | `accumulation`                 | `None`            | A full `axft.AccumulationConfig`; `accumulation_steps` is shorthand for its `steps`  |
-| `moment_dtype`                 | `None` (float32)  | Storage dtype of the moments                                                         |
+| `moment_dtype`                 | `None` (float32)  | Storage dtype of the moments (inherited by codecs with `fallback_dtype=None`)        |
+| `state_quantization`           | `None`            | `axft.StateQuantizationConfig(enabled=True, codec=...)` for codec moment compression |
 | `group_rules`                  | `()`              | `axft.GroupRule` overrides                                                           |
 | `ema`, `swa`                   | `None`            | Averaged evaluation views ([averaging](averaging.md))                                |
 | `gradient_policy`, `precision` | `None`            | Nonfinite handling and collective axes; BF16/FP16 policy ([precision](precision.md)) |
@@ -136,7 +137,7 @@ Shared arguments:
 | Builder                        | Equivalent `method=` | Extra arguments                                                                                     |
 | ------------------------------ | -------------------- | --------------------------------------------------------------------------------------------------- |
 | `adamw_from_plan`              | none                 | `b1`, `b2`, `eps=1e-6`, `caution=False`, `lora_b_lr_ratio`, `sharding`, any `OptimizerConfig` field |
-| `adamw8_from_plan`             | none (8-bit state)   | `state_quantization` ([memory](memory.md))                                                          |
+| `adamw8_from_plan`             | none (8-bit state)   | `state_quantization` (`Blockwise8Codec`, `caution=False`, [memory](memory.md))                      |
 | `schedule_free_adam_from_plan` | `ScheduleFreeConfig` | requires `total_steps`; `schedule="wsd"`, `weight_decay=0.0`, the `sf_*` options                    |
 | `muon_adam_from_plan`          | `MuonConfig`         | `muon=axft.MuonConfig(...)`, `adam_b1`, `adam_b2`, `adam_eps`                                       |
 | `hybrid_aurora_adam_from_plan` | `AuroraConfig`       | `b1`, `polar_ns_iters`                                                                              |

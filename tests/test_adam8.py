@@ -5,19 +5,41 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from auxinax import apply_updates
-from auxinax.optim.adam import adamw
+from auxinax import Blockwise8Codec, apply_updates
+from auxinax.optim.adam import ScaleByAdamState, adamw
 from auxinax.optim.adam8 import (
     DYNAMIC_SIGNED_CODEBOOK_ID,
     DYNAMIC_UNSIGNED_CODEBOOK_ID,
     SYMMETRIC_INT8_CODEBOOK_ID,
-    QuantizedBlocks,
     _dynamic_codebook_values,
     adamw8,
-    dequantize_blocks,
-    quantize_blocks,
     scale_by_adam8,
 )
+from auxinax.optim.codecs import EncodedStateLeaf
+
+
+def _encode_decode(
+    x: jax.Array,
+    *,
+    role: str = "mu",
+    block_size: int = 128,
+    scale_dtype: jax.typing.DTypeLike = jnp.float32,
+    stochastic_rounding: bool = False,
+    quantizer: str = "dynamic",
+    key: jax.Array | None = None,
+) -> tuple[EncodedStateLeaf, jax.Array]:
+    codec = Blockwise8Codec(
+        block_size=block_size,
+        min_size=0,
+        scale_dtype=scale_dtype,
+        stochastic_rounding=stochastic_rounding,
+        quantizer=quantizer,  # type: ignore[arg-type]
+    )
+    tpl = codec.init_leaf(x, role=role)  # type: ignore[arg-type]
+    encoded = codec.encode_leaf(x, tpl, role=role, key=key)  # type: ignore[arg-type]
+    assert isinstance(encoded, EncodedStateLeaf)
+    restored = codec.decode_leaf(encoded, role=role)  # type: ignore[arg-type]
+    return encoded, restored
 
 
 @pytest.mark.parametrize(
@@ -34,80 +56,81 @@ def test_dynamic_v1_codebook_values_are_checkpoint_stable(signed, digest):
     assert hashlib.sha256(values.tobytes()).hexdigest() == digest
 
 
-def test_legacy_symmetric_int8_quantize_dequantize_error_is_bounded_by_half_scale():
+def test_symmetric_int8_quantize_dequantize_error_is_bounded_by_half_scale():
     x = jnp.linspace(-3.0, 2.0, 513, dtype=jnp.float32)
-    blocks = quantize_blocks(
+    encoded, restored = _encode_decode(
         x,
+        role="mu",
         block_size=128,
         stochastic_rounding=False,
-        key=jax.random.PRNGKey(0),
         quantizer="symmetric_int8",
     )
-    restored = dequantize_blocks(blocks)
+    values, scales = encoded.buffers
+    meta = encoded.metadata()
 
-    assert isinstance(blocks, QuantizedBlocks)
-    assert blocks.values.dtype == jnp.int8
-    assert blocks.scales.dtype == jnp.float32
-    assert blocks.shape == x.shape
-    assert blocks.size == x.size
-    assert blocks.quantizer == "blockwise_symmetric_int8"
-    assert blocks.codebook_id == SYMMETRIC_INT8_CODEBOOK_ID
-    assert blocks.qmin == -127
-    assert blocks.qmax == 127
-    assert blocks.zero_point == 0
-    assert blocks.block_layout == "shard_local"
-    assert blocks.metadata()["codebook_id"] == SYMMETRIC_INT8_CODEBOOK_ID
-    assert blocks.metadata()["block_layout"] == "shard_local"
-    assert jnp.max(jnp.abs(restored - x)) <= jnp.max(blocks.scales) / 2 + 1e-6
+    assert encoded.codec_id == "blockwise8"
+    assert values.dtype == jnp.int8
+    assert scales.dtype == jnp.float32
+    assert encoded.logical_shape == x.shape
+    assert meta["quantizer"] == "symmetric_int8"
+    assert meta["codebook_id"] == SYMMETRIC_INT8_CODEBOOK_ID
+    assert meta["zero_code"] == 0
+    assert jnp.max(jnp.abs(restored - x)) <= jnp.max(scales) / 2 + 1e-6
 
 
 def test_default_dynamic_codebook_quantizer_metadata_and_error_bound():
     x = jnp.linspace(-3.0, 2.0, 513, dtype=jnp.float32)
-    blocks = quantize_blocks(
+    encoded, restored = _encode_decode(
         x,
+        role="mu",
         block_size=128,
         stochastic_rounding=False,
-        key=jax.random.PRNGKey(0),
+        quantizer="dynamic",
     )
-    restored = dequantize_blocks(blocks)
+    values, scales = encoded.buffers
+    meta = encoded.metadata()
 
-    assert isinstance(blocks, QuantizedBlocks)
-    assert blocks.values.dtype == jnp.uint8
-    assert blocks.scales.dtype == jnp.float32
-    assert blocks.quantizer == "blockwise_dynamic_signed_8bit"
-    assert blocks.codebook_id == DYNAMIC_SIGNED_CODEBOOK_ID
-    assert blocks.qmin == 0
-    assert blocks.qmax == 255
-    assert blocks.zero_point == 127
-    assert blocks.block_layout == "shard_local"
-    assert blocks.metadata()["codebook_id"] == DYNAMIC_SIGNED_CODEBOOK_ID
-    assert jnp.max(jnp.abs(restored - x)) <= jnp.max(blocks.scales) * 0.01
+    assert encoded.codec_id == "blockwise8"
+    assert values.dtype == jnp.uint8
+    assert scales.dtype == jnp.float32
+    assert meta["quantizer"] == "dynamic_signed"
+    assert meta["codebook_id"] == DYNAMIC_SIGNED_CODEBOOK_ID
+    assert meta["zero_code"] == 127
+    assert jnp.max(jnp.abs(restored - x)) <= jnp.max(scales) * 0.01
 
 
 def test_dynamic_unsigned_quantizer_keeps_nonnegative_values():
     x = jnp.linspace(0.0, 3.0, 513, dtype=jnp.float32)
-    blocks = quantize_blocks(
+    encoded, restored = _encode_decode(
         x,
+        role="nu",
         block_size=128,
         stochastic_rounding=False,
-        key=jax.random.PRNGKey(0),
-        quantizer="dynamic_unsigned",
+        quantizer="dynamic",
     )
-    restored = dequantize_blocks(blocks)
+    values, scales = encoded.buffers
+    meta = encoded.metadata()
 
-    assert blocks.values.dtype == jnp.uint8
-    assert blocks.quantizer == "blockwise_dynamic_unsigned_8bit"
-    assert blocks.codebook_id == DYNAMIC_UNSIGNED_CODEBOOK_ID
-    assert blocks.zero_point == 0
+    assert values.dtype == jnp.uint8
+    assert meta["quantizer"] == "dynamic_unsigned"
+    assert meta["codebook_id"] == DYNAMIC_UNSIGNED_CODEBOOK_ID
+    assert meta["zero_code"] == 0
     assert jnp.min(restored) >= 0.0
-    assert jnp.max(jnp.abs(restored - x)) <= jnp.max(blocks.scales) * 0.01
+    assert jnp.max(jnp.abs(restored - x)) <= jnp.max(scales) * 0.01
 
 
 @pytest.mark.parametrize(
-    "quantizer", ["dynamic_signed", "dynamic_unsigned", "symmetric_int8"]
+    ("quantizer", "role"),
+    [
+        ("dynamic", "mu"),
+        ("dynamic", "nu"),
+        ("symmetric_int8", "mu"),
+    ],
 )
 @pytest.mark.parametrize("scale_dtype", [jnp.float16, jnp.bfloat16, jnp.float32])
-def test_scales_encode_extreme_finite_blocks_and_preserve_zeros(quantizer, scale_dtype):
+def test_scales_encode_extreme_finite_blocks_and_preserve_zeros(
+    quantizer, role, scale_dtype
+):
     peak = 127 if quantizer == "symmetric_int8" else 1
     largest = float(jnp.finfo(scale_dtype).max)
     small = max(
@@ -117,13 +140,19 @@ def test_scales_encode_extreme_finite_blocks_and_preserve_zeros(quantizer, scale
     )
     big = min(largest * peak * 2, float(jnp.finfo(jnp.float32).max))
     values = jnp.array([0, big, largest / 2, 0, small * 4, small])
+    codec = Blockwise8Codec(
+        block_size=3,
+        min_size=0,
+        scale_dtype=scale_dtype,
+        quantizer=quantizer,  # type: ignore[arg-type]
+    )
+    tpl = codec.init_leaf(values, role=role)  # type: ignore[arg-type]
 
     @jax.jit
     def roundtrip(x):
-        blocks = quantize_blocks(
-            x, block_size=3, scale_dtype=scale_dtype, quantizer=quantizer
-        )
-        return dequantize_blocks(blocks), blocks.scales
+        encoded = codec.encode_leaf(x, tpl, role=role)  # type: ignore[arg-type]
+        assert isinstance(encoded, EncodedStateLeaf)
+        return codec.decode_leaf(encoded, role=role), encoded.buffers[1]  # type: ignore[arg-type]
 
     restored, scales = roundtrip(values)
     assert scales.dtype == scale_dtype
@@ -137,6 +166,7 @@ def test_adam8_fp16_scale_overflow_keeps_next_update_finite():
     tx = scale_by_adam8(block_size=2, min_size=1, scale_dtype=jnp.float16)
     grads = jnp.asarray([0.0, 20000.0])
     state = tx.init(jnp.zeros_like(grads))
+    assert isinstance(state, ScaleByAdamState)
     for _ in range(2):
         update, state = jax.jit(tx.update)(grads, state)
         assert jnp.all(jnp.isfinite(update))
@@ -153,26 +183,31 @@ def test_scale_by_adam8_uses_signed_first_and_unsigned_second_moments():
         stochastic_rounding=False,
     )
     state = tx.init(params)
+    assert isinstance(state, ScaleByAdamState)
     mu_blocks = [
         leaf
         for leaf in jax.tree.leaves(
             state.mu,
-            is_leaf=lambda x: isinstance(x, QuantizedBlocks),
+            is_leaf=lambda x: isinstance(x, EncodedStateLeaf),
         )
-        if isinstance(leaf, QuantizedBlocks)
+        if isinstance(leaf, EncodedStateLeaf)
     ]
     nu_blocks = [
         leaf
         for leaf in jax.tree.leaves(
             state.nu,
-            is_leaf=lambda x: isinstance(x, QuantizedBlocks),
+            is_leaf=lambda x: isinstance(x, EncodedStateLeaf),
         )
-        if isinstance(leaf, QuantizedBlocks)
+        if isinstance(leaf, EncodedStateLeaf)
     ]
 
-    assert {leaf.codebook_id for leaf in mu_blocks} == {DYNAMIC_SIGNED_CODEBOOK_ID}
-    assert {leaf.codebook_id for leaf in nu_blocks} == {DYNAMIC_UNSIGNED_CODEBOOK_ID}
-    assert {leaf.values.dtype for leaf in mu_blocks + nu_blocks} == {
+    assert {leaf.metadata()["codebook_id"] for leaf in mu_blocks} == {
+        DYNAMIC_SIGNED_CODEBOOK_ID
+    }
+    assert {leaf.metadata()["codebook_id"] for leaf in nu_blocks} == {
+        DYNAMIC_UNSIGNED_CODEBOOK_ID
+    }
+    assert {leaf.buffers[0].dtype for leaf in mu_blocks + nu_blocks} == {
         jnp.dtype(jnp.uint8)
     }
 

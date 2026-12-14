@@ -891,7 +891,9 @@ def _first_shard_as_directory(path):
             _newer_pointer_version, "unsupported array checkpoint pointer", id="pointer"
         ),
         pytest.param(
-            _rollfast_pointer_format, "written by rollfast 1.x", id="rollfast-format"
+            _rollfast_pointer_format,
+            "unsupported array checkpoint pointer",
+            id="unknown-format",
         ),
         pytest.param(
             _edit_index_without_pointer, "index checksum mismatch", id="index-checksum"
@@ -1245,7 +1247,7 @@ jax.tree_util.register_pytree_node(
 )
 
 
-def test_zero_child_registered_pytrees_roundtrip_and_2x_dataclass_compat(tmp_path):
+def test_zero_child_registered_pytrees_roundtrip(tmp_path):
     import equinox as eqx
 
     lignax = pytest.importorskip("lignax")
@@ -1255,6 +1257,7 @@ def test_zero_child_registered_pytrees_roundtrip_and_2x_dataclass_compat(tmp_pat
         match_tree_schema,
         restore_tree,
     )
+    from auxinax.finetune.array_storage import _schema_without_scalar_values
 
     class _CustomInitStatelessModule(eqx.Module):
         label: str = eqx.field(static=True)
@@ -1303,131 +1306,38 @@ def test_zero_child_registered_pytrees_roundtrip_and_2x_dataclass_compat(tmp_pat
     assert loaded.model_state["stateless"].derived == 3
     np.testing.assert_array_equal(loaded.model_state["obs"], model_state["obs"])
 
-    # 2. Symmetric 2.x "dataclass" <-> "registered_pytree" strict match and restore_tree
-    #    for eqx.nn.Identity and custom-__init__ stateless eqx.Module.
-    for mod, legacy_dc_schema in (
-        (
-            identity,
+    # 2. Registered 0-child PyTrees encode as "registered_pytree" and reject mismatched "dataclass".
+    new_schema, _ = describe_tree(identity)
+    assert new_schema["kind"] == "registered_pytree"
+    assert new_schema["children"] == []
+    mismatched_dc_schema = {
+        "kind": "dataclass",
+        "type": new_schema["type"],
+        "fields": [],
+        "children": [],
+    }
+    with pytest.raises(ValueError):
+        match_tree_schema(new_schema, mismatched_dc_schema)
+
+    # 3. _schema_without_scalar_values strips "value" strictly on kind=="scalar".
+    sample = {
+        "kind": "dict",
+        "keys": ["a", "b"],
+        "children": [
+            {"kind": "scalar", "type": "int", "value": 7},
             {
-                "kind": "dataclass",
-                "type": f"{type(identity).__module__}.{type(identity).__qualname__}",
-                "fields": [],
+                "kind": "encoded_state_leaf",
+                "metadata": {"value": 42, "nested": {"value": "keep"}},
                 "children": [],
             },
-        ),
-        (
-            stateless_mod,
-            {
-                "kind": "dataclass",
-                "type": f"{type(stateless_mod).__module__}.{type(stateless_mod).__qualname__}",
-                "fields": ["label", "derived"],
-                "children": [
-                    {"kind": "scalar", "type": "str", "value": "abc"},
-                    {"kind": "scalar", "type": "int", "value": 3},
-                ],
-            },
-        ),
-    ):
-        new_schema, _ = describe_tree(mod)
-        assert new_schema["kind"] == "registered_pytree"
-        assert new_schema["children"] == []
-        # Both argument orders (serialization.py vs array_storage.py) must match.
-        match_tree_schema(new_schema, legacy_dc_schema)
-        match_tree_schema(legacy_dc_schema, new_schema)
-        # restore_tree uses definition.unflatten([]) instead of dataclasses.replace.
-        rebuilt = restore_tree(mod, legacy_dc_schema, [])
-        assert type(rebuilt) is type(mod)
-        if isinstance(mod, _CustomInitStatelessModule):
-            assert rebuilt.label == "abc" and rebuilt.derived == 3
-
-    # 3. Malformed / non-zero-array legacy dataclass schemas must still be rejected.
-    id_schema, _ = describe_tree(identity)
-    id_type = id_schema["type"]
-    bad_schemas = [
-        # Contains an array leaf.
-        {
-            "kind": "dataclass",
-            "type": id_type,
-            "fields": ["w"],
-            "children": [
-                {
-                    "kind": "array",
-                    "index": 0,
-                    "shape": [2],
-                    "dtype": "float32",
-                    "scope": "local",
-                }
-            ],
-        },
-        # Wrong type name.
-        {
-            "kind": "dataclass",
-            "type": "other.Type",
-            "fields": [],
-            "children": [],
-        },
-        # Extra key on dataclass node.
-        {
-            "kind": "dataclass",
-            "type": id_type,
-            "fields": [],
-            "children": [],
-            "extra": 1,
-        },
-        # bool smuggled as int scalar.
-        {
-            "kind": "dataclass",
-            "type": id_type,
-            "fields": ["n"],
-            "children": [{"kind": "scalar", "type": "int", "value": True}],
-        },
-        # Non-finite float scalar.
-        {
-            "kind": "dataclass",
-            "type": id_type,
-            "fields": ["x"],
-            "children": [{"kind": "scalar", "type": "float", "value": float("nan")}],
-        },
-        # Field/children length mismatch.
-        {
-            "kind": "dataclass",
-            "type": id_type,
-            "fields": ["a"],
-            "children": [],
-        },
-        # Duplicate dataclass field names.
-        {
-            "kind": "dataclass",
-            "type": id_type,
-            "fields": ["a", "a"],
-            "children": [{"kind": "none"}, {"kind": "none"}],
-        },
-        # Duplicate dict keys inside a dataclass field.
-        {
-            "kind": "dataclass",
-            "type": id_type,
-            "fields": ["d"],
-            "children": [
-                {
-                    "kind": "dict",
-                    "keys": ["k", "k"],
-                    "children": [{"kind": "none"}, {"kind": "none"}],
-                }
-            ],
-        },
-    ]
-    # Also test depth > 64 rejection.
-    deep: dict[str, object] = {"kind": "none"}
-    for _ in range(66):
-        deep = {"kind": "list", "children": [deep]}
-    bad_schemas.append(
-        {"kind": "dataclass", "type": id_type, "fields": ["deep"], "children": [deep]}
-    )
-    for bad in bad_schemas:
-        with pytest.raises(ValueError):
-            match_tree_schema(id_schema, bad)
-        with pytest.raises(ValueError):
-            match_tree_schema(bad, id_schema)
+        ],
+    }
+    stripped = _schema_without_scalar_values(sample)
+    assert "value" not in stripped["children"][0]
+    assert stripped["children"][1]["metadata"] == {
+        "value": 42,
+        "nested": {"value": "keep"},
+    }
 
     # 4. restore_tree rejects a "registered_pytree" schema against a non-registered dataclass.
     import dataclasses as _dc

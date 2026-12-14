@@ -15,11 +15,12 @@ import optax
 import pytest
 
 import auxinax.finetune as axft
+from auxinax import Blockwise8Codec
 from auxinax.finetune.adapter_optim import AdapterState
 from auxinax.finetune.builders import _FactorizedAdamWState
 from auxinax.finetune.transforms import FreezeGroupsState
 from auxinax.optim.adam import ScaleByAdamState
-from auxinax.optim.adam8 import ScaleByAdam8State, tree_state_nbytes
+from auxinax.optim.codecs import EncodedStateLeaf, tree_state_nbytes
 from auxinax.schedules.schedulefree import ScheduleFreeState
 
 from .helpers import TinyGroup, TinyPlan, ones_like_trainable
@@ -335,16 +336,20 @@ def test_non_qat_bf16_factorized_and_adamw8_keep_fp32_tags_preserved():
     adam_state = _find_state(state, ScaleByAdamState)
     assert adam_state.mu["embed"].dtype == jnp.bfloat16
 
-    # AdamW8 with fallback_dtype=bf16 keeps bf16 on keep_fp32_tags (embed) while forcing fp32 on quant.scale.
+    # Codec-enabled AdamW forces FP32 on keep_fp32_tags (embed) and quant.scale while
+    # small non-exempt leaves inherit precision.moment_dtype / fallback_dtype (bf16)
+    # and large leaves encode inside one single-tree _FactorizedAdamWState.
     mixed_q8 = TinyPlan(
         trainable={
             "embed": jnp.ones((4, 4)),
             "scale": jnp.ones((8, 1)),
+            "small_w": jnp.ones((4, 4)),
             "big": jnp.ones((64, 64)),
         },
         labels={
             "embed": "embed_no_decay",
             "scale": "quant_scale",
+            "small_w": "backbone_decay",
             "big": "backbone_decay",
         },
         group_specs={
@@ -360,7 +365,8 @@ def test_non_qat_bf16_factorized_and_adamw8_keep_fp32_tags_preserved():
         },
     )
     q_cfg = axft.StateQuantizationConfig(
-        enabled=True, min_size=128, fallback_dtype=jnp.bfloat16
+        enabled=True,
+        codec=Blockwise8Codec(min_size=128, fallback_dtype=jnp.bfloat16),
     )
     b8 = axft.compile_optimizer(
         mixed_q8,
@@ -368,12 +374,19 @@ def test_non_qat_bf16_factorized_and_adamw8_keep_fp32_tags_preserved():
         precision=axft.PrecisionConfig(moment_dtype=jnp.bfloat16),
         total_steps=10,
     )
+    assert b8.optimizer_config.name == "adamw"
     s8 = b8.init(mixed_q8.trainable)
-    mt = _find_state(s8, optax.MultiTransformState)
-    embed_adam8 = _find_state(mt.inner_states["embed_no_decay"], ScaleByAdam8State)
-    scale_adam = _find_state(mt.inner_states["quant_scale"], ScaleByAdamState)
-    assert embed_adam8.mu["embed"].dtype == jnp.bfloat16
-    assert scale_adam.mu["scale"].dtype == jnp.float32
+    assert any(
+        isinstance(x, _FactorizedAdamWState)
+        for x in jax.tree.leaves(
+            s8, is_leaf=lambda x: isinstance(x, _FactorizedAdamWState)
+        )
+    )
+    adam_s8 = _find_state(s8, ScaleByAdamState)
+    assert adam_s8.mu["embed"].dtype == jnp.float32
+    assert adam_s8.mu["scale"].dtype == jnp.float32
+    assert adam_s8.mu["small_w"].dtype == jnp.bfloat16
+    assert isinstance(adam_s8.mu["big"], EncodedStateLeaf)
     est = axft.estimate_optimizer_state_memory(mixed_q8, b8)
     assert b8.report.estimated_state_bytes == est.total_bytes == tree_state_nbytes(s8)
 
@@ -387,7 +400,8 @@ def _all_18_families():
             jnp.bfloat16,
             False,
             axft.StateQuantizationConfig(
-                enabled=True, min_size=16, fallback_dtype=jnp.bfloat16
+                enabled=True,
+                codec=Blockwise8Codec(min_size=16, fallback_dtype=jnp.bfloat16),
             ),
         ),
         (
@@ -474,7 +488,7 @@ def test_all_18_families_protect_quant_scales_and_match_state_estimates(
         tag="quant.scale", freeze_after_fraction=0.5, name="freeze_scales"
     )
     opt_cfg = axft.OptimizerConfig(
-        name="adamw",
+        name="adamw8" if family == "adamw8" else "adamw",
         base_lr=1e-3,
         b1=0.87,
         weight_decay=0.05,
@@ -907,12 +921,14 @@ def test_cautious_optimizer_config_and_compile_optimizer_reject_unsupported_comb
             recipe=axft.qat_adamw(total_steps=10, caution=True),
             method=axft.SOAPConfig(),
         )
-    with pytest.raises(ValueError, match="name='adamw'"):
-        axft.compile_optimizer(
-            plan,
-            recipe=axft.qat_adamw(total_steps=10, caution=True),
-            state_quantization=axft.StateQuantizationConfig(enabled=True),
-        )
+    # Caution is supported with StateQuantizationConfig (keeps optimizer name='adamw').
+    cautious_quant = axft.compile_optimizer(
+        plan,
+        recipe=axft.qat_adamw(total_steps=10, caution=True),
+        state_quantization=axft.StateQuantizationConfig(enabled=True),
+    )
+    assert cautious_quant.optimizer_config.name == "adamw"
+    assert cautious_quant.optimizer_config.caution is True
     with pytest.raises(ValueError, match="complex moment_dtype"):
         axft.compile_optimizer(
             plan,

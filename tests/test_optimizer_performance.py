@@ -10,8 +10,9 @@ import numpy as np
 import pytest
 
 from auxinax.optim.adam import scale_by_adam
-from auxinax.optim.adam8 import _init_moment_leaf, quantize_blocks, scale_by_adam8
+from auxinax.optim.adam8 import scale_by_adam8
 from auxinax.optim.apollo import apollo_adamw
+from auxinax.optim.codecs import Blockwise8Codec, CompandedCodec, SplitCodec
 from auxinax.optim.galore import galore_adamw
 from auxinax.optim.hyperball import apply_hyperball
 from auxinax.optim.psgd import _init_Q_exprs, _precond_grad, scale_by_kron
@@ -501,30 +502,26 @@ def test_kron_uses_correct_preconditioner_generation(first, probability):
 
 
 @pytest.mark.parametrize("shape", [(0,), (7,), (8, 4)])
-@pytest.mark.parametrize("layout", ["shard_local", "logical_global"])
-@pytest.mark.parametrize("quantizer", ["dynamic_signed", "dynamic_unsigned"])
+@pytest.mark.parametrize("role", ["mu", "nu"])
+@pytest.mark.parametrize("quantizer", ["dynamic", "symmetric_int8"])
 @pytest.mark.parametrize("scale_dtype", [jnp.float32, jnp.bfloat16])
 def test_direct_quantized_zero_init_matches_quantization(
-    shape, layout, quantizer, scale_dtype
+    shape, role, quantizer, scale_dtype
 ):
     param = jnp.ones(shape, dtype=jnp.bfloat16)
-    expected = quantize_blocks(
-        jnp.zeros_like(param, dtype=jnp.float32),
-        block_size=8,
-        block_layout=layout,
-        quantizer=quantizer,
-        scale_dtype=scale_dtype,
-    )
-    init = lambda p: _init_moment_leaf(
-        p,
+    codec = Blockwise8Codec(
         block_size=8,
         min_size=0,
         scale_dtype=scale_dtype,
-        fallback_dtype=jnp.float32,
-        block_layout=layout,
-        quantize=True,
-        quantizer=quantizer,
+        quantizer=quantizer,  # type: ignore[arg-type]
     )
+    tpl = codec.init_leaf(param, role=role)  # type: ignore[arg-type]
+    expected = codec.encode_leaf(
+        jnp.zeros_like(param, dtype=jnp.float32),
+        tpl,
+        role=role,  # type: ignore[arg-type]
+    )
+    init = lambda p: codec.init_leaf(p, role=role)  # type: ignore[arg-type]
     for fn in (init, jax.jit(init)):
         _assert_exact(fn(param), expected)
 
@@ -537,37 +534,35 @@ def test_adam8_preserves_parent_and_stochastic_leaf_keys(monkeypatch, stochastic
         block_size=8, min_size=8, key=key, stochastic_rounding=stochastic
     )
     state = tx.init(params)
-    _assert_exact(state.key, jax.random.split(key, 3)[2])
+    _assert_exact(state.key, key)
     assert state.mu["a"] is None
     assert state.mu["c"].dtype == jnp.float32
     original = jax.random.split
     splits = []
 
-    def observed(key, num=2):
+    def observed(k, num=2):
         splits.append(num)
-        return original(key, num)
+        return original(k, num)
 
     monkeypatch.setattr(jax.random, "split", observed)
     updates, next_state = tx.update(params, state)
-    assert len(splits) == (3 if stochastic else 1)
-    _assert_exact(next_state.key, original(state.key, 3)[2])
-    for moment, parent in (
-        (next_state.mu, original(state.key, 3)[0]),
-        (next_state.nu, original(state.key, 3)[1]),
+    assert len(splits) == (3 if stochastic else 0)
+    if stochastic:
+        _assert_exact(next_state.key, original(state.key, 3)[2])
+    else:
+        _assert_exact(next_state.key, state.key)
+    codec = Blockwise8Codec(block_size=8, min_size=8, stochastic_rounding=stochastic)
+    for role, moment, template, parent in (
+        ("mu", next_state.mu, state.mu["b"], original(state.key, 3)[0]),
+        ("nu", next_state.nu, state.nu["b"], original(state.key, 3)[1]),
     ):
-        child_key = original(parent, 3)[1]
+        child_key = original(parent, 3)[1] if stochastic else None
         value = (
-            0.1 * params["b"] if moment is next_state.mu else 0.001 * params["b"] ** 2
+            (jnp.float32(1.0) - jnp.float32(0.9)) * params["b"]
+            if role == "mu"
+            else (jnp.float32(1.0) - jnp.float32(0.999)) * params["b"] ** 2
         )
-        reference = quantize_blocks(
-            value,
-            block_size=8,
-            stochastic_rounding=stochastic,
-            key=child_key,
-            quantizer="dynamic_signed"
-            if moment is next_state.mu
-            else "dynamic_unsigned",
-        )
+        reference = codec.encode_leaf(value, template, role=role, key=child_key)  # type: ignore[arg-type]
         _assert_exact(moment["b"], reference)
     jit_updates, jit_state = jax.jit(tx.update)(params, state)
     _assert_exact(jit_state, next_state)
@@ -576,6 +571,24 @@ def test_adam8_preserves_parent_and_stochastic_leaf_keys(monkeypatch, stochastic
     ):
         assert actual.dtype == expected.dtype
         np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-7)
+
+
+@pytest.mark.parametrize(
+    "codec",
+    [
+        pytest.param(CompandedCodec(min_size=0), id="companded"),
+        pytest.param(SplitCodec(stochastic_rounding=False), id="split-nearest"),
+        pytest.param(SplitCodec(stochastic_rounding=True), id="split-stochastic"),
+        pytest.param(Blockwise8Codec(block_size=32, min_size=0), id="blockwise8"),
+    ],
+)
+def test_codec_adam_update_traces_no_top_level_cond(codec):
+    params = {"w": jnp.ones((8, 32), dtype=jnp.float32)}
+    grads = {"w": jnp.full((8, 32), 0.1, dtype=jnp.float32)}
+    tx = scale_by_adam(mu_dtype=codec)
+    state = tx.init(params)
+    jaxpr = jax.make_jaxpr(tx.update)(grads, state, params).jaxpr
+    assert not _conds_outside_loops(jaxpr)
 
 
 @pytest.mark.parametrize("impl", ["threefry2x32", "rbg", "unsafe_rbg"])

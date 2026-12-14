@@ -25,8 +25,14 @@ from auxinax.utils import (
 )
 
 from . import flora
-from ._precision import gradient_leaf_dtype, master_leaf_dtype, uses_master_params
+from ._precision import (
+    _MasterStoragePolicy,
+    _validate_split_optimizer_state,
+    gradient_leaf_dtype,
+    uses_master_params,
+)
 from ._protocols import CombinableFineTunePlanProtocol, FineTunePlanProtocol
+from .averaging import _reseed_averaging_state
 from .builders import _advance_schedule_clocks
 from .config import (
     AccumulationConfig,
@@ -633,13 +639,26 @@ def init_finetune_step_state(
         "external",
     }:
         raise ValueError(f"unknown model state policy: {state_policy!r}.")
+    policy = _MasterStoragePolicy.from_precision(trainable, bundle.precision_config)
     if master_params is None:
         master_params = make_master_params(trainable, bundle.precision_config)
     else:
         _check_master_params(trainable, master_params, bundle.precision_config)
-    optimizer_params = trainable if master_params is None else master_params
+    optimizer_params = policy.optimizer_param_template(trainable, master_params)
     if optimizer_state is None:
         optimizer_state = bundle.init(optimizer_params)
+        if policy.kind == "split_bf16_int8":
+            params_24 = policy.reconstruct_fp32(trainable, master_params)
+            optimizer_state = _reseed_averaging_state(
+                optimizer_state,
+                params_24,
+                ema=bundle.ema_config,
+                swa=bundle.swa_config,
+            )
+    if policy.kind == "split_bf16_int8":
+        _validate_split_optimizer_state(
+            optimizer_state, caller="init_finetune_step_state"
+        )
     if accumulation is None:
         pending_template = (
             _zero_model_state_template(model_state)
@@ -672,31 +691,14 @@ def make_master_params(
     trainable: Any,
     precision: PrecisionConfig,
 ) -> Any | None:
-    """Return master params when the precision policy requires them.
+    """Return master params (or split int8 residuals) when the precision policy requires them.
 
-    Each master leaf uses ``precision.master_param_dtype`` promoted with the
-    leaf's own dtype, so wider leaves keep their precision and complex leaves
-    keep complex masters.
+    For full masters, each leaf uses ``precision.master_param_dtype`` promoted
+    with the leaf's own dtype. For ``master_params="split"``, BF16 leaves
+    receive zeroed ``int8`` residuals and wider leaves receive ``None``.
     """
 
-    if not uses_master_params(trainable, precision):
-        return None
-    return jax.tree.map(
-        lambda leaf: (
-            None
-            if leaf is None
-            else with_reference_sharding(
-                jnp.array(
-                    leaf,
-                    dtype=master_leaf_dtype(leaf.dtype, precision.master_param_dtype),
-                    copy=True,
-                ),
-                leaf,
-            )
-        ),
-        trainable,
-        is_leaf=lambda x: x is None,
-    )
+    return _MasterStoragePolicy.from_precision(trainable, precision).init_aux(trainable)
 
 
 def init_loss_scale_state(precision: PrecisionConfig) -> LossScaleState | None:
@@ -728,18 +730,37 @@ def make_master_update_step(
 
     _require_unary_projection(optimizer, "make_master_update_step")
     _require_rng_free_rounding(optimizer, "make_master_update_step")
-    value_and_grad = jax.value_and_grad(
-        lambda master, visible_template, *args, **kwargs: loss_fn(
-            _cast_tree_like(master, visible_template),
-            *args,
-            **kwargs,
-        ),
-        has_aux=has_aux,
-    )
+    split_mode = optimizer.precision_config.master_params == "split"
+    if split_mode:
+        direct_value_and_grad = jax.value_and_grad(loss_fn, has_aux=has_aux)
+    else:
+        value_and_grad = jax.value_and_grad(
+            lambda master, visible_template, *args, **kwargs: loss_fn(
+                _cast_tree_like(master, visible_template),
+                *args,
+                **kwargs,
+            ),
+            has_aux=has_aux,
+        )
 
     def step(visible_params, master_params, opt_state, *args, **kwargs):
         precision = optimizer.precision_config
         master_params = _resolve_master_params(visible_params, master_params, precision)
+        if split_mode:
+            _validate_split_optimizer_state(opt_state, caller="make_master_update_step")
+            value, grads = direct_value_and_grad(visible_params, *args, **kwargs)
+            grads = _cast_gradient_tree(grads, precision.gradient_dtype)
+            grads = _guard_objective(
+                optimizer, grads, _primary_loss(value, has_aux=has_aux)
+            )
+            updates, opt_state = optimizer.update(
+                grads, opt_state, visible_params, master_residuals=master_params
+            )
+            visible_params, master_params = optimizer.apply_split_updates(
+                visible_params, master_params, updates, stochastic=False
+            )
+            return visible_params, master_params, opt_state, value
+
         params = visible_params if master_params is None else master_params
         value, grads = value_and_grad(params, visible_params, *args, **kwargs)
         grads = _cast_gradient_tree(grads, precision.gradient_dtype)
@@ -776,32 +797,53 @@ def _commit_update(
 ) -> _Commit:
     """Commit parameters and optimizer state together only for a finite update.
 
-    ``master_params`` is ``None`` for master-free storage. The returned status
-    describes the optimizer invocation; ``update_applied`` also requires the
-    result to have been committed.
+    ``master_params`` is ``None`` for master-free storage, full-precision
+    masters for ``"auto"``/``"always"``, or ``int8`` residuals for ``"split"``.
+    The returned status describes the optimizer invocation; ``update_applied``
+    also requires the result to have been committed.
     """
 
-    params = visible_params if master_params is None else master_params
+    policy = _MasterStoragePolicy.from_precision(
+        visible_params, optimizer.precision_config
+    )
+    is_split = policy.kind == "split_bf16_int8"
+    if is_split:
+        _validate_split_optimizer_state(opt_state, caller="_commit_update")
+    params = master_params if policy.kind == "full_fp32" else visible_params
     accumulates = optimizer.accumulation_config.steps > 1
     if not accumulates:
         grads = _select_tree(grads_finite, grads, _tree_zeros_like(grads))
 
     def propose():
+        bundle_extra_args: dict[str, Any] = {}
         if optimizer.project_params_takes_frozen:
-            updates, candidate_state = optimizer.update(
-                grads, opt_state, params, frozen=frozen
+            bundle_extra_args["frozen"] = frozen
+        if is_split:
+            bundle_extra_args["master_residuals"] = master_params
+        updates, candidate_state = optimizer.update(
+            grads, opt_state, params, **bundle_extra_args
+        )
+        if is_split:
+            candidate_visible, candidate_master = optimizer.apply_split_updates(
+                visible_params,
+                master_params,
+                updates,
+                key=sr_key,
+                stochastic=(
+                    optimizer.precision_config.parameter_rounding == "stochastic"
+                ),
+                frozen=frozen,
             )
         else:
-            updates, candidate_state = optimizer.update(grads, opt_state, params)
-        candidate = _apply_parameter_updates(
-            params, updates, optimizer, sr_key, frozen=frozen
-        )
-        candidate_visible = (
-            candidate
-            if master_params is None
-            else _cast_tree_like(candidate, visible_params)
-        )
-        candidate_master = None if master_params is None else candidate
+            candidate = _apply_parameter_updates(
+                params, updates, optimizer, sr_key, frozen=frozen
+            )
+            candidate_visible = (
+                candidate
+                if master_params is None
+                else _cast_tree_like(candidate, visible_params)
+            )
+            candidate_master = None if master_params is None else candidate
         return (
             (candidate_visible, candidate_master, candidate_state),
             _tree_all_finite((candidate_visible, candidate_master)),
@@ -853,18 +895,31 @@ def make_loss_scaled_master_update_step(
     _require_unary_projection(optimizer, "make_loss_scaled_master_update_step")
     _require_rng_free_rounding(optimizer, "make_loss_scaled_master_update_step")
     _check_accumulation_guard(optimizer, "make_loss_scaled_master_update_step")
-    scaled_value_and_grad = jax.value_and_grad(
-        lambda master, visible_template, loss_scale, *args, **kwargs: _scale_loss_value(
-            loss_fn(
-                _cast_tree_like(master, visible_template),
-                *args,
-                **kwargs,
+    split_mode = optimizer.precision_config.master_params == "split"
+    if split_mode:
+        direct_scaled_value_and_grad = jax.value_and_grad(
+            lambda visible, loss_scale, *args, **kwargs: _scale_loss_value(
+                loss_fn(visible, *args, **kwargs),
+                loss_scale,
+                has_aux=has_aux,
             ),
-            loss_scale,
-            has_aux=has_aux,
-        ),
-        has_aux=True,
-    )
+            has_aux=True,
+        )
+    else:
+        scaled_value_and_grad = jax.value_and_grad(
+            lambda master, visible_template, loss_scale, *args, **kwargs: (
+                _scale_loss_value(
+                    loss_fn(
+                        _cast_tree_like(master, visible_template),
+                        *args,
+                        **kwargs,
+                    ),
+                    loss_scale,
+                    has_aux=has_aux,
+                )
+            ),
+            has_aux=True,
+        )
 
     def step(
         visible_params,
@@ -879,13 +934,21 @@ def make_loss_scaled_master_update_step(
         if loss_scale_state is None:
             loss_scale_state = init_loss_scale_state(precision)
         scale = _current_loss_scale(loss_scale_state, precision)
-        (_, value), scaled_grads = scaled_value_and_grad(
-            visible_params if master_params is None else master_params,
-            visible_params,
-            scale,
-            *args,
-            **kwargs,
-        )
+        if split_mode:
+            (_, value), scaled_grads = direct_scaled_value_and_grad(
+                visible_params,
+                scale,
+                *args,
+                **kwargs,
+            )
+        else:
+            (_, value), scaled_grads = scaled_value_and_grad(
+                visible_params if master_params is None else master_params,
+                visible_params,
+                scale,
+                *args,
+                **kwargs,
+            )
         grads, grads_finite = _unscale_gradients(
             optimizer, scaled_grads, scale, _primary_loss(value, has_aux=has_aux)
         )
@@ -983,6 +1046,7 @@ def _make_stateful_master_step(
 ) -> Callable[..., Any]:
     _check_state_policy(state_policy, model_state_aggregator)
     _check_accumulation_guard(optimizer, helper)
+    split_mode = optimizer.precision_config.master_params == "split"
 
     def scaled_stateful_loss(
         master,
@@ -994,7 +1058,7 @@ def _make_stateful_master_step(
         *args,
         **kwargs,
     ):
-        visible = _cast_tree_like(master, visible_template)
+        visible = master if split_mode else _cast_tree_like(master, visible_template)
         call_kwargs = (
             {**kwargs, "quantization_key": quantization_key}
             if pass_quantization_key
@@ -1043,8 +1107,11 @@ def _make_stateful_master_step(
         )
         candidate_rng, sr_key = _next_rounding_key(candidate_rng, precision)
         scale = _current_loss_scale(loss_scale_state, precision)
+        eval_params = (
+            visible_params if (master_params is None or split_mode) else master_params
+        )
         (_, (value, proposed_model_state)), scaled_grads = scaled_value_and_grad(
-            visible_params if master_params is None else master_params,
+            eval_params,
             visible_params,
             model_state,
             forward_key,
@@ -1774,6 +1841,7 @@ def _make_sam_core(
         )
     mask = _sam_perturb_mask(plan, config)
     precision = base_optimizer.precision_config
+    split_mode = master_aware and precision.master_params == "split"
 
     def stateful_loss(
         params,
@@ -1790,9 +1858,12 @@ def _make_sam_core(
             if pass_quantization_key
             else kwargs
         )
+        eval_visible = (
+            params if split_mode else _cast_tree_like(params, visible_template)
+        )
         return _scale_stateful_loss_value(
             loss_fn(
-                _cast_tree_like(params, visible_template),
+                eval_visible,
                 _clone_model_state(model_state),
                 sam_key,
                 *args,
@@ -1826,6 +1897,8 @@ def _make_sam_core(
             )
             if loss_scale_state is None:
                 loss_scale_state = init_loss_scale_state(precision)
+        if split_mode:
+            _validate_split_optimizer_state(opt_state, caller="make_finetune_sam_step")
         scale = (
             _current_loss_scale(loss_scale_state, precision)
             if master_aware
@@ -1838,7 +1911,9 @@ def _make_sam_core(
             finite = _tree_all_finite((loss, scaled_grads))
             return scaled_grads, _agree_across_axes(finite, base_optimizer)
 
-        params = visible_params if master_params is None else master_params
+        params = (
+            visible_params if (master_params is None or split_mode) else master_params
+        )
         candidate_rng, sam_key = _next_sam_key(rng)
         candidate_rng, quant_key = _next_quantization_key(
             candidate_rng, enabled=pass_quantization_key
@@ -1871,6 +1946,8 @@ def _make_sam_core(
             replicated_axis_names=config.replicated_axis_names,
         )
         perturbed = add_perturbation(params, perturbation)
+        if split_mode:
+            perturbed = _cast_tree_like(perturbed, visible_params)
         (_, (perturbed_value, perturbed_model_state)), scaled_perturbed_grads = (
             value_and_grad(
                 perturbed,
@@ -2704,40 +2781,9 @@ def _check_master_params(
 ) -> None:
     """Reject caller-supplied masters that the policy or the params rule out."""
 
-    if not uses_master_params(visible_params, precision):
-        raise ValueError(
-            "the precision policy keeps no master parameters for these "
-            "parameters; pass master_params=None."
-        )
-    visible_paths = jax.tree_util.tree_leaves_with_path(
-        visible_params, is_leaf=lambda x: x is None
+    _MasterStoragePolicy.from_precision(visible_params, precision).check_aux(
+        visible_params, master_params
     )
-    master_leaves = jax.tree_util.tree_leaves(
-        master_params, is_leaf=lambda x: x is None
-    )
-    if jax.tree.structure(
-        visible_params, is_leaf=lambda x: x is None
-    ) != jax.tree.structure(master_params, is_leaf=lambda x: x is None):
-        raise ValueError("master_params must have the visible parameters' structure.")
-    for (path, visible), master in zip(visible_paths, master_leaves, strict=True):
-        if visible is None or master is None:
-            if (visible is None) != (master is None):
-                raise ValueError(
-                    "master_params and visible parameters disagree on missing "
-                    f"leaves at {jax.tree_util.keystr(path)}."
-                )
-            continue
-        if tuple(master.shape) != tuple(visible.shape):
-            raise ValueError(
-                f"master parameter at {jax.tree_util.keystr(path)} has shape "
-                f"{tuple(master.shape)}; expected {tuple(visible.shape)}."
-            )
-        expected = master_leaf_dtype(visible.dtype, precision.master_param_dtype)
-        if jnp.promote_types(master.dtype, expected) != jnp.dtype(master.dtype):
-            raise ValueError(
-                f"master parameter at {jax.tree_util.keystr(path)} has dtype "
-                f"{jnp.dtype(master.dtype).name}; expected at least {expected.name}."
-            )
 
 
 def _check_step_state_masters(
@@ -3139,8 +3185,14 @@ def _check_direct_precision(
     *,
     allows_stochastic_rounding: bool = False,
 ) -> None:
-    """Warn when a direct-parameter helper ignores parts of the precision policy."""
+    """Warn or fail when a direct-parameter helper cannot honor the precision policy."""
 
+    if optimizer.precision_config.master_params == "split":
+        raise ValueError(
+            f"{helper} updates parameters directly and cannot run with "
+            "precision.master_params='split'; use make_finetune_update_step, "
+            "make_finetune_sam_step, or a master-aware step builder."
+        )
     if not allows_stochastic_rounding:
         _require_rng_free_rounding(optimizer, helper)
     ignored = []

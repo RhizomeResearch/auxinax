@@ -743,7 +743,7 @@ def test_bundle_manifest_is_serializable_shape_metadata():
     )
     manifest = bundle.manifest()
 
-    assert manifest["fingerprint"] == bundle.report.fingerprint
+    assert manifest["plan_fingerprint"] == bundle.report.fingerprint
     assert manifest["optimizer"]["name"] == "adamw"
     assert manifest["groups"]
 

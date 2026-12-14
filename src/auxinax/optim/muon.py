@@ -15,10 +15,10 @@ from typing import Any, NamedTuple, cast
 import jax
 import jax.numpy as jnp
 import optax
-from optax._src import utils
 
 from auxinax.optim._tensor_factors import auto_partition_matrix_update
 from auxinax.optim.adam import adamw
+from auxinax.optim.codecs import MomentStorage, StateCodec, _resolve_moment_storage
 from auxinax.optim.convolution import ConvLayout, calibrate_kernel
 from auxinax.optim.dimension_numbers import (
     MatrixDimensionNumbers as MuonDimensionNumbers,
@@ -46,6 +46,7 @@ from auxinax.utils import (
     _apply_weight_decay_tree,
     _fresh_prng_key,
     _has_nonzero_or_scheduled,
+    _init_first_moment_tree,
     _init_magma_state,
     _is_aux_leaf,
     _prepare_first_moment_runtime,
@@ -55,7 +56,6 @@ from auxinax.utils import (
     _tree_momentum_lookahead,
     _validate_beta_static_scalar,
     _validate_positive_static_scalar,
-    _zeros_like_tree,
 )
 
 _DEFAULT_NS_COEFFS = MUON_NS_COEFFS
@@ -197,7 +197,7 @@ def scale_by_muon(
     ns_iters: jax.typing.ArrayLike = 5,
     beta1: jax.typing.ArrayLike = 0.95,
     eps: jax.typing.ArrayLike = 1e-8,
-    mu_dtype: jax.typing.DTypeLike | None = None,
+    mu_dtype: MomentStorage = None,
     *,
     nesterov: bool = True,
     adaptive: bool = False,
@@ -236,17 +236,24 @@ def scale_by_muon(
             "Use `use_magma=True` or chain `optax.add_decayed_weights` separately."
         )
 
-    canonical_mu_dtype = cast(
-        jax.typing.DTypeLike,
-        jnp.float32 if mu_dtype is None else utils.canonicalize_dtype(mu_dtype),
+    resolved_mu_storage = _resolve_moment_storage(
+        mu_dtype,
+        allow_ema_codec=(momentum_accumulator == "ema"),
+        allow_split_codec=True,
+        caller="scale_by_muon",
     )
+    if isinstance(resolved_mu_storage, StateCodec) and use_magma:
+        raise ValueError(
+            "scale_by_muon does not support use_magma=True with StateCodec "
+            f"{type(resolved_mu_storage).__name__}."
+        )
 
     def init_fn(params):
         _require_trainable_tree(params, caller="scale_by_muon")
         state_key = _fresh_prng_key(key)
         return MuonState(
             count=jnp.zeros([], jnp.int32),
-            mu=_zeros_like_tree(params, canonical_mu_dtype),
+            mu=_init_first_moment_tree(params, resolved_mu_storage),
             ns_coeffs=resolve_ns_coeffs(ns_coeffs, ns_iters),
             magma_s=_init_magma_state(params) if use_magma else (),
             key=state_key,
@@ -267,6 +274,10 @@ def scale_by_muon(
             dim_nums,
             is_leaf=_is_dimension_numbers_leaf,
         )
+        has_fourier_conv = any(
+            isinstance(spec, ConvLayout) and spec.mode == "fourier"
+            for spec in jax.tree.leaves(dim_nums, is_leaf=_is_dimension_numbers_leaf)
+        )
 
         runtime = _prepare_first_moment_runtime(
             updates,
@@ -274,13 +285,14 @@ def scale_by_muon(
             state.count,
             state.key,
             beta1,
-            canonical_mu_dtype,
+            resolved_mu_storage,
             nesterov=nesterov,
             bias_correction=True,
             momentum_accumulator=momentum_accumulator,
             nesterov_moment_count_offset=1,
             reserve_sr_key=use_magma,
             extra_key_count=1 if use_magma else 0,
+            keep_mu_f32=(use_magma or has_fourier_conv),
         )
         mu = runtime.mu
         count_inc = runtime.count
@@ -397,7 +409,7 @@ def _build_unscaled_muon_branch(
     ns_iters: jax.typing.ArrayLike,
     beta1: jax.typing.ArrayLike,
     eps: jax.typing.ArrayLike,
-    mu_dtype: jax.typing.DTypeLike | None,
+    mu_dtype: MomentStorage,
     nesterov: bool,
     adaptive: bool,
     preconditioning: MuonPreconditioning,
@@ -462,7 +474,7 @@ def muon(
     eps: jax.typing.ArrayLike = 1e-8,
     weight_decay: optax.ScalarOrSchedule = 0.0,
     weight_decay_mask: Any | Callable[[optax.Params], Any] | None = None,
-    mu_dtype: jax.typing.DTypeLike | None = None,
+    mu_dtype: MomentStorage = None,
     *,
     nesterov: bool = True,
     adaptive: bool = False,

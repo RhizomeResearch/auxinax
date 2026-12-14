@@ -113,17 +113,17 @@ same update, otherwise the moments describe different weights.
 
 `make_state_checkpoint(bundle, state, *, model_checkpoint_id, ...)` takes the optional components of a run as keywords:
 
-| Argument                | Store it when                                                                                      |
-| ----------------------- | -------------------------------------------------------------------------------------------------- |
-| `master_params`         | The precision policy keeps masters. Omitting them warns, and raises for `master_params="always"`   |
-| `loss_scale`            | The policy scales the loss (required then)                                                         |
-| `rng`                   | `parameter_rounding="stochastic"` (required then), or the loss uses random keys                    |
-| `counters`              | You want restore to check the update count; a mapping, `StepCounters`, or any NamedTuple/dataclass |
-| `accumulation`          | A [weighted accumulation window](#weighted-accumulation-windows) is open                           |
-| `model_state`           | The model has mutable state                                                                        |
-| `adalora_state`         | An AdaLoRA controller is running                                                                   |
-| `base_model_value_hash` | You want restore to check a digest of the training model's values                                  |
-| `metadata`              | Anything else JSON-serializable, such as the epoch                                                 |
+| Argument                | Store it when                                                                                                            |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `master_params`         | The precision policy keeps masters. Required for `master_params in {"always", "split"}`; warns if omitted under `"auto"` |
+| `loss_scale`            | The policy scales the loss (required then)                                                                               |
+| `rng`                   | `parameter_rounding="stochastic"` (required then), or the loss uses random keys                                          |
+| `counters`              | You want restore to check the update count; a mapping, `StepCounters`, or any NamedTuple/dataclass                       |
+| `accumulation`          | A [weighted accumulation window](#weighted-accumulation-windows) is open                                                 |
+| `model_state`           | The model has mutable state                                                                                              |
+| `adalora_state`         | An AdaLoRA controller is running                                                                                         |
+| `base_model_value_hash` | You want restore to check a digest of the training model's values                                                        |
+| `metadata`              | Anything else JSON-serializable, such as the epoch                                                                       |
 
 A checkpoint whose precision policy keeps master parameters should store them: rebuilding masters from the rounded model
 weights loses the residual updates that only the masters held. With the composite steps, save the whole
@@ -152,13 +152,13 @@ for bundle, arguments in (
 
 ```text
 optimizer-state checkpoint model checkpoint mismatch: expected
-optimizer-state checkpoint compatibility mismatch for 'optimiz
+optimizer-state checkpoint compatibility mismatch for 'optimizer
 optimizer-state checkpoint applied update mismatch.
 ```
 
 | Check                                                                                                                                                                                                                                                                                                     | Applies                    |
 | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------- |
-| Format tag and `axft.SCHEMA_VERSION` (1); checkpoints written by Rollfast 1.x                                                                                                                                                                                                                             | Always                     |
+| Format tag (`"auxinax.finetune.optimizer_state"`) and `axft.SCHEMA_VERSION` (1); unsupported format tags raise `OptimizerStateRestoreError`                                                                                                                                                               | Always                     |
 | Every component the manifest lists is present, and the update-equation version matches                                                                                                                                                                                                                    | Always                     |
 | The state's tree, shapes and dtypes match the recorded `state_schema`, and `template=` when given                                                                                                                                                                                                         | Always                     |
 | Plan fingerprint and its format version ([fingerprint format v1](#fingerprint-format-v1))                                                                                                                                                                                                                 | `strict=True`              |
@@ -403,8 +403,8 @@ Averaging, projection and Schedule-Free state is held inside the optimizer state
 `RNGStreams`, `StepCounters`, and `FineTuneStepState` are registered PyTrees. The array checkpoint schema describes
 `RNGStreams` and `StepCounters` field by field. Other registered PyTrees—including 0-child registered PyTrees such as
 `lignax.DynamicQuantizer`, `eqx.nn.Identity`, and custom non-dataclass PyTree nodes—encode as `"registered_pytree"`
-without descending into non-serializable static fields (such as callable estimators), and restore symmetrically against
-2.x zero-array-leaf `"dataclass"` schemas using the caller-supplied template.
+without descending into non-serializable static fields (such as callable estimators), and restore through the
+caller-supplied template.
 
 ## Weighted accumulation windows
 
@@ -624,15 +624,18 @@ nonfinite static floats raise `ValueError`.
 ## Checkpoints from other versions
 
 - **Rollfast 1.x.** Auxinax does not restore checkpoints written by Rollfast 1.x, the package's name before 2.0.0. Their
-  format tags and recorded module paths name `rollfast`, and every loader raises `OptimizerStateRestoreError` saying the
-  checkpoint was written by Rollfast 1.x. Finish or restore those runs with Rollfast 1.x.
+  format tags do not match `"auxinax.finetune.optimizer_state"`, so loaders reject them with
+  `OptimizerStateRestoreError` (`unsupported optimizer-state format`). Finish or restore those runs with Rollfast 1.x.
 - **Auxinax 2.x.** See [resuming a 2.x run](compatibility.md#resuming-a-2x-run).
 - **Checkpoints without `state_schema`.** Logical checkpoints that use fingerprint format v1 but record no
   `state_schema` remain loadable through the trusted pickle path. Pass `template=` to `restore_state_checkpoint` to
   qualify such a checkpoint's tree. The array reader does not load them.
-- **Fields added later.** Manifests written before `OptimizerConfig.caution`, the `parameter_rounding`,
-  `min_loss_scale`, and `max_loss_scale` precision fields, `has_project_params_fn`, `freeze_after_steps`, or the newer
-  schedule fields existed compare as if they held the defaults (without mutating the checkpoint manifest in place).
+- **Required compatibility fields.** Under the clean 3.0 `SCHEMA_VERSION = 1` baseline, strict restore requires every
+  canonical compatibility field in the manifest (`optimizer`, `schedule`, `gradient_policy`, `accumulation`,
+  `precision`, `sharding`, `state_offload`, `state_quantization`, `method_config`, `ema`, `swa`, `eval_params_kind`,
+  `eval_views`, `default_eval_view`, and `has_project_params_fn`); manifests missing any field raise
+  `OptimizerStateRestoreError`. Start a fresh 3.0 optimizer state from the saved model weights when moving from
+  pre-release checkpoints.
 
 ## Related pages
 

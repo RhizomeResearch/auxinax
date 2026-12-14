@@ -596,9 +596,13 @@ def test_dense_window_matches_one_update_on_summed_gradients(method):
     params = plan.trainable
     settings = {
         "method": None if isinstance(method, str) else method,
-        "optimizer": ft.OptimizerConfig(use_magma=method == "magma"),
+        "optimizer": ft.OptimizerConfig(
+            name="adamw8" if method == "adamw8" else "adamw",
+            use_magma=method == "magma",
+        ),
         "state_quantization": ft.StateQuantizationConfig(
-            enabled=method == "adamw8", min_size=1, block_size=4
+            enabled=method == "adamw8",
+            codec=ax.Blockwise8Codec(min_size=1, block_size=4),
         ),
         "schedule": ft.ScheduleConfig(kind="constant", total_steps=8),
         "key": jax.random.PRNGKey(1),

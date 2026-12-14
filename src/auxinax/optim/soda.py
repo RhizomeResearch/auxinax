@@ -20,13 +20,14 @@ non-additive optimizers whose invariants would be broken by an additive anchor
 term, such as Pion's spectrum-preserving step.
 """
 
-from typing import NamedTuple
+from typing import NamedTuple, cast
 
 import jax
 import jax.numpy as jnp
 import optax
 
 from auxinax.optim.adam import adamw
+from auxinax.optim.codecs import MomentStorage, _resolve_moment_storage
 from auxinax.optim.dimension_numbers import WeightDimNumOrFn
 from auxinax.optim.muon import muon
 from auxinax.optim.orthogonalization import (
@@ -76,13 +77,25 @@ def soda(
     initialization-centered anchor term.
     """
     base_optimizer = optax.with_extra_args_support(base_optimizer)
+    resolved_state_dtype = cast(
+        jnp.dtype | None,
+        _resolve_moment_storage(
+            state_dtype,
+            allow_ema_codec=False,
+            allow_split_codec=False,
+            preserve_none=True,
+            caller="soda",
+        ),
+    )
 
     def init_fn(params):
         _require_trainable_tree(params, caller="soda")
         _reject_complex_tree(params, "SODA")
         z0 = jax.tree.map(
             lambda x: (
-                jnp.array(x, dtype=state_dtype, copy=True) if x is not None else None
+                jnp.array(x, dtype=resolved_state_dtype, copy=True)
+                if x is not None
+                else None
             ),
             params,
             is_leaf=lambda x: x is None,
@@ -144,7 +157,7 @@ def soda_adam(
     b2: jax.typing.ArrayLike = 0.999,
     eps: jax.typing.ArrayLike = 1e-8,
     eps_root: jax.typing.ArrayLike = 0.0,
-    mu_dtype: jax.typing.DTypeLike | None = None,
+    mu_dtype: MomentStorage = None,
     nesterov: bool = False,
     axis_name: str | None = None,
     key: jax.Array | None = None,
@@ -200,7 +213,7 @@ def soda_prism(
     grad_clip_max_amps: float | tuple[float, float] | None = (2.0, 10.0),
     raw_global_grad_clip: float | None = None,
     permissive_spike_protection: bool = True,
-    mu_dtype: jax.typing.DTypeLike | None = None,
+    mu_dtype: MomentStorage = None,
     axis_name: str | None = None,
     adam_learning_rate: float | None = None,
     adam_b1: float = 0.9,
@@ -276,7 +289,7 @@ def soda_kron(
     update_preconditioner_first: bool = True,
     preconditioner_lr: float = 0.1,
     preconditioner_init_scale: float | None = None,
-    mu_dtype: str | jnp.dtype | None = None,
+    mu_dtype: MomentStorage = None,
     precond_dtype: str | jnp.dtype | None = None,
     precond_update_precision: str | None = "tensorfloat32",
     precond_grads_precision: str | None = None,
@@ -350,7 +363,7 @@ def soda_muon(
     ns_iters: jax.typing.ArrayLike = 5,
     beta1: jax.typing.ArrayLike = 0.95,
     eps: jax.typing.ArrayLike = 1e-8,
-    mu_dtype: jax.typing.DTypeLike | None = None,
+    mu_dtype: MomentStorage = None,
     nesterov: bool = True,
     adaptive: bool = False,
     preconditioning: MuonPreconditioning = "frobenius",
@@ -413,7 +426,7 @@ def soda_rmnp(
     state_dtype: jax.typing.DTypeLike | None = None,
     beta: jax.typing.ArrayLike = 0.95,
     eps: jax.typing.ArrayLike = 1e-12,
-    mu_dtype: jax.typing.DTypeLike | None = None,
+    mu_dtype: MomentStorage = None,
     nesterov: bool = True,
     adaptive: bool = False,
     momentum_accumulator: MomentumAccumulator = "heavy_ball",

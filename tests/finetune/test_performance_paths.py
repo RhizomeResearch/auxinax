@@ -10,9 +10,9 @@ import optax
 import pytest
 
 import auxinax.finetune as axft
+from auxinax import Blockwise8Codec
 from auxinax.finetune import step as steps
 from auxinax.finetune.transforms import accumulate_gradients
-from auxinax.optim.adam8 import quantize_blocks
 
 from .helpers import TinyGroup, TinyPlan, tiny_plan
 
@@ -337,11 +337,14 @@ def test_rejected_scaled_steps_preserve_custom_optimizer_effects():
 
 
 def test_offload_batches_only_eligible_leaves(monkeypatch):
+    codec = Blockwise8Codec(block_size=8, min_size=0)
+    x = jnp.arange(64, dtype=jnp.float32)
+    quantized = codec.encode_leaf(x, codec.init_leaf(x, role="mu"), role="mu")
     state = {
         "large": jnp.arange(16),
         "small": jnp.array(1),
         "none": None,
-        "quantized": quantize_blocks(jnp.arange(64, dtype=jnp.float32), block_size=8),
+        "quantized": quantized,
     }
     original = jax.device_get
     calls = []
@@ -358,7 +361,8 @@ def test_offload_batches_only_eligible_leaves(monkeypatch):
     assert actual["small"] is state["small"]
     assert actual["none"] is None
     assert isinstance(actual["large"], np.ndarray)
-    assert isinstance(actual["quantized"].values, np.ndarray)
+    assert isinstance(actual["quantized"].buffers[0], np.ndarray)
+    assert isinstance(actual["quantized"].buffers[1], np.ndarray)
     _assert_close(actual, state)
 
 

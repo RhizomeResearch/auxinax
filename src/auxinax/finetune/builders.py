@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Hashable, Iterable, Mapping
 from dataclasses import asdict, replace
 from functools import partial
@@ -10,13 +11,22 @@ from typing import Any, NamedTuple, cast
 import jax
 import jax.numpy as jnp
 import optax
+from jax.sharding import NamedSharding
 
 from auxinax.optim.adafactor import adafactor
 from auxinax.optim.adam import adamw, scale_by_adam
-from auxinax.optim.adam8 import adamw8, tree_state_nbytes
 from auxinax.optim.apollo import apollo_adamw
 from auxinax.optim.aurora import aurora
 from auxinax.optim.cautious import cautious_preconditioner
+from auxinax.optim.codecs import (
+    Blockwise8Codec,
+    CompandedCodec,
+    PairedStateCodec,
+    StateCodec,
+    _bind_fallback_dtype,
+    _codec_is_ema_only,
+    tree_state_nbytes,
+)
 from auxinax.optim.convolution import (
     ConvLayout,
     equinox_convolution_spec,
@@ -46,8 +56,14 @@ from auxinax.utils import (
     _validate_projection_mode,
 )
 
-from ._precision import precision_report, validate_precision
+from ._precision import (
+    _check_no_bf16_qat_latent_weights,
+    precision_report,
+    reconstruct_split_params,
+    validate_precision,
+)
 from ._protocols import FineTunePlanProtocol
+from ._state_tree import _format_tokens, _path_tokens
 from .adapter_optim import LoRAFAConfig, LoRAProConfig, adapter_transform
 from .averaging import _build_averaging
 from .config import (
@@ -89,7 +105,6 @@ from .recipes import FineTuneMethod, FineTuneOptimizerRecipe
 from .schedules import build_schedule, preview_schedule
 from .state_estimation import (
     adam_moment_dtypes,
-    estimate_adamw8_moment_leaves,
     group_forces_fp32_moments,
     quantize_group_state,
 )
@@ -177,6 +192,7 @@ def _validate_complex_plan_compatibility(
     family: str,
     caution: bool = False,
     moment_dtype: Any | None = None,
+    state_quantization_enabled: bool = False,
 ) -> None:
     if (
         caution
@@ -192,8 +208,12 @@ def _validate_complex_plan_compatibility(
         if hasattr(leaf, "dtype")
         and jnp.issubdtype(jnp.dtype(leaf.dtype), jnp.complexfloating)
     ]
-    if complex_paths and (family != "adamw" or caution):
-        target = "Cautious AdamW" if caution else family
+    if complex_paths and (family != "adamw" or caution or state_quantization_enabled):
+        target = (
+            "Cautious AdamW"
+            if caution
+            else (family if family != "adamw" else "StateQuantizationConfig")
+        )
         raise ValueError(
             f"{target} does not support complex fine-tuning leaves; found one at "
             f"{complex_paths[0]}. Use plain AdamW or a complex-safe matrix/Adam "
@@ -525,6 +545,8 @@ def compile_optimizer(
         precision = recipe.precision if precision is None else precision
         if sharding is None:
             sharding = getattr(recipe, "sharding", None)
+        if state_quantization is None:
+            state_quantization = getattr(recipe, "state_quantization", None)
         if ema is None:
             ema = getattr(recipe, "ema", None)
         if swa is None:
@@ -567,12 +589,44 @@ def compile_optimizer(
     state_quantization = (
         StateQuantizationConfig() if state_quantization is None else state_quantization
     )
+    if precision.master_params == "split" and isinstance(method, ScheduleFreeConfig):
+        raise ValueError(
+            "PrecisionConfig(master_params='split') is not supported with "
+            "ScheduleFreeConfig."
+        )
     if state_quantization.enabled:
-        if optimizer.name not in ("adamw", "adamw8"):
-            raise NotImplementedError(
-                "8-bit optimizer-state quantization currently supports AdamW only."
+        resolved_codec = state_quantization.resolved_codec()
+        if optimizer.use_magma:
+            raise ValueError(
+                "StateQuantizationConfig cannot be combined with "
+                "OptimizerConfig(use_magma=True)."
             )
-        optimizer = replace(optimizer, name="adamw8")
+        if type(method) in _RESEARCH_FAMILIES:
+            raise ValueError(
+                f"StateQuantizationConfig is not supported for {optimizer.name!r}."
+            )
+        if isinstance(method, (GaLoreConfig, APOLLOConfig)):
+            if _codec_is_ema_only(resolved_codec):
+                raise ValueError(
+                    f"{optimizer.name} does not support EMA-only codec "
+                    f"{resolved_codec.codec_id!r}; use SplitCodec(stochastic_rounding=False)."
+                )
+            if resolved_codec.needs_prng_key("mu") or resolved_codec.needs_prng_key(
+                "nu"
+            ):
+                raise ValueError(
+                    f"{optimizer.name} does not support stochastic codecs; "
+                    "use SplitCodec(stochastic_rounding=False)."
+                )
+        if (
+            isinstance(method, (MuonConfig, NorMuonConfig, AuroraConfig, PrismConfig))
+            and getattr(method, "momentum_accumulator", "ema") == "heavy_ball"
+            and _codec_is_ema_only(resolved_codec)
+        ):
+            raise ValueError(
+                f"{optimizer.name} with momentum_accumulator='heavy_ball' does not "
+                f"support EMA-only codec {resolved_codec.codec_id!r}; use SplitCodec."
+            )
 
     normalized = validate_plan(plan, allow_empty_groups=allow_empty_groups)
     if isinstance(convolution_spec, str):
@@ -603,6 +657,7 @@ def compile_optimizer(
         else optimizer.name,
         caution=optimizer.caution,
         moment_dtype=precision.moment_dtype,
+        state_quantization_enabled=state_quantization.enabled,
     )
     _validate_builder_precision(
         normalized.trainable,
@@ -610,14 +665,6 @@ def compile_optimizer(
         accumulation,
         family="kron" if isinstance(method, KronConfig) else optimizer.name,
     )
-    if state_quantization.enabled and jnp.dtype(precision.moment_dtype) != jnp.dtype(
-        state_quantization.fallback_dtype
-    ):
-        raise ValueError(
-            "quantized optimizer state stores unquantized moments in "
-            "StateQuantizationConfig.fallback_dtype; set PrecisionConfig.moment_dtype "
-            "to the same dtype."
-        )
     schedule = schedule.resolved(total_steps)
     if lora_plus is not None:
         if optimizer.lora_b_lr_ratio is not None:
@@ -629,6 +676,17 @@ def compile_optimizer(
         group_rules,
         total_updates=schedule.total_updates,
     )
+    if precision.master_params == "split":
+        _check_no_bf16_qat_latent_weights(
+            normalized.trainable,
+            groups=compiled_groups,
+            labels=normalized.labels,
+            caller="compile_optimizer",
+        )
+    if not state_quantization.enabled and any(
+        group.optimizer == "adamw8" for group in compiled_groups
+    ):
+        raise ValueError("adamw8 groups require StateQuantizationConfig(enabled=True).")
     rule_warnings = unmatched_rule_warnings(normalized.groups, group_rules)
     quant_param_labels = {
         group.source_label
@@ -682,6 +740,7 @@ def compile_optimizer(
         tx = _build_grouped_schedule_free_transform(
             **common,
             **asdict(method),
+            state_quantization=state_quantization,
             adam_b1=sf_adam_b1,
             project_params_fn=project_params_fn,
             project_params_takes_frozen=project_params_takes_frozen,
@@ -708,6 +767,7 @@ def compile_optimizer(
         common["optimizer"] = replace(optimizer, b1=momentum)
         tx = _build_grouped_hybrid_transform(
             **common,
+            state_quantization=state_quantization,
             family=family_name,
             adam_b1=optimizer.b1,
             adam_b2=optimizer.b2,
@@ -755,7 +815,11 @@ def compile_optimizer(
             method, sharding, refresh_communication_bytes=communication
         )
         tx = _build_projected_transform(
-            **common, method=method, key=key, convolution_spec=convolution_spec
+            **common,
+            method=method,
+            state_quantization=state_quantization,
+            key=key,
+            convolution_spec=convolution_spec,
         )
         warnings = [
             *_galore_profile_warnings(method),
@@ -764,7 +828,11 @@ def compile_optimizer(
     elif isinstance(method, APOLLOConfig):
         method_config = _apollo_method_config(method)
         tx = _build_projected_transform(
-            **common, method=method, key=key, convolution_spec=convolution_spec
+            **common,
+            method=method,
+            state_quantization=state_quantization,
+            key=key,
+            convolution_spec=convolution_spec,
         )
         warnings = list(_apollo_profile_warnings())
     elif type(method) in _RESEARCH_FAMILIES:
@@ -785,7 +853,11 @@ def compile_optimizer(
             "reference_validated": False,
         }
         tx = _with_guard_and_accumulation(
-            _chain_with_clipping(base_tx, gradient_policy),
+            _chain_with_clipping(
+                base_tx,
+                gradient_policy,
+                split_master=(precision.master_params == "split"),
+            ),
             gradient_policy,
             accumulation,
             schedule,
@@ -851,6 +923,14 @@ def compile_optimizer(
         groups=compiled_groups,
         project_params_fn=project_params_fn,
         project_params_takes_frozen=project_params_takes_frozen,
+        requires_split_residuals=(precision.master_params == "split"),
+    )
+    codec_leaf_plans, codec_warnings = _build_codec_leaf_plans_and_warnings(
+        normalized.trainable,
+        normalized.labels,
+        compiled_groups,
+        precision,
+        state_quantization,
     )
     if _uses_traced_state_estimate(
         optimizer=optimizer,
@@ -858,6 +938,7 @@ def compile_optimizer(
         precision=precision,
         accumulation=accumulation,
         has_convolution_spec=convolution_spec is not None,
+        state_quantization=state_quantization,
     ):
         state_estimate = tree_state_nbytes(
             jax.eval_shape(tx.init, normalized.trainable)
@@ -894,6 +975,7 @@ def compile_optimizer(
         warnings=(
             *_report_warnings(normalized.warnings, normalized.trainable, precision),
             *rule_warnings,
+            *codec_warnings,
             *warnings,
         ),
         stochastic_bf16_moments=not isinstance(method, (GaLoreConfig, APOLLOConfig)),
@@ -928,6 +1010,7 @@ def compile_optimizer(
         project_params_fn=project_params_fn,
         flora_exclude_mask=flora_exclude_mask,
         project_params_takes_frozen=project_params_takes_frozen,
+        codec_leaf_plans=codec_leaf_plans,
     )
 
 
@@ -992,14 +1075,45 @@ def _apply_gradient_policy(
     )
 
 
+def _with_split_master_params(
+    inner: optax.GradientTransformation,
+    *,
+    enabled: bool,
+) -> optax.GradientTransformation:
+    """Stateless intermediary reconstructing 24-bit split weights inside accumulation."""
+    if not enabled:
+        return inner
+    inner_tx = optax.with_extra_args_support(inner)
+
+    def init_fn(params):
+        return inner_tx.init(params)
+
+    def update_fn(updates, state, params=None, **extra_args):
+        master_residuals = extra_args.pop("master_residuals", _UNSET)
+        if master_residuals is _UNSET or master_residuals is None:
+            raise ValueError(
+                "Split-master optimizer update requires master_residuals=..."
+            )
+        params_24 = (
+            None
+            if params is None
+            else reconstruct_split_params(params, master_residuals)
+        )
+        return inner_tx.update(updates, state, params_24, **extra_args)
+
+    return optax.GradientTransformationExtraArgs(init_fn, update_fn)
+
+
 def _chain_with_clipping(
     tx: optax.GradientTransformation,
     gradient_policy: GradientPolicy,
+    *,
+    split_master: bool = False,
 ) -> optax.GradientTransformation:
     parts = []
     if gradient_policy.clip_global_norm is not None:
         parts.append(_clip_by_policy(gradient_policy))
-    parts.append(tx)
+    parts.append(_with_split_master_params(tx, enabled=split_master))
     # Keep the chain even without clipping: its tuple is part of checkpoint state.
     return optax.chain(*parts)
 
@@ -1095,6 +1209,7 @@ def adamw_from_plan(
     ema: EMAConfig | None = None,
     swa: SWAConfig | None = None,
     precision: PrecisionConfig | None = None,
+    state_quantization: StateQuantizationConfig | None = None,
     **kwargs: Any,
 ) -> OptimizerBundle:
     """Build grouped AdamW from a fine-tuning plan.
@@ -1139,6 +1254,7 @@ def adamw_from_plan(
             accumulation, accumulation_steps=accumulation_steps
         ),
         precision=_resolve_builder_precision(precision, moment_dtype=moment_dtype),
+        state_quantization=state_quantization,
         sharding=sharding,
         group_rules=group_rules,
         ema=ema,
@@ -1169,6 +1285,7 @@ def galore_adamw_from_plan(
     ema: EMAConfig | None = None,
     swa: SWAConfig | None = None,
     precision: PrecisionConfig | None = None,
+    state_quantization: StateQuantizationConfig | None = None,
     **kwargs: Any,
 ) -> OptimizerBundle:
     """Build grouped GaLore AdamW from a fine-tuning plan.
@@ -1198,6 +1315,7 @@ def galore_adamw_from_plan(
             accumulation, accumulation_steps=accumulation_steps
         ),
         precision=_resolve_builder_precision(precision, moment_dtype=moment_dtype),
+        state_quantization=state_quantization,
         sharding=sharding,
         ema=ema,
         swa=swa,
@@ -1225,6 +1343,7 @@ def apollo_adamw_from_plan(
     ema: EMAConfig | None = None,
     swa: SWAConfig | None = None,
     precision: PrecisionConfig | None = None,
+    state_quantization: StateQuantizationConfig | None = None,
     **kwargs: Any,
 ) -> OptimizerBundle:
     """Build grouped APOLLO AdamW from a fine-tuning plan.
@@ -1253,6 +1372,7 @@ def apollo_adamw_from_plan(
             accumulation, accumulation_steps=accumulation_steps
         ),
         precision=_resolve_builder_precision(precision, moment_dtype=moment_dtype),
+        state_quantization=state_quantization,
         sharding=sharding,
         ema=ema,
         swa=swa,
@@ -1299,6 +1419,7 @@ def schedule_free_adam_from_plan(
     polyak_axis_name: str | tuple[str, ...] | None = None,
     key: jax.Array | None = None,
     precision: PrecisionConfig | None = None,
+    state_quantization: StateQuantizationConfig | None = None,
 ) -> OptimizerBundle:
     """Build grouped Schedule-Free Adam from a fine-tuning plan.
 
@@ -1346,6 +1467,7 @@ def schedule_free_adam_from_plan(
             accumulation, accumulation_steps=accumulation_steps
         ),
         precision=_resolve_builder_precision(precision, moment_dtype=moment_dtype),
+        state_quantization=state_quantization,
         group_rules=group_rules,
         ema=ema,
         swa=swa,
@@ -1363,6 +1485,7 @@ def adamw8_from_plan(
     b1: float = 0.9,
     b2: float = 0.999,
     eps: float = 1e-6,
+    caution: bool = False,
     clip_global_norm: float | None = 1.0,
     gradient_policy: GradientPolicy | None = None,
     accumulation_steps: int = 1,
@@ -1377,19 +1500,22 @@ def adamw8_from_plan(
     precision: PrecisionConfig | None = None,
     **kwargs: Any,
 ) -> OptimizerBundle:
-    """Build grouped AdamW with blockwise 8-bit moment state.
+    """Build grouped AdamW with ``Blockwise8Codec`` 8-bit moment state."""
 
-    ``b1``, ``b2``, ``eps``, and ``gradient_policy`` behave as in
-    ``adamw_from_plan``. ``precision.moment_dtype`` must match the quantization fallback dtype.
-    """
-
-    quantization = (
-        StateQuantizationConfig(enabled=True)
-        if state_quantization is None
-        else state_quantization
-    )
-    if not quantization.enabled:
-        quantization = replace(quantization, enabled=True)
+    if state_quantization is None:
+        quantization = StateQuantizationConfig(enabled=True, codec=Blockwise8Codec())
+    else:
+        if not state_quantization.enabled:
+            raise ValueError(
+                "adamw8_from_plan requires StateQuantizationConfig(enabled=True)."
+            )
+        if not isinstance(state_quantization.resolved_codec(), Blockwise8Codec):
+            raise ValueError(
+                "adamw8_from_plan requires a Blockwise8Codec; use adamw_from_plan "
+                "or compile_optimizer for other codecs."
+            )
+        quantization = state_quantization
+    codec = cast(Blockwise8Codec, quantization.resolved_codec())
     optimizer = OptimizerConfig(
         name="adamw8",
         base_lr=base_lr,
@@ -1397,6 +1523,7 @@ def adamw8_from_plan(
         b1=b1,
         b2=b2,
         eps=eps,
+        caution=caution,
         lora_b_lr_ratio=lora_b_lr_ratio,
         **kwargs,
     )
@@ -1411,7 +1538,11 @@ def adamw8_from_plan(
         accumulation=_resolve_builder_accumulation(
             accumulation, accumulation_steps=accumulation_steps
         ),
-        precision=PrecisionConfig(moment_dtype=quantization.fallback_dtype)
+        precision=PrecisionConfig(
+            moment_dtype=jnp.float32
+            if codec.fallback_dtype is None
+            else codec.fallback_dtype
+        )
         if precision is None
         else precision,
         state_quantization=quantization,
@@ -1446,6 +1577,7 @@ def hybrid_aurora_adam_from_plan(
     polar_ns_iters: int = 12,
     key: jax.Array | None = None,
     precision: PrecisionConfig | None = None,
+    state_quantization: StateQuantizationConfig | None = None,
 ) -> OptimizerBundle:
     """Build grouped Aurora/Adam from a fine-tuning plan."""
 
@@ -1463,6 +1595,7 @@ def hybrid_aurora_adam_from_plan(
         accumulation=accumulation,
         moment_dtype=moment_dtype,
         precision=precision,
+        state_quantization=state_quantization,
         axis_name=axis_name,
         group_rules=group_rules,
         ema=ema,
@@ -1497,6 +1630,7 @@ def hybrid_prism_adam_from_plan(
     ns_iters: int = 5,
     key: jax.Array | None = None,
     precision: PrecisionConfig | None = None,
+    state_quantization: StateQuantizationConfig | None = None,
 ) -> OptimizerBundle:
     """Build grouped PRISM/Adam from a fine-tuning plan."""
 
@@ -1514,6 +1648,7 @@ def hybrid_prism_adam_from_plan(
         accumulation=accumulation,
         moment_dtype=moment_dtype,
         precision=precision,
+        state_quantization=state_quantization,
         axis_name=axis_name,
         group_rules=group_rules,
         ema=ema,
@@ -1546,6 +1681,7 @@ def hybrid_kron_adam_from_plan(
     preconditioner_update_probability: float = 1.0,
     key: jax.Array | None = None,
     precision: PrecisionConfig | None = None,
+    state_quantization: StateQuantizationConfig | None = None,
 ) -> OptimizerBundle:
     """Build grouped PSGD/Kron from a fine-tuning plan.
 
@@ -1581,6 +1717,7 @@ def hybrid_kron_adam_from_plan(
         accumulation=accumulation,
         moment_dtype=None,
         precision=resolved,
+        state_quantization=state_quantization,
         axis_name=axis_name,
         group_rules=group_rules,
         ema=ema,
@@ -1614,6 +1751,7 @@ def muon_adam_from_plan(
     adam_eps: float = 1e-8,
     key: jax.Array | None = None,
     precision: PrecisionConfig | None = None,
+    state_quantization: StateQuantizationConfig | None = None,
 ) -> OptimizerBundle:
     """Build grouped Muon/AdamW from a fine-tuning plan."""
 
@@ -1632,6 +1770,7 @@ def muon_adam_from_plan(
         accumulation=accumulation,
         moment_dtype=moment_dtype,
         precision=precision,
+        state_quantization=state_quantization,
         axis_name=axis_name,
         group_rules=group_rules,
         ema=ema,
@@ -1658,6 +1797,7 @@ def _hybrid_optimizer_from_plan(
     accumulation: AccumulationConfig | None,
     moment_dtype: Any | None,
     precision: PrecisionConfig | None,
+    state_quantization: StateQuantizationConfig | None,
     axis_name: str | tuple[str, ...] | None,
     group_rules: Iterable[GroupRule],
     ema: EMAConfig | None,
@@ -1687,6 +1827,7 @@ def _hybrid_optimizer_from_plan(
             accumulation, accumulation_steps=accumulation_steps
         ),
         precision=_resolve_builder_precision(precision, moment_dtype=moment_dtype),
+        state_quantization=state_quantization,
         group_rules=group_rules,
         ema=ema,
         swa=swa,
@@ -1701,7 +1842,10 @@ def _uses_traced_state_estimate(
     precision: PrecisionConfig,
     accumulation: AccumulationConfig,
     has_convolution_spec: bool,
+    state_quantization: StateQuantizationConfig | None = None,
 ) -> bool:
+    if state_quantization is not None and state_quantization.enabled:
+        return True
     if optimizer.name in _TRACED_STATE_FAMILIES or optimizer.name == "kron_adam":
         return True
     if accumulation.steps > 1 or accumulation.flora_rank is not None:
@@ -1715,6 +1859,148 @@ def _uses_traced_state_estimate(
     return jnp.dtype(precision.moment_dtype) != jnp.dtype(jnp.float32) and any(
         group_forces_fp32_moments(group) for group in groups
     )
+
+
+def _group_moment_storage(
+    group: CompiledGroup,
+    precision: PrecisionConfig,
+    state_quantization: StateQuantizationConfig | None,
+) -> Any:
+    if group_forces_fp32_moments(group):
+        return jnp.dtype(jnp.float32)
+    if state_quantization is not None and state_quantization.enabled:
+        if quantize_group_state(group, state_quantization):
+            return _bind_fallback_dtype(
+                state_quantization.resolved_codec(), precision.moment_dtype
+            )
+        return jnp.dtype(jnp.float32)
+    return jnp.dtype(precision.moment_dtype)
+
+
+def _leaf_storage_for_group(
+    group: CompiledGroup,
+    *,
+    precision: PrecisionConfig,
+    state_quantization: StateQuantizationConfig,
+    codec: StateCodec | None,
+) -> Any:
+    if group_forces_fp32_moments(group):
+        return jnp.dtype(jnp.float32)
+    if state_quantization.enabled and codec is not None:
+        if quantize_group_state(group, state_quantization):
+            return codec
+        return jnp.dtype(jnp.float32)
+    return None
+
+
+def _build_codec_leaf_plans_and_warnings(
+    trainable: Any,
+    labels: Any,
+    groups: tuple[CompiledGroup, ...],
+    precision: PrecisionConfig,
+    state_quantization: StateQuantizationConfig,
+) -> tuple[dict[str, dict[str, dict[str, Any]]], tuple[str, ...]]:
+    if not state_quantization.enabled:
+        return {}, ()
+    codec = state_quantization.resolved_codec()
+    bound_codec = _bind_fallback_dtype(codec, precision.moment_dtype)
+    groups_by_label = {group.source_label: group for group in groups}
+    entries, structure = jax.tree_util.tree_flatten_with_path(
+        trainable, is_leaf=lambda x: x is None
+    )
+    label_leaves = structure.flatten_up_to(labels)
+    plans: dict[str, dict[str, dict[str, Any]]] = {}
+    warnings_list: list[str] = []
+
+    def _companded_for_role(c: StateCodec, role: str) -> CompandedCodec | None:
+        if isinstance(c, PairedStateCodec):
+            sub = c.mu if role == "mu" else c.nu
+            return sub if isinstance(sub, CompandedCodec) else None
+        return c if isinstance(c, CompandedCodec) else None
+
+    for (path, leaf), label in zip(entries, label_leaves, strict=True):
+        if leaf is None or label is None:
+            continue
+        param_key = _format_tokens(_path_tokens(path))
+        group = groups_by_label[str(label)]
+        if group_forces_fp32_moments(group):
+            entry = {
+                "codec_id": None,
+                "group_axis": None,
+                "fallback_reason": "quant_param_terms",
+            }
+            plans[param_key] = {"mu": entry, "nu": entry}
+            continue
+        if not quantize_group_state(group, state_quantization):
+            entry = {
+                "codec_id": None,
+                "group_axis": None,
+                "fallback_reason": "keep_fp32_tags",
+            }
+            plans[param_key] = {"mu": entry, "nu": entry}
+            continue
+
+        mu_plan = bound_codec.inspect_leaf(
+            leaf, role="mu", resolved_fallback=precision.moment_dtype
+        )
+        nu_plan = bound_codec.inspect_leaf(
+            leaf, role="nu", resolved_fallback=precision.moment_dtype
+        )
+        plans[param_key] = {
+            "mu": {
+                "codec_id": mu_plan.codec_id,
+                "group_axis": mu_plan.group_axis,
+                "fallback_reason": mu_plan.fallback_reason,
+            },
+            "nu": {
+                "codec_id": nu_plan.codec_id,
+                "group_axis": nu_plan.group_axis,
+                "fallback_reason": nu_plan.fallback_reason,
+            },
+        }
+        for role_name, role_plan in (("mu", mu_plan), ("nu", nu_plan)):
+            role_codec = (
+                (codec.mu if role_name == "mu" else codec.nu)
+                if isinstance(codec, PairedStateCodec)
+                else codec
+            )
+            role_fb = role_codec.resolved_fallback_dtype(precision.moment_dtype).name
+            if role_plan.fallback_reason == "incompatible_shape":
+                warnings_list.append(
+                    f"Leaf {param_key} ({role_name}, shape={tuple(leaf.shape)}) fell back "
+                    f"from {role_codec.codec_id!r} to {role_fb} due to incompatible_shape."
+                )
+            companded = _companded_for_role(codec, role_name)
+            if (
+                companded is not None
+                and role_plan.encoded
+                and role_plan.group_axis is not None
+            ):
+                sharding = getattr(leaf, "sharding", None)
+                if isinstance(sharding, NamedSharding):
+                    ax = role_plan.group_axis
+                    axis_spec = sharding.spec[ax] if ax < len(sharding.spec) else None
+                    if axis_spec is not None:
+                        axes = (
+                            (axis_spec,)
+                            if isinstance(axis_spec, str)
+                            else tuple(axis_spec)
+                        )
+                        mesh_prod = math.prod(sharding.mesh.shape[a] for a in axes)
+                        if mesh_prod > 1 and (
+                            (int(leaf.shape[ax]) // mesh_prod) % companded.group_size
+                            != 0
+                        ):
+                            warnings_list.append(
+                                f"Leaf {param_key} has local extent "
+                                f"{int(leaf.shape[ax]) // mesh_prod} along sharded "
+                                f"group_axis={ax}, which is not divisible by "
+                                f"group_size={companded.group_size}; scales will "
+                                "replicate along that axis and may incur halo "
+                                f"communication (set forbidden_axes=({ax},) to group "
+                                "along an unsharded axis)."
+                            )
+    return plans, tuple(dict.fromkeys(warnings_list))
 
 
 def estimate_optimizer_state(
@@ -1778,15 +2064,34 @@ def estimate_optimizer_state(
         raise ValueError(
             "trainable and labels are required for quantized state estimation."
         )
-    return 2 * sum(
-        leaf.bytes
-        for leaf in estimate_adamw8_moment_leaves(
-            trainable,
-            labels,
-            groups,
-            state_quantization,
-        )
+    groups_by_label = {group.source_label: group for group in groups}
+    bound_codec = _bind_fallback_dtype(
+        state_quantization.resolved_codec(), precision.moment_dtype
     )
+    total = 0
+    for leaf, label in zip(
+        jax.tree.leaves(trainable, is_leaf=lambda x: x is None),
+        jax.tree.leaves(labels, is_leaf=lambda x: x is None),
+        strict=True,
+    ):
+        if leaf is None or label is None:
+            continue
+        group = groups_by_label[str(label)]
+        if group_forces_fp32_moments(group) or not quantize_group_state(
+            group, state_quantization
+        ):
+            mu, nu = adam_moment_dtypes(leaf.dtype, jnp.float32)
+            total += int(leaf.size * (mu.itemsize + nu.itemsize))
+            continue
+        abstract_pair = jax.eval_shape(
+            lambda x: (
+                bound_codec.init_leaf(x, role="mu"),
+                bound_codec.init_leaf(x, role="nu"),
+            ),
+            leaf,
+        )
+        total += tree_state_nbytes(abstract_pair)
+    return total
 
 
 def _build_grouped_hybrid_transform(
@@ -1798,6 +2103,7 @@ def _build_grouped_hybrid_transform(
     gradient_policy: GradientPolicy,
     accumulation: AccumulationConfig,
     precision: PrecisionConfig,
+    state_quantization: StateQuantizationConfig,
     family: str,
     adam_b1: float,
     adam_b2: float,
@@ -1820,16 +2126,12 @@ def _build_grouped_hybrid_transform(
             total_steps=schedule.total_steps,
         )
         group_key = jax.random.fold_in(root_key, index)
+        moment_storage = _group_moment_storage(group, precision, state_quantization)
         if group.optimizer == "adamw":
             adam_nesterov = (
                 optimizer.nesterov
                 if family_kwargs.get("adam_nesterov") is None
                 else family_kwargs["adam_nesterov"]
-            )
-            moment_dtype = (
-                jnp.float32
-                if group_forces_fp32_moments(group)
-                else precision.moment_dtype
             )
             transforms[group.source_label] = adamw(
                 learning_rate=lr_schedule,
@@ -1837,7 +2139,7 @@ def _build_grouped_hybrid_transform(
                 b2=adam_b2,
                 eps=adam_eps,
                 eps_root=optimizer.eps_root,
-                mu_dtype=moment_dtype,
+                mu_dtype=moment_storage,
                 weight_decay=group.weight_decay_value,
                 nesterov=adam_nesterov,
                 use_magma=False,
@@ -1853,13 +2155,17 @@ def _build_grouped_hybrid_transform(
             adam_b1=adam_b1,
             adam_b2=adam_b2,
             adam_eps=adam_eps,
-            moment_dtype=precision.moment_dtype,
+            moment_dtype=moment_storage,
             axis_name=_optimizer_axis_name(gradient_policy.axis_name),
             key=group_key,
             family_kwargs=family_kwargs,
         )
 
-    tx = _chain_with_clipping(_multi_transform(transforms, labels), gradient_policy)
+    tx = _chain_with_clipping(
+        _multi_transform(transforms, labels),
+        gradient_policy,
+        split_master=(precision.master_params == "split"),
+    )
     return _with_guard_and_accumulation(
         tx,
         gradient_policy,
@@ -1914,6 +2220,7 @@ def _build_grouped_schedule_free_transform(
     gradient_policy: GradientPolicy,
     accumulation: AccumulationConfig,
     precision: PrecisionConfig,
+    state_quantization: StateQuantizationConfig,
     weighting_mode: str | WeightingMode,
     sf_b1: float,
     state_dtype: Any | None,
@@ -1968,9 +2275,7 @@ def _build_grouped_schedule_free_transform(
             0.0 if (use_adamc_enabled and is_sf_group) else group.weight_decay_value
         )
         group_b1 = optimizer.b1 if is_sf_group else adam_b1
-        moment_dtype = (
-            jnp.float32 if group_forces_fp32_moments(group) else precision.moment_dtype
-        )
+        moment_storage = _group_moment_storage(group, precision, state_quantization)
         group_key = jax.random.fold_in(root_key, index)
         transforms[group.source_label] = adamw(
             learning_rate=lr_schedule,
@@ -1978,7 +2283,7 @@ def _build_grouped_schedule_free_transform(
             b2=optimizer.b2,
             eps=optimizer.eps,
             eps_root=optimizer.eps_root,
-            mu_dtype=moment_dtype,
+            mu_dtype=moment_storage,
             weight_decay=inner_weight_decay,
             nesterov=optimizer.nesterov,
             use_magma=False,
@@ -1987,7 +2292,9 @@ def _build_grouped_schedule_free_transform(
         )
 
     base_optimizer = _chain_with_clipping(
-        _multi_transform(transforms, labels), gradient_policy
+        _multi_transform(transforms, labels),
+        gradient_policy,
+        split_master=(precision.master_params == "split"),
     )
     adamc_weight_decay = (
         _single_adamc_weight_decay(groups) if use_adamc_enabled else 0.0
@@ -2044,10 +2351,9 @@ def _adamw_for_group(
     precision: PrecisionConfig,
     gradient_policy: GradientPolicy,
     key: jax.Array,
+    state_quantization: StateQuantizationConfig | None = None,
 ) -> optax.GradientTransformation:
-    moment_dtype = (
-        jnp.float32 if group_forces_fp32_moments(group) else precision.moment_dtype
-    )
+    moment_storage = _group_moment_storage(group, precision, state_quantization)
     group_caution = optimizer.caution and not group_forces_fp32_moments(group)
     return adamw(
         learning_rate=lr_schedule,
@@ -2055,7 +2361,7 @@ def _adamw_for_group(
         b2=optimizer.b2,
         eps=optimizer.eps,
         eps_root=optimizer.eps_root,
-        mu_dtype=moment_dtype,
+        mu_dtype=moment_storage,
         weight_decay=group.weight_decay_value,
         nesterov=optimizer.nesterov,
         caution=group_caution,
@@ -2112,6 +2418,7 @@ def _build_projected_transform(
     accumulation: AccumulationConfig,
     precision: PrecisionConfig,
     method: GaLoreConfig | APOLLOConfig,
+    state_quantization: StateQuantizationConfig,
     convolution_spec: Any = None,
     key: jax.Array | None,
     group_freeze_steps: Mapping[str, int] | None = None,
@@ -2132,7 +2439,13 @@ def _build_projected_transform(
                     f"Unsupported optimizer for {optimizer.name} builder: {group.optimizer!r}."
                 )
             transforms[group.source_label] = _adamw_for_group(
-                group, lr, optimizer, precision, gradient_policy, group_key
+                group,
+                lr,
+                optimizer,
+                precision,
+                gradient_policy,
+                group_key,
+                state_quantization=state_quantization,
             )
             continue
         options: dict[str, Any] = {
@@ -2142,7 +2455,7 @@ def _build_projected_transform(
             "b2": optimizer.b2,
             "eps": optimizer.eps,
             "eps_root": optimizer.eps_root,
-            "mu_dtype": precision.moment_dtype,
+            "mu_dtype": _group_moment_storage(group, precision, state_quantization),
             "weight_decay": group.weight_decay_value,
         }
         if convolution_spec is None:
@@ -2153,10 +2466,20 @@ def _build_projected_transform(
                 convolution_spec,
                 key=group_key,
                 fallback=_adamw_for_group(
-                    group, lr, optimizer, precision, gradient_policy, group_key
+                    group,
+                    lr,
+                    optimizer,
+                    precision,
+                    gradient_policy,
+                    group_key,
+                    state_quantization=state_quantization,
                 ),
             )
-    tx = _chain_with_clipping(_multi_transform(transforms, labels), gradient_policy)
+    tx = _chain_with_clipping(
+        _multi_transform(transforms, labels),
+        gradient_policy,
+        split_master=(precision.master_params == "split"),
+    )
     return _with_guard_and_accumulation(
         tx,
         gradient_policy,
@@ -2177,6 +2500,7 @@ def _build_factorized_adamw_transform(
     gradient_policy: GradientPolicy,
     accumulation: AccumulationConfig,
     precision: PrecisionConfig,
+    state_quantization: StateQuantizationConfig,
     key: jax.Array | None,
     flora_exclude_mask: Any | None = None,
 ) -> optax.GradientTransformation:
@@ -2189,12 +2513,39 @@ def _build_factorized_adamw_transform(
         for group in groups
     }
     weight_decays = {group.source_label: group.weight_decay_value for group in groups}
+    groups_by_label = {group.source_label: group for group in groups}
+    needs_leaf_storage = state_quantization.enabled or (
+        jnp.dtype(precision.moment_dtype) != jnp.dtype(jnp.float32)
+        and any(group_forces_fp32_moments(group) for group in groups)
+    )
+    if needs_leaf_storage:
+        codec = (
+            state_quantization.resolved_codec() if state_quantization.enabled else None
+        )
+        leaf_storage = jax.tree.map(
+            lambda label: (
+                None
+                if label is None
+                else _leaf_storage_for_group(
+                    groups_by_label[str(label)],
+                    precision=precision,
+                    state_quantization=state_quantization,
+                    codec=codec,
+                )
+            ),
+            labels,
+            is_leaf=lambda x: x is None,
+        )
+    else:
+        leaf_storage = None
+
     adam: optax.GradientTransformation = scale_by_adam(
         b1=optimizer.b1,
         b2=optimizer.b2,
         eps=optimizer.eps,
         eps_root=optimizer.eps_root,
         mu_dtype=precision.moment_dtype,
+        leaf_storage=leaf_storage,
         weight_decay=0.0,
         nesterov=optimizer.nesterov,
         use_magma=False,
@@ -2252,7 +2603,11 @@ def _build_factorized_adamw_transform(
         )
 
     tx = optax.GradientTransformation(init_fn, update_fn)
-    tx = _chain_with_clipping(tx, gradient_policy)
+    tx = _chain_with_clipping(
+        tx,
+        gradient_policy,
+        split_master=(precision.master_params == "split"),
+    )
     return _with_guard_and_accumulation(
         tx,
         gradient_policy,
@@ -2305,6 +2660,7 @@ def _build_grouped_transform(
             gradient_policy=gradient_policy,
             accumulation=accumulation,
             precision=precision,
+            state_quantization=state_quantization,
             key=key,
             flora_exclude_mask=flora_exclude_mask,
         )
@@ -2319,45 +2675,23 @@ def _build_grouped_transform(
             peak_lr=group.effective_lr,
             total_steps=schedule.total_steps,
         )
-        if group.optimizer == "adamw8":
-            if not state_quantization.enabled:
-                raise ValueError(
-                    "adamw8 groups require StateQuantizationConfig.enabled."
-                )
-            fallback_dtype = (
-                jnp.float32
-                if group_forces_fp32_moments(group)
-                else state_quantization.fallback_dtype
-            )
-            transforms[group.source_label] = adamw8(
-                learning_rate=lr_schedule,
-                b1=optimizer.b1,
-                b2=optimizer.b2,
-                eps=optimizer.eps,
-                eps_root=optimizer.eps_root,
-                weight_decay=group.weight_decay_value,
-                block_size=state_quantization.block_size,
-                block_layout=state_quantization.block_layout,
-                min_size=state_quantization.min_size,
-                scale_dtype=state_quantization.scale_dtype,
-                fallback_dtype=fallback_dtype,
-                stochastic_rounding=state_quantization.stochastic_rounding,
-                quantize=quantize_group_state(group, state_quantization),
-                nesterov=optimizer.nesterov,
-                use_magma=optimizer.use_magma,
-                key=jax.random.fold_in(root_key, index),
-            )
-        else:
-            transforms[group.source_label] = _adamw_for_group(
-                group,
-                lr_schedule,
-                optimizer,
-                precision,
-                gradient_policy,
-                jax.random.fold_in(root_key, index),
-            )
+        if group.optimizer == "adamw8" and not state_quantization.enabled:
+            raise ValueError("adamw8 groups require StateQuantizationConfig.enabled.")
+        transforms[group.source_label] = _adamw_for_group(
+            group,
+            lr_schedule,
+            optimizer,
+            precision,
+            gradient_policy,
+            jax.random.fold_in(root_key, index),
+            state_quantization=state_quantization,
+        )
 
-    tx = _chain_with_clipping(_multi_transform(transforms, labels), gradient_policy)
+    tx = _chain_with_clipping(
+        _multi_transform(transforms, labels),
+        gradient_policy,
+        split_master=(precision.master_params == "split"),
+    )
     return _with_guard_and_accumulation(
         tx,
         gradient_policy,
@@ -2518,9 +2852,14 @@ def _moment_precision(
 ) -> tuple[str, str]:
     """Return how the optimizer stores moments and how it rounds into storage."""
     if state_quantization is not None and state_quantization.enabled:
-        fallback = jnp.dtype(state_quantization.fallback_dtype).name
-        rounding = "stochastic" if state_quantization.stochastic_rounding else "nearest"
-        return f"blockwise_int8+{fallback}_fallback", rounding
+        codec = state_quantization.resolved_codec()
+        fallback = codec.resolved_fallback_dtype(precision.moment_dtype).name
+        rounding = (
+            "stochastic"
+            if (codec.needs_prng_key("mu") or codec.needs_prng_key("nu"))
+            else "nearest"
+        )
+        return f"{codec.codec_id}+{fallback}_fallback", rounding
     dtype = jnp.dtype(precision.moment_dtype)
     if dtype.itemsize >= 4:
         return dtype.name, "none"
@@ -2750,19 +3089,17 @@ def _state_policies(
             policies[group.source_label] = (
                 apollo_policy if group.optimizer == "apollo_adamw" else group.optimizer
             )
-        elif (
-            type(method) in _RESEARCH_FAMILIES
-            or has_convolution_spec
-            or isinstance(method, NorMuonConfig)
-        ):
+        elif type(method) in _RESEARCH_FAMILIES:
             policies[group.source_label] = group.optimizer
         elif quant_enabled and state_quantization is not None:
-            fallback_name = jnp.dtype(state_quantization.fallback_dtype).name
+            codec = state_quantization.resolved_codec()
             policies[group.source_label] = (
-                "blockwise_int8_moments"
+                f"{codec.codec_id}_moments"
                 if quantize_group_state(group, state_quantization)
-                else f"{fallback_name}_fallback_moments"
+                else "float32_fallback_moments"
             )
+        elif has_convolution_spec or isinstance(method, NorMuonConfig):
+            policies[group.source_label] = group.optimizer
         else:
             policies[group.source_label] = f"{moment_dtype_name}_moments"
     return policies
@@ -2774,17 +3111,13 @@ def _can_use_factorized_adamw(
     precision: PrecisionConfig,
     state_quantization: StateQuantizationConfig,
 ) -> bool:
+    del precision
     return (
         bool(groups)
-        and optimizer.name == "adamw"
+        and optimizer.name in ("adamw", "adamw8")
         and not optimizer.use_magma
-        and not state_quantization.enabled
-        and all(group.optimizer == "adamw" for group in groups)
+        and all(group.optimizer in ("adamw", "adamw8") for group in groups)
         and all(group.freeze_after_steps is None for group in groups)
-        and not (
-            jnp.dtype(precision.moment_dtype) != jnp.dtype(jnp.float32)
-            and any(group_forces_fp32_moments(group) for group in groups)
-        )
     )
 
 

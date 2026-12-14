@@ -71,50 +71,55 @@ for name, optimizer in variants.items():
     assert loss < start, name
 ```
 
-| Argument               | Default        | Meaning                                                                                                           |
-| ---------------------- | -------------- | ----------------------------------------------------------------------------------------------------------------- |
-| `learning_rate`        | required       | Scalar or Optax schedule.                                                                                         |
-| `b1`, `b2`             | `0.9`, `0.999` | Decay rates of the first and second moments.                                                                      |
-| `eps`                  | `1e-8`         | Added to the denominator outside the square root.                                                                 |
-| `weight_decay`         | `1e-4`         | Decoupled decay, scalar or schedule. It is multiplied by the learning rate, as in PyTorch.                        |
-| `weight_decay_mask`    | `None`         | Tree of booleans (or a prefix of one), or a function of the parameters returning it. `True` leaves decay.         |
-| `mu_dtype`             | `None`         | Storage dtype of both moments. `None` stores FP32.                                                                |
-| `nesterov`             | `False`        | `True` gives NAdamW.                                                                                              |
-| `caution`              | `False`        | Keyword-only. Enable [Cautious AdamW (`C-AdamW`)](#cautious-updates) before decoupled decay.                      |
-| `partition_axis_names` | `None`         | Keyword-only. Mapped shard axes for cautious acceptance counts; requires `caution=True`.                          |
-| `use_magma`            | `False`        | Enable [Magma](#magma), with `magma_p`, `magma_tau`. Mutually exclusive with `caution=True`.                      |
-| `axis_name`            | `None`         | Mapped axis that Magma reduces its alignment statistics over. Unused without Magma; rejected with `caution=True`. |
-| `key`                  | `None`         | PRNG key for BF16 moment rounding and Magma masks. `None` seeds the state from `42`.                              |
+| Argument               | Default        | Meaning                                                                                                                                     |
+| ---------------------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `learning_rate`        | required       | Scalar or Optax schedule.                                                                                                                   |
+| `b1`, `b2`             | `0.9`, `0.999` | Decay rates of the first and second moments.                                                                                                |
+| `eps`                  | `1e-8`         | Added to the denominator outside the square root.                                                                                           |
+| `weight_decay`         | `1e-4`         | Decoupled decay, scalar or schedule. It is multiplied by the learning rate, as in PyTorch.                                                  |
+| `weight_decay_mask`    | `None`         | Tree of booleans (or a prefix of one), or a function of the parameters returning it. `True` leaves decay.                                   |
+| `mu_dtype`             | `None`         | Storage dtype or `StateCodec` (`CompandedCodec`, `SplitCodec`, `Blockwise8Codec`, `PairedStateCodec`) for both moments. `None` stores FP32. |
+| `nesterov`             | `False`        | `True` gives NAdamW.                                                                                                                        |
+| `caution`              | `False`        | Keyword-only. Enable [Cautious AdamW (`C-AdamW`)](#cautious-updates) before decoupled decay.                                                |
+| `partition_axis_names` | `None`         | Keyword-only. Mapped shard axes for cautious acceptance counts; requires `caution=True`.                                                    |
+| `use_magma`            | `False`        | Enable [Magma](#magma), with `magma_p`, `magma_tau`. Mutually exclusive with `caution=True`.                                                |
+| `axis_name`            | `None`         | Mapped axis that Magma reduces its alignment statistics over. Unused without Magma; rejected with `caution=True`.                           |
+| `key`                  | `None`         | PRNG key for BF16 moment rounding and Magma masks. `None` seeds the state from `42`.                                                        |
 
 `help(ax.adamw)` documents the remaining argument (`eps_root`) and the update equations.
 
-### Store the moments in BF16
+### Store moments in BF16 or with a `StateCodec`
 
-`mu_dtype=jnp.bfloat16` halves the moment memory. The arithmetic stays FP32: each update reads the stored moments, does
-the Adam step in FP32, and writes both moments back with stochastic rounding so that small increments are not lost. Any
-other `mu_dtype` is a plain cast.
+`mu_dtype=jnp.bfloat16` halves moment memory with stochastic rounding. To compress further or keep 24-bit precision,
+pass any `StateCodec` to `mu_dtype`: `ax.CompandedCodec()` (FlashOptim 8-bit groupwise softsign/sqrt moments, ~1.0625
+B/elem), `ax.SplitCodec()` (24-bit `bf16+int8` moments, 3 B/elem), `ax.Blockwise8Codec()` (flat blockwise 8-bit codebook
+moments), or `ax.PairedStateCodec(mu=..., nu=...)` to mix codecs per role. Arithmetic stays FP32 in every case:
 
 ```python
 tree_state_nbytes = (
-    ax.optim.adam8.tree_state_nbytes
+    ax.optim.codecs.tree_state_nbytes
 )  # array bytes held by an optimizer state
 
 _, fp32_state = fit(ax.adamw(1e-3))
 loss, bf16_state = fit(ax.adamw(1e-3, mu_dtype=jnp.bfloat16))
 assert loss < start
+comp_loss, comp_state = fit(
+    ax.adamw(1e-3, mu_dtype=ax.CompandedCodec(group_size=32, min_size=4096))
+)
+assert comp_loss < start
+split_loss, split_state = fit(ax.adamw(1e-3, mu_dtype=ax.SplitCodec()))
+assert split_loss < start
 print(
     bf16_state[0].mu["w"].dtype,
     tree_state_nbytes(fp32_state),
     tree_state_nbytes(bf16_state),
+    tree_state_nbytes(comp_state),
+    tree_state_nbytes(split_state),
 )
 ```
 
-```text
-bfloat16 264204 132108
-```
-
 [Low precision](../low-precision.md) explains what `mu_dtype` stores for every optimizer that accepts it, and how to
-round BF16 parameters.
+round BF16 parameters or pair codecs with custom `LignaxQSpecCodec` formats.
 
 ### Build your own chain with `scale_by_adam`
 
@@ -138,11 +143,12 @@ above unless you are combining decay with Magma.
 
 ## AdamW with 8-bit moments
 
-`ax.adamw8` stores each large moment tensor as one byte per element. Try it when optimizer state, not activations, is
-what does not fit: on the example tree it stores about a quarter of what FP32 AdamW does.
+`ax.adamw8` is a convenience wrapper around `ax.adamw(..., mu_dtype=ax.Blockwise8Codec(...))` storing each large moment
+tensor as one byte per element in an `ax.optim.codecs.EncodedStateLeaf`. Try it when optimizer state, not activations,
+is what does not fit (for ND-sharded workloads, prefer `ax.CompandedCodec()` which avoids flat reshaping across shards):
 
 ```python
-loss, state8 = fit(ax.adamw8(learning_rate=1e-3, weight_decay=1e-2))
+loss, state8 = fit(ax.adamw8(learning_rate=1e-3, weight_decay=1e-2, caution=True))
 assert loss < start
 print(
     type(state8[0].mu["w"]).__name__, state8[0].mu["b"].dtype, tree_state_nbytes(state8)
@@ -150,12 +156,13 @@ print(
 ```
 
 ```text
-QuantizedBlocks float32 67724
+EncodedStateLeaf float32 67724
 ```
 
 A leaf with at least `min_size` elements is flattened and cut into blocks of `block_size` elements. Each block stores
-8-bit codes into a fixed 256-entry codebook (a signed one for the first moment, an unsigned one for the second) and one
-scale, the block's largest magnitude.
+8-bit codes into a fixed 256-entry codebook (a signed one for the first moment, an unsigned one for the second)
+quantized via a zero-gather FP32-exponent algebraic encoder (without `jnp.searchsorted`), plus one scale (the block's
+largest magnitude).
 
 | What                                           | Precision                                                |
 | ---------------------------------------------- | -------------------------------------------------------- |
@@ -171,14 +178,17 @@ scale, the block's largest magnitude.
 | `stochastic_rounding`           | `False`       | Round to one of the two neighboring codes at random, weighted by distance, instead of to the nearest. |
 | `quantize`                      | `True`        | `False` keeps every moment in `fallback_dtype`.                                                       |
 | `scale_dtype`, `fallback_dtype` | `jnp.float32` | Dtypes of the block scales and of unquantized moments.                                                |
+| `caution`                       | `False`       | Keyword-only. Enable cautious updates (`C-AdamW`) on 8-bit moments.                                   |
+| `partition_axis_names`          | `None`        | Keyword-only. Mapped shard axes for cautious acceptance counts; requires `caution=True`.              |
 
 FP16 and BF16 block scales round before codes are assigned. A finite scale outside the storage range saturates, which
 limits the largest recoverable moment in that block. FP32 scales retain more range.
 
 `learning_rate`, `b1`, `b2`, `eps`, `eps_root`, `weight_decay`, `weight_decay_mask` and `nesterov` mean what they do on
-`ax.adamw`; `key` seeds the stochastic rounding, and `block_layout` is a label recorded with the state. `adamw8` has no
-`mu_dtype`, rejects complex parameters, and raises `NotImplementedError` for `use_magma=True`. For 8-bit state on a
-fine-tuning plan and for measuring what it saves, see [memory](../finetuning/memory.md).
+`ax.adamw`; `key` seeds the stochastic rounding. `adamw8` has no `mu_dtype`, rejects complex parameters, and raises
+`ValueError` for `use_magma=True` when `quantize=True` (Magma is incompatible with `StateCodec`; it works when
+`quantize=False`). For 8-bit and companded state on a fine-tuning plan and for measuring what they save, see
+[memory](../finetuning/memory.md).
 
 ## Adafactor
 
@@ -271,8 +281,8 @@ These optimizers accept `use_magma`:
 The mask applies to the update after weight decay has been added, so a dropped step skips the decay too. The Hyperball
 wrappers of these optimizers take `use_magma` as well: the mask applies to the inner direction and the Hyperball
 projection runs after it. The `soda_*` wrappers build their base optimizer with Magma off. `ax.adamw8` raises
-`NotImplementedError` for `use_magma=True`, and the remaining optimizers have no such argument
-([argument support](index.md#argument-support)).
+`ValueError` for `use_magma=True` when `quantize=True` (supporting Magma only when `quantize=False`), and the remaining
+optimizers have no such argument ([argument support](index.md#argument-support)).
 
 On a fine-tuning plan, grouped AdamW supports Magma and derives a distinct mask stream for each group; see
 [fine-tuning optimizers](../finetuning/optimizers.md). The equations, the replayed reference trace and the compiled

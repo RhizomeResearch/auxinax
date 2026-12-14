@@ -2,13 +2,20 @@
 
 ## Overview
 
-Optional third-party integration adapters connecting external fine-tuning plan objects to `auxinax.finetune` optimizer
-compilation and step-building primitives without adding hard third-party dependencies to Auxinax's base import path.
+Lazy PEP 562 optional third-party integration adapters connecting external fine-tuning plan objects (`meristax`) and
+arbitrary quantization specifications (`lignax`) to `auxinax.optim` and `auxinax.finetune` without adding hard
+third-party dependencies to Auxinax's base import path.
 
 ## Interface
 
-- Submodules (`[__init__.py:__all__]`):
+- Lazy Submodules (`[__init__.py:__all__]`, `[__init__.py:__getattr__]`, `[__init__.py:__dir__]`):
+  - `lignax` (`[__init__.py:lignax]`): Optional Lignax `QSpec`-backed optimizer-state codec adapter.
   - `meristax` (`[__init__.py:meristax]`): Structural adapter helpers for Meristax-compatible fine-tuning plans.
+- Lignax State Codec (`[lignax.py:__all__]`):
+  - `LignaxQSpecCodec(mu_spec, nu_spec=None, *, min_size=4096, fallback_dtype=None, packed=False)`
+    (`[lignax.py:LignaxQSpecCodec]`): Immutable `StateCodec` (`codec_id="lignax_qspec"`, `ema_only=True`) wrapping
+    dynamic-range `lignax.QSpec` descriptors (`w8_per_channel`, `mxfp8`, `mxfp4`, `nvfp4`, `nvfp4_2d`, `nf4`, asymmetric
+    `minmax` with `zero_point`, `rounding="stochastic"`, and `packed=True` bit-packing).
 - Meristax Plan Adapters (`[meristax.py:__all__]`):
   - `adapter_method_from_plan(plan, method)` returns a `LoRAFAConfig` or `LoRAProConfig` for `compile_optimizer`. It
     combines the current model, reads each adapter's forward scale and matches its factors to logical IDs in
@@ -26,6 +33,20 @@ compilation and step-building primitives without adding hard third-party depende
 
 ## Invariants
 
+- Lazy import firewall (`[__init__.py:__getattr__]`, `[lignax.py:_import_lignax]`): Importing `auxinax.integrations` or
+  `auxinax.integrations.lignax` does not import `lignax`, `meristax`, or `equinox`. `lignax` is imported lazily inside
+  `LignaxQSpecCodec` methods and raises `ImportError` with installation guidance when absent.
+- `LignaxQSpecCodec` spec validation, init, and non-finite contracts (`[lignax.py:LignaxQSpecCodec]`): Remains hashable
+  as a frozen dataclass (marking cached `to_dict()` representations `hash=False`/`compare=False`), eagerly rejects
+  `Fixed` and `Learned` range estimators (`ValueError`) and specs lacking JSON-serializable `to_dict()`, emits a
+  stateless `UserWarning` whenever `nu_spec is None` and `mu_spec` uses a signed format, checks `forbidden_axes` and
+  shape divisibility via `lignax.spec.compute_blocked_view` (falling back cleanly to `resolved_fallback_dtype`),
+  initializes exact step-0 zeros (using `zero_code=7` for `NF4` with zeroed trailing pad lanes when `packed=True` and
+  `pad_last > 0`, and unit `0x7F` bits for `float8_e8m0fnu` scales), clamps finite `nu` values to `>= 0` while
+  preserving non-finite sentinels, poisons per-group scales (`NaN` / `0xFF` on E8M0) whenever any input element in a
+  group is non-finite, reshards halo/packed/codebook buffers safely under `AxisType.Explicit` meshes
+  (`_reshard_for_lignax_explicit`), and packs flat `(values, scale[, zero_point][, global_scale])` arrays into
+  `EncodedStateLeaf` with sharding preserved via `_scale_sharding_like`.
 - Structural plan validation (`[meristax.py:_validate_meristax_like_plan]`): Plans passed to the adapters must expose
   `trainable`, `frozen`, `labels`, `group_specs`, and `identities` attributes; missing attributes raise `TypeError`
   listing their names.
@@ -42,8 +63,10 @@ compilation and step-building primitives without adding hard third-party depende
 
 ## Side Effects
 
-- Importing this namespace loads `auxinax.finetune`. Structural plan compilation and step construction work without
-  importing Meristax. Calling `adapter_method_from_plan` imports `meristax.finetune` for module discovery.
+- Lazy submodule loading (`[__init__.py:__getattr__]`): Accessing `auxinax.integrations.meristax` loads
+  `auxinax.finetune` (and calling `adapter_method_from_plan` imports `meristax.finetune`); accessing
+  `auxinax.integrations.lignax` loads `auxinax.optim.codecs`, and instantiating `LignaxQSpecCodec` imports `lignax` and
+  emits a `UserWarning` when a signed `mu_spec` is reused for `nu`.
 
 ## Verification
 

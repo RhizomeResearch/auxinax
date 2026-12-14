@@ -32,15 +32,12 @@ from ._checkpoint_tree import (
 )
 from .config import OptimizerBundle
 from .serialization import (
-    _LEGACY_CHECKPOINT_ERROR,
     OptimizerStateCheckpoint,
     OptimizerStateRestoreError,
     _atomic_write,
-    _is_legacy_name,
     _sync_directory,
     _validate_checkpoint_schema,
     _validate_state_checkpoint,
-    _validate_update_equations,
     restore_state_checkpoint,
 )
 
@@ -307,8 +304,6 @@ def _prepare_array_load(
     applied_updates: int | None,
 ) -> _PreparedLoad:
     pointer = _read_json(destination, limits.max_manifest_bytes)
-    if _is_legacy_name(pointer.get("format")):
-        raise OptimizerStateRestoreError(_LEGACY_CHECKPOINT_ERROR)
     if (
         pointer.get("format") != _FORMAT
         or pointer.get("version") != _VERSION
@@ -333,7 +328,6 @@ def _prepare_array_load(
     if not isinstance(records, list) or len(records) != jax.process_count():
         raise OptimizerStateRestoreError("checkpoint process records are incomplete.")
     try:
-        _validate_update_equations(index["manifest"])
         _validate_records(records, expected_schema, limits)
         if records[0]["manifest_sha256"] != _manifest_hash(index["manifest"], limits):
             raise ValueError("checkpoint manifest differs from process records.")
@@ -787,10 +781,11 @@ def _manifest_hash(manifest: Any, limits: ArrayCheckpointLimits) -> str:
 
 def _schema_without_scalar_values(schema: Any) -> Any:
     if isinstance(schema, dict):
+        drop_value = schema.get("kind") == "scalar"
         return {
             key: _schema_without_scalar_values(value)
             for key, value in schema.items()
-            if key != "value"
+            if not (drop_value and key == "value")
         }
     if isinstance(schema, list):
         return [_schema_without_scalar_values(value) for value in schema]

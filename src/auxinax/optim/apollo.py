@@ -5,12 +5,11 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import Any, Literal, NamedTuple, cast
+from typing import Any, Literal, NamedTuple
 
 import jax
 import jax.numpy as jnp
 import optax
-from optax._src import utils
 
 from auxinax.utils import (
     _is_aux_leaf,
@@ -29,6 +28,13 @@ from ._tensor_factors import (
     normal_sketches_from_keys,
     place_factor,
 )
+from .codecs import (
+    MomentStorage,
+    SplitCodec,
+    StateCodec,
+    _resolve_moment_storage,
+    tree_state_nbytes,
+)
 
 Scaling = Literal["channel", "tensor"]
 Orientation = Literal["left", "right", "full"]
@@ -42,8 +48,8 @@ class APOLLOLeafState:
     """Per-leaf APOLLO or fallback Adam state."""
 
     projection: jax.Array
-    mu: jax.Array
-    nu: jax.Array
+    mu: Any
+    nu: Any
     prev_update_norm: jax.Array
     orientation: Orientation
     projected: bool
@@ -110,7 +116,7 @@ def apollo_adamw(
     b2: jax.typing.ArrayLike = 0.999,
     eps: jax.typing.ArrayLike = REFERENCE_EPS,
     eps_root: jax.typing.ArrayLike = 0.0,
-    mu_dtype: jax.typing.DTypeLike = jnp.float32,
+    mu_dtype: MomentStorage = jnp.float32,
     weight_decay: optax.ScalarOrSchedule = 0.0,
     weight_decay_mask: Any | Callable[[optax.Params], Any] | None = None,
 ) -> optax.GradientTransformation:
@@ -136,7 +142,20 @@ def apollo_adamw(
 
     resolved_rank = 1 if mini else rank
     resolved_scaling: Scaling = "tensor" if mini else scaling
-    mu_dtype = cast(jax.typing.DTypeLike, utils.canonicalize_dtype(mu_dtype))
+    resolved_mu_storage = _resolve_moment_storage(
+        mu_dtype,
+        allow_ema_codec=False,
+        allow_split_codec=True,
+        caller="apollo_adamw",
+    )
+    if isinstance(resolved_mu_storage, StateCodec) and (
+        resolved_mu_storage.needs_prng_key("mu")
+        or resolved_mu_storage.needs_prng_key("nu")
+    ):
+        raise ValueError(
+            "apollo_adamw does not support stochastic StateCodecs such as "
+            f"{type(resolved_mu_storage).__name__}(stochastic_rounding=True)."
+        )
     decay_requires_params = callable(weight_decay) or weight_decay != 0.0
 
     def init_fn(params):
@@ -153,7 +172,9 @@ def apollo_adamw(
         )
         leaves = tree.unflatten(
             [
-                _init_leaf_state(i, p, projections.get(i), mu_dtype=mu_dtype)
+                _init_leaf_state(
+                    i, p, projections.get(i), mu_storage=resolved_mu_storage
+                )
                 for i, p in enumerate(flat)
             ]
         )
@@ -208,7 +229,7 @@ def apollo_adamw(
                 eps_root=eps_root,
                 weight_decay=wd_step,
                 learning_rate=lr,
-                mu_dtype=mu_dtype,
+                mu_storage=resolved_mu_storage,
             ),
             updates,
             leaves,
@@ -230,20 +251,45 @@ def apollo_adamw(
     return optax.GradientTransformation(init_fn, update_fn)
 
 
+def _moment_pair_nbytes(
+    moment_shape: tuple[int, ...],
+    moment_storage: MomentStorage,
+) -> int:
+    resolved = _resolve_moment_storage(
+        moment_storage,
+        allow_ema_codec=False,
+        allow_split_codec=True,
+        caller="apollo_state_nbytes",
+    )
+    numel = math.prod(moment_shape)
+    if isinstance(resolved, SplitCodec):
+        elem_bytes = (
+            3
+            if numel >= resolved.min_size
+            else resolved.resolved_fallback_dtype(jnp.float32).itemsize
+        )
+        return int(numel * elem_bytes * 2)
+    if isinstance(resolved, StateCodec):
+        struct = jax.ShapeDtypeStruct(moment_shape, jnp.float32)
+        mu_s = jax.eval_shape(lambda x: resolved.init_leaf(x, role="mu"), struct)
+        nu_s = jax.eval_shape(lambda x: resolved.init_leaf(x, role="nu"), struct)
+        return tree_state_nbytes((mu_s, nu_s))
+    return int(numel * jnp.dtype(resolved).itemsize * 2)
+
+
 def apollo_state_nbytes(
     shape: tuple[int, ...],
     *,
     rank: int = 256,
     mini: bool = False,
-    moment_dtype: jax.typing.DTypeLike = jnp.float32,
+    moment_dtype: MomentStorage = jnp.float32,
     projection_dtype: jax.typing.DTypeLike = jnp.float32,
 ) -> int:
     """Estimate APOLLO projection plus moment buffers for one leaf."""
 
-    moment_itemsize = jnp.dtype(moment_dtype).itemsize
     projection_itemsize = jnp.dtype(projection_dtype).itemsize
     if len(shape) != 2:
-        return int(math.prod(shape) * moment_itemsize * 2) + 4
+        return _moment_pair_nbytes(shape, moment_dtype) + 4
 
     rows, cols = shape
     orientation = _resolve_orientation(rows, cols)
@@ -251,10 +297,9 @@ def apollo_state_nbytes(
     channel_dim = cols if orientation == "left" else rows
     resolved_rank = min(1 if mini else rank, projected_dim)
     projection_items = resolved_rank * projected_dim
-    moment_items = resolved_rank * channel_dim
     return (
         int(projection_items * projection_itemsize)
-        + int(moment_items * moment_itemsize * 2)
+        + _moment_pair_nbytes((resolved_rank, channel_dim), moment_dtype)
         + 4
     )
 
@@ -264,17 +309,22 @@ def _init_leaf_state(
     param: Any,
     projection,
     *,
-    mu_dtype,
+    mu_storage: MomentStorage,
 ) -> Any:
     if _is_aux_leaf(param):
         return param
     if not _eligible(param):
-        zeros = jnp.zeros_like(param, dtype=mu_dtype)
         empty = jnp.zeros((0,), dtype=jnp.float32)
+        if isinstance(mu_storage, StateCodec):
+            mu = mu_storage.init_leaf(param, role="mu")
+            nu = mu_storage.init_leaf(param, role="nu")
+        else:
+            mu = jnp.zeros_like(param, dtype=mu_storage)
+            nu = jnp.zeros_like(mu)
         return APOLLOLeafState(
             empty,
-            zeros,
-            jnp.zeros_like(zeros),
+            mu,
+            nu,
             jnp.zeros([], dtype=jnp.float32),
             "full",
             False,
@@ -288,15 +338,24 @@ def _init_leaf_state(
     resolved_rank = projection.shape[0]
     axis = 0 if orientation == "left" else 1
     projection = place_factor(projection, param, None, axis)
-    zeros = jnp.zeros(
-        (resolved_rank, channel_dim),
-        dtype=mu_dtype,
-        device=factor_sharding(param, None, 1 - axis),
-    )
+    subspace_sharding = factor_sharding(param, None, 1 - axis)
+    if isinstance(mu_storage, StateCodec):
+        coord_struct = jax.ShapeDtypeStruct(
+            (resolved_rank, channel_dim), jnp.float32, sharding=subspace_sharding
+        )
+        mu = mu_storage.init_leaf(coord_struct, role="mu")
+        nu = mu_storage.init_leaf(coord_struct, role="nu")
+    else:
+        mu = jnp.zeros(
+            (resolved_rank, channel_dim),
+            dtype=mu_storage,
+            device=subspace_sharding,
+        )
+        nu = jnp.zeros_like(mu)
     return APOLLOLeafState(
         projection,
-        zeros,
-        jnp.zeros_like(zeros),
+        mu,
+        nu,
         jnp.zeros([], dtype=jnp.float32),
         orientation,
         True,
@@ -323,10 +382,11 @@ def _update_leaf(
     eps_root,
     weight_decay,
     learning_rate,
-    mu_dtype,
+    mu_storage: MomentStorage,
 ) -> _LeafUpdateResult:
     if _is_aux_leaf(grad) or _is_aux_leaf(state):
         return _LeafUpdateResult(grad, state)
+    codec = mu_storage if isinstance(mu_storage, StateCodec) else None
     projected = isinstance(state, APOLLOLeafState) and state.projected
     projection = state.projection
     # Project and square in float32: low-precision matmuls and squares lose
@@ -334,7 +394,7 @@ def _update_leaf(
     moment_grad = grad.astype(jnp.float32)
     if projected:
         moment_grad = _project(moment_grad, projection, state.orientation)
-    mu, nu = moments(moment_grad, state.mu, state.nu, b1, b2)
+    mu, nu = moments(moment_grad, state.mu, state.nu, b1, b2, codec=codec)
     step_size = corrected_step_size(learning_rate, count_inc, b1, b2)
     update = mu / (jnp.sqrt(nu + eps_root) + eps)
     update_norm = state.prev_update_norm
@@ -357,12 +417,22 @@ def _update_leaf(
         )
     update = decay_after_step(-step_size * update, param, learning_rate, weight_decay)
     update = update.astype(jnp.result_type(grad, jnp.float32))
+    mu_next = (
+        codec.encode_leaf(mu, state.mu, role="mu")
+        if codec is not None
+        else mu.astype(mu_storage)
+    )
+    nu_next = (
+        codec.encode_leaf(nu, state.nu, role="nu")
+        if codec is not None
+        else nu.astype(mu_storage)
+    )
     return _LeafUpdateResult(
         update,
         APOLLOLeafState(
             projection,
-            mu.astype(mu_dtype),
-            nu.astype(mu_dtype),
+            mu_next,
+            nu_next,
             update_norm.astype(jnp.float32),
             state.orientation,
             state.projected,

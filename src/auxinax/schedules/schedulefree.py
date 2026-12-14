@@ -7,12 +7,14 @@ import jax
 import jax.numpy as jnp
 import optax
 
+from auxinax._storage import _store_float_leaf
 from auxinax.optim.adam import adamw
 from auxinax.optim.aurora import (
     AuroraWeightDimNumOrFn,
     scale_by_aurora,
     scale_by_riemannian_aurora,
 )
+from auxinax.optim.codecs import MomentStorage, _resolve_moment_storage
 from auxinax.optim.dimension_numbers import (
     WeightDimNumOrFn,
     _make_matrix_partition_fns,
@@ -42,7 +44,6 @@ from auxinax.utils import (
     _reject_complex_tree,
     _require_trainable_tree,
     _safe_increment,
-    _stochastic_round_bf16,
     _validate_nonnegative_static_scalar,
     _validate_projection_mode,
     astype_preserving_sharding,
@@ -238,6 +239,16 @@ def schedule_free(
         project_params_takes_frozen,
         caller="schedule_free",
     )
+    resolved_state_dtype = cast(
+        jnp.dtype | None,
+        _resolve_moment_storage(
+            state_dtype,
+            allow_ema_codec=False,
+            allow_split_codec=False,
+            preserve_none=True,
+            caller="schedule_free",
+        ),
+    )
 
     wrapper_extra_arg_names = frozenset(("function_value", "loss", "value", "frozen"))
 
@@ -403,7 +414,9 @@ def schedule_free(
         active_mask = _resolve_averaging_mask(params)
         z = jax.tree.map(
             lambda t, active: (
-                with_reference_sharding(jnp.array(t, dtype=state_dtype, copy=True), t)
+                with_reference_sharding(
+                    jnp.array(t, dtype=resolved_state_dtype, copy=True), t
+                )
                 if (not _is_aux_leaf(t) and active)
                 else None
             ),
@@ -662,9 +675,14 @@ def schedule_free(
             if _is_aux_leaf(z_old) or _is_aux_leaf(u):
                 return z_old
             sum_f32 = z_old.astype(jnp.float32) + u.astype(jnp.float32)
-            if getattr(z_old, "dtype", None) == jnp.bfloat16:
-                return _stochastic_round_bf16(sum_f32, k)
-            return sum_f32.astype(z_old.dtype)
+            return _store_float_leaf(
+                sum_f32,
+                z_old.dtype,
+                key=k,
+                stochastic=(getattr(z_old, "dtype", None) == jnp.bfloat16),
+                preserve_complex=False,
+                reference=z_old,
+            )
 
         z_next = jax.tree.map(
             _safe_z_update,
@@ -836,7 +854,7 @@ def schedule_free_prism(
     grad_clip_max_amps: float | tuple[float, float] | None = (2.0, 10.0),
     raw_global_grad_clip: float | None = None,
     permissive_spike_protection: bool = True,
-    mu_dtype: jax.typing.DTypeLike | None = None,
+    mu_dtype: MomentStorage = None,
     axis_name: str | None = None,
     key: jax.Array | None = None,
     # Partitioning Arguments
@@ -1176,7 +1194,7 @@ def schedule_free_adam(
     eps: float = 1e-8,
     weight_decay: float = 0.0,
     weight_decay_mask: Any | Callable[[optax.Params], Any] | None = None,
-    mu_dtype: jax.typing.DTypeLike | None = None,
+    mu_dtype: MomentStorage = None,
     axis_name: str | None = None,
     key: jax.Array | None = None,
     *,
@@ -1289,7 +1307,7 @@ def schedule_free_aurora(
     grad_clip_max_amps: float | tuple[float, float] | None = (2.0, 10.0),
     raw_global_grad_clip: float | None = None,
     permissive_spike_protection: bool = True,
-    mu_dtype: jax.typing.DTypeLike | None = None,
+    mu_dtype: MomentStorage = None,
     axis_name: str | None = None,
     guard_nonfinite: bool = True,
     key: jax.Array | None = None,

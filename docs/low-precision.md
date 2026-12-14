@@ -244,29 +244,92 @@ One hundred updates of `0.001` should bring every weight near `1.1`. With fresh 
 ## Optimizer state in BF16
 
 Optimizers store their moments in float32 by default, even for BF16 parameters. When memory is the constraint, pass
-`mu_dtype=jnp.bfloat16` to store them in BF16: moments are still computed in float32 and are rounded stochastically when
-stored, with a key the optimizer keeps in its own state (seed it with the optimizer's `key=` argument).
+either `mu_dtype=jnp.bfloat16` (stochastically rounded BF16 moments, 2 B/elem) or an immutable `ax.StateCodec` instance
+to `mu_dtype`:
+
+### State codecs
+
+- **`ax.CompandedCodec(group_size=32, scale_dtype=jnp.bfloat16, min_size=4096)`** — FlashOptim 8-bit groupwise companded
+  EMA moments (signed softsign `mu`, pre-absmax square-root `nu`, ~1.0625 B/elem) along the rightmost divisible logical
+  axis with zero padding and ND GSPMD sharding support.
+- **`ax.SplitCodec(stochastic_rounding=False)`** — HeavyBall/FlashOptim 24-bit half-shifted ULP `bf16+int8` moments (3
+  B/elem), shape-agnostic and compatible with both EMA and heavy-ball accumulators (as well as `pion`, `galore_adamw`,
+  and `apollo_adamw`).
+- **`ax.Blockwise8Codec(block_size=2048, min_size=4096)`** — BitsAndBytes-style flat blockwise 8-bit codebook moments
+  using a zero-gather FP32-exponent algebraic encoder (the backend of `ax.adamw8`).
+- **`ax.PairedStateCodec(mu=..., nu=...)`** — Mix distinct codecs for first and second moments (for example companded
+  `mu` with 24-bit split `nu`).
+
+Moments are still decoded, updated, and bias-corrected in float32 before re-encoding into an
+`ax.optim.codecs.EncodedStateLeaf`:
 
 ```python
 bf16_state_loss = train(stochastic=True, mu_dtype=jnp.bfloat16)
-print(f"BF16 parameters and moments: {bf16_state_loss:.2f}")
-assert bf16_state_loss < nearest_loss
+companded_loss = train(
+    stochastic=True,
+    mu_dtype=ax.CompandedCodec(group_size=4, min_size=8),
+)
+split_loss = train(
+    stochastic=True,
+    mu_dtype=ax.SplitCodec(stochastic_rounding=False),
+)
+paired_loss = train(
+    stochastic=True,
+    mu_dtype=ax.PairedStateCodec(
+        mu=ax.CompandedCodec(group_size=4, min_size=8),
+        nu=ax.SplitCodec(),
+    ),
+)
+print(
+    f"BF16={bf16_state_loss:.2f}, Companded={companded_loss:.2f}, "
+    f"Split={split_loss:.2f}, Paired={paired_loss:.2f}"
+)
+assert companded_loss < nearest_loss and split_loss < nearest_loss
+assert paired_loss < nearest_loss
 ```
 
-| Optimizers                                                            | Stored in `mu_dtype`                                         | Not affected                                  |
-| --------------------------------------------------------------------- | ------------------------------------------------------------ | --------------------------------------------- |
-| `ax.adamw`                                                            | First and second moments, `mu` and `nu`.                     |                                               |
-| `ax.muon`, `ax.prism`, `ax.aurora`, `ax.riemannian_aurora`, `ax.rmnp` | Matrix momentum `mu`.                                        |                                               |
-| `ax.kron`                                                             | Momentum `mu`.                                               | Preconditioner factors: set `precond_dtype`.  |
-| `ax.normuon`, `ax.contramuon`, `ax.contranormuon`                     | Matrix momentum `mu`.                                        | Second-moment statistics stay float32.        |
-| `ax.trasmuon`                                                         | Matrix momentum `mu`.                                        | Row, energy and clip statistics stay float32. |
-| `ax.pion`                                                             | `m_in` and `m_out`, and `v_in` and `v_out` when `b2` is set. |                                               |
+| Optimizers                                                            | Stored in `mu_dtype`                                         | Codec support                                | Not affected                                  |
+| --------------------------------------------------------------------- | ------------------------------------------------------------ | -------------------------------------------- | --------------------------------------------- |
+| `ax.adamw`                                                            | First and second moments, `mu` and `nu`.                     | Any `StateCodec` (rejects `use_magma=True`). |                                               |
+| `ax.muon`, `ax.prism`, `ax.aurora`, `ax.riemannian_aurora`, `ax.rmnp` | Matrix momentum `mu`.                                        | EMA codecs on `"ema"`; `SplitCodec` on all.  |                                               |
+| `ax.kron`                                                             | Momentum `mu`.                                               | Any `StateCodec` (rejects `use_magma=True`). | Preconditioner factors: set `precond_dtype`.  |
+| `ax.normuon`, `ax.contramuon`, `ax.contranormuon`                     | Matrix momentum `mu`.                                        | EMA codecs on `"ema"`; `SplitCodec` on all.  | Second-moment statistics stay float32.        |
+| `ax.trasmuon`                                                         | Matrix momentum `mu`.                                        | EMA codecs on `"ema"`; `SplitCodec` on all.  | Row, energy and clip statistics stay float32. |
+| `ax.pion`                                                             | `m_in` and `m_out`, and `v_in` and `v_out` when `b2` is set. | `SplitCodec` (deterministic or stochastic).  |                                               |
+| `ax.optim.galore.galore_adamw`, `ax.optim.apollo.apollo_adamw`        | Projected subspace moments.                                  | Deterministic `SplitCodec` only.             | Projection bases stay float32.                |
 
 Matrix optimizers also apply `mu_dtype` to both moments of their AdamW fallback for non-matrix leaves. The Hyperball,
-SODA and Schedule-Free variants forward `mu_dtype` to their base optimizer. `ax.schedule_free_kron` is the exception: it
-runs Kron without momentum, so it has no `mu_dtype`; use `precond_dtype` there, and `state_dtype` for the Schedule-Free
-`z` sequence. `ax.adamw8` has no `mu_dtype` either: leaves of at least `min_size` elements store 8-bit moments, and
-`fallback_dtype` (default float32) sets the dtype of the remaining, unquantized moments.
+SODA and Schedule-Free variants forward `mu_dtype` to their base optimizer (`state_dtype` on SODA and Schedule-Free
+remains float-only). `ax.schedule_free_kron` has no `mu_dtype`; use `precond_dtype` and `state_dtype`. `ax.adamw8` is a
+thin wrapper around `ax.adamw(..., mu_dtype=ax.Blockwise8Codec(...))` that also supports `caution=True` and
+`partition_axis_names`.
+
+### Custom `lignax` `QSpec` state codecs
+
+For FP8, MXFP8, NVFP4, or bit-packed NF4 optimizer-state experiments, `auxinax.integrations.lignax.LignaxQSpecCodec`
+wraps any dynamic-range `lignax.QSpec` lazily without adding `lignax` to `import auxinax`:
+
+```python docs-test:requires=lignax
+import warnings
+
+import lignax
+
+from auxinax.integrations.lignax import LignaxQSpecCodec
+
+with warnings.catch_warnings():
+    warnings.simplefilter("ignore", UserWarning)
+    mxfp8_codec = LignaxQSpecCodec(lignax.presets.mxfp8, min_size=64)
+    nf4_packed_codec = LignaxQSpecCodec(lignax.presets.nf4, min_size=64, packed=True)
+
+big_params = {"w": jnp.ones((64, 64), dtype=jnp.float32)}
+big_grads = {"w": jnp.full((64, 64), 0.05, dtype=jnp.float32)}
+for codec in (mxfp8_codec, nf4_packed_codec):
+    tx = ax.adamw(1e-3, mu_dtype=codec)
+    st = tx.init(big_params)
+    upd, st = jax.jit(tx.update)(big_grads, st, big_params)
+    assert isinstance(st[0].mu["w"], ax.optim.codecs.EncodedStateLeaf)
+    assert jnp.all(jnp.isfinite(upd["w"]))
+```
 
 ## When to use a precision policy instead
 
