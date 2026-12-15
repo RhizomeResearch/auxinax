@@ -1,6 +1,7 @@
 """AdamW variants with FP32 moments, stochastic BF16 storage, state codecs, and Magma support."""
 
 from collections.abc import Callable
+from functools import partial
 from typing import Any, NamedTuple, cast
 
 import jax
@@ -51,6 +52,34 @@ def _has_complex_fallback(codec: StateCodec) -> bool:
 
 def _is_storage_spec_leaf(x: Any) -> bool:
     return x is None or isinstance(x, StateCodec)
+
+
+@partial(jax.jit, static_argnums=(10,))
+def _adam_codec_step_f32(
+    g: jax.Array,
+    mu_prev: jax.Array,
+    nu_prev: jax.Array,
+    b1_f32: jax.Array,
+    b2_f32: jax.Array,
+    mu_bc_factor: jax.Array,
+    nu_bc_factor: jax.Array,
+    mu_bc_factor_next: jax.Array,
+    eps_f32: jax.Array,
+    eps_root_f32: jax.Array,
+    nesterov: bool,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    g_f32 = g.astype(jnp.float32)
+    mu_f32 = b1_f32 * mu_prev + (jnp.float32(1.0) - b1_f32) * g_f32
+    nu_f32 = b2_f32 * nu_prev + (jnp.float32(1.0) - b2_f32) * jnp.square(g_f32)
+    if nesterov:
+        mu_hat = b1_f32 * (mu_f32 / mu_bc_factor_next) + (jnp.float32(1.0) - b1_f32) * (
+            g_f32 / mu_bc_factor
+        )
+    else:
+        mu_hat = mu_f32 / mu_bc_factor
+    nu_hat = nu_f32 / nu_bc_factor
+    adam_u = mu_hat / (jnp.sqrt(nu_hat + eps_root_f32) + eps_f32)
+    return adam_u, mu_f32, nu_f32
 
 
 class ScaleByAdamState(NamedTuple):
@@ -295,12 +324,17 @@ def scale_by_adam(
         count_inc = _safe_increment(state.count)
         b1_f32 = jnp.asarray(b1, dtype=jnp.float32)
         b2_f32 = jnp.asarray(b2, dtype=jnp.float32)
+        eps_f32 = jnp.asarray(eps, dtype=jnp.float32)
+        eps_root_f32 = jnp.asarray(eps_root, dtype=jnp.float32)
         mu_bc_factor = jnp.float32(1.0) - jnp.power(b1_f32, count_inc)
         nu_bc_factor = jnp.float32(1.0) - jnp.power(b2_f32, count_inc)
         mu_bc_factor_next = (
             jnp.float32(1.0) - jnp.power(b1_f32, optax.safe_increment(count_inc))
             if nesterov
             else None
+        )
+        mu_bc_factor_next_arr = (
+            mu_bc_factor if mu_bc_factor_next is None else mu_bc_factor_next
         )
 
         if has_codec or (resolved_leaf_storage is not None and not use_magma):
@@ -375,21 +409,21 @@ def scale_by_adam(
                         raise ValueError(
                             "scale_by_adam with a StateCodec does not support complex leaves."
                         )
-                    g_f32 = g.astype(jnp.float32)
                     mu_prev = spec.decode_leaf(mu_stored, role="mu")
                     nu_prev = spec.decode_leaf(nu_stored, role="nu")
-                    mu_f32 = b1_f32 * mu_prev + (jnp.float32(1.0) - b1_f32) * g_f32
-                    nu_f32 = b2_f32 * nu_prev + (
-                        jnp.float32(1.0) - b2_f32
-                    ) * jnp.square(g_f32)
-                    if nesterov:
-                        mu_hat = b1_f32 * (
-                            mu_f32 / cast(jax.Array, mu_bc_factor_next)
-                        ) + (jnp.float32(1.0) - b1_f32) * (g_f32 / mu_bc_factor)
-                    else:
-                        mu_hat = mu_f32 / mu_bc_factor
-                    nu_hat = nu_f32 / nu_bc_factor
-                    adam_u = mu_hat / (jnp.sqrt(nu_hat + eps_root) + eps)
+                    adam_u, mu_f32, nu_f32 = _adam_codec_step_f32(
+                        g,
+                        mu_prev,
+                        nu_prev,
+                        b1_f32,
+                        b2_f32,
+                        mu_bc_factor,
+                        nu_bc_factor,
+                        mu_bc_factor_next_arr,
+                        eps_f32,
+                        eps_root_f32,
+                        nesterov,
+                    )
                     mu_next = spec.encode_leaf(mu_f32, mu_stored, role="mu", key=k_mu)
                     nu_next = spec.encode_leaf(nu_f32, nu_stored, role="nu", key=k_nu)
                     return adam_u, mu_next, nu_next

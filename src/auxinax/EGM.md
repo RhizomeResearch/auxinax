@@ -85,27 +85,33 @@ while organizing plan-based fine-tuning and third-party adapters into dedicated 
   `warnings.warn(..., skip_file_prefixes=...)` external-frame attribution across `auxinax.finetune` and
   `auxinax.integrations`.
 - Explicit stochastic-rounding PRNG ownership and DAZ/FTZ-safe split storage (`[utils.py:apply_updates]`,
-  `[utils.py:apply_updates_prefix]`, `[_storage.py:_elementwise_threefry_u32]`,
+  `[utils.py:apply_updates_prefix]`, `[_storage.py:_key_to_words]`, `[_storage.py:_elementwise_threefry_u32]`,
   `[_storage.py:_elementwise_uniform_f32]`, `[_storage.py:_stochastic_round_bf16]`, `[_storage.py:_store_float_leaf]`,
   `[_storage.py:split_bf16_int8_encode]`, `[_storage.py:split_bf16_int8_decode]`,
   `[_storage.py:split_bf16_int8_add_update]`): `apply_updates` and `apply_updates_prefix` raise `ValueError` when
   `stochastic=True` and `key is None`, skip `jax.random.split` when `stochastic=False`, accumulate `bfloat16` parameter
-  updates in `float32`, and apply integer-only `uint32` stochastic rounding via elementwise 20-round Threefry-2x32
-  (`_elementwise_threefry_u32` / `_elementwise_uniform_f32`, avoiding XLA GPU `iota_2x32_shape` CSE horizontal-fusion
-  HBM blowups across equal-shaped leaves, propagating explicit `out_sharding` to `broadcasted_iota` under
-  `AxisType.Explicit`, and remaining bit-exact across 1-device and multi-device Auto/Explicit meshes) that preserves
-  infinities and sets the quiet NaN bit (`0x00400000`) so payload-only NaNs never truncate to infinity. Half-shifted ULP
-  `bf16+int8` split storage uses `_widen_bf16_exact` (`uint16 -> uint32 << 16`) to prevent XLA `f32 -> bf16 -> f32`
-  elision, bit-level subnormal normalization (`_scale_up_daz_safe`) during encoding, and branchless pure-integer
-  IEEE-754 sign-magnitude bit-arithmetic (`split_bf16_int8_decode`) so FP32 subnormals (down to `2^-149`) never flush to
-  zero under XLA CPU/GPU DAZ/FTZ while keeping `SplitCodec` rematerializable on GPU; preserves non-finite BF16 sentinels
-  with zero `int8_lo`, and supports deterministic round-half-away-from-zero (`stochastic=False`) or unbiased stochastic
-  residual rounding (`stochastic=True`, requiring `key`).
+  updates in `float32`, and apply integer-only `uint32` stochastic rounding via elementwise 12-round Weyl-premixed
+  Threefry-2x32-12 (`_key_to_words` unwraps Threefry/RBG keys directly without per-leaf scalar 20-round
+  `jax.random.bits`, and shape-cached `@jax.jit` kernels back `_elementwise_threefry_u32`, `_elementwise_uniform_f32`,
+  `_stochastic_round_bf16`, and `split_bf16_int8_*` with `_with_sharding` kept outside `@jax.jit`, avoiding both
+  unrolled per-leaf trace bloat and XLA GPU `iota_2x32_shape` CSE / `< 12`-round `HorizontalInputFusion` HBM spikes
+  while propagating explicit `out_sharding` under `AxisType.Explicit` and remaining bit-exact across 1-device and
+  multi-device Auto/Explicit meshes) that preserves infinities and sets the quiet NaN bit (`0x00400000`) so payload-only
+  NaNs never truncate to infinity. Half-shifted ULP `bf16+int8` split storage uses `_widen_bf16_exact`
+  (`uint16 -> uint32 << 16`) to prevent XLA `f32 -> bf16 -> f32` elision, bit-level subnormal normalization
+  (`_scale_up_daz_safe`) during encoding, and branchless pure-integer IEEE-754 sign-magnitude bit-arithmetic
+  (`split_bf16_int8_decode`) so FP32 subnormals (down to `2^-149`) never flush to zero under XLA CPU/GPU DAZ/FTZ while
+  keeping `SplitCodec` rematerializable on GPU; preserves non-finite BF16 sentinels with zero `int8_lo`, and supports
+  deterministic round-half-away-from-zero (`stochastic=False`) or unbiased stochastic residual rounding
+  (`stochastic=True`, requiring `key`).
 - Prefix-tree and auxiliary-leaf preservation (`[utils.py:apply_updates_prefix]`, `[utils.py:_is_aux_leaf]`,
-  `[utils.py:_zeros_like_tree]`, `[utils.py:_cast_state_tree]`): `None` and `optax.MaskedNode` leaves pass through
-  untouched; `apply_updates_prefix` maps with `updates` as the leading tree so `None`/`MaskedNode` update leaves
-  preserve entire model subtrees (including callable Equinox modules); complex leaves promote to `jnp.complex64` rather
-  than truncating imaginary parts when cast with a real target dtype.
+  `[utils.py:_zeros_like_tree]`, `[utils.py:_cast_state_tree]`, `[utils.py:_tree_inexact_all_finite]`,
+  `[utils.py:_select_scalar]`): `None` and `optax.MaskedNode` leaves pass through untouched; `apply_updates_prefix` maps
+  with `updates` as the leading tree so `None`/`MaskedNode` update leaves preserve entire model subtrees (including
+  callable Equinox modules); complex leaves promote to `jnp.complex64` rather than truncating imaginary parts when cast
+  with a real target dtype; `_tree_inexact_all_finite` skips non-inexact arrays (such as `int8` split residuals) at
+  trace time and combines shape-cached `@jax.jit` `_array_all_finite` checks via `jnp.all(jnp.stack(...))`;
+  `_select_scalar` emits direct `jax.lax.select` when shapes and dtypes match (falling back to `jnp.where` otherwise).
 - Sharding and distributed-axis invariants (`[utils.py:with_reference_sharding]`, `[utils.py:dist_reduce]`,
   `[utils.py:resolve_partition_norm_axis_name]`): Sharding helpers preserve existing `value.sharding` /
   `reference.sharding` via `jax.lax.with_sharding_constraint`; `dist_reduce` accepts only `op in ("mean", "max", "sum")`

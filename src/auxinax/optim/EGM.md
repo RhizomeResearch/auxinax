@@ -27,16 +27,21 @@ momentum-masked (`magma`) optimizers.
     never mistakes an encoded leaf for a plain tensor.
   - `CompandedCodec(group_size=32, scale_dtype=jnp.bfloat16, min_size=4096, fallback_dtype=None, forbidden_axes=())`
     stores 8-bit EMA moments (signed softsign `int8` `mu`, pre-absmax `sqrt` `uint8` `nu`) along the rightmost
-    non-forbidden logical axis divisible by `group_size`, preserving ND GSPMD shardings (`_scale_sharding_like`) and
-    Explicit-mesh halo compatibility (`_reshard_for_grouping`), widening BF16/FP16 scales via `_widen_scale_f32` to
-    prevent XLA GPU downcast elision.
+    non-forbidden logical axis divisible by `group_size` using shape-cached `@jax.jit` inner kernels
+    (`_companded_encode_kernel`, `_companded_decode_kernel`), preserving ND GSPMD shardings (`_scale_sharding_like`) and
+    Explicit-mesh halo compatibility (`_reshard_for_grouping`) outside `@jax.jit`, widening BF16/FP16 scales via
+    `_widen_scale_f32` to prevent XLA GPU downcast elision.
   - `SplitCodec(stochastic_rounding=False, min_size=0, fallback_dtype=None)` stores 24-bit half-shifted ULP
-    `(bf16_hi, int8_lo)` moments for any accumulator (EMA or heavy-ball).
+    `(bf16_hi, int8_lo)` moments for any accumulator (EMA or heavy-ball) via shape-cached `@jax.jit` encode/decode
+    kernels (`_split_codec_decode_kernel`, `split_bf16_int8_encode`).
   - `Blockwise8Codec(block_size=2048, min_size=4096, scale_dtype=jnp.float32, fallback_dtype=None, stochastic_rounding=False, quantizer="dynamic")`
-    stores flat blockwise 8-bit moments using a zero-gather, zero-transcendental FP32-exponent algebraic encoder
-    (`_encode_dynamic_codebook`) instead of `jnp.searchsorted` (falling back on 0-element leaves via `below_min_size`),
-    with bit-exact checkpoint decoding via `_dynamic_codebook`, zero-gather `_decode_dynamic_codebook_fast`, and
-    elementwise Threefry-2x32 sampling (`_storage._elementwise_uniform_f32`) for stochastic rounding probabilities.
+    stores flat blockwise 8-bit moments via shape-cached `@jax.jit` encode/decode kernels
+    (`_blockwise8_encode_{nearest,sr}_kernel`, `_blockwise8_decode_kernel`) using a zero-gather, zero-transcendental
+    FP32-exponent algebraic encoder (`_encode_dynamic_codebook`, keeping clamped upper-bin index arithmetic in `int32`
+    before the final `uint8` cast to avoid XLA GPU `uint8` comparison miscompilation) instead of `jnp.searchsorted`
+    (falling back on 0-element leaves via `below_min_size`), with bit-exact checkpoint decoding via `_dynamic_codebook`,
+    zero-gather `_decode_dynamic_codebook_fast`, and elementwise 12-round Threefry-2x32-12 sampling
+    (`_storage._uniform_f32_from_words_impl`) for stochastic rounding probabilities.
   - `PairedStateCodec(mu=..., nu=...)` routes `mu` and `nu` to distinct codecs (`ema_only` is `True` when either side is
     EMA-only; passing bare 2-tuples to `mu_dtype` raises `TypeError`).
 
@@ -170,20 +175,20 @@ momentum-masked (`magma`) optimizers.
   real matrices and `complex64` for Fourier channel matrices. Aurora's polar iteration defaults to BF16 arithmetic with
   an FP32 Frobenius norm and FP32 output. Adam stores both moments in FP32 by default for real parameters, and widens
   `mu_dtype: MomentStorage` to accept dtypes or `StateCodec` instances (`CompandedCodec`, `SplitCodec`,
-  `Blockwise8Codec`, `PairedStateCodec`, or custom codecs) with fused decode -> FP32 update -> encode and zero PRNG
-  splits for deterministic codecs. Complex Adam keeps a real squared-magnitude moment from initialization and rejects
-  `StateCodec`. Matrix optimizers (`muon`, `normuon`, `contramuon`, `contranormuon`, `trasmuon`, `aurora`,
-  `riemannian_aurora`, `prism`, `rmnp`), `kron` (forwarding `forbidden_axes=(0,)` for `scanned_layers` and rejecting
-  complex leaves with a `StateCodec`), `hyperball`, and `soda` accept `StateCodec` on `mu_dtype` (while `soda` rejects
-  `StateCodec` on `state_dtype`); heavy-ball accumulators reject `ema_only` codecs (`CompandedCodec`, `Blockwise8Codec`,
-  `LignaxQSpecCodec`), and `use_magma=True` rejects `StateCodec` across all optimizers. `pion` accepts `SplitCodec`
-  (deterministic or stochastic); `galore_adamw` and `apollo_adamw` accept deterministic `SplitCodec` (rejecting
-  `ema_only` and stochastic codecs, using buffer-level `jnp.where` for `"reset"` and decode -> rotate -> encode for
-  `"transport"`). `CompandedCodec` and `Blockwise8Codec` widen stored BF16/FP16 scales via `_widen_scale_f32`
-  (`_widen_bf16_exact` for BF16, `optimization_barrier` for FP16) so XLA GPU cannot elide intermediate scale rounding
-  before code assignment. Setting `mu_dtype` to BF16 enables stochastic moment storage via `_storage._store_float_leaf`;
-  GaLore and APOLLO cast plain float moments deterministically. `adamw8` owns its rounding key in `ScaleByAdamState.key`
-  when `stochastic_rounding=True`.
+  `Blockwise8Codec`, `PairedStateCodec`, or custom codecs) with fused decode -> shape-cached `@jax.jit` FP32 EMA
+  (`_adam_codec_step_f32`) -> encode and zero PRNG splits for deterministic codecs. Complex Adam keeps a real
+  squared-magnitude moment from initialization and rejects `StateCodec`. Matrix optimizers (`muon`, `normuon`,
+  `contramuon`, `contranormuon`, `trasmuon`, `aurora`, `riemannian_aurora`, `prism`, `rmnp`), `kron` (forwarding
+  `forbidden_axes=(0,)` for `scanned_layers` and rejecting complex leaves with a `StateCodec`), `hyperball`, and `soda`
+  accept `StateCodec` on `mu_dtype` (while `soda` rejects `StateCodec` on `state_dtype`); heavy-ball accumulators reject
+  `ema_only` codecs (`CompandedCodec`, `Blockwise8Codec`, `LignaxQSpecCodec`), and `use_magma=True` rejects `StateCodec`
+  across all optimizers. `pion` accepts `SplitCodec` (deterministic or stochastic); `galore_adamw` and `apollo_adamw`
+  accept deterministic `SplitCodec` (rejecting `ema_only` and stochastic codecs, using buffer-level `jnp.where` for
+  `"reset"` and decode -> rotate -> encode for `"transport"`). `CompandedCodec` and `Blockwise8Codec` widen stored
+  BF16/FP16 scales via `_widen_scale_f32` (`_widen_bf16_exact` for BF16, `optimization_barrier` for FP16) so XLA GPU
+  cannot elide intermediate scale rounding before code assignment. Setting `mu_dtype` to BF16 enables stochastic moment
+  storage via `_storage._store_float_leaf`; GaLore and APOLLO cast plain float moments deterministically. `adamw8` owns
+  its rounding key in `ScaleByAdamState.key` when `stochastic_rounding=True`.
 
 - Weight-decay, `params`, and terminal-wrapper ownership (`[adam.py:adamw]`, `[muon.py:scale_by_muon]`,
   `[muon.py:_build_unscaled_muon_branch]`, `[prism.py:_build_unscaled_prism_branch]`,

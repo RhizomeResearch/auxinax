@@ -1,14 +1,17 @@
+import math
 import os
 import sys
 from collections.abc import Callable
 from typing import Any, Literal, NamedTuple, cast
 
 import jax
+import jax.core
 import jax.numpy as jnp
 import optax
 from optax._src import numerics
 
 from auxinax._storage import (
+    _key_to_words,
     _needs_bf16_stochastic_key,
     _stochastic_round_bf16,  # noqa: F401
     _store_float_leaf,
@@ -52,6 +55,50 @@ def _reject_complex_tree(tree: Any, family: str) -> None:
 
 def _is_aux_leaf(x: Any) -> bool:
     return x is None or isinstance(x, optax.MaskedNode)
+
+
+@jax.jit
+def _array_all_finite(x: jax.Array) -> jax.Array:
+    return jnp.all(jnp.isfinite(x))
+
+
+def _tree_inexact_all_finite(
+    tree: Any, *, check_python_scalars: bool = False
+) -> jax.Array:
+    """Return whether all inexact leaves in ``tree`` are finite using cached checks."""
+    flags: list[jax.Array] = []
+    for leaf in jax.tree.leaves(tree, is_leaf=lambda x: x is None):
+        if _is_aux_leaf(leaf):
+            continue
+        dtype = getattr(leaf, "dtype", None)
+        if dtype is not None:
+            if jnp.issubdtype(dtype, jnp.inexact):
+                flags.append(_array_all_finite(leaf))
+        elif check_python_scalars and isinstance(leaf, (float, complex)):
+            is_fin = (
+                math.isfinite(leaf.real) and math.isfinite(leaf.imag)
+                if isinstance(leaf, complex)
+                else math.isfinite(leaf)
+            )
+            flags.append(jnp.asarray(is_fin, dtype=jnp.bool_))
+    if not flags:
+        return jnp.ones([], dtype=jnp.bool_)
+    if len(flags) == 1:
+        return flags[0]
+    return jnp.all(jnp.stack(flags))
+
+
+def _select_scalar(cond_b: jax.Array, on_true: Any, on_false: Any) -> jax.Array:
+    """Select between matching arrays via ``lax.select`` without ``jnp.where`` dispatch."""
+    if (
+        cond_b.ndim == 0
+        and isinstance(on_true, (jax.Array, jax.core.Tracer))
+        and isinstance(on_false, (jax.Array, jax.core.Tracer))
+        and on_true.shape == on_false.shape
+        and on_true.dtype == on_false.dtype
+    ):
+        return jax.lax.select(cond_b, on_true, on_false)
+    return jnp.where(cond_b, on_true, on_false)
 
 
 def _check_lignax_roles(
@@ -645,7 +692,9 @@ def _tree_stochastic_cast(
         A new PyTree with the casted and stochastically rounded leaves.
     """
     leaves, treedef = jax.tree.flatten(tree, is_leaf=_is_aux_leaf)
-    keys = jax.random.split(key, len(leaves))
+    if not leaves:
+        return tree
+    keys = _key_to_words(jax.random.split(key, len(leaves)))
 
     canonical_target_dtype = jnp.dtype(target_dtype)
 
@@ -1104,8 +1153,8 @@ def apply_updates(
 
     # Skip PRNG work entirely when deterministic — avoids materializing
     # len(leaves) unused uint32[2] arrays on device.
-    if stochastic:
-        keys = jax.random.split(cast(jax.Array, key), len(leaves))
+    if stochastic and leaves:
+        keys = _key_to_words(jax.random.split(cast(jax.Array, key), len(leaves)))
         keys_tree = jax.tree.unflatten(treedef, list(keys))
     else:
         keys_tree = jax.tree.unflatten(treedef, [None] * len(leaves))
@@ -1155,8 +1204,8 @@ def apply_updates_prefix(
 
     update_leaves, update_treedef = jax.tree.flatten(updates, is_leaf=_is_aux_leaf)
 
-    if stochastic:
-        keys = jax.random.split(cast(jax.Array, key), len(update_leaves))
+    if stochastic and update_leaves:
+        keys = _key_to_words(jax.random.split(cast(jax.Array, key), len(update_leaves)))
         keys_tree = jax.tree.unflatten(update_treedef, list(keys))
     else:
         keys_tree = jax.tree.unflatten(update_treedef, [None] * len(update_leaves))

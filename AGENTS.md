@@ -108,3 +108,12 @@ uv run pytest tests/test_docs_snippets.py -q                                # ru
 - **Hyperball layout parity:** Compare packed and unpacked logical matrices after applying updates. For manual shards,
   test unequal caution acceptance fractions and a direction below the norm floor. Track 3 replays compare FP32 Auxinax
   against the authors’ BF16 polynomial.
+- **XLA GPU `uint8` clamp-add comparison:** XLA GPU (JAX 0.11–0.12) miscompiles
+  `jnp.where(u8 < jnp.uint8(255), u8 + jnp.uint8(1), u8).astype(jnp.int32) == 255` under `jax.jit`, inverting the
+  `== 255` predicate. Keep clamped index increments in `int32` (`jnp.minimum(lo_i32 + 1, 255)`) and cast to `uint8` only
+  at storage output.
+- **Elementwise Threefry round floor & kernel caching:** Elementwise Threefry-2x32 stochastic rounding in
+  `src/auxinax/_storage.py` must keep `>= 12` rounds (BigCrush-passing Threefry-2x32-12) inside `@jax.jit`-cached leaf
+  kernels with `_key_to_words` unwrapping (avoiding per-leaf scalar 20-round `jax.random.bits`). Dropping below `12`
+  rounds falls under XLA GPU's `HorizontalInputFusion` threshold and merges multi-leaf commits into `> 10x` transient
+  HBM mega-fusions on `4–9 MiB` tensors.

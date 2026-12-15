@@ -634,3 +634,141 @@ def test_apollo_traces_one_gaussian_draw_per_projection_shape(monkeypatch):
         shapes.clear()
         jax.make_jaxpr(tx.update)(params, state, params)
         assert sorted(shapes) == [(2, 3), (2, 4)]
+
+
+def _count_primitive(jaxpr, primitive: str) -> int:
+    total = 0
+    for eqn in jaxpr.eqns:
+        if eqn.primitive.name == primitive:
+            total += 1
+        for sub in _nested_jaxprs(eqn.params):
+            total += _count_primitive(sub, primitive)
+    return total
+
+
+@pytest.mark.parametrize(
+    ("mode", "build_cfg"),
+    [
+        (
+            "master_free_sr_bf16",
+            lambda axft: (
+                axft.bf16_master_free_precision(),
+                axft.StateQuantizationConfig(enabled=False),
+            ),
+        ),
+        (
+            "split_sr_companded",
+            lambda axft: (
+                axft.bf16_split_master_precision(stochastic_rounding=True),
+                axft.StateQuantizationConfig(
+                    enabled=True, codec=CompandedCodec(min_size=128)
+                ),
+            ),
+        ),
+        (
+            "split_sr_split_sr",
+            lambda axft: (
+                axft.bf16_split_master_precision(stochastic_rounding=True),
+                axft.StateQuantizationConfig(
+                    enabled=True,
+                    codec=SplitCodec(stochastic_rounding=True, min_size=128),
+                ),
+            ),
+        ),
+        (
+            "split_sr_bw8_dyn_sr",
+            lambda axft: (
+                axft.bf16_split_master_precision(stochastic_rounding=True),
+                axft.StateQuantizationConfig(
+                    enabled=True,
+                    codec=Blockwise8Codec(
+                        block_size=128,
+                        min_size=128,
+                        quantizer="dynamic",
+                        stochastic_rounding=True,
+                    ),
+                ),
+            ),
+        ),
+    ],
+    ids=[
+        "master_free_sr_bf16",
+        "split_sr_companded",
+        "split_sr_split_sr",
+        "split_sr_bw8_dyn_sr",
+    ],
+)
+def test_repeated_block_step_jaxpr_caches_leaf_codec_and_rounding_kernels(
+    mode, build_cfg
+):
+    del mode
+    import auxinax.finetune as axft
+    from tests.finetune.helpers import TinyGroup, TinyPlan
+
+    def _trace_blocks(n_blocks: int):
+        trainable = {
+            f"b{i}": {
+                "qkv": jnp.ones((64, 64), dtype=jnp.bfloat16),
+                "proj": jnp.ones((64, 64), dtype=jnp.bfloat16),
+                "fc1": jnp.ones((64, 128), dtype=jnp.bfloat16),
+                "fc2": jnp.ones((128, 64), dtype=jnp.bfloat16),
+                "ln_w": jnp.ones((64,), dtype=jnp.bfloat16),
+                "ln_b": jnp.zeros((64,), dtype=jnp.bfloat16),
+            }
+            for i in range(n_blocks)
+        }
+        labels = {
+            f"b{i}": {
+                "qkv": "backbone_decay",
+                "proj": "backbone_decay",
+                "fc1": "backbone_decay",
+                "fc2": "backbone_decay",
+                "ln_w": "backbone_no_decay",
+                "ln_b": "backbone_no_decay",
+            }
+            for i in range(n_blocks)
+        }
+        plan = TinyPlan(
+            trainable=trainable,
+            labels=labels,
+            group_specs={
+                "backbone_decay": TinyGroup(
+                    "backbone_decay", "backbone", 0, 1.0, True, ()
+                ),
+                "backbone_no_decay": TinyGroup(
+                    "backbone_no_decay", "backbone", 0, 1.0, False, ()
+                ),
+            },
+        )
+        precision, state_quantization = build_cfg(axft)
+        bundle = axft.compile_optimizer(
+            plan,
+            schedule=axft.ScheduleConfig(kind="constant", total_steps=10),
+            precision=precision,
+            state_quantization=state_quantization,
+        )
+
+        def loss_fn(model, model_state, key):
+            del model_state, key
+            loss = sum(
+                jnp.sum(leaf.astype(jnp.float32) ** 2)
+                for leaf in jax.tree.leaves(model)
+            )
+            return loss, None
+
+        step = axft.make_finetune_update_step(loss_fn, bundle)
+        step_state = axft.init_finetune_step_state(bundle, plan.trainable)
+        return jax.make_jaxpr(step)(plan.trainable, step_state, plan.frozen).jaxpr
+
+    jaxpr_4 = _trace_blocks(4)
+    jaxpr_8 = _trace_blocks(8)
+    assert not _conds_outside_loops(jaxpr_4)
+    assert not _conds_outside_loops(jaxpr_8)
+
+    eqns_per_added_block = (len(jaxpr_8.eqns) - len(jaxpr_4.eqns)) / 4.0
+    assert eqns_per_added_block <= 320.0
+
+    tf_4 = _count_primitive(jaxpr_4, "threefry2x32")
+    tf_8 = _count_primitive(jaxpr_8, "threefry2x32")
+    assert tf_4 <= 6
+    assert tf_8 == tf_4

@@ -385,3 +385,42 @@ and four microbatches of 16, the parent and updated versions reached 718–734 a
 192 and 1,595 MiB respectively for both versions. With batches already on the devices, the respective ranges were
 736–766 and 746–755, 1,490–1,557 and 1,490–1,522, and 750–776 and 699–702 images/s. These are two short trials per
 configuration. Optimizer-only savings did not yield higher throughput throughout the training loop.
+
+## Split BF16 masters and state codecs on H100
+
+A 12-block Meristax `VisionTransformer` (`img_size=64`, `patch_size=8`, `dim=256`, `depths=[12]`, `num_heads=4`,
+`9,546,245` trainable parameters) was transfer fine-tuned on CIFAR-10 classes 5–9 for 1,500 updates at batch size 128
+from a shared 1,000-step FP32 source checkpoint trained on classes 0–4 (70.04% validation, 70.48% held-out test;
+CIFAR-10 Parquet revision `0b2714987fa478483af9968de7c934580d0bb9a2`). Each arm ran five paired seeds (`0..4`) in
+isolated fresh processes with `XLA_PYTHON_CLIENT_PREALLOCATE=false` on single 80 GB H100 SXM GPUs using JAX 0.12.1,
+Optax 0.2.9 and NVIDIA driver 570.211.01. Accuracy is mean ± sample standard deviation in percent; zero updates were
+skipped and all five `codec_state_health` indicators were `0.0` across all 35 runs.
+
+| Storage & moment configuration        | Val visible (%) | Val reconstructed (%) | Test visible (%) |        Val loss | B/param | Peak MiB | Median ms | Images/s |
+| ------------------------------------- | --------------: | --------------------: | ---------------: | --------------: | ------: | -------: | --------: | -------: |
+| FP32 masters + FP32 moments           |    82.76 ± 0.35 |          82.76 ± 0.36 |     81.96 ± 0.30 | 0.4820 ± 0.0071 |   14.01 |  2,078.0 |     13.36 |  7,773.5 |
+| Master-free BF16 (stochastic)         |    82.64 ± 0.53 |          82.64 ± 0.53 |     81.97 ± 0.23 | 0.4814 ± 0.0066 |    6.01 |  1,987.2 |     13.94 |  7,653.5 |
+| Master-free BF16 (nearest, control)   |    80.58 ± 0.26 |          80.58 ± 0.26 |     79.38 ± 0.12 | 0.5328 ± 0.0051 |    6.01 |  1,987.5 |     13.56 |  8,038.9 |
+| Split BF16 (nearest) + Companded      |    82.70 ± 0.34 |          82.78 ± 0.34 |     82.04 ± 0.31 | 0.4800 ± 0.0066 |    5.20 |  1,998.5 |     13.81 |  7,488.9 |
+| Split BF16 (stochastic) + Companded   |    82.76 ± 0.37 |          82.78 ± 0.35 |     82.01 ± 0.28 | 0.4800 ± 0.0067 |    5.20 |  1,998.5 |     14.03 |  7,241.1 |
+| Split BF16 (nearest) + SplitCodec     |    82.72 ± 0.44 |          82.74 ± 0.43 |     82.04 ± 0.29 | 0.4819 ± 0.0071 |    9.03 |  2,033.3 |     13.77 |  7,557.6 |
+| Split BF16 (nearest) + Blockwise8 dyn |    82.54 ± 0.41 |          82.55 ± 0.39 |     81.83 ± 0.33 | 0.4828 ± 0.0065 |    5.08 |  1,996.7 |     14.11 |  7,413.8 |
+
+Default `bf16_split_master_precision()` + `CompandedCodec` reduced resident parameter-plus-state storage by 62.9%
+(127.53 to 47.31 MiB) and lowered end-to-end allocator peak HBM by 79.5 MiB relative to FP32 masters while staying
+within -0.056 pp visible (+0.020 pp reconstructed, +0.080 pp held-out test) of FP32 masters and outperforming
+master-free BF16 stochastic rounding (+0.064 pp).
+
+On synthetic gradient-only ViT-Base (`86.4M` params, `9 MiB` max FP32 leaf) on one H100 SXM, every tested mode emitted
+zero top-level `jax.lax.cond`, and 50-step `make_finetune_update_step` median latencies with default XLA flags versus
+`--xla_gpu_enable_command_buffer=FUSION,CUBLAS,CUBLASLT,CUSTOM_CALL,CUDNN` showed no CUDA-graph capture stall
+(`4.42 / 4.51 ms` for FP32 masters, `4.94 / 4.87 ms` for split BF16 + BF16 moments, `5.63 / 5.75 ms` for split BF16 +
+`CompandedCodec`, `5.33 / 5.24 ms` for split BF16 + `SplitCodec`, and `5.66 / 5.83 ms` for split BF16 +
+`Blockwise8Codec`). Across synthetic `mlp_16x1024`, `mlp_16x2048` and `vit_base` (`bfloat16` and `float32` gradients),
+`master_params="split"` (`0.00–0.01x`), `CompandedCodec` (`+0.03–0.63x` paired-delta; `0.07–1.78x` donated `opt_step`)
+and `Blockwise8Codec(quantizer="symmetric_int8", stochastic_rounding=False)` (`0.00–0.88x`) stayed below
+`2.0 * max_leaf_fp32_bytes` across every step form, while `SplitCodec` stayed at `0.00–0.01x` on donated `opt_step` and
+`make_master_update_step` (with XLA's unpressured 80 GB H100 scheduler overlapping multi-leaf intermediates across
+`make_finetune_update_step` rollback when total working memory is under 1.3% of HBM). On four H100s over NVLink,
+`jax.jit(tx.init)` passed 20/20 compiled factor-placement checks across `auto`/`explicit` 1D and 2×2 meshes, and GSPMD,
+`shard_map` and 4→2 / 4→1 cross-mesh array-checkpoint restores matched within `4.08e-6`.

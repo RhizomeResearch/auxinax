@@ -87,8 +87,8 @@ Five concrete gaps remain when running QAT, QLoRA, and `E2E-QP` workloads on Aux
      `"quant.scale"` and `"quant.zero_point"` leaves turns 1-element per-tensor scales into an all-or-nothing `0/1`
      step-drop gate on sign disagreement and couples independent per-channel/blockwise scales through a shared
      per-tensor `size / max(accepted, 1)` amplification factor.
-   - **Strict `2.x` checkpoint breakage:** Adding `caution` to `OptimizerConfig.to_dict()` without a compatibility
-     backfill fails strict restore of every `2.x` checkpoint.
+   - **Strict manifest mismatch detection:** Adding `caution` to `OptimizerConfig.to_dict()` requires strict
+     compatibility validation so checkpoints saved with `caution=True` vs. `False` cannot be silently mixed on restore.
    - **Wrapper signature and `axis_name` mismatches:** Adding `caution` and `partition_axis_names` to `adamw` breaks
      `tests/compat/test_optimizer_signatures.py` (which enforces wrapper-to-base signature parity) on `adamw_hyperball`,
      `soda_adam`, and `schedule_free_adam`, while `_adamw_for_group` currently forwards `gradient_policy.axis_name`
@@ -129,12 +129,12 @@ Five concrete gaps remain when running QAT, QLoRA, and `E2E-QP` workloads on Aux
 - **`adamw`-scoped, checkpoint-safe `C-AdamW`:** Add optional per-leaf masking to `cautious_preconditioner` so
   FP32-moment QAT `C-AdamW` retains single-tree factorized AdamW state while excluding quantizer parameters; expose
   `caution` and `partition_axis_names` on `auxinax.adamw` (leaving `scale_by_adam` and `optim/soap.py` unchanged) and
-  `OptimizerConfig.caution` restricted to `adamw`; maintain `2.x` strict checkpoint restore and wrapper signature
-  parity.
-- **Quantized-plan warnings, `2.x`-compatible 0-child PyTree checkpointing, and synchronized docs/specs:** Emit a
-  zero-import `lignax`-container `UserWarning` on all plan-closing step builders when `plan.frozen` holds quantized
-  arrays, support 0-child registered PyTrees in array checkpoints without breaking `2.x` strict restore of
-  `eqx.nn.Identity` / static-only `eqx.Module` leaves, reconcile
+  `OptimizerConfig.caution` restricted to `adamw`; maintain strict `SCHEMA_VERSION = 1` checkpoint validation and
+  wrapper signature parity.
+- **Quantized-plan warnings, 0-child PyTree checkpointing, and synchronized docs/specs:** Emit a zero-import
+  `lignax`-container `UserWarning` on all plan-closing step builders when `plan.frozen` holds quantized arrays, support
+  0-child registered PyTrees (`lignax.DynamicQuantizer`, `eqx.nn.Identity`, static-only `eqx.Module` leaves) in array
+  checkpoints via unified `"registered_pytree"` encoding, reconcile
   [01-quantization-routing-and-steps.md](01-quantization-routing-and-steps.md) and [SITEMAP.md](SITEMAP.md), update
   `tests/compat/public_api_v3.json`, and qualify Tier-1 (`meristax` + `auxinax.finetune`) and Tier-2 (`lignax` +
   `auxinax.optim`) executable docs.
@@ -195,8 +195,8 @@ and [Alternatives Considered](#alternatives-considered).
     `ValueError` at build time naming `make_finetune_update_step` / `make_finetune_sam_step`. Calling
     `reconfigure_optimizer` or `transfer_optimizer_state` when `project_params_fn` is dropped or
     `project_params_takes_frozen` changes emits a `UserWarning` attributed to the caller's frame.
-  - `bundle.manifest()` records `"project_params_takes_frozen": True` as informational metadata; strict restore of `2.x`
-    and unary-closure QAT checkpoints succeeds when `"has_project_params_fn"` matches.
+  - `bundle.manifest()` records `"project_params_takes_frozen": True` as informational metadata; strict restore of
+    unary-closure QAT checkpoints into dynamic-`frozen` bundles succeeds when `"has_project_params_fn"` matches.
 
 ### CUJ 2: Zero-Optional-Dependency QAT Recipe Composition (`GroupRule.terms_any`, `qat_group_rules`, `qat_adamw`)
 
@@ -236,16 +236,16 @@ and [Alternatives Considered](#alternatives-considered).
     `compile_optimizer` raises `ValueError` via `GroupRule(terms_any=("quant.latent", "latent_weight"), forbidden=True)`
     naming the offending group labels before allocating any optimizer state.
 
-### CUJ 4: `adamw`-Scoped `C-AdamW` With Factorized QAT State, `shard_map` Parity, and `2.x` Checkpoint Compatibility
+### CUJ 4: `adamw`-Scoped `C-AdamW` With Factorized QAT State, `shard_map` Parity, and Strict Checkpoint Validation
 
 - **Given**: A standalone researcher calling `auxinax.adamw(1e-4, caution=True, partition_axis_names="tp")` (or
   `cautious_preconditioner(scale_by_adam(...), mask=...)`) inside `shard_map`, and a Tier-1 engineer compiling a QAT
   `FineTunePlan` with `qat_adamw(total_steps=1000, caution=True)` or `adamw_from_plan(plan, caution=True)` under
   `GradientPolicy(axis_name="tp")` and data-parallel `GradientPolicy(axis_name="dp", replicated_axis_names="dp")`,
-  alongside an existing `2.x` grouped AdamW checkpoint.
+  alongside a `3.0.0` grouped AdamW checkpoint.
 - **When**: Both run updates on 1-device and 4-device CPU meshes, attempt invalid configurations (standalone
   `adamw(caution=True, axis_name="tp")`, `caution=True` with `use_magma=True`, complex parameters or complex
-  `moment_dtype`, `adamw8`, or non-`adamw` methods), and restore the `2.x` checkpoint strictly.
+  `moment_dtype`, `adamw8`, or non-`adamw` methods), and restore matching vs. mismatched `caution` checkpoints strictly.
 - **Then**:
   - Standalone `adamw(..., caution=True)` wraps `scale_by_adam` in `cautious_preconditioner` prior to decoupled weight
     decay, matches dense and 4-device `shard_map` updates within `tests/test_multidevice_cpu.py` tolerances (with
@@ -256,16 +256,18 @@ and [Alternatives Considered](#alternatives-considered).
     `freeze_after_steps`) match single-device reference updates and factorized QAT `C-AdamW` updates under both
     `GradientPolicy(axis_name="tp")` and `GradientPolicy(axis_name="dp", replicated_axis_names="dp")`.
   - Invalid configurations fail fast with `ValueError` at construction/compile time (pointing SOAP users to
-    `SOAPConfig(caution=True)`). Strict restore of `2.x` checkpoints succeeds with `caution=False`.
+    `SOAPConfig(caution=True)`). Strict restore accepts matching `caution` values and rejects `caution=True` vs. `False`
+    mismatches (with Spec `03` removing pre-PyPI `2.x` manifest backfill shims under the clean `SCHEMA_VERSION = 1`
+    baseline).
 
 ### CUJ 5: Quantized Closure Warning, 0-Child PyTree Checkpointing, and Tier-2 Standalone Workflow
 
 - **Given**: (a) A quantized Meristax plan (INT4/FP8/FP4 QLoRA, FP32-scale QAT, or `_FixedCodes` `E2E-QP`) vs. an
   unquantized dense `FourierFTLinear` plan (`int32` `frequency_indices` in `plan.frozen`); (b) a model/state tree
   containing 0-child `lignax.DynamicQuantizer`, `eqx.nn.Identity`, or a custom non-dataclass 0-child
-  `register_pytree_node` class alongside a `2.x` checkpoint containing `eqx.nn.Identity`; and (c) a Tier-2 pure-JAX
-  researcher combining `lignax.partition`, `lignax.decay_mask(..., decay_latent=False)`, `auxinax.adamw`,
-  `lignax.clip_latent(trainable, frozen)`, and `lignax.quantized_codes` -> `lignax.grid_flip_fraction`.
+  `register_pytree_node` class; and (c) a Tier-2 pure-JAX researcher combining `lignax.partition`,
+  `lignax.decay_mask(..., decay_latent=False)`, `auxinax.adamw`, `lignax.clip_latent(trainable, frozen)`, and
+  `lignax.quantized_codes` -> `lignax.grid_flip_fraction`.
 - **When**: The caller builds a plan-closing step (`make_meristax_update_step` or any `make_plan_*_step` / plan-bound
   SAM builder), saves and restores array checkpoints, and runs a donated standalone Tier-2 training step.
 - **Then**:
@@ -274,8 +276,8 @@ and [Alternatives Considered](#alternatives-considered).
     `lignax`-backed quantized `plan.frozen` payloads with zero eager imports and zero false warnings on dense
     `FourierFTLinear` or non-`lignax` weight wrappers.
   - `save_array_state_checkpoint` and `load_array_state_checkpoint` round-trip `lignax.DynamicQuantizer`,
-    `eqx.nn.Identity`, and custom non-dataclass 0-child registered PyTrees without `TypeError`, and restore `2.x`
-    checkpoints containing `eqx.nn.Identity` under strict schema matching.
+    `eqx.nn.Identity`, and custom non-dataclass 0-child registered PyTrees without `TypeError` under strict
+    `SCHEMA_VERSION = 1` schema matching.
   - Standalone Tier-2 updates clip latent weights and compute bin-flip fractions without `donate_argnums` errors, while
     `import auxinax` keeps `lignax`, `meristax`, and `equinox` unloaded.
 
@@ -296,8 +298,8 @@ implementing this specification; this document focuses on cross-cutting architec
   `qat_group_rules` / `qat_adamw` / `qat_scale_only_adamw`, `lora_adamw(..., eps=...)`, `OptimizerConfig.caution`
   (`C-AdamW` with factorized QAT state preservation), dynamic `frozen` projection across `OptimizerBundle` / `EMA` /
   `SWA` / `Schedule-Free` / `bind_evaluation_view` / composite steps, 12-builder guard, zero-import `lignax` closure
-  warning, stage-migration projection warnings, `2.x` manifest compatibility, and 0-child registered PyTree
-  checkpointing.
+  warning, stage-migration projection warnings, strict `SCHEMA_VERSION = 1` manifest validation, and 0-child registered
+  PyTree checkpointing.
 - [src/auxinax/integrations/EGM.md](../../src/auxinax/integrations/EGM.md): `make_meristax_update_step` inheriting
   `make_plan_update_step`'s dynamic-projection guard and quantized-closure warning.
 
@@ -391,7 +393,7 @@ adds an explicit, opt-in 2-argument projection mode governed by `project_params_
   caller-attributed `UserWarning` when projection is dropped or switches unary/dynamic mode without changing report
   schemas.
 
-### 2. `adamw`-Scoped Cautious AdamW (`C-AdamW`) and `2.x` Checkpoint Compatibility
+### 2. `adamw`-Scoped Cautious AdamW (`C-AdamW`) and Strict Checkpoint Validation
 
 See [src/auxinax/optim/EGM.md](../../src/auxinax/optim/EGM.md) and
 [src/auxinax/finetune/EGM.md](../../src/auxinax/finetune/EGM.md) for transform signatures, masking rules, and
@@ -415,8 +417,9 @@ plain AdamW plans while preserving HeavyBall `signbit` parity (`tests/reference/
   (`"quant.scale"`, `"quant.zero_point"`) groups are unconditionally excluded from cautious masking—preserving
   single-tree `_FactorizedAdamWState` (via masked `cautious_preconditioner`) on FP32-moment QAT plans and matching the
   `multi_transform` path across single-device and 4-device `shard_map` meshes.
-- **`2.x` checkpoint compatibility:** Missing `"caution"` on `2.x` manifests backfills non-mutatingly to `False` prior
-  to `kron` `"b1"` normalization, preserving strict restore while rejecting `caution=True` vs. `False` mismatches.
+- **Strict checkpoint validation:** `"caution"` is persisted in `OptimizerConfig.to_dict()` and validated strictly by
+  `_compatibility_view` under `SCHEMA_VERSION = 1` (rejecting `caution=True` vs. `False` mismatches; the pre-PyPI `2.x`
+  missing-key backfill shim was subsequently removed in Spec `03`).
 
 ### 3. `GroupRule.terms_any`, `GroupRule.forbidden`, and QAT / `E2E-QP` Recipes
 
@@ -452,7 +455,7 @@ plan-closing step builders (including `make_meristax_update_step`) emit a caller
 `DynamicQuantizer`, dense `FourierFTLinear` `int32` indices, duck-typed plans without `.frozen`, and non-`lignax`
 wrappers.
 
-### 5. 0-Child Registered PyTree Checkpointing Fix and `2.x` Restore Compatibility
+### 5. 0-Child Registered PyTree Checkpointing Fix
 
 See [src/auxinax/finetune/EGM.md](../../src/auxinax/finetune/EGM.md) for array-checkpoint schema contracts.
 
@@ -465,16 +468,16 @@ under Spec `03`'s clean `3.0.0` `SCHEMA_VERSION = 1` baseline.)
 
 ### 6. Public API and Checkpoint Schema Summary
 
-| Surface                                                                           | Change in Spec `02`                                                                                                                                                                        | `SCHEMA_VERSION` / `2.x` Compatibility                                                                                             |
-| :-------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------- |
-| `auxinax.finetune.__all__` (`tests/compat/public_api_v3.json`)                    | Add 3 sorted exports: `qat_adamw`, `qat_group_rules`, `qat_scale_only_adamw`; add optional `eps: float = 1e-6` on `lora_adamw`                                                             | Additive `3.0.0` surface (`public_api_v2.json` unchanged)                                                                          |
-| `utils.py`                                                                        | Add `ProjectParamsFn`, `_UNSET`, `_validate_projection_mode`, `_AUXINAX_SKIP_FILE_PREFIXES`, and 2-arg support in `_apply_validated_projection`                                            | Internal helpers & shared type alias                                                                                               |
-| `optim/cautious.py`, `optim/adam.py`                                              | Add optional `mask` and update-time complex guards on `cautious_preconditioner`; add keyword-only `caution` and `partition_axis_names` on `adamw`                                          | Unchanged `ScaleByAdamState` layout; signature exclusions updated for `adamw_hyperball`, `soda_adam`, `schedule_free_adam`         |
-| `schedules/schedulefree.py`                                                       | Rename unreleased `project_fn` -> `project_params_fn`, add `project_params_takes_frozen: bool = False`, and thread dynamic `frozen` in `schedule_free` / `schedule_free_eval_params`       | Default-preserving when omitted                                                                                                    |
-| `finetune/config.py`, `finetune/groups.py`, `finetune/serialization.py`           | Add `EvalFn` protocols, `OptimizerConfig.caution` + `_OPTIMIZER_FIELDS_ADDED_IN_3_0`, `GroupRule.terms_any` / `forbidden`, `OptimizerBundle.project_params_takes_frozen` + `frozen` gating | `SCHEMA_VERSION = 1`; missing-key `2.x` backfill before `kron` `"b1"` normalization; informational `"project_params_takes_frozen"` |
-| `finetune/averaging.py`, `finetune/builders.py`, `finetune/evaluation.py`         | Thread dynamic `frozen` across averaging / `Schedule-Free` / `bind_evaluation_view`; add `adamw_from_plan(..., caution=...)`; preserve factorized QAT `C-AdamW` via masked caution         | Backward-compatible with custom 3-argument `EvalFn` implementations when `project_params_takes_frozen=False`                       |
-| `finetune/step.py`, `finetune/state_migration.py`, `finetune/_checkpoint_tree.py` | Dynamic `frozen` composite steps, build-time guard on 12 non-composite builders, zero-import `lignax` & reconfiguration warnings, unified 0-child PyTree checkpointing & `2.x` restore     | Byte-identical `>=1`-child PyTree & plain-dataclass schemas; symmetric `2.x` 0-child PyTree restore; migration report unchanged    |
-| `pyproject.toml`                                                                  | Pin `"lignax>=0.1.2,<0.2.0"` in PEP 735 `[dependency-groups].dev` only                                                                                                                     | `[project.dependencies]` and `[project.optional-dependencies]` unchanged (`jax` + `optax` base only)                               |
+| Surface                                                                           | Change in Spec `02`                                                                                                                                                                   | `SCHEMA_VERSION` / `3.0.0` Baseline                                                                                                                                                                |
+| :-------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `auxinax.finetune.__all__` (`tests/compat/public_api_v3.json`)                    | Add 3 sorted exports: `qat_adamw`, `qat_group_rules`, `qat_scale_only_adamw`; add optional `eps: float = 1e-6` on `lora_adamw`                                                        | Additive `3.0.0` surface (`public_api_v2.json` kept for API diffing)                                                                                                                               |
+| `utils.py`                                                                        | Add `ProjectParamsFn`, `_UNSET`, `_validate_projection_mode`, `_AUXINAX_SKIP_FILE_PREFIXES`, and 2-arg support in `_apply_validated_projection`                                       | Internal helpers & shared type alias                                                                                                                                                               |
+| `optim/cautious.py`, `optim/adam.py`                                              | Add optional `mask` and update-time complex guards on `cautious_preconditioner`; add keyword-only `caution` and `partition_axis_names` on `adamw`                                     | Unchanged `ScaleByAdamState` layout; signature exclusions updated for `adamw_hyperball`, `soda_adam`, `schedule_free_adam`                                                                         |
+| `schedules/schedulefree.py`                                                       | Rename unreleased `project_fn` -> `project_params_fn`, add `project_params_takes_frozen: bool = False`, and thread dynamic `frozen` in `schedule_free` / `schedule_free_eval_params`  | Default-preserving when omitted                                                                                                                                                                    |
+| `finetune/config.py`, `finetune/groups.py`, `finetune/serialization.py`           | Add `EvalFn` protocols, `OptimizerConfig.caution`, `GroupRule.terms_any` / `forbidden`, `OptimizerBundle.project_params_takes_frozen` + `frozen` gating                               | `SCHEMA_VERSION = 1`; strict `_compatibility_view` (pre-PyPI `2.x` backfill shims removed in Spec `03`); informational `"project_params_takes_frozen"`                                             |
+| `finetune/averaging.py`, `finetune/builders.py`, `finetune/evaluation.py`         | Thread dynamic `frozen` across averaging / `Schedule-Free` / `bind_evaluation_view`; add `adamw_from_plan(..., caution=...)`; preserve factorized QAT `C-AdamW` via masked caution    | Backward-compatible with custom 3-argument `EvalFn` implementations when `project_params_takes_frozen=False`                                                                                       |
+| `finetune/step.py`, `finetune/state_migration.py`, `finetune/_checkpoint_tree.py` | Dynamic `frozen` composite steps, build-time guard on 12 non-composite builders, zero-import `lignax` & reconfiguration warnings, unified 0-child `"registered_pytree"` checkpointing | Byte-identical `>=1`-child PyTree & plain-dataclass schemas; unified `"registered_pytree"` restore (pre-PyPI `2.x` zero-array `"dataclass"` shim removed in Spec `03`); migration report unchanged |
+| `pyproject.toml`                                                                  | Pin `"lignax>=0.1.2,<0.2.0"` in PEP 735 `[dependency-groups].dev` only                                                                                                                | `[project.dependencies]` and `[project.optional-dependencies]` unchanged (`jax` + `optax` base only)                                                                                               |
 
 ## Alternatives Considered
 
@@ -691,18 +694,19 @@ ______________________________________________________________________
   tolerances, with identical integer acceptance counts) across 1-device, 4-device global GSPMD
   (`XLA_FLAGS=--xla_force_host_platform_device_count=4`), and manual `shard_map` CPU meshes, and factorized vs.
   `multi_transform` QAT `C-AdamW` must produce matching updates.
-- **Backward Compatibility & CI Bounds:** Existing `2.x` and Spec `01` manifests and array checkpoints (including
-  `eqx.nn.Identity` and static-only `eqx.Module` leaves) must restore under strict compatibility checks
-  (`_OPTIMIZER_FIELDS_ADDED_IN_3_0 = {"caution": False}`, informational `"project_params_takes_frozen"`, symmetric
-  `match_tree_schema` / `restore_tree` 0-child PyTree compatibility); `tests/compat/test_optimizer_signatures.py` and
-  `tests/compat/test_public_imports.py` (checking `tests/compat/public_api_v3.json`) must pass; and all code must pass
-  `ty check`, `ruff`, `mdformat`, `tests/test_docs_snippets.py`, and CI's `test-minimum` (`jax==0.11.1`,
-  `optax==0.2.8`).
+- **Checkpoint Integrity & CI Bounds:** `3.0.0` `SCHEMA_VERSION = 1` manifests and array checkpoints (including
+  `lignax.DynamicQuantizer`, `eqx.nn.Identity`, and static-only `eqx.Module` leaves via unified `"registered_pytree"`
+  encoding, with informational `"project_params_takes_frozen"` and strict `_compatibility_view` after Spec `03` removed
+  pre-PyPI `2.x` backfill shims) must restore cleanly under strict compatibility checks;
+  `tests/compat/test_optimizer_signatures.py` and `tests/compat/test_public_imports.py` (checking
+  `tests/compat/public_api_v3.json`) must pass; and all code must pass `ty check`, `ruff`, `mdformat`,
+  `tests/test_docs_snippets.py`, and CI's `test-minimum` (`jax==0.11.1`, `optax==0.2.8`).
 
 ## Additional Resources
 
 - [Spec 01: Quantization-Aware Parameter Routing, Wrapped-Layer Discovery, and Step Hooks](01-quantization-routing-and-steps.md)
-- [Public Stability Policy](../stability.md) and [2.x Checkpoint Compatibility Guide](../finetuning/compatibility.md)
+- [Public Stability Policy](../stability.md) and
+  [Fine-Tuning Compatibility and Migration](../finetuning/compatibility.md)
 - [Adam and Cautious Optimizers Guide](../optimizers/adam.md) and
   [Pinned HeavyBall Cautious Trace](../../tests/reference/cautious.json)
 - Grounding literature:

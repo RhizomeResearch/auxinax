@@ -1468,8 +1468,8 @@ def test_elementwise_stochastic_rounding_matches_across_1_and_4_devices(axis_typ
             # Explicit mesh propagates out_sharding to broadcasted_iota so each
             # shard generates only its local [32, 32] coordinates.
             hlo = compiled_bf.as_text()
-            assert "u32[64,64]" not in hlo
-            assert "u32[32]" in hlo
+            assert "u32[64,64]" not in hlo and "f32[64,64]" not in hlo
+            assert "u32[32]" in hlo or "f32[32,32]" in hlo
         bf_sh = compiled_bf(x_sh, key_rep)
         bf_eager = _stochastic_round_bf16(x_sh, key_rep)
         hi_sh, lo_sh = jax.jit(

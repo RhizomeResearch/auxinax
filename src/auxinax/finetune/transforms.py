@@ -17,7 +17,9 @@ from auxinax.utils import (
     _is_aux_leaf,
     _run_if,
     _safe_increment,
+    _select_scalar,
     _squared_magnitude_f32,
+    _tree_inexact_all_finite,
     astype_preserving_sharding,
     dist_reduce,
     resolve_partition_norm_axis_name,
@@ -93,11 +95,7 @@ def always_skip_nonfinite(
         )
 
     def update_fn(updates, state, params=None, **extra_args):
-        finite = jnp.ones([], dtype=jnp.bool_)
-        for leaf in jax.tree.leaves(updates, is_leaf=lambda x: x is None):
-            if leaf is not None:
-                finite = jnp.logical_and(finite, jnp.all(jnp.isfinite(leaf)))
-
+        finite = _tree_inexact_all_finite(updates, check_python_scalars=True)
         finite = _all_partitions_finite(finite, partition_axis_names)
 
         # Select per leaf instead of branching. A lax.cond that XLA captures
@@ -112,7 +110,9 @@ def always_skip_nonfinite(
         )
         guarded_updates = _zero_unless(finite, new_updates)
         inner_state = jax.tree.map(
-            lambda old, new: jnp.where(finite, new, _preserved_state_leaf(old, new)),
+            lambda old, new: _select_scalar(
+                finite, new, _preserved_state_leaf(old, new)
+            ),
             state.inner_state,
             new_inner_state,
         )
@@ -139,11 +139,12 @@ def always_skip_nonfinite(
 
 
 def _zero_unless(condition, tree):
+    cond_b = jnp.asarray(condition, dtype=jnp.bool_)
     return jax.tree.map(
         lambda leaf: (
             None
             if leaf is None
-            else jnp.where(condition, leaf, zeros_like_preserving_sharding(leaf))
+            else _select_scalar(cond_b, leaf, zeros_like_preserving_sharding(leaf))
         ),
         tree,
         is_leaf=lambda x: x is None,
@@ -169,13 +170,17 @@ def _zero_frozen_groups(
     labels: Any,
     active_by_label: Mapping[str, jax.Array],
 ) -> Any:
+    active_bool = {
+        k: jnp.asarray(v, dtype=jnp.bool_) for k, v in active_by_label.items()
+    }
+
     def _zero_leaf(leaf: Any, label: Any) -> Any:
         if _is_aux_leaf(leaf) or _is_aux_leaf(label):
             return leaf
-        active = active_by_label.get(str(label))
+        active = active_bool.get(str(label))
         if active is None:
             return leaf
-        return jnp.where(active, leaf, zeros_like_preserving_sharding(leaf))
+        return _select_scalar(active, leaf, zeros_like_preserving_sharding(leaf))
 
     return jax.tree.map(_zero_leaf, tree, labels, is_leaf=_is_aux_leaf)
 
@@ -194,12 +199,16 @@ def _any_label_active(
 
 
 def _select_state_tree(active: jax.Array, new_tree: Any, old_tree: Any) -> Any:
+    active_b = jnp.asarray(active, dtype=jnp.bool_)
+
     def _select_leaf(old_leaf: Any, new_leaf: Any) -> Any:
         if _is_aux_leaf(old_leaf) or _is_aux_leaf(new_leaf):
             return new_leaf
         if not hasattr(old_leaf, "dtype") or not hasattr(new_leaf, "dtype"):
             return new_leaf
-        return jnp.where(active, new_leaf, _preserved_state_leaf(old_leaf, new_leaf))
+        return _select_scalar(
+            active_b, new_leaf, _preserved_state_leaf(old_leaf, new_leaf)
+        )
 
     return jax.tree.map(_select_leaf, old_tree, new_tree, is_leaf=_is_aux_leaf)
 

@@ -9,6 +9,7 @@ import jax
 import jax.numpy as jnp
 
 from auxinax._storage import (
+    _key_to_words,
     split_bf16_int8_add_update,
     split_bf16_int8_decode,
     split_bf16_int8_encode,
@@ -269,7 +270,7 @@ def split_bf16_params(
         fp32_params, is_leaf=_is_aux_leaf
     )
     if stochastic and entries:
-        keys = list(jax.random.split(cast(jax.Array, key), len(entries)))
+        keys = list(_key_to_words(jax.random.split(cast(jax.Array, key), len(entries))))
     else:
         keys = [None] * len(entries)
     keys_tree = jax.tree.unflatten(treedef, keys)
@@ -603,7 +604,11 @@ class _MasterStoragePolicy:
             if key is None:
                 raise ValueError(f"{caller}: stochastic rounding requires a PRNG key.")
             folded = _fold_partition_key(key, partition_axes)
-            leaf_keys = list(jax.random.split(folded, len(leaves))) if leaves else []
+            leaf_keys = (
+                list(_key_to_words(jax.random.split(folded, len(leaves))))
+                if leaves
+                else []
+            )
         else:
             leaf_keys = [None] * len(leaves)
         keys_tree = jax.tree.unflatten(treedef, leaf_keys)

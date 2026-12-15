@@ -19,6 +19,8 @@ from auxinax.utils import (
     _AUXINAX_SKIP_FILE_PREFIXES,
     _UNSET,
     _run_if,
+    _select_scalar,
+    _tree_inexact_all_finite,
     astype_preserving_sharding,
     with_reference_sharding,
     zeros_like_preserving_sharding,
@@ -2636,17 +2638,7 @@ def _updated_loss_scale_state(
 
 
 def _tree_all_finite(tree: Any) -> Any:
-    leaves = [
-        jnp.all(jnp.isfinite(leaf))
-        for leaf in jax.tree.leaves(tree, is_leaf=lambda x: x is None)
-        if leaf is not None and hasattr(leaf, "dtype")
-    ]
-    if not leaves:
-        return jnp.asarray(True)
-    finite = leaves[0]
-    for leaf_finite in leaves[1:]:
-        finite = jnp.logical_and(finite, leaf_finite)
-    return finite
+    return _tree_inexact_all_finite(tree, check_python_scalars=False)
 
 
 def _tree_zeros_like(tree: Any) -> Any:
@@ -2658,9 +2650,10 @@ def _tree_zeros_like(tree: Any) -> Any:
 
 
 def _select_tree(condition: Any, true_tree: Any, false_tree: Any) -> Any:
+    cond_b = jnp.asarray(condition, dtype=jnp.bool_)
     return jax.tree.map(
         lambda true_leaf, false_leaf: (
-            None if true_leaf is None else jnp.where(condition, true_leaf, false_leaf)
+            None if true_leaf is None else _select_scalar(cond_b, true_leaf, false_leaf)
         ),
         true_tree,
         false_tree,
@@ -3291,14 +3284,19 @@ def _commit_rng(
     if current is None or candidate is None:
         return current
 
-    def pick(condition, name):
-        return jnp.where(condition, getattr(candidate, name), getattr(current, name))
+    committed_b = jnp.asarray(committed, dtype=jnp.bool_)
+    applied_b = jnp.asarray(update_applied, dtype=jnp.bool_)
+
+    def pick(condition_b, name):
+        return _select_scalar(
+            condition_b, getattr(candidate, name), getattr(current, name)
+        )
 
     return RNGStreams(
-        forward=pick(committed, "forward"),
-        sam=pick(committed, "sam"),
-        stochastic_rounding=pick(update_applied, "stochastic_rounding"),
-        quantization=pick(committed, "quantization"),
+        forward=pick(committed_b, "forward"),
+        sam=pick(committed_b, "sam"),
+        stochastic_rounding=pick(applied_b, "stochastic_rounding"),
+        quantization=pick(committed_b, "quantization"),
     )
 
 

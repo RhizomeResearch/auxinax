@@ -28,7 +28,8 @@ single-file or multi-host array checkpoints.
     `ShardingPolicy`, `StateOffloadPolicy`, `LossBundle`, `OptimizerReport`, `OptimizerBundle`, `AccumulationState`,
     `LossScaleState`, `StepCounters`, `RNGStreams`, `FineTuneStepState`, `AveragingSourceView` (`[config.py:__all__]`,
     `[__init__.py:__all__]`), plus module `Literal` type aliases `ScheduleKind`, `StepCounter`, `NonFinitePolicy`,
-    `Normalization`, `SAMNorm`, `ParameterRounding`, `PrecisionMode`, and `OptimizerName` (`[config.py]`).
+    `Normalization`, `SAMNorm`, `ParameterRounding`, `PrecisionMode`, `StateCodecShorthand`, and `OptimizerName`
+    (`[config.py]`).
   - `DEFAULT_NO_DECAY_TAGS`, `FineTuneOptimizerRecipe`, `no_decay_rules`, `discriminative_adamw_rules`,
     `head_backbone_adamw`, `full_ft_adamw`, `partial_ft_adamw`, `linear_probe_adamw`, `lora_adamw` (with optional
     `eps=1e-6`), `adapters_adamw`, `prompts_adamw`, `bitfit_adamw`, `qat_group_rules`, `qat_adamw`,
@@ -259,9 +260,12 @@ single-file or multi-host array checkpoints.
   desynchronizing `counters.loss_scale_growth_step`), reset window-pending state only when the window actually closes
   (`next_microsteps == 0`) to stay aligned with `optimizer_state` on boundary candidate-overflow rollback, and honor
   `freeze_model_state_after_steps`. Step commits, `always_skip_nonfinite`, `freeze_groups`, `_LeafStateAggregator`, and
-  EMA/SWA updates select via `jnp.where` without top-level `jax.lax.cond` (and with zero `while` loops on
-  `accumulation.steps == 1` projected steps). Finiteness and acceptance require agreement across declared
-  parameter-partition axes (`[step.py:_agree_across_axes]`).
+  EMA/SWA updates select via `_select_scalar` (direct `jax.lax.select` when shapes and dtypes match, falling back to
+  `jnp.where`) without top-level `jax.lax.cond` (and with zero `while` loops on `accumulation.steps == 1` projected
+  steps), while finiteness guards (`always_skip_nonfinite`, `_tree_all_finite`) use `_tree_inexact_all_finite` to skip
+  non-inexact leaves (such as `int8` split residuals) at trace time and combine shape-cached `@jax.jit` checks via
+  `jnp.all(jnp.stack(...))`. Finiteness and acceptance require agreement across declared parameter-partition axes
+  (`[step.py:_agree_across_axes]`).
 
 - Checkpoint trust boundaries and schema compatibility (`[serialization.py:load_state_checkpoint]`,
   `[serialization.py:make_step_state_checkpoint]`, `[serialization.py:_compatibility_view]`,

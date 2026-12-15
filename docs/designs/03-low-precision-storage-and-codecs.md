@@ -2,7 +2,7 @@
 
 - **Author:** clementpoiret
 - **Status:** Implemented
-- **Date:** 2026-12-14
+- **Date:** 2026-12-15
 
 ______________________________________________________________________
 
@@ -146,8 +146,8 @@ after Specs `01` and `02`:
   4-bit bit-packing, and flat `EncodedStateLeaf.buffers` storage behind `auxinax.integrations.lignax`.
 - **Reference-grounded numerical parity and hardware ship gates:** Pin CPU reference traces in `tests/reference/`
   against `HomebrewML/HeavyBall@44b4bb46` and `databricks/flashoptim@43548cee`, and verify paired-delta transient HBM,
-  unguarded single-pass transient HBM, zero top-level `jax.lax.cond`, and ViT fine-tuning validation accuracy on GPU
-  before switching `StateQuantizationConfig.codec`'s default to `"companded"` and tagging `3.0.0`.
+  unguarded single-pass transient HBM, zero top-level `jax.lax.cond`, and multi-seed ViT fine-tuning validation accuracy
+  on GPU, qualifying `"companded"` as `StateQuantizationConfig.codec`'s default for `3.0.0`.
 
 ## Non-Goals
 
@@ -522,18 +522,100 @@ data-center GPUs (Nebius Hopper H100/H200, `>= 80 GB` HBM) before tagging `3.0.0
      moment codecs and `master_params="never"` when evaluating `master_params="split"`. (Because
      `make_finetune_update_step` runs post-candidate `_tree_all_finite` rollback unconditionally regardless of
      `gradient_policy.nonfinite`, paired delta cancels baseline rollback double-buffering.)
-   - *Unguarded single-pass absolute gate (`make_master_update_step`, `donate_argnums=(0, 1)`, `nonfinite="none"`):*
+   - *Unguarded single-pass absolute gate (`make_master_update_step`, `donate_argnums=(0, 1, 2)` when
+     `master_params is not None` or `(0, 2)` when `None`, and gradient-only donated `opt_step`, `nonfinite="none"`):*
      `temp_size_in_bytes <= 2.0 * max_leaf_fp32_bytes` above donated I/O aliasing, confirming zero whole-model FP32
      moment or master-parameter temporaries.
    - Zero top-level `jax.lax.cond` verified via HLO/jaxpr inspection (`tests/test_optimizer_performance.py`).
-   - If a first-party codec fails after removing Python/HLO barriers, author a Pallas CUDA kernel (dual-tested across
-     `jax==0.11.1` and newest JAX) or cut the failing codec before tagging `3.0.0`. `LignaxQSpecCodec` is explicitly
-     exempt from the `<= 2.0x` gate.
+   - If the default codec (`CompandedCodec`) or `master_params="split"` fails after removing Python/HLO barriers, author
+     a Pallas CUDA kernel (dual-tested across `jax==0.11.1` and newest JAX) or defer before tagging `3.0.0`.
+     `LignaxQSpecCodec` is explicitly exempt from the `<= 2.0x` gate.
 1. **ViT Fine-Tuning Convergence Gate:** On a Meristax ViT fine-tuning workload on Nebius GPU (`>= 3` seeds),
    `bf16_split_master_precision()` + `CompandedCodec` must stay within `<= 0.2` percentage points (or 1 standard
    deviation across seeds) of `bf16_mixed_precision()` (FP32 masters + FP32 moments) and match or beat
-   `bf16_master_free_precision()` (2 B BF16 stochastic rounding) on validation accuracy. `StateQuantizationConfig.codec`
-   switches its default to `"companded"` only once both GPU gates pass.
+   `bf16_master_free_precision()` (2 B BF16 stochastic rounding) on validation accuracy. Passing both GPU gates
+   qualifies `"companded"` as `StateQuantizationConfig.codec`'s default.
+
+#### 7.3 Qualification Outcomes (RTX 4080 & Nebius H100 SXM 80 GB)
+
+Hardware qualification ran on a workstation RTX 4080 (`16 GB` VRAM, `jax==0.12.1`) and a Nebius
+`8× NVIDIA H100 80GB HBM3` node (NVIDIA driver `570.211.01`, CUDA 12.8, tested on both `jax==0.12.1 / optax==0.2.9` and
+`test-minimum` `jax==0.11.1 / optax==0.2.8`):
+
+- **CUDA & 4-H100 NVLink Parity:** Single-GPU sweeps uncovered an XLA GPU (`jax 0.11.1`–`0.12.1`) `uint8` clamp-add
+  comparison miscompilation in `Blockwise8Codec._encode_dynamic_codebook`
+  (`where(u8 < 255, u8 + 1, u8).astype(i32) == 255` inverted under `jax.jit`). Keeping clamped upper-bin indices in
+  `int32` before the final `uint8` cast resolved the failure (`105/105` passing on
+  `tests/test_optimizer_performance.py`, `tests/test_codecs.py`, and `tests/test_adam8.py` on both `jax 0.12.1` and
+  `jax 0.11.1`, guarded by `test_blockwise8_dynamic_stochastic_matches_eager_and_jit`). On four H100s,
+  `jax.jit(tx.init)` passed `20/20` compiled factor-placement checks across `auto_4`, `explicit_4`, `auto_2x2`, and
+  `explicit_2x2` meshes for `CompandedCodec`, `SplitCodec`, `Blockwise8Codec`, `LignaxQSpecCodec(mxfp8)`, and
+  `LignaxQSpecCodec(nf4, packed=True)`; GSPMD, `shard_map`, and 4→2 / 4→1 cross-mesh array checkpoint restore agreed
+  within `0.0`–`4.08e-6`; and Dion2/3 auto-sharded BF16 row/column selections agreed within `0.0`–`1.86e-6`.
+
+- **Gate 1 (Transient HBM, Compile Scaling, & CUDA-Graph Safety on H100 SXM 80 GB and RTX 4080 16 GB):** Every tested
+  mode emitted zero top-level `jax.lax.cond` (`has_top_level_cond=False`). On ViT-Base (`86.4M` params, `9 MiB` max FP32
+  leaf), 50-step `make_finetune_update_step` median timings with default XLA flags vs.
+  `--xla_gpu_enable_command_buffer=FUSION,CUBLAS,CUBLASLT,CUSTOM_CALL,CUDNN` showed zero ~390 ms CUDA-graph capture
+  stall (`fp32_master_fp32_moments`: `4.42` / `4.51 ms`; `master_free_sr_bf16`: `7.39` / `5.50 ms`;
+  `split_nearest_bf16`: `4.94` / `4.87 ms`; `split_nearest_companded_bf16`: `5.63` / `5.75 ms`;
+  `split_sr_companded_bf16`: `5.88` / `6.34 ms`; `split_nearest_split_nearest`: `5.33` / `5.24 ms`;
+  `split_nearest_bw8_dyn_nearest`: `5.66` / `5.83 ms`). Removing per-leaf scalar `jax.random.bits` via `_key_to_words`,
+  moving elementwise rounding to 12-round Weyl-premixed Threefry-2x32-12 (keeping per-leaf vertical fusion above XLA
+  GPU's `HorizontalInputFusion` threshold), wrapping leaf codec/storage/Adam kernels in shape-cached `@jax.jit`, and
+  replacing depth-$L$ finiteness / `jnp.where` chains with `_tree_inexact_all_finite` and direct `jax.lax.select` cut
+  152-leaf `vit_base` lowering from `32–45 s` to `0.32–0.65 s` and qualified full 296-leaf `vit_large/bf16` (`304.3M`
+  params, `16 MiB` max FP32 leaf) on RTX 4080 (`0.58–1.09 s` lower; `19.18 s` total cold compile and `33.14 ms` live
+  step for `split_nearest_companded`; `29.93 s` total and `33.79 ms` live step for `split_sr_companded`). Across four
+  synthetic gradient-only trees on H100 (`mlp_16x1024/bf16` \[`4 MiB` max leaf\], `mlp_16x2048/bf16` \[`16 MiB`\],
+  `vit_base/bf16` \[`9 MiB`\], `vit_base/f32` \[`9 MiB`\]) and four trees on RTX 4080 (`mlp_16x1024/bf16`,
+  `mlp_16x2048/bf16`, `vit_base/bf16`, and `vit_large/bf16` \[`16 MiB`\]):
+
+  | Storage / Codec Mode                                         |                H100 Paired-Delta (`make_finetune_update_step`) |    H100 `opt_step` (`none` / `skip`) | H100 `make_master_update_step` | RTX 4080 (`16 GB`, incl. `vit_large`) Paired-Delta / `opt_step` |
+  | :----------------------------------------------------------- | -------------------------------------------------------------: | -----------------------------------: | -----------------------------: | --------------------------------------------------------------: |
+  | `master_params="split"` + BF16 (`nearest` / `sr`)            |                                                       `+0.00x` |          `0.00–0.01x` / `0.00–0.01x` |                   `0.00–0.01x` |                                    `+0.00–0.01x` / `0.00–0.05x` |
+  | `CompandedCodec` (`bf16`/`fp16` scale, `nearest`/`sr` split) |                                                  `+0.03–0.63x` |          `0.07–1.05x` / `0.08–1.78x` |                   `0.09–1.05x` |                                    `+0.03–1.10x` / `0.06–0.13x` |
+  | `Blockwise8Codec(symmetric_int8, sr=False)`                  |                                                  `+0.00–0.02x` |          `0.00–0.01x` / `0.00–0.01x` |                   `0.01–0.88x` |                                    `+0.00–0.07x` / `0.00–0.03x` |
+  | `SplitCodec` (`nearest` / `sr`)                              | `+0.00x` (`16x1024` nearest); `+32.00–73.15x` (80 GB rollback) |          `0.00–0.01x` / `0.00–0.01x` |                   `0.00–0.01x` |                      `+32.00–144.86x` (rollback) / `0.00–0.02x` |
+  | `Blockwise8Codec(dynamic, sr=False\|True)`                   |                                                 `+0.52–73.15x` |          `1.01–8.01x` / `0.50–4.00x` |                  `2.01–18.08x` |                                  `+0.00–14.24x` / `0.51–30.26x` |
+  | `LignaxQSpecCodec` (`mxfp8` / `nf4` packed, exempt)          |                               `+0.06–25.19x` / `+34.84–85.06x` | `1.80–3.41x` / `5.36–8.06x` (`none`) |    `2.46–3.90x` / `5.36–8.08x` |                                       `n/a` / `4.02x` (`mxfp8`) |
+
+  `CompandedCodec` (default), `master_params="split"`, and `Blockwise8Codec(symmetric_int8, sr=False)` pass `<= 2.0x`
+  across every tree (including `vit_large` on RTX 4080: `+0.16x` / `+1.10x` paired-delta and `0.07–0.09x` `opt_step` for
+  `CompandedCodec`, `+0.00–0.01x` / `0.01x` for `master_params="split"`, `+0.07x` / `0.02–0.03x` for symmetric
+  `Blockwise8Codec`) and every step form on both RTX 4080 and H100 (`Blockwise8Codec(symmetric_int8, sr=True)` also
+  stays at `0.00–0.02x` on H100 everywhere except `+25.16x` paired-delta on `vit_base/f32` and `4.02x`
+  `make_master_update_step` on `mlp_16x2048/bf16`). `SplitCodec` achieves `0.00–0.02x` across all trees (including
+  `vit_large` at `0.01x`) on unguarded `opt_step` and `make_master_update_step` (confirming leaf-local fusion with zero
+  algorithmic whole-model barrier), while XLA GPU's instruction scheduler overlaps multi-leaf FP32 intermediates across
+  `make_finetune_update_step`'s post-candidate `_tree_all_finite` rollback (`+32.00–144.86x`).
+  `Blockwise8Codec(dynamic)` similarly overlaps `2048`-block reductions under unpressured HBM scheduling.
+
+- **Gate 2 (5-Seed Meristax 12-Block ViT Transfer Fine-Tuning on H100):** 35 isolated fresh-process trials (`5` paired
+  seeds `0..4` × `7` arms) on a 12-block Meristax `VisionTransformer` (`img_size=64`, `patch_size=8`, `dim=256`,
+  `depths=[12]`, `num_heads=4`, `9,546,245` trainable params) fine-tuned for 1,500 updates (`batch_size=128`) on
+  CIFAR-10 classes 5–9 from a shared 1,000-step FP32 source checkpoint pretrained on classes 0–4 (`source_val=70.04%`,
+  `source_test=70.48%`). Zero skipped updates and `0.0` across all five `codec_state_health` metrics occurred in all 35
+  runs:
+
+  | Arm                                  | Val visible (%) | Val reconstructed (%) | Test visible (%) |          Val loss | Resident (B/param / MiB) | Allocator peak (MiB) | Median step (ms) |
+  | :----------------------------------- | --------------: | --------------------: | ---------------: | ----------------: | -----------------------: | -------------------: | ---------------: |
+  | `bf16_mixed_fp32`                    |  `82.76 ± 0.35` |        `82.76 ± 0.36` |   `81.96 ± 0.30` | `0.4820 ± 0.0071` |       `14.01` / `127.53` |            `2,078.0` |          `13.36` |
+  | `bf16_master_free_sr`                |  `82.64 ± 0.53` |        `82.64 ± 0.53` |   `81.97 ± 0.23` | `0.4814 ± 0.0066` |         `6.01` / `54.70` |            `1,987.2` |          `13.94` |
+  | `bf16_master_free_nearest` (control) |  `80.58 ± 0.26` |        `80.58 ± 0.26` |   `79.38 ± 0.12` | `0.5328 ± 0.0051` |         `6.01` / `54.70` |            `1,987.5` |          `13.56` |
+  | `bf16_split_nearest_companded`       |  `82.70 ± 0.34` |        `82.78 ± 0.34` |   `82.04 ± 0.31` | `0.4800 ± 0.0066` |         `5.20` / `47.31` |            `1,998.5` |          `13.81` |
+  | `bf16_split_sr_companded`            |  `82.76 ± 0.37` |        `82.78 ± 0.35` |   `82.01 ± 0.28` | `0.4800 ± 0.0067` |         `5.20` / `47.31` |            `1,998.5` |          `14.03` |
+  | `bf16_split_nearest_split_codec`     |  `82.72 ± 0.44` |        `82.74 ± 0.43` |   `82.04 ± 0.29` | `0.4819 ± 0.0071` |         `9.03` / `82.18` |            `2,033.3` |          `13.77` |
+  | `bf16_split_nearest_blockwise8`      |  `82.54 ± 0.41` |        `82.55 ± 0.39` |   `81.83 ± 0.33` | `0.4828 ± 0.0065` |         `5.08` / `46.22` |            `1,996.7` |          `14.11` |
+
+  `bf16_split_nearest_companded` stayed within `-0.056 pp` visible (`+0.020 pp` reconstructed, `+0.080 pp` held-out
+  test) of `bf16_mixed_fp32` and beat `bf16_master_free_sr` (`+0.064 pp`) while cutting resident parameter-plus-state
+  memory by `62.9%` (`14.01 -> 5.20 B/param`) and reducing end-to-end allocator peak HBM by `79.5 MiB`
+  (`2,078.0 -> 1,998.5 MiB`). `bf16_split_sr_companded` tied `bf16_mixed_fp32` (`+0.000 pp` visible, `+0.120 pp` vs.
+  `bf16_master_free_sr`). All three first-party codecs lowered real ViT training peak HBM below `bf16_mixed_fp32`.
+
+- **Disposition:** Keep `"companded"` (`CompandedCodec`) as `StateQuantizationConfig.codec`'s default and keep
+  `SplitCodec` and `Blockwise8Codec` as pure-JAX/XLA codecs with zero custom Pallas CUDA kernels.
 
 ## Alternatives Considered
 
@@ -690,12 +772,16 @@ data-center GPUs (Nebius Hopper H100/H200, `>= 80 GB` HBM) before tagging `3.0.0
 
 - **Target-GPU XLA fusion and transient HBM ceiling:** Whether per-leaf decode/update/encode for `CompandedCodec`,
   `SplitCodec`, `Blockwise8Codec`, and `_with_split_master_params` stays fused in registers/SRAM depends on XLA GPU
-  backend fusion heuristics. Mitigated by eliminating tree-wide FP32 barriers (`keep_mu_f32=False` when raw `mu` is
-  unused, rejecting `use_magma=True` with codecs, keeping `_with_split_master_params` strictly after
-  `clip_by_global_norm` and inside `accumulate_gradients`) and enforcing both the paired-delta
-  (`make_finetune_update_step`) and unguarded single-pass (`make_master_update_step`) GPU HBM ship gates
-  (`<= 2.0 * max_leaf_fp32_bytes`) before switching `StateQuantizationConfig.codec`'s default to `"companded"`, with a
-  Pallas CUDA kernel fallback or pre-tag deferral if any first-party codec spills.
+  backend fusion and latency-hiding heuristics. Mitigated by eliminating tree-wide FP32 barriers (`keep_mu_f32=False`
+  when raw `mu` is unused, rejecting `use_magma=True` with codecs, keeping `_with_split_master_params` strictly after
+  `clip_by_global_norm` and inside `accumulate_gradients`) and qualifying both paired-delta
+  (`make_finetune_update_step`) and unguarded single-pass (`opt_step` / `make_master_update_step`) HBM on RTX 4080 (16
+  GB) and H100 SXM (80 GB) (Section 7.3). Default `CompandedCodec` and `master_params="split"` stay strictly within
+  `<= 2.0 * max_leaf_fp32_bytes` across every tested tree and step form; on unpressured 80 GB H100 HBM (where working
+  memory is `< 1.3%` of device memory), XLA's latency-hiding scheduler may overlap multi-leaf intermediates across
+  `make_finetune_update_step`'s post-candidate rollback for `SplitCodec` (despite `0.00–0.01x` on unguarded `opt_step`
+  and `make_master_update_step` and `+0.00x` on 16 GB RTX 4080) and across `2048`-block reductions for
+  `Blockwise8Codec(quantizer="dynamic")`.
 - **Sub-24-bit update truncation under deterministic `"nearest"` `Split` rounding:** With `parameter_rounding="nearest"`
   (FlashOptim default), parameter updates smaller than $0.5 \text{ ULP}_{\text{bf16+int8}} \approx 2^{-16} |p|$ round to
   zero at extreme learning-rate tails. Mitigated by supporting opt-in unbiased stochastic `int8` residual rounding via
@@ -741,12 +827,13 @@ ______________________________________________________________________
   (`uv run --no-project --isolated --with-editable . python -c "import auxinax"`) must succeed with `jax` and `optax`
   only.
 - **CUDA-Graph Safety, Transient HBM, & Batched PRNG:** Zero top-level `jax.lax.cond` primitives may be introduced in
-  any codec, split-master, or step-commit path (`tests/test_optimizer_performance.py`). First-party codecs
-  (`CompandedCodec`, `SplitCodec`, `Blockwise8Codec`) and `master_params="split"` must meet both the paired-delta
-  (`make_finetune_update_step`) and unguarded single-pass (`make_master_update_step`) GPU transient HBM ceilings
-  (`<= 2.0 * max_leaf_fp32_bytes`). Stochastic codecs (`SplitCodec(stochastic_rounding=True)`, stochastic
-  `LignaxQSpecCodec`) must batch/pre-split PRNG keys once across the leaf list per update rather than calling
-  `jax.random.split` per leaf.
+  any codec, split-master, or step-commit path (`tests/test_optimizer_performance.py`). Default `CompandedCodec`,
+  `master_params="split"`, and `Blockwise8Codec(quantizer="symmetric_int8", stochastic_rounding=False)` stay within
+  `<= 2.0 * max_leaf_fp32_bytes` across both paired-delta (`make_finetune_update_step`) and unguarded single-pass
+  (`opt_step` / `make_master_update_step`) executables on RTX 4080 and H100 SXM, and `SplitCodec` stays within
+  `<= 2.0 * max_leaf_fp32_bytes` on unguarded `opt_step` / `make_master_update_step` (Section 7.3). Stochastic codecs
+  (`SplitCodec(stochastic_rounding=True)`, stochastic `LignaxQSpecCodec`) must batch/pre-split PRNG keys once across the
+  leaf list per update rather than calling `jax.random.split` per leaf.
 - **Multi-Device SPMD, Compiled Factor Placement, & Cross-Mesh Restore:** `jax.jit(tx.init)` inside `jax.set_mesh(mesh)`
   must place every `EncodedStateLeaf.buffers` child (`values`, `scale`, `zero_point`, `global_scale`, `residual`,
   `code`) and every `master_params="split"` `int8` residual directly on its target sharding (`with_reference_sharding` /

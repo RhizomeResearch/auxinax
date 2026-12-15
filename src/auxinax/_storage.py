@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 from typing import Any, cast
 
 import jax
@@ -30,12 +31,42 @@ def _needs_bf16_stochastic_key(
     return bool(stochastic and jnp.dtype(target_dtype) == jnp.dtype(jnp.bfloat16))
 
 
+_THREEFRY2X32_ROUNDS = 12
 _THREEFRY2X32_ROTS: tuple[int, ...] = (13, 15, 26, 6, 17, 29, 16, 24)
 _THREEFRY2X32_PARITY = 0x1BD11BDA
+_THREEFRY2X32_WEYL0 = 0x9E3779B9
+_THREEFRY2X32_WEYL1 = 0xBB67AE85
+
+
+def _key_to_words(key: jax.Array) -> jax.Array:
+    """Extract ``uint32`` ``(..., 2)`` words from a single or batched PRNG key.
+
+    Avoids per-leaf scalar 20-round ``jax.random.bits`` kernels for Threefry
+    and RBG keys while remaining bit-identical between batched ``split``
+    outputs and individual indexed child keys. Already-unwrapped ``uint32``
+    word pairs pass through unchanged.
+    """
+    is_typed = jax.dtypes.issubdtype(key.dtype, jax.dtypes.prng_key)
+    raw = jax.random.key_data(key) if is_typed else jnp.asarray(key, dtype=jnp.uint32)
+    if raw.ndim >= 1 and raw.shape[-1] == 2:
+        return raw
+    if raw.ndim >= 1 and raw.shape[-1] == 4:
+        return jax.lax.bitwise_xor(raw[..., :2], raw[..., 2:])
+    if is_typed:
+        if key.ndim == 0:
+            return jax.random.bits(key, (2,), dtype=jnp.uint32)
+        flat = jax.vmap(lambda k: jax.random.bits(k, (2,), dtype=jnp.uint32))(
+            key.reshape((-1,))
+        )
+        return flat.reshape((*key.shape, 2))
+    raise ValueError(f"Unsupported PRNG key shape {key.shape!r} / dtype {key.dtype!r}.")
 
 
 def _rotl32(x: jax.Array, bits: int) -> jax.Array:
-    return (x << jnp.uint32(bits)) | (x >> jnp.uint32(32 - bits))
+    return jax.lax.bitwise_or(
+        jax.lax.shift_left(x, jnp.uint32(bits)),
+        jax.lax.shift_right_logical(x, jnp.uint32(32 - bits)),
+    )
 
 
 def _explicit_iota_sharding(like: Any, shape: tuple[int, ...]) -> Any:
@@ -58,83 +89,95 @@ def _explicit_iota_sharding(like: Any, shape: tuple[int, ...]) -> Any:
     return None
 
 
-def _elementwise_threefry_u32_impl(
-    key: jax.Array,
+def _threefry_u32_from_words_impl(
+    key_words: jax.Array,
     shape: tuple[int, ...],
     out_sharding: Any = None,
 ) -> jax.Array:
-    """Elementwise 20-round Threefry-2x32 ``uint32`` generator avoiding XLA CSE fusion.
+    """Elementwise 12-round Weyl-premixed Threefry-2x32-12 ``uint32`` generator.
 
     JAX's ``jax.random.bits`` / ``uniform`` / ``bernoulli`` split counters in
     half via ``iota_2x32_shape`` and ``concatenate``. Across many equal-shaped
     leaves, XLA GPU CSEs that counter array and horizontally fuses the rounding
     epilogues across leaves, pinning O(L) FP32 temporaries live in HBM.
-    Computing per-element Threefry-2x32 directly from leaf-keyed
-    ``broadcasted_iota`` keeps every stochastic rounding step fused inside its
-    own leaf kernel at O(max_leaf) transient HBM while remaining bit-exact
+    Computing per-element Threefry-2x32-12 (the BigCrush-passing 12-round
+    variant) directly from leaf-keyed ``broadcasted_iota`` inside a
+    shape-cached JIT kernel keeps every stochastic rounding step above XLA
+    GPU's horizontal-fusion instruction threshold (avoiding the >10x multi-leaf
+    mega-fusion seen at <12 rounds on 4-9 MiB tensors) so each leaf stays
+    vertically fused at O(max_leaf) transient HBM while remaining bit-exact
     across 1-device and multi-device Auto/Explicit meshes (and natively sharded
     at source under ``AxisType.Explicit`` via ``out_sharding``).
     """
-    if len(shape) == 0:
-        return jax.random.bits(key, (), dtype=jnp.uint32)
     if 0 in shape:
         return jnp.zeros(shape, dtype=jnp.uint32, out_sharding=out_sharding)
 
-    k = jax.random.bits(key, (2,), dtype=jnp.uint32)
-    k0, k1 = k[0], k[1]
+    k0 = jax.lax.bitwise_xor(key_words[0], jnp.uint32(_THREEFRY2X32_WEYL0))
+    k1 = jax.lax.bitwise_xor(key_words[1], jnp.uint32(_THREEFRY2X32_WEYL1))
 
-    # Partition axes into two balanced uint32 lanes; adding k0/k1 on the first
-    # axis prevents XLA CSE of coordinate arithmetic across equal-shaped leaves.
-    left_axes: list[int] = []
-    right_axes: list[int] = []
-    left_prod = 1
-    right_prod = 1
-    for ax_i, dim in enumerate(shape):
-        if left_prod <= right_prod:
-            left_axes.append(ax_i)
-            left_prod *= dim
-        else:
-            right_axes.append(ax_i)
-            right_prod *= dim
-
-    x0 = (
-        jax.lax.broadcasted_iota(
-            jnp.uint32, shape, left_axes[0], out_sharding=out_sharding
-        )
-        + k0
-    )
-    for ax_i in left_axes[1:]:
-        x0 = x0 * jnp.uint32(shape[ax_i] & 0xFFFFFFFF) + jax.lax.broadcasted_iota(
-            jnp.uint32, shape, ax_i, out_sharding=out_sharding
-        )
-    if right_axes:
-        x1 = (
-            jax.lax.broadcasted_iota(
-                jnp.uint32, shape, right_axes[0], out_sharding=out_sharding
-            )
-            + k1
-        )
-        for ax_i in right_axes[1:]:
-            x1 = x1 * jnp.uint32(shape[ax_i] & 0xFFFFFFFF) + jax.lax.broadcasted_iota(
-                jnp.uint32, shape, ax_i, out_sharding=out_sharding
-            )
+    if len(shape) == 0:
+        x0, x1 = k0, k1
     else:
-        x1 = k1
+        # Partition axes into two balanced uint32 lanes; adding k0/k1 on the first
+        # axis prevents XLA CSE of coordinate arithmetic across equal-shaped leaves.
+        left_axes: list[int] = []
+        right_axes: list[int] = []
+        left_prod = 1
+        right_prod = 1
+        for ax_i, dim in enumerate(shape):
+            if left_prod <= right_prod:
+                left_axes.append(ax_i)
+                left_prod *= dim
+            else:
+                right_axes.append(ax_i)
+                right_prod *= dim
 
-    k2 = k0 ^ k1 ^ jnp.uint32(_THREEFRY2X32_PARITY)
+        x0 = jax.lax.add(
+            jax.lax.broadcasted_iota(
+                jnp.uint32, shape, left_axes[0], out_sharding=out_sharding
+            ),
+            k0,
+        )
+        for ax_i in left_axes[1:]:
+            x0 = jax.lax.add(
+                jax.lax.mul(x0, jnp.uint32(shape[ax_i] & 0xFFFFFFFF)),
+                jax.lax.broadcasted_iota(
+                    jnp.uint32, shape, ax_i, out_sharding=out_sharding
+                ),
+            )
+        if right_axes:
+            x1 = jax.lax.add(
+                jax.lax.broadcasted_iota(
+                    jnp.uint32, shape, right_axes[0], out_sharding=out_sharding
+                ),
+                k1,
+            )
+            for ax_i in right_axes[1:]:
+                x1 = jax.lax.add(
+                    jax.lax.mul(x1, jnp.uint32(shape[ax_i] & 0xFFFFFFFF)),
+                    jax.lax.broadcasted_iota(
+                        jnp.uint32, shape, ax_i, out_sharding=out_sharding
+                    ),
+                )
+        else:
+            x1 = jax.lax.broadcast_in_dim(k1, shape, (), out_sharding=out_sharding)
+
+    k2 = jax.lax.bitwise_xor(
+        jax.lax.bitwise_xor(k0, k1), jnp.uint32(_THREEFRY2X32_PARITY)
+    )
     ks = (k0, k1, k2)
-    for round_idx in range(20):
-        x0 = x0 + x1
-        x1 = _rotl32(x1, _THREEFRY2X32_ROTS[round_idx & 7]) ^ x0
+    for round_idx in range(_THREEFRY2X32_ROUNDS):
+        x0 = jax.lax.add(x0, x1)
+        x1 = jax.lax.bitwise_xor(_rotl32(x1, _THREEFRY2X32_ROTS[round_idx & 7]), x0)
         if (round_idx + 1) % 4 == 0:
             inj = (round_idx + 1) // 4
-            x0 = x0 + ks[inj % 3]
-            x1 = x1 + ks[(inj + 1) % 3] + jnp.uint32(inj)
+            x0 = jax.lax.add(x0, ks[inj % 3])
+            x1 = jax.lax.add(jax.lax.add(x1, ks[(inj + 1) % 3]), jnp.uint32(inj))
     return x0
 
 
-_elementwise_threefry_u32_jit = jax.jit(
-    _elementwise_threefry_u32_impl, static_argnums=(1, 2)
+_threefry_u32_from_words_jit = jax.jit(
+    _threefry_u32_from_words_impl, static_argnums=(1, 2)
 )
 
 
@@ -144,11 +187,26 @@ def _elementwise_threefry_u32(
     *,
     like: Any = None,
 ) -> jax.Array:
-    """Dispatch inline during tracing and via a cached JIT kernel in eager mode."""
+    """Return elementwise ``uint32`` Threefry-2x32 samples via a shape-cached JIT kernel."""
     out_sharding = _explicit_iota_sharding(like, shape)
-    if not isinstance(like, jax.core.Tracer) and not isinstance(key, jax.core.Tracer):
-        return _elementwise_threefry_u32_jit(key, shape, out_sharding)
-    return _elementwise_threefry_u32_impl(key, shape, out_sharding)
+    return _threefry_u32_from_words_jit(_key_to_words(key), shape, out_sharding)
+
+
+def _uniform_f32_from_words_impl(
+    key_words: jax.Array,
+    shape: tuple[int, ...],
+    out_sharding: Any = None,
+) -> jax.Array:
+    bits = _threefry_u32_from_words_impl(key_words, shape, out_sharding)
+    u = jax.lax.bitwise_or(
+        jax.lax.shift_right_logical(bits, jnp.uint32(9)), jnp.uint32(0x3F800000)
+    )
+    return jax.lax.sub(jax.lax.bitcast_convert_type(u, jnp.float32), jnp.float32(1.0))
+
+
+_uniform_f32_from_words_jit = jax.jit(
+    _uniform_f32_from_words_impl, static_argnums=(1, 2)
+)
 
 
 def _elementwise_uniform_f32(
@@ -158,9 +216,32 @@ def _elementwise_uniform_f32(
     like: Any = None,
 ) -> jax.Array:
     """Return elementwise ``float32`` samples in ``[0, 1)`` using Threefry-2x32."""
-    bits = _elementwise_threefry_u32(key, shape, like=like)
-    u = (bits >> jnp.uint32(9)) | jnp.uint32(0x3F800000)
-    return jax.lax.bitcast_convert_type(u, jnp.float32) - jnp.float32(1.0)
+    out_sharding = _explicit_iota_sharding(like, shape)
+    return _uniform_f32_from_words_jit(_key_to_words(key), shape, out_sharding)
+
+
+@partial(jax.jit, static_argnums=(2,))
+def _stochastic_round_bf16_from_words_jit(
+    x: jax.Array,
+    key_words: jax.Array,
+    out_sharding: Any = None,
+) -> jax.Array:
+    x_f32 = x.astype(jnp.float32)
+    noise = jax.lax.bitwise_and(
+        _threefry_u32_from_words_impl(key_words, x_f32.shape, out_sharding),
+        jnp.uint32(0xFFFF),
+    )
+    x_u32 = jax.lax.bitcast_convert_type(x_f32, jnp.uint32)
+    abs_u32 = jax.lax.bitwise_and(x_u32, jnp.uint32(0x7FFFFFFF))
+    is_special = jax.lax.ge(abs_u32, jnp.uint32(0x7F800000))
+    noise = jax.lax.select(is_special, jax.lax.full_like(noise, jnp.uint32(0)), noise)
+    x_u32 = jax.lax.select(
+        jax.lax.gt(abs_u32, jnp.uint32(0x7F800000)),
+        jax.lax.bitwise_or(x_u32, jnp.uint32(0x00400000)),
+        x_u32,
+    )
+    rounded = jax.lax.bitwise_and(jax.lax.add(x_u32, noise), jnp.uint32(0xFFFF0000))
+    return jax.lax.bitcast_convert_type(rounded, jnp.float32).astype(jnp.bfloat16)
 
 
 def _stochastic_round_bf16(x: jax.Array, key: jax.Array) -> jax.Array:
@@ -182,17 +263,8 @@ def _stochastic_round_bf16(x: jax.Array, key: jax.Array) -> jax.Array:
     if x.dtype == jnp.bfloat16:
         return x
 
-    x_f32 = x.astype(jnp.float32)
-    noise = _elementwise_threefry_u32(key, x_f32.shape, like=x_f32) & jnp.uint32(0xFFFF)
-    x_u32 = jax.lax.bitcast_convert_type(x_f32, jnp.uint32)
-    abs_u32 = x_u32 & jnp.uint32(0x7FFFFFFF)
-    is_special = abs_u32 >= jnp.uint32(0x7F800000)
-    noise = jnp.where(is_special, jnp.uint32(0), noise)
-    x_u32 = jnp.where(
-        abs_u32 > jnp.uint32(0x7F800000), x_u32 | jnp.uint32(0x00400000), x_u32
-    )
-    rounded = (x_u32 + noise) & jnp.uint32(0xFFFF0000)
-    return jax.lax.bitcast_convert_type(rounded, jnp.float32).astype(jnp.bfloat16)
+    out_sharding = _explicit_iota_sharding(x, x.shape)
+    return _stochastic_round_bf16_from_words_jit(x, _key_to_words(key), out_sharding)
 
 
 def _store_float_leaf(
@@ -292,6 +364,56 @@ def _scale_up_daz_safe(x: jax.Array, s: jax.Array) -> jax.Array:
     return jnp.where(is_sub, sub_scaled, _scale_by_exp2(x, s))
 
 
+def _split_bf16_int8_encode_impl(
+    x_f32: jax.Array,
+    *,
+    key_words: jax.Array | None,
+    out_sharding: Any = None,
+) -> tuple[jax.Array, jax.Array]:
+    x = jnp.asarray(x_f32, dtype=jnp.float32)
+    bf16_hi = x.astype(jnp.bfloat16)
+    hi_f32 = _widen_bf16_exact(bf16_hi)
+    finite = jnp.isfinite(hi_f32)
+    ls = _half_shifted_log_ulp(bf16_hi)
+
+    # Scale both operands into [0, 512) before subtracting so small normal and
+    # subnormal values do not flush residuals to zero under FTZ/DAZ.
+    x_safe = jnp.where(finite, x, jnp.float32(0.0))
+    hi_safe = jnp.where(finite, hi_f32, jnp.float32(0.0))
+    residual_scaled = _scale_up_daz_safe(x_safe, -ls) - _scale_up_daz_safe(hi_safe, -ls)
+    z = jnp.clip(residual_scaled, -1.0, 1.0) * jnp.float32(127.0)
+
+    if key_words is not None:
+        u = _uniform_f32_from_words_impl(key_words, z.shape, out_sharding)
+        floor_z = jnp.floor(z)
+        frac = z - floor_z
+        q_f32 = floor_z + (u < frac).astype(jnp.float32)
+    else:
+        q_f32 = jnp.sign(z) * jnp.floor(jnp.abs(z) + jnp.float32(0.5))
+
+    q_clipped = jnp.clip(q_f32, -127.0, 127.0)
+    int8_lo = jnp.where(finite, q_clipped, jnp.float32(0.0)).astype(jnp.int8)
+    return bf16_hi, int8_lo
+
+
+@jax.jit
+def _split_bf16_int8_encode_nearest_kernel(
+    x_f32: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    return _split_bf16_int8_encode_impl(x_f32, key_words=None)
+
+
+@partial(jax.jit, static_argnums=(2,))
+def _split_bf16_int8_encode_sr_kernel(
+    x_f32: jax.Array,
+    key_words: jax.Array,
+    out_sharding: Any = None,
+) -> tuple[jax.Array, jax.Array]:
+    return _split_bf16_int8_encode_impl(
+        x_f32, key_words=key_words, out_sharding=out_sharding
+    )
+
+
 def split_bf16_int8_encode(
     x_f32: jax.Array,
     *,
@@ -312,39 +434,17 @@ def split_bf16_int8_encode(
         )
 
     x = jnp.asarray(x_f32, dtype=jnp.float32)
-    bf16_hi = x.astype(jnp.bfloat16)
-    hi_f32 = _widen_bf16_exact(bf16_hi)
-    finite = jnp.isfinite(hi_f32)
-    ls = _half_shifted_log_ulp(bf16_hi)
-
-    # Scale both operands into [0, 512) before subtracting so small normal and
-    # subnormal values do not flush residuals to zero under FTZ/DAZ.
-    x_safe = jnp.where(finite, x, jnp.float32(0.0))
-    hi_safe = jnp.where(finite, hi_f32, jnp.float32(0.0))
-    residual_scaled = _scale_up_daz_safe(x_safe, -ls) - _scale_up_daz_safe(hi_safe, -ls)
-    z = jnp.clip(residual_scaled, -1.0, 1.0) * jnp.float32(127.0)
-
     if stochastic:
-        u = _elementwise_uniform_f32(cast(jax.Array, key), z.shape, like=z)
-        floor_z = jnp.floor(z)
-        frac = z - floor_z
-        q_f32 = floor_z + (u < frac).astype(jnp.float32)
+        out_sharding = _explicit_iota_sharding(x_f32, x.shape)
+        bf16_hi, int8_lo = _split_bf16_int8_encode_sr_kernel(
+            x, _key_to_words(cast(jax.Array, key)), out_sharding
+        )
     else:
-        q_f32 = jnp.sign(z) * jnp.floor(jnp.abs(z) + jnp.float32(0.5))
-
-    q_clipped = jnp.clip(q_f32, -127.0, 127.0)
-    int8_lo = jnp.where(finite, q_clipped, jnp.float32(0.0)).astype(jnp.int8)
+        bf16_hi, int8_lo = _split_bf16_int8_encode_nearest_kernel(x)
     return _with_sharding(bf16_hi, x_f32), _with_sharding(int8_lo, x_f32)
 
 
-def split_bf16_int8_decode(bf16_hi: jax.Array, int8_lo: jax.Array) -> jax.Array:
-    """Decode ``(bf16_hi, int8_lo)`` back to 24-bit FP32 via exact integer bit math.
-
-    Operates purely on IEEE-754 sign-magnitude bit patterns so subnormal values
-    (down to ``2^-149``) never flush under CPU/GPU DAZ/FTZ and the op count stays
-    small enough for XLA GPU to rematerialize ``SplitCodec`` moments across
-    ``make_finetune_update_step``'s finite-update barrier without FP32 HBM spills.
-    """
+def _split_bf16_int8_decode_impl(bf16_hi: jax.Array, int8_lo: jax.Array) -> jax.Array:
     hi_u32 = jax.lax.bitcast_convert_type(bf16_hi, jnp.uint16).astype(
         jnp.uint32
     ) << jnp.uint32(16)
@@ -374,7 +474,51 @@ def split_bf16_int8_decode(bf16_hi: jax.Array, int8_lo: jax.Array) -> jax.Array:
         jnp.uint32
     )
     res_u32 = jnp.where(mag < jnp.int32(0x7F800000), out_u32, hi_u32)
-    return _with_sharding(jax.lax.bitcast_convert_type(res_u32, jnp.float32), bf16_hi)
+    return jax.lax.bitcast_convert_type(res_u32, jnp.float32)
+
+
+@jax.jit
+def _split_bf16_int8_decode_kernel(bf16_hi: jax.Array, int8_lo: jax.Array) -> jax.Array:
+    return _split_bf16_int8_decode_impl(bf16_hi, int8_lo)
+
+
+def split_bf16_int8_decode(bf16_hi: jax.Array, int8_lo: jax.Array) -> jax.Array:
+    """Decode ``(bf16_hi, int8_lo)`` back to 24-bit FP32 via exact integer bit math.
+
+    Operates purely on IEEE-754 sign-magnitude bit patterns so subnormal values
+    (down to ``2^-149``) never flush under CPU/GPU DAZ/FTZ and the op count stays
+    small enough for XLA GPU to rematerialize ``SplitCodec`` moments across
+    ``make_finetune_update_step``'s finite-update barrier without FP32 HBM spills.
+    """
+    return _with_sharding(_split_bf16_int8_decode_kernel(bf16_hi, int8_lo), bf16_hi)
+
+
+@jax.jit
+def _split_bf16_int8_add_update_nearest_kernel(
+    bf16_hi: jax.Array,
+    int8_lo: jax.Array,
+    delta: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    updated = _split_bf16_int8_decode_impl(bf16_hi, int8_lo) + jnp.asarray(
+        delta, dtype=jnp.float32
+    )
+    return _split_bf16_int8_encode_impl(updated, key_words=None)
+
+
+@partial(jax.jit, static_argnums=(4,))
+def _split_bf16_int8_add_update_sr_kernel(
+    bf16_hi: jax.Array,
+    int8_lo: jax.Array,
+    delta: jax.Array,
+    key_words: jax.Array,
+    out_sharding: Any = None,
+) -> tuple[jax.Array, jax.Array]:
+    updated = _split_bf16_int8_decode_impl(bf16_hi, int8_lo) + jnp.asarray(
+        delta, dtype=jnp.float32
+    )
+    return _split_bf16_int8_encode_impl(
+        updated, key_words=key_words, out_sharding=out_sharding
+    )
 
 
 def split_bf16_int8_add_update(
@@ -386,8 +530,17 @@ def split_bf16_int8_add_update(
     key: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Leaf-local decode -> FP32 add -> re-encode for split BF16+INT8 storage."""
-    updated = split_bf16_int8_decode(bf16_hi, int8_lo) + jnp.asarray(
-        delta, dtype=jnp.float32
-    )
-    next_hi, next_lo = split_bf16_int8_encode(updated, stochastic=stochastic, key=key)
+    if stochastic and key is None:
+        raise ValueError(
+            "split_bf16_int8_encode requires a PRNG key when stochastic=True."
+        )
+    if stochastic:
+        out_sharding = _explicit_iota_sharding(bf16_hi, bf16_hi.shape)
+        next_hi, next_lo = _split_bf16_int8_add_update_sr_kernel(
+            bf16_hi, int8_lo, delta, _key_to_words(cast(jax.Array, key)), out_sharding
+        )
+    else:
+        next_hi, next_lo = _split_bf16_int8_add_update_nearest_kernel(
+            bf16_hi, int8_lo, delta
+        )
     return _with_sharding(next_hi, bf16_hi), _with_sharding(next_lo, int8_lo)

@@ -143,3 +143,37 @@ def test_stochastic_apply_updates_keeps_small_updates_in_expectation():
     np.testing.assert_allclose(
         jnp.mean(stochastic["w"].astype(jnp.float32)), 1.0 + 2.0**-9, rtol=1e-4
     )
+
+
+def test_elementwise_threefry_decorrelates_low_bits_and_neighbors_on_zero_key():
+    from auxinax._storage import _elementwise_threefry_u32, _elementwise_uniform_f32
+
+    key = jax.random.key(0)
+    bits_1d = np.asarray(
+        jax.jit(lambda k: _elementwise_threefry_u32(k, (65_536,)))(key)
+    )
+    u_1d = np.asarray(jax.jit(lambda k: _elementwise_uniform_f32(k, (65_536,)))(key))
+    assert abs(float(u_1d.mean()) - 0.5) < 0.01
+    assert abs(float((u_1d < 0.25).mean()) - 0.25) < 0.01
+    assert abs(float(np.corrcoef(u_1d[:-1], u_1d[1:])[0, 1])) < 0.025
+
+    lo16 = (bits_1d & 0xFFFF).astype(np.float64)
+    hi16 = (bits_1d >> 16).astype(np.float64)
+    assert abs(float(np.corrcoef(lo16, hi16)[0, 1])) < 0.025
+    assert abs(float(np.corrcoef(lo16[:-1], lo16[1:])[0, 1])) < 0.025
+
+    x_1d = jnp.full((65_536,), 1.0 + 2.0**-9, dtype=jnp.float32)
+    up_1d = np.asarray(
+        jax.jit(_stochastic_round_bf16)(x_1d, key).astype(jnp.float32) > 1.0,
+        dtype=np.float64,
+    )
+    assert abs(float(up_1d.mean()) - 0.25) < 0.01
+    assert abs(float(np.corrcoef(up_1d[:-1], up_1d[1:])[0, 1])) < 0.025
+
+    u_2d = np.asarray(jax.jit(lambda k: _elementwise_uniform_f32(k, (256, 256)))(key))
+    assert abs(float(u_2d.mean()) - 0.5) < 0.01
+    assert abs(float((u_2d < 0.25).mean()) - 0.25) < 0.01
+    assert abs(float(np.corrcoef(u_2d[:-1].ravel(), u_2d[1:].ravel())[0, 1])) < 0.025
+    assert (
+        abs(float(np.corrcoef(u_2d[:, :-1].ravel(), u_2d[:, 1:].ravel())[0, 1])) < 0.025
+    )

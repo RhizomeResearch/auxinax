@@ -757,3 +757,40 @@ def test_checkpoint_tree_preserves_metadata_value_key_and_strict_bool_vs_int():
     assert _schema_without_scalar_values(schema_int)["metadata"]["value"] == 42
     with pytest.raises(ValueError, match="schema mismatch"):
         match_tree_schema(schema_int, schema_bool)
+
+
+@pytest.mark.parametrize("role", ["mu", "nu"])
+def test_blockwise8_dynamic_stochastic_matches_eager_and_jit(role):
+    """Dynamic stochastic codebook encoding must match bit-for-bit across eager and jit."""
+    codec = Blockwise8Codec(
+        block_size=8,
+        min_size=8,
+        quantizer="dynamic",
+        stochastic_rounding=True,
+    )
+    values = jnp.concatenate(
+        [
+            jnp.arange(24, dtype=jnp.float32) * (0.1 if role == "mu" else 0.05),
+            jnp.array(
+                [0.0, 0.99, 0.995, 0.999, 1.0, 2.39, 2.4, 2.4]
+                if role == "nu"
+                else [-2.4, -0.995, 0.0, 0.5, 0.99, 0.995, 2.39, 2.4],
+                dtype=jnp.float32,
+            ),
+        ]
+    )
+    template = codec.init_leaf(values, role=role)
+    key = jax.random.PRNGKey(19)
+    eager = codec.encode_leaf(values, template, role=role, key=key)
+    compiled = jax.jit(lambda x, t, k: codec.encode_leaf(x, t, role=role, key=k))(
+        values, template, key
+    )
+    np.testing.assert_array_equal(
+        np.asarray(compiled.buffers[0]), np.asarray(eager.buffers[0])
+    )
+    np.testing.assert_allclose(
+        np.asarray(compiled.buffers[1]),
+        np.asarray(eager.buffers[1]),
+        rtol=0.0,
+        atol=0.0,
+    )
