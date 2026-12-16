@@ -36,7 +36,7 @@ def _import_lignax() -> Any:
         import lignax
     except ImportError as exc:
         raise ImportError(
-            "LignaxQSpecCodec requires lignax>=0.1.2,<0.2.0 to be installed."
+            "LignaxQSpecCodec requires lignax>=0.1.2,<0.3.0 to be installed."
         ) from exc
     return lignax
 

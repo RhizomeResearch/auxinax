@@ -40,9 +40,10 @@ dependencies = [
 equinox = [
     "equinox>=0.13.6",
 ]
-# Enable once Meristax 3.0 and Lignax 0.1.2 are published on PyPI; until then these extras could not be resolved.
+# Enable once Meristax 3.0 and a Lignax release in this range are published on PyPI; until then these extras could not
+# be resolved.
 # lignax = [
-#     "lignax>=0.1.2,<0.2.0",
+#     "lignax>=0.1.2,<0.3.0",
 # ]
 # meristax = [
 #     "meristax>=3.0.0,<4.0.0",
@@ -65,7 +66,7 @@ wheel-exclude = ["EGM.md"]
 
 [dependency-groups]
 dev = [
-    "lignax>=0.1.2,<0.2.0",
+    "lignax>=0.1.2,<0.3.0",
     "meristax>=3.0.0,<4.0.0",
     "equinox>=0.13.6",
     "pre-commit>=4.5.1",

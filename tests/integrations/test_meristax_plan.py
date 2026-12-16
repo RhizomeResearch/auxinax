@@ -636,3 +636,94 @@ def test_tier1_paretoq_c_adamw_dynamic_clip_latent_e2eqp_qlora_and_meristax_warn
                 qlora_plan, lambda m: jnp.asarray(0.0), qlora_dyn_bundle
             )
     assert caught_err == []
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("source", ("mixed_precision_qat", "ptq_qlora", "cloq_qlora"))
+def test_calibrated_meristax_models_train_with_generic_recipes(source):
+    import optax
+
+    lignax = pytest.importorskip("lignax")
+    mxq = pytest.importorskip("meristax.quantize")
+    mxvm = pytest.importorskip("meristax.vision.models")
+
+    model = mxvm.VisionTransformer(
+        img_size=16,
+        in_channels=3,
+        dim=32,
+        patch_size=8,
+        num_heads=[2],
+        depths=[1],
+        num_classes=4,
+        key=jax.random.key(0),
+    )
+    images = jax.random.normal(jax.random.key(1), (8, 3, 16, 16))
+    targets = jnp.arange(8) % 4
+
+    def forward(m, batch):
+        return jax.vmap(lambda image: m(image, inference=True))(batch)
+
+    w4, w8 = lignax.presets.w4_per_channel, lignax.presets.w8_per_channel
+    lora = mxft.LoRAConfig(rank=4, alpha=8.0)
+    if source == "mixed_precision_qat":
+        candidates = {"w4": w4, "w8": w8}
+        table = mxq.score_sensitivity(
+            model, candidates, fn=forward, batches=[images], min_in_features=16
+        )
+        # W4 alone takes 58,368 bits and W8 alone 107,520.
+        choice = lignax.allocate.allocate_lp_hull(table, budget=80_000)
+        assert set(choice.choices.values()) == {"w4", "w8"}
+        prepared = lignax.prepare(
+            model, mxq.allocation_to_quant_plan(model, choice, table, candidates)
+        )
+        trainable = mxft.TrainableSpec(mode="full")
+        recipe = axft.full_ft_adamw(total_steps=8, base_lr=1e-3)
+    else:
+        if source == "ptq_qlora":
+            quantized, _ = mxq.quantize_ptq(
+                model,
+                forward,
+                [images],
+                weights=mxq.WeightPTQConfig(w4, min_in_features=16),
+            )
+            prepared = mxft.apply_lora(quantized, lora, key=jax.random.key(2))
+        else:
+            prepared, _ = mxq.apply_cloq(
+                model,
+                mxq.weight_plan(model, w4, min_in_features=16),
+                lora,
+                fn=forward,
+                batches=[images],
+                key=jax.random.key(2),
+            )
+        trainable = mxft.TrainableSpec(mode="peft", method_name="lora")
+        recipe = axft.lora_adamw(total_steps=8, base_lr=1e-3)
+    plan = mxft.prepare_finetune(prepared, trainable=trainable)
+    bundle = axft.compile_optimizer(
+        plan,
+        recipe=recipe,
+        group_rules=(
+            *recipe.group_rules,
+            *axft.qat_group_rules(latent_weight_decay=None),
+        ),
+    )
+
+    def loss_fn(m, model_state, forward_key, batch_x, batch_y, *, quantization_key):
+        del forward_key
+        logits = mxq.call_resolved(
+            m, lambda resolved: forward(resolved, batch_x), key=quantization_key
+        )
+        loss = optax.softmax_cross_entropy_with_integer_labels(logits, batch_y)
+        return loss.mean(), model_state
+
+    step = eqx.filter_jit(
+        axft.make_finetune_update_step(loss_fn, bundle, pass_quantization_key=True)
+    )
+    params = plan.trainable
+    state = axft.init_finetune_step_state(bundle, params)
+    losses = []
+    for _ in range(8):
+        params, state, info = step(params, state, plan.frozen, images, targets)
+        assert bool(info.update_applied)
+        losses.append(float(info.value))
+    assert losses[-1] < losses[0]
