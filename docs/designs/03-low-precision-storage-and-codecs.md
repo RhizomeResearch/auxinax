@@ -152,7 +152,7 @@ after Specs `01` and `02`:
 ## Non-Goals
 
 - **Upstream `lignax` changes or base `lignax` dependency:** No edits to `../lignax` (`v0.1.2`), no `lignax` in base
-  `[project.dependencies]`, and `[project.optional-dependencies].lignax` stays commented until `lignax 0.1.2` publishes.
+  `[project.dependencies]`, and `[project.optional-dependencies].lignax` stays commented until `lignax 0.3.0` publishes.
 - **Speculative latent-free quantized-grid parameter-update hooks:** Direct latent-free integer/float grid parameter
   updates (`lignax.grids(model)`) wait until `lignax` defines its dynamic-`frozen` grid API.
 - **Retrofitting codecs onto non-EMA/factored/paired or incompatible state:** `shampoo`, `adafactor`, `lora_fa`,
@@ -251,7 +251,7 @@ and [Alternatives Considered](#alternatives-considered).
 - **Then**:
   - In a fresh process, `import auxinax`, `import auxinax.finetune`, `import auxinax.integrations`, and
     `import auxinax.integrations.lignax` keep `"lignax"`, `"meristax"`, and `"equinox"` absent from `sys.modules`;
-    calling `LignaxQSpecCodec(...)` without `lignax` installed raises an `ImportError` naming `lignax>=0.1.2,<0.2.0`.
+    calling `LignaxQSpecCodec(...)` without `lignax` installed raises an `ImportError` naming `lignax>=0.1.2,<0.3.0`.
   - `LignaxQSpecCodec.__init__` validates dynamic `AbsMax`/`MinMax` ranges and `QSpec.to_dict()` eagerly; `tx.init`
     initializes `NF4` leaves with zero-code `7` (`0.0`, never `-1.0`) directly from `Encoding.layout` without FP32
     temporaries; 1D biases and incompatible `Conv2d` trailing axes fall back automatically to `fallback_dtype` with
@@ -809,10 +809,10 @@ Hardware qualification ran on a workstation RTX 4080 (`16 GB` VRAM, `jax==0.12.1
   `SplitCodec(stochastic_rounding=False)` but reject `SplitCodec(stochastic_rounding=True)` (since neither carries a
   PRNG key) and grouped/blocked codecs (`CompandedCodec`, `Blockwise8Codec`, blocked `LignaxQSpecCodec`) with
   `ValueError` because reduced subspace shapes `(r, n)` may violate `min_size` or `dim % 32 == 0`.
-- **Unpublished `lignax 0.1.2` PyPI sequencing:** Because CI resolves gitignored `uv.lock` fresh against PyPI,
+- **Unpublished `lignax` PyPI sequencing:** Because CI resolves gitignored `uv.lock` fresh against PyPI,
   `[project.optional-dependencies].lignax` remains commented in `pyproject.toml` alongside `meristax` until
-  `lignax 0.1.2` publishes on PyPI; integration suites install sibling `../lignax` into an isolated virtual environment
-  matching the existing `Meristax` integration workflow.
+  `lignax 0.3.0`, the next planned release, publishes on PyPI and the cap widens to `<0.4.0`; integration suites install
+  sibling `../lignax` into an isolated virtual environment matching the existing `Meristax` integration workflow.
 - **Custom codec template requirement on array checkpoints:** Array checkpoints (`array_storage.py`, validating
   JSON-canonical `EncodedStateLeaf.metadata()`) do not reconstruct custom `StateCodec` instances dynamically from JSON
   metadata, so callers must pass a matching template `OptimizerBundle` / `opt_state` to `load_array_state_checkpoint`.
@@ -885,7 +885,7 @@ ______________________________________________________________________
   bit-packing with fused Pallas CUDA unpack/update/pack kernels if researchers need sub-byte transient HBM ceilings on
   `NF4` and `NVFP4` optimizer states.
 - **PyPI `lignax` extra and optional Tier-2 `lignax_finetune_plan`:** Uncomment `[project.optional-dependencies].lignax`
-  in `pyproject.toml` once `lignax 0.1.2` publishes on PyPI, and evaluate a standalone `lignax_finetune_plan` helper in
+  in `pyproject.toml` once `lignax 0.3.0` publishes on PyPI, and evaluate a standalone `lignax_finetune_plan` helper in
   `auxinax.integrations.lignax` for pure-JAX/Lignax fine-tuning without Meristax.
 - **Distributed FP8/FP4 gradient compression and delayed-scaling `amax` history:** Coordinate distributed gradient
   communication codecs and delayed-scaling `amax` history buffers with upstream `lignax` and `meristax` low-precision

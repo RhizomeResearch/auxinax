@@ -113,7 +113,7 @@ Five concrete gaps remain when running QAT, QLoRA, and `E2E-QP` workloads on Aux
 
 - **Zero base-import and wheel-dependency regression:** `import auxinax` and published wheel metadata
   (`[project.dependencies]` and `[project.optional-dependencies]`) remain dependent on `jax` and `optax` only.
-  Fresh-process import tests with `[dependency-groups].dev` (`lignax>=0.1.2,<0.2.0`) installed must verify that
+  Fresh-process import tests with `[dependency-groups].dev` (`lignax>=0.1.2,<0.3.0`) installed must verify that
   `"lignax"`, `"equinox"`, `"meristax"`, `"auxinax.finetune"`, and `"auxinax.integrations"` stay absent from
   `sys.modules` after `import auxinax`.
 - **Zero-constant, fail-closed dynamic `frozen` projection:** Preserve unary `(Trainable) -> Trainable` projection while
@@ -477,7 +477,7 @@ under Spec `03`'s clean `3.0.0` `SCHEMA_VERSION = 1` baseline.)
 | `finetune/config.py`, `finetune/groups.py`, `finetune/serialization.py`           | Add `EvalFn` protocols, `OptimizerConfig.caution`, `GroupRule.terms_any` / `forbidden`, `OptimizerBundle.project_params_takes_frozen` + `frozen` gating                               | `SCHEMA_VERSION = 1`; strict `_compatibility_view` (pre-PyPI `2.x` backfill shims removed in Spec `03`); informational `"project_params_takes_frozen"`                                             |
 | `finetune/averaging.py`, `finetune/builders.py`, `finetune/evaluation.py`         | Thread dynamic `frozen` across averaging / `Schedule-Free` / `bind_evaluation_view`; add `adamw_from_plan(..., caution=...)`; preserve factorized QAT `C-AdamW` via masked caution    | Backward-compatible with custom 3-argument `EvalFn` implementations when `project_params_takes_frozen=False`                                                                                       |
 | `finetune/step.py`, `finetune/state_migration.py`, `finetune/_checkpoint_tree.py` | Dynamic `frozen` composite steps, build-time guard on 12 non-composite builders, zero-import `lignax` & reconfiguration warnings, unified 0-child `"registered_pytree"` checkpointing | Byte-identical `>=1`-child PyTree & plain-dataclass schemas; unified `"registered_pytree"` restore (pre-PyPI `2.x` zero-array `"dataclass"` shim removed in Spec `03`); migration report unchanged |
-| `pyproject.toml`                                                                  | Pin `"lignax>=0.1.2,<0.2.0"` in PEP 735 `[dependency-groups].dev` only                                                                                                                | `[project.dependencies]` and `[project.optional-dependencies]` unchanged (`jax` + `optax` base only)                                                                                               |
+| `pyproject.toml`                                                                  | Pin `"lignax>=0.1.2,<0.3.0"` in PEP 735 `[dependency-groups].dev` only                                                                                                                | `[project.dependencies]` and `[project.optional-dependencies]` unchanged (`jax` + `optax` base only)                                                                                               |
 
 ## Alternatives Considered
 
@@ -660,11 +660,12 @@ under Spec `03`'s clean `3.0.0` `SCHEMA_VERSION = 1` baseline.)
   avoids copying into a `while_loop` carry and preserves buffer donation and unsplit single-step graphs. On 70B
   `Block(16)` FP32-scale QAT (`17.5 GB` frozen scales), this adds `k - 1` elementwise scale passes per optimizer step;
   when HBM-bound, operators should reduce `k` or use 1-byte E8M0 / coarser block scales.
-- **Cross-repo `lignax 0.1.2` and `meristax` release sequencing:** Pinning `"lignax>=0.1.2,<0.2.0"` in
-  `[dependency-groups].dev` requires publishing `lignax 0.1.2` to PyPI first because CI resolves gitignored `uv.lock`
-  fresh against PyPI, and `E2E-QP` scale positivity relies on the companion `meristax` `_FixedCodes` positivity-floor
-  update. Core zero-optional-dependency Auxinax code does not import either package at runtime, so Auxinax unit suites
-  can be developed independently prior to updating the dev pin.
+- **Cross-repo `lignax 0.3.0` and `meristax` release sequencing:** Pinning `"lignax>=0.1.2,<0.3.0"` in
+  `[dependency-groups].dev` requires a published `lignax` because CI resolves gitignored `uv.lock` fresh against PyPI.
+  The next planned release is `0.3.0`, so the cap widens to `<0.4.0` once it is on PyPI. Also, `E2E-QP` scale positivity
+  relies on the companion `meristax` `_FixedCodes` positivity-floor update. Core zero-optional-dependency Auxinax code
+  does not import either package at runtime, so Auxinax unit suites can be developed independently prior to updating the
+  dev pin.
 - **Donation safety for `grid_flip_fraction`:** Calling `grid_flip_fraction` on full `(before, after)` parameter trees
   across a `donate_argnums=(0, 1)` step triggers `RuntimeError: Array has been deleted`; operators must snapshot compact
   `lignax.quantized_codes(trainable, frozen=plan.frozen)` pre-step on periodic logging steps.
@@ -678,7 +679,7 @@ ______________________________________________________________________
 
 - **Zero Base-Import & Wheel-Dependency Regression:** `import auxinax` must load `jax` and `optax` only, to be verified
   both by `uv run --no-project --isolated --with-editable . python -c "import auxinax"` and in a fresh subprocess with
-  `[dependency-groups].dev` (`lignax>=0.1.2,<0.2.0`, `meristax`, `equinox`) installed asserting none of `lignax`,
+  `[dependency-groups].dev` (`lignax>=0.1.2,<0.3.0`, `meristax`, `equinox`) installed asserting none of `lignax`,
   `meristax`, `equinox`, `auxinax.finetune`, or `auxinax.integrations` enter `sys.modules`.
 - **CUDA-Graph, Tracer-Carry, & Memory Isolation:** Zero top-level `jax.lax.cond` primitives may be introduced in traced
   update or projection paths (to be verified by `tests/test_optimizer_performance.py`). `make_finetune_update_step` and
