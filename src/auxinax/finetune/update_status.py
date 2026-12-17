@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from operator import index
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
+from jax.core import Tracer
 
 if TYPE_CHECKING:
-    from .config import AccumulationConfig
+    from .config import AccumulationConfig, AccumulationState
 
 
 class UpdateStatus(NamedTuple):
@@ -90,6 +92,43 @@ def _pending_microsteps(state: Any) -> Any | None:
         if hasattr(current, "mini_step"):
             return current.mini_step
     return None
+
+
+def _validate_window_position(
+    optimizer_state: Any,
+    window: AccumulationState,
+    steps: int,
+    *,
+    aggregate: bool = False,
+) -> None:
+    """Keep the observer window aligned with the optimizer's gradient buffer."""
+    pending = _pending_microsteps(optimizer_state)
+    if pending is None:
+        if steps > 1:
+            raise ValueError("Optimizer state has no accumulation window.")
+        pending = 0
+    counters = (
+        pending,
+        window.microsteps_in_window,
+        window.pending_model_state_valid,
+        window.all_finite,
+    )
+    # Templates and traced initializers have no values to compare. Strict
+    # restore repeats this check on the materialized checkpoint.
+    if any(isinstance(x, (Tracer, jax.ShapeDtypeStruct)) for x in counters):
+        return
+    mini_step, position, valid, finite = jax.device_get(counters)
+    pending, recorded = index(mini_step), index(position)
+    if pending != recorded or not 0 <= pending < steps:
+        raise ValueError(
+            f"Inconsistent accumulation window: optimizer mini_step={pending}, "
+            f"microsteps_in_window={recorded}, steps={steps}. Restore the matching "
+            "accumulation record with the optimizer state."
+        )
+    if valid and (not recorded or window.pending_model_state is None):
+        raise ValueError("No open observer window for the pending model state.")
+    if aggregate and recorded and finite and not valid:
+        raise ValueError("A finite aggregate window requires pending model state.")
 
 
 def validate_accumulation_complete(

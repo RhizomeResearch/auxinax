@@ -6,6 +6,26 @@ Ruff, mdformat, and ty are pinned in `pyproject.toml` so local checks and fresh 
 Update these pins deliberately and run all static checks when doing so; tool upgrades can change default lint rules and
 formatting.
 
+## Candidate wheels
+
+The base package requires JAX and Optax. The development group also resolves Lignax `>=0.3.0,<0.4.0` and Meristax
+`>=3.0.0,<4.0.0`. The [editable setup](getting-started.md#installation) is useful for development. For release
+qualification before both dependencies are published, build their wheels from matching adjacent checkouts. Run from
+Auxinax, record the three revisions and keep the wheel directory available throughout the checks.
+
+```bash
+mkdir -p ../artifact-staging
+wheels=$(mktemp -d "$PWD/../artifact-staging/wheels-XXXXXXXX")
+for package in ../lignax ../meristax; do
+    uv build --no-sources --out-dir "$wheels" "$package"
+done
+export UV_FIND_LINKS="$wheels"
+```
+
+An isolated CI job needs those artifacts and `UV_FIND_LINKS` before its first `uv sync` or `uv pip install --group dev`.
+The development lock is ignored by version control. Once both releases are available, repeat the gates on a fresh
+checkout without local wheel sources to verify index resolution.
+
 ## Required Gates
 
 ```bash
@@ -24,15 +44,20 @@ uv run python examples/finetuning/low_precision.py
 uv run python benchmarks/finetuning/memory.py
 uv run python benchmarks/finetuning/throughput.py
 uv run python benchmarks/finetuning/convergence.py
-uv build
+uv build --no-sources
 ```
 
-Install the built wheel into a fresh environment and import Auxinax from a directory outside the repository:
+Install the built wheel into a fresh environment outside the repository. Check the base imports without the development
+dependencies.
 
 ```bash
-uv venv --clear /tmp/auxinax-wheel-venv
-uv pip install --python /tmp/auxinax-wheel-venv/bin/python dist/*.whl
-(cd /tmp && /tmp/auxinax-wheel-venv/bin/python -c "import auxinax")
+mkdir -p ../artifact-staging
+stage=$(mktemp -d "$PWD/../artifact-staging/auxinax-XXXXXXXX")
+uv venv "$stage/base" --python 3.12
+uv pip install --python "$stage/base/bin/python" dist/*.whl
+uv pip check --python "$stage/base/bin/python"
+"$stage/base/bin/python" -I -c 'import sys, auxinax, auxinax.finetune
+assert {"lignax", "meristax", "equinox"}.isdisjoint(sys.modules)'
 ```
 
 CI additionally runs the suite against the minimum supported JAX and Optax versions. The release tag, `pyproject.toml`,

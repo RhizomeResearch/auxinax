@@ -2,24 +2,47 @@ from typing import cast
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 
-from auxinax import apply_updates
 from auxinax.optim.dimension_numbers import MatrixDimensionNumbers
 from auxinax.optim.pion import ScaleByPionState, pion, scale_by_pion
 
 
-def test_scale_by_pion():
-    params = {"w": jnp.eye(4, dtype=jnp.float32)}
-    grads = {"w": jnp.ones((4, 4), dtype=jnp.float32) * 0.1}
-    tx = scale_by_pion(learning_rate=0.01)
-    state = tx.init(params)
-    updates, state = tx.update(grads, state, params)
-    updates = cast(dict[str, jax.Array], updates)
-    state = cast(ScaleByPionState, state)
-    m_in = cast(dict[str, jax.Array], state.m_in)
-    assert updates["w"].shape == (4, 4)
-    assert m_in["w"].shape == (1, 4, 4)
+@pytest.mark.parametrize("alternating", [False, True])
+@pytest.mark.parametrize(("b2", "magnitude"), [(None, 2.0**120), (0.99, 2.0**64)])
+def test_rotation_matches_quadratic_exponential_at_large_finite_scales(
+    alternating, b2, magnitude
+):
+    weight = jnp.eye(2, dtype=jnp.bfloat16)
+    grad = jnp.array([[0, magnitude], [0, 0]], dtype=jnp.bfloat16)
+    tx = scale_by_pion(learning_rate=0.03, b1=0.0, b2=b2, alternating=alternating)
+    delta, state = jax.jit(tx.update)(grad, tx.init(weight), weight)
+
+    # At identity both skew generators coincide. Their common magnitude
+    # cancels under RMS normalization, including second-moment scaling.
+    step = (0.03 * 0.2 * 2) / np.sqrt(2.0)
+    x = np.array([[0, -1], [1, 0]]) * (step if alternating else step / 2)
+    rotation = np.eye(2) + x + 0.5 * (x @ x)
+    expected = rotation if alternating else rotation @ rotation
+    assert delta.dtype == jnp.float32
+    np.testing.assert_allclose(delta, expected - np.eye(2), atol=6e-8, rtol=2e-6)
+    assert state.m_in.shape == (1, 2, 2)
+    if b2 is not None:
+        np.testing.assert_allclose(
+            state.v_in[0, 0, 1], (1 - b2) * magnitude**2, rtol=1e-6
+        )
+
+
+def test_pion_ignores_stale_rotation_after_variance_underflow():
+    weight = jnp.eye(2)
+    grad = jnp.array([[0, 0.0013], [0, 0]])
+    tx = scale_by_pion(learning_rate=0.03, b2=0.999, mu_dtype=jnp.float16)
+    step = jax.jit(tx.update)
+    _, state = step(grad, tx.init(weight), weight)
+    assert state.m_in[0, 0, 1] > 0 and state.v_in[0, 0, 1] == 0
+    delta, _ = step(jnp.zeros_like(grad), state, weight)
+    np.testing.assert_array_equal(delta, 0)
 
 
 def test_scale_by_pion_schedule_uses_current_count_before_increment():
@@ -125,15 +148,17 @@ def test_pion_partitions_vectors_to_adam():
     assert jnp.all(jnp.isfinite(updates["b"]))
 
 
-def test_pion_bilateral_mode():
-    params = {"w": jnp.eye(3, dtype=jnp.float32)}
-    grads = {"w": jnp.arange(9, dtype=jnp.float32).reshape(3, 3) / 10.0}
-    tx = pion(learning_rate=0.01, alternating=False)
-    state = tx.init(params)
-    updates, state = tx.update(grads, state, params)
-    updates = cast(dict[str, jax.Array], updates)
-    assert updates["w"].shape == (3, 3)
-    assert jnp.all(jnp.isfinite(updates["w"]))
+def test_rounded_moments_preserve_orthogonality_to_truncation_error():
+    weight = jnp.eye(5)
+    tx = pion(learning_rate=0.03, b2=0.991, mu_dtype=jnp.bfloat16)
+    state = tx.init(weight)
+    update = jax.jit(tx.update)
+    for i in range(3):
+        grad = jax.random.normal(jax.random.key(42 + i), weight.shape)
+        delta, state = update(grad, state, weight)
+        moved = np.asarray(weight + delta, dtype=np.float64)
+        # Errors of a skew generator's quadratic exponential are fourth order.
+        np.testing.assert_allclose(moved.T @ moved, np.eye(5), atol=5e-7, rtol=0)
 
 
 def test_pion_custom_dimension_numbers_for_conv_kernel():
@@ -152,22 +177,18 @@ def test_pion_custom_dimension_numbers_for_conv_kernel():
     assert updates["kernel"].shape == params["kernel"].shape
 
 
-def test_pion_update_preserves_spectrum_to_second_order():
-    params = {"w": jnp.eye(4, dtype=jnp.float32)}
-    grad = jnp.array(
-        [
-            [0.0, 0.2, -0.1, 0.3],
-            [-0.4, 0.0, 0.5, -0.2],
-            [0.3, -0.1, 0.0, 0.4],
-            [-0.2, 0.1, -0.3, 0.0],
-        ],
-        dtype=jnp.float32,
+def test_alternating_pion_avoids_cancellation_near_repeated_singular_values():
+    # The bilateral actions are almost opposite for this symmetric gradient.
+    # A single right rotation must still move W and preserve its spectrum.
+    weight = jnp.diag(jnp.array([1.0, 1.0001], jnp.float32))
+    grad = jnp.array([[0.0, 1.0], [1.0, 0.0]], jnp.float32)
+    lr = 1e-3
+    tx = pion(learning_rate=lr, alternating=True)
+    delta, _ = jax.jit(tx.update)(grad, tx.init(weight), weight)
+    moved = np.asarray(weight + delta, np.float64)
+    np.testing.assert_allclose(
+        np.linalg.norm(delta), 0.2 * lr * np.sqrt(grad.size), rtol=2e-6
     )
-    tx = pion(learning_rate=1e-3)
-    state = tx.init(params)
-    updates, state = tx.update({"w": grad}, state, params)
-    new_params = cast(
-        dict[str, jax.Array], apply_updates(params, updates, stochastic=False)
+    np.testing.assert_allclose(
+        np.linalg.svd(moved, compute_uv=False), [1.0001, 1.0], rtol=2e-7
     )
-    new_w = new_params["w"]
-    assert jnp.allclose(jnp.linalg.svd(new_w, compute_uv=False), jnp.ones(4), atol=1e-3)

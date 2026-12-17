@@ -18,7 +18,7 @@ def test_scale_by_rmnp_row_normalizes_matrix_momentum():
     params = {"w": jnp.ones((2, 3), dtype=jnp.float32)}
     grads = {
         "w": jnp.array(
-            [[3.0, 4.0, 0.0], [0.0, 0.0, 2.0]],
+            [[3.0, 4.0, 0.0], [0.0, 0.0, 2.0**90]],
             dtype=jnp.float32,
         )
     }
@@ -28,7 +28,7 @@ def test_scale_by_rmnp_row_normalizes_matrix_momentum():
     updates = cast(dict[str, jax.Array], updates)
 
     assert updates["w"].shape == params["w"].shape
-    assert jnp.allclose(jnp.linalg.norm(updates["w"], axis=1), jnp.ones((2,)))
+    assert jnp.allclose(updates["w"], jnp.array([[0.6, 0.8, 0.0], [0.0, 0.0, 1.0]]))
 
 
 @pytest.mark.parametrize("shape, factor", [((2, 8), 1.0), ((8, 2), 2.0)])

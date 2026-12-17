@@ -15,7 +15,7 @@ from auxinax.optim.apollo import apollo_adamw
 from auxinax.optim.codecs import Blockwise8Codec, CompandedCodec, SplitCodec
 from auxinax.optim.galore import galore_adamw
 from auxinax.optim.hyperball import apply_hyperball
-from auxinax.optim.psgd import _init_Q_exprs, _precond_grad, scale_by_kron
+from auxinax.optim.psgd import scale_by_kron
 
 
 def _assert_exact(actual, expected):
@@ -292,18 +292,43 @@ def test_quant_routing_projection_and_leaf_aggregator_keep_cuda_graphs_unsplit()
     assert not _conds_outside_loops(sam_graph.jaxpr)
 
 
-def test_kron_skips_only_the_preconditioner_update_without_a_cond():
+@pytest.mark.parametrize(("init_scale", "guards"), [(1.0, 1), (None, 2)])
+def test_kron_guards_initial_scale_and_preconditioner_update_separately(
+    init_scale, guards
+):
     params = jnp.ones((2, 3), dtype=jnp.float32)
-    tx = scale_by_kron(preconditioner_update_probability=0.5)
+    tx = scale_by_kron(
+        preconditioner_update_probability=0.5, preconditioner_init_scale=init_scale
+    )
 
     graph = jax.make_jaxpr(tx.update)(params, tx.init(params), params).jaxpr
 
     assert not _direct_eqns(graph, "cond")
     loops = _direct_eqns(graph, "while")
-    assert len(loops) == 1
-    update_body = loops[0].params["body_jaxpr"].jaxpr
-    assert not _direct_eqns(update_body, "cond")
-    assert not _direct_eqns(update_body, "while")
+    assert len(loops) == guards
+    for loop in loops:
+        body = loop.params["body_jaxpr"].jaxpr
+        assert not _direct_eqns(body, "cond")
+        assert not _direct_eqns(body, "while")
+
+
+def test_kron_shares_one_balance_guard_across_factor_sets():
+    # A certain refit and a fixed initial scale isolate the rare balancing
+    # pass. Guarding each matrix separately fragments CUDA graphs.
+    params = (jnp.ones((2, 3)), jnp.ones((4, 2)), jnp.ones(3))
+    tx = scale_by_kron(
+        preconditioner_update_probability=1.0, preconditioner_init_scale=1.0
+    )
+    graph = jax.make_jaxpr(tx.update)(params, tx.init(params), params).jaxpr
+    # JAX traces platform switches for diagonal extraction. They resolve
+    # at lowering and cannot introduce a runtime branch into a CUDA graph.
+    for branch in _conds_outside_loops(graph):
+        assert branch.params.get("branches_platforms") is not None
+    (guard,) = _direct_eqns(graph, "while")
+    body = guard.params["body_jaxpr"].jaxpr
+    assert not _direct_eqns(body, "while")
+    assert not _direct_eqns(body, "cond")
+    assert not _direct_eqns(body, "dot_general")
 
 
 @pytest.mark.parametrize("use_jit", [False, True])
@@ -346,7 +371,7 @@ def test_galore_only_computes_basis_on_refresh(monkeypatch, projection, dtype):
         .init(grad)
         .leaves
     )
-    basis = module._basis_from_grad(grad, state.orientation, state.mu.shape)
+    basis = module._basis_from_grad(grad, state.orientation, 2)
     expected = tuple(x.astype(dtype) for x in basis)
     state = replace(state, basis_left=expected[0], basis_right=expected[1])
     calls = []
@@ -360,7 +385,12 @@ def test_galore_only_computes_basis_on_refresh(monkeypatch, projection, dtype):
 
     def refresh_basis(grad, state, flag):
         state = module._refresh_projected_leaves(
-            grad, state, should_refresh=flag, transport=False, basis_dtype=dtype
+            grad,
+            state,
+            should_refresh=flag,
+            transport=False,
+            b2=0.999,
+            basis_dtype=dtype,
         )
         return state.basis_left, state.basis_right
 
@@ -371,42 +401,71 @@ def test_galore_only_computes_basis_on_refresh(monkeypatch, projection, dtype):
     assert calls == [True]
 
 
-@pytest.mark.parametrize("projection", ["left", "right", "two_sided"])
-def test_galore_transport_matches_reconstructed_first_moment(projection):
+@pytest.mark.parametrize(
+    ("projection", "dtype"),
+    [
+        ("left", jnp.float32),
+        ("right", jnp.float32),
+        ("two_sided", jnp.float32),
+        ("two_sided", jnp.float16),
+    ],
+)
+def test_galore_transport_moves_mean_and_diagonal_second_moment(projection, dtype):
     module = importlib.import_module("auxinax.optim.galore")
     grad = jax.random.normal(jax.random.PRNGKey(7), (6, 4))
     state = (
-        module.galore_adamw(0.01, rank=2, projection=projection, min_matrix_size=0)
+        module.galore_adamw(
+            0.01, rank=2, projection=projection, min_matrix_size=0, mu_dtype=dtype
+        )
         .init(grad)
         .leaves
     )
-    old_basis = module._basis_from_grad(grad, state.orientation, state.mu.shape)
-    new_basis = module._basis_from_grad(grad[::-1], state.orientation, state.mu.shape)
+    old_basis = module._basis_from_grad(grad, state.orientation, 2)
+    next_grad = jax.random.normal(jax.random.PRNGKey(8), grad.shape)
+    mean = jnp.arange(state.mu.size, dtype=dtype).reshape(state.mu.shape)
+    variance = mean + 1
+    if dtype == jnp.float16:
+        # The second source coordinate lost its variance. Mixing it first
+        # would contaminate even new coordinates with a healthy variance.
+        variance = variance.at[0, 1].set(0)
     state = replace(
-        state,
-        basis_left=old_basis[0],
-        basis_right=old_basis[1],
-        mu=jnp.arange(state.mu.size, dtype=jnp.float32).reshape(state.mu.shape),
-        nu=jnp.ones_like(state.nu),
+        state, basis_left=old_basis[0], basis_right=old_basis[1], mu=mean, nu=variance
     )
-    full_moment = module._reconstruct(state.mu, *old_basis, state.orientation)
-    expected = module._project(full_moment, *new_basis, state.orientation)
 
     def transport(flag):
-        refreshed = module._refresh_projected_leaves(
-            grad[::-1],
+        return module._refresh_projected_leaves(
+            next_grad,
             state,
             should_refresh=flag,
             transport=True,
+            b2=0.999,
             basis_dtype=jnp.float32,
         )
-        return refreshed.mu, refreshed.nu
 
     for update in (transport, jax.jit(transport)):
-        _assert_exact(update(False), (state.mu, state.nu))
-        mu, nu = update(True)
-        np.testing.assert_allclose(mu, expected, rtol=1e-5, atol=1e-6)
-        assert jnp.all(nu >= 0)
+        _assert_exact(update(False), state)
+        moved = update(True)
+
+        # Build the full coordinate transform for this tiny matrix. Project
+        # the covariance before taking its diagonal, independent of the two
+        # factorized contractions used by the optimizer.
+        def change(new, old, size):
+            if not old.size:
+                return np.eye(size)
+            return np.asarray(new, float).T @ np.asarray(old, float)
+
+        left = change(moved.basis_left, state.basis_left, grad.shape[0])
+        right = change(moved.basis_right, state.basis_right, grad.shape[1])
+        transform = np.kron(left, right)
+        supported = np.where(np.asarray(variance) > 0, np.asarray(mean), 0)
+        expected = transform @ supported.ravel()
+        covariance = transform @ np.diag(np.asarray(variance).ravel()) @ transform.T
+        np.testing.assert_allclose(
+            moved.mu.ravel(), expected.astype(dtype), rtol=1e-5, atol=1e-6
+        )
+        np.testing.assert_allclose(
+            moved.nu.ravel(), np.diag(covariance).astype(dtype), rtol=1e-5, atol=1e-6
+        )
 
 
 def test_apollo_projection_refresh_retains_seed_and_cadence(monkeypatch):
@@ -423,7 +482,7 @@ def test_apollo_projection_refresh_retains_seed_and_cadence(monkeypatch):
     refresh = jax.jit(
         lambda s, count: (
             module._refresh_projections(
-                s, count=count, projection_seed=0, projection_refresh_interval=3
+                s, count=count, key=jax.random.key(0), projection_refresh_interval=3
             ).projection
         )
     )
@@ -494,10 +553,9 @@ def test_kron_uses_correct_preconditioner_generation(first, probability):
     state = tx.init(params)
     updates, next_state = jax.jit(tx.update)(grads, state, params)
     factors = next_state.Qs_preconditioners if first else state.Qs_preconditioners
-    exprs = _init_Q_exprs(
-        grads, 1.0, 8192, 1.0, 2, None, jnp.float32, existing_Q=factors
-    )
-    expected = _precond_grad(factors, grads, exprs)
+    left, right = (np.asarray(q, np.float64) for q in factors)
+    # The long axis is diagonal under the default size/skew rule.
+    expected = (left.T @ left @ np.asarray(grads)) * right**2
     np.testing.assert_allclose(updates, expected, rtol=1e-5, atol=1e-7)
 
 
@@ -530,8 +588,10 @@ def test_direct_quantized_zero_init_matches_quantization(
 def test_adam8_preserves_parent_and_stochastic_leaf_keys(monkeypatch, stochastic):
     params = {"a": None, "b": jnp.arange(32, dtype=jnp.float32), "c": jnp.ones(3)}
     key = jax.random.PRNGKey(13)
+    # Exact binary weights isolate the key stream from moment rounding.
+    b1, b2 = 0.75, 0.875
     tx = scale_by_adam8(
-        block_size=8, min_size=8, key=key, stochastic_rounding=stochastic
+        b1, b2, block_size=8, min_size=8, key=key, stochastic_rounding=stochastic
     )
     state = tx.init(params)
     _assert_exact(state.key, key)
@@ -557,11 +617,7 @@ def test_adam8_preserves_parent_and_stochastic_leaf_keys(monkeypatch, stochastic
         ("nu", next_state.nu, state.nu["b"], original(state.key, 3)[1]),
     ):
         child_key = original(parent, 3)[1] if stochastic else None
-        value = (
-            (jnp.float32(1.0) - jnp.float32(0.9)) * params["b"]
-            if role == "mu"
-            else (jnp.float32(1.0) - jnp.float32(0.999)) * params["b"] ** 2
-        )
+        value = (1 - b1) * params["b"] if role == "mu" else (1 - b2) * params["b"] ** 2
         reference = codec.encode_leaf(value, template, role=role, key=child_key)  # type: ignore[arg-type]
         _assert_exact(moment["b"], reference)
     jit_updates, jit_state = jax.jit(tx.update)(params, state)

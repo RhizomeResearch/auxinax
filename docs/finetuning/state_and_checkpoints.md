@@ -7,8 +7,10 @@ checks, the storage formats, and how to carry state across a change of training 
 
 ## Save and resume a run
 
-The examples use a tiny randomly initialized Vision Transformer with a LoRA adapter so that they run offline in seconds.
-Train for ten updates, then save the adapter with Meristax and wrap the optimizer state in a checkpoint:
+The examples use a tiny randomly initialized Vision Transformer with a LoRA adapter so that they run offline. Train only
+the adapter for ten updates. Keep the classifier frozen with `train_head=False`. Meristax stores changes to a trained
+head as additive deltas, which can introduce rounding error on reload. For an exact restart with a trainable head, save
+its visible weights separately.
 
 ```python docs-test:requires=meristax,equinox
 import hashlib
@@ -24,16 +26,22 @@ import auxinax.finetune as axft
 import meristax.finetune as mxft
 import meristax.vision.models as mxvm
 
-model = mxvm.VisionTransformer(
-    img_size=16,
-    in_channels=3,
-    dim=32,
-    patch_size=8,
-    num_heads=2,
-    depths=[2],
-    num_classes=4,
-    key=jr.key(0),
-)
+
+def file_sha256(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+model_config = {
+    "img_size": 16,
+    "in_channels": 3,
+    "dim": 32,
+    "patch_size": 8,
+    "num_heads": 2,
+    "depths": [2],
+    "num_classes": 4,
+}
+model = mxvm.VisionTransformer(**model_config, key=jr.key(0))
 labels = jnp.arange(16) % 4
 images = jr.normal(jr.key(1), (16, 3, 16, 16)) + labels[:, None, None, None]
 
@@ -43,7 +51,7 @@ def loss_fn(model, images, labels):
     return optax.softmax_cross_entropy_with_integer_labels(logits, labels).mean()
 
 
-lora_spec = mxft.TrainableSpec(mode="peft", method_name="lora")
+lora_spec = mxft.TrainableSpec(mode="peft", method_name="lora", train_head=False)
 
 
 def build(adapted_model):
@@ -68,11 +76,9 @@ mxft.save_delta(
     base_model=model,
     spec=lora_spec,
     method="lora",
+    metadata={"successful_update": 10},
 )
-model_id = (
-    "sha256:"
-    + hashlib.sha256((adapter_dir / "adapter_config.json").read_bytes()).hexdigest()
-)
+model_id = file_sha256(adapter_dir / "adapter_config.json")
 
 checkpoint = axft.make_state_checkpoint(
     optim,
@@ -83,28 +89,32 @@ checkpoint = axft.make_state_checkpoint(
 )
 ```
 
-`model_checkpoint_id` is a string you choose that names the model artifact this optimizer state belongs to. This example
-hashes the adapter manifest, which records the digest of every weight shard. A run name and step number also work when
-they uniquely identify the saved weights. Restore compares the identifiers for equality.
-
-To resume, load the model, rebuild the plan and the bundle with the same code, and restore:
+`model_checkpoint_id` identifies the saved model. Meristax records the base checkpoint and each weight shard's SHA-256
+in the adapter manifest and checks them on load. Auxinax compares the identifier you provide against the one it saved.
+Keep each checkpoint directory immutable while reading it. Recompute the digest from the directory you actually load and
+read the successful-update count from that same artifact.
 
 ```python docs-test:requires=meristax,equinox
-resumed_plan, resumed_optim, resumed_step = build(mxft.load_delta(model, adapter_dir))
+delta = mxft.load_finetune_bundle(adapter_dir)
+resumed_id = file_sha256(adapter_dir / "adapter_config.json")
+resumed_updates = delta.metadata["user_metadata"]["successful_update"]
+resumed_plan, resumed_optim, resumed_step = build(mxft.load_delta(model, delta))
 resumed_state = axft.restore_state_checkpoint(
-    resumed_optim, checkpoint, model_checkpoint_id=model_id
+    resumed_optim,
+    checkpoint,
+    model_checkpoint_id=resumed_id,
+    applied_updates=resumed_updates,
 )
 
-assert all(
-    bool(jnp.array_equal(saved, restored))
-    for saved, restored in zip(
-        jax.tree.leaves(opt_state), jax.tree.leaves(resumed_state)
-    )
-)
-_, _, continued_loss = step(trainable, opt_state, images, labels)
-_, _, resumed_loss = resumed_step(resumed_plan.trainable, resumed_state, images, labels)
-assert abs(float(continued_loss) - float(resumed_loss)) < 1e-5
+assert eqx.tree_equal(trainable, resumed_plan.trainable)
+assert eqx.tree_equal(opt_state, resumed_state)
+continued = step(trainable, opt_state, images, labels)
+resumed = resumed_step(resumed_plan.trainable, resumed_state, images, labels)
+assert eqx.tree_equal(continued, resumed, rtol=1e-5, atol=1e-7)
 ```
+
+The loss is evaluated before the update. Compare the returned parameters and optimizer state as well to catch incorrect
+moments.
 
 `checkpoint` is an in-memory `axft.OptimizerStateCheckpoint`; [storage backends](#storage-backends) write it to disk.
 Meristax model and delta serialization is separate: save the model or fine-tuning bundle with Meristax, and save the
@@ -141,8 +151,8 @@ other_optim = axft.compile_optimizer(
 )
 for bundle, arguments in (
     (resumed_optim, {"model_checkpoint_id": "another-model"}),
-    (other_optim, {"model_checkpoint_id": model_id}),
-    (resumed_optim, {"model_checkpoint_id": model_id, "applied_updates": 3}),
+    (other_optim, {"model_checkpoint_id": resumed_id}),
+    (resumed_optim, {"model_checkpoint_id": resumed_id, "applied_updates": 3}),
 ):
     try:
         axft.restore_state_checkpoint(bundle, checkpoint, **arguments)
@@ -182,6 +192,11 @@ authenticate a checkpoint or its origin; apply source admission and access contr
 components and the `state_schema`. Compare `axft.state_manifest(optim)` with `checkpoint.manifest` to see why a restore
 fails.
 
+Restoration checks child names inside registered PyTrees as well as array shapes. A pending metric renamed from
+`accuracy` to `loss` or a change to an encoded moment's role invalidates the schema. Draft checkpoints that flattened
+nonempty registered subtrees can fail this check. Resume them with the matching checkout. Exported method and codec
+descriptors are independent of the live optimizer.
+
 For evaluation, retain the matching model-state snapshot and successful-update count in the checkpoint. Pass the loaded
 checkpoint to `axft.bind_evaluation_view` with an explicit view and both artifact IDs; the returned model, model state
 and view metadata can then travel together to validation or export. [EMA, SWA and evaluation views](averaging.md) has an
@@ -216,23 +231,18 @@ axft.save_array_state_checkpoint("optimizer.axarr", checkpoint, limits=limits)
 template = axft.make_state_checkpoint(
     resumed_optim,
     resumed_optim.init(resumed_plan.trainable),
-    model_checkpoint_id=model_id,
+    model_checkpoint_id=resumed_id,
     counters={"successful_update": 0},
 )
 loaded = axft.load_array_state_checkpoint(
     "optimizer.axarr",
     resumed_optim,
     template=template,
-    model_checkpoint_id=model_id,
-    applied_updates=10,
+    model_checkpoint_id=resumed_id,
+    applied_updates=resumed_updates,
     limits=limits,
 )
-assert all(
-    bool(jnp.array_equal(saved, restored))
-    for saved, restored in zip(
-        jax.tree.leaves(opt_state), jax.tree.leaves(loaded.state)
-    )
-)
+assert eqx.tree_equal(opt_state, loaded.state)
 print(loaded.counters, loaded.metadata)
 ```
 
@@ -280,14 +290,15 @@ abstract_state = jax.eval_shape(resumed_optim.init, resumed_plan.trainable)
 abstract_template = axft.make_state_checkpoint(
     resumed_optim,
     abstract_state,
-    model_checkpoint_id=model_id,
+    model_checkpoint_id=resumed_id,
     counters={"successful_update": 0},
 )
 loaded = axft.load_array_state_checkpoint(
     "optimizer.axarr",
     resumed_optim,
     template=abstract_template,
-    model_checkpoint_id=model_id,
+    model_checkpoint_id=resumed_id,
+    applied_updates=resumed_updates,
     limits=limits,
 )
 ```
@@ -317,7 +328,7 @@ axft.save_state_checkpoint(
     "optimizer.axopt", optim, opt_state, model_checkpoint_id=model_id
 )
 resumed_state = axft.load_state_checkpoint(
-    "optimizer.axopt", resumed_optim, trusted=True, model_checkpoint_id=model_id
+    "optimizer.axopt", resumed_optim, trusted=True, model_checkpoint_id=resumed_id
 )
 ```
 
@@ -328,25 +339,33 @@ validated optimizer state when you pass a bundle, and the raw `OptimizerStateChe
 
 ## Composite step state
 
-With `make_finetune_update_step` or `make_finetune_sam_step`, everything that changes during training is one
-`FineTuneStepState` ([training steps](training_steps.md#step-state)). `axft.make_step_state_checkpoint` packages it: the
-optimizer state, master parameters, accumulation record, model state, loss scale, RNG streams, counters and optional
-AdaLoRA controller state. `axft.step_state_from_checkpoint` turns a restored checkpoint back into a step state.
+With `make_finetune_update_step` or `make_finetune_sam_step`, save the visible parameters separately from the
+[`FineTuneStepState`](training_steps.md#step-state). The step state holds optimizer state, optional master parameters,
+accumulation, mutable model state, loss scale, RNG streams, counters and any AdaLoRA controller state. Keep the matching
+frozen parameters too. Here `plan.combine` includes them in the saved model.
+
+This tiny model fits in one `model.safetensors` file. Its header records the digest of `config.json`, including the
+update count stored in `provenance`. Hash the entire weight file. For sharded models, use a manifest covering the
+configuration and every shard.
 
 ```python docs-test:requires=meristax,equinox
-full_plan = mxft.prepare_finetune(model, trainable=mxft.TrainableSpec(mode="full"))
-full_optim = axft.compile_optimizer(
-    full_plan, recipe=axft.full_ft_adamw(total_steps=20, base_lr=3e-3)
-)
+from meristax.serialization import inspect_checkpoint, load_weights, save_model
 
 
 def stateful_loss(model, model_state, key, images, labels):
     return loss_fn(model, images, labels), model_state
 
 
-finetune_step = eqx.filter_jit(
-    axft.make_finetune_update_step(stateful_loss, full_optim)
-)
+def build_full(model):
+    plan = mxft.prepare_finetune(model, trainable=mxft.TrainableSpec(mode="full"))
+    optim = axft.compile_optimizer(
+        plan, recipe=axft.full_ft_adamw(total_steps=20, base_lr=3e-3)
+    )
+    step = eqx.filter_jit(axft.make_finetune_update_step(stateful_loss, optim))
+    return plan, optim, step
+
+
+full_plan, full_optim, finetune_step = build_full(model)
 trainable, step_state = (
     full_plan.trainable,
     axft.init_finetune_step_state(full_optim, full_plan.trainable, rng_seed=0),
@@ -356,34 +375,58 @@ for _ in range(5):
         trainable, step_state, full_plan.frozen, images, labels
     )
 
+model_dir = save_model(
+    Path("full-model"),
+    full_plan.combine(trainable),
+    model_config,
+    provenance={"successful_update": int(step_state.counters.successful_update)},
+)
 step_checkpoint = axft.make_step_state_checkpoint(
-    full_optim, step_state, model_checkpoint_id="model-step-5"
+    full_optim,
+    step_state,
+    model_checkpoint_id=file_sha256(model_dir / "model.safetensors"),
 )
 axft.save_array_state_checkpoint("step_state.axarr", step_checkpoint, limits=limits)
+```
 
+Reload the training model with inference mode disabled, rebuild its plan, and restore the matching step state.
+
+```python docs-test:requires=meristax,equinox
+weights_id = file_sha256(model_dir / "model.safetensors")
+updates = inspect_checkpoint(model_dir).provenance["successful_update"]
+loaded_model = load_weights(
+    model,
+    path=model_dir,
+    inference_mode=False,
+    expected_sha256=weights_id,
+    expected_model_config=model_config,
+)
+loaded_plan, loaded_optim, loaded_step = build_full(loaded_model)
 step_template = axft.make_step_state_checkpoint(
-    full_optim,
-    axft.init_finetune_step_state(full_optim, full_plan.trainable),
-    model_checkpoint_id="model-step-5",
+    loaded_optim,
+    axft.init_finetune_step_state(loaded_optim, loaded_plan.trainable),
+    model_checkpoint_id=weights_id,
 )
 loaded = axft.load_array_state_checkpoint(
     "step_state.axarr",
-    full_optim,
+    loaded_optim,
     template=step_template,
-    model_checkpoint_id="model-step-5",
-    applied_updates=5,
+    model_checkpoint_id=weights_id,
+    applied_updates=updates,
     limits=limits,
 )
 resumed_step_state = axft.step_state_from_checkpoint(loaded)
+assert eqx.tree_equal(trainable, loaded_plan.trainable)
+assert eqx.tree_equal(step_state, resumed_step_state)
 
-continued, _, _ = finetune_step(trainable, step_state, full_plan.frozen, images, labels)
-resumed, resumed_step_state, _ = finetune_step(
-    trainable, resumed_step_state, full_plan.frozen, images, labels
+continued, continued_state, _ = finetune_step(
+    trainable, step_state, full_plan.frozen, images, labels
 )
-assert all(
-    bool(jnp.array_equal(a, b))
-    for a, b in zip(jax.tree.leaves(continued), jax.tree.leaves(resumed))
+resumed, resumed_step_state, _ = loaded_step(
+    loaded_plan.trainable, resumed_step_state, loaded_plan.frozen, images, labels
 )
+assert eqx.tree_equal(continued, resumed)
+assert eqx.tree_equal(continued_state, resumed_step_state)
 print(int(resumed_step_state.counters.successful_update))
 ```
 
@@ -391,14 +434,26 @@ print(int(resumed_step_state.counters.successful_update))
 6
 ```
 
-The resumed step is bitwise identical to the uninterrupted one. Build the template from a fresh step state with the same
-optional components: pass `model_state=` when the run has one, and include the same AdaLoRA controller tree. Restoring
-these components preserves all four `RNGStreams` (`forward`, `sam`, `stochastic_rounding`, and `quantization`),
-including stochastic parameter rounding ([precision policies](precision.md)) and stochastic quantization draws
-([training steps](training_steps.md#step-state)).
+The example checks exact equality of parameters and step state after the next update. Build the template from a fresh
+step state with the same optional components: pass `model_state=` when the run has one, and include the same AdaLoRA
+controller tree. Restoring these components preserves all four `RNGStreams` (`forward`, `sam`, `stochastic_rounding`,
+and `quantization`), including stochastic parameter rounding ([precision policies](precision.md)) and stochastic
+quantization draws ([training steps](training_steps.md#step-state)).
 
 Averaging, projection and Schedule-Free state is held inside the optimizer state and travels with it.
 `step_state_from_checkpoint` raises `OptimizerStateRestoreError` for a checkpoint that was not made from a step state.
+
+For a partial window, restore the accumulation record with the optimizer. Its `microsteps_in_window` must equal the
+dense or Flora optimizer's `mini_step` and lie between zero and `accumulation.steps - 1`. Rebuilding with a fresh record
+would lose pending observations such as the largest activation seen so far. The host checks these values when rebuilding
+a step state from supplied components, creating a step checkpoint, saving arrays and restoring strictly. A restore
+template can start at zero. The check applies to the saved values after loading.
+
+Finish the window before changing how model state is aggregated. A closed composite window must have
+`pending_model_state_valid=False`. Open windows can lack an observation after a failed first microbatch or under a
+policy that does not aggregate. The checkpoint stores the buffers and flags. Recreate the same policy when resuming.
+Passing `state_policy="optimizer_step_aggregate"` to `init_finetune_step_state` also checks that a finite open window
+has a pending observation when the model has state.
 
 `RNGStreams`, `StepCounters`, and `FineTuneStepState` are registered PyTrees. The array checkpoint schema describes
 `RNGStreams` and `StepCounters` field by field. Other registered PyTrees—including 0-child registered PyTrees such as
@@ -410,7 +465,8 @@ caller-supplied template.
 
 `make_accumulating_loss_bundle_update_step` keeps its window in an `AccumulationState` outside the optimizer
 ([loss bundles](training_steps.md#loss-bundles)). When you save between microbatches, pass that state as
-`accumulation=`, and initialize the restore template with the same `AccumulationConfig`:
+`accumulation=`. Initialize the restore template with the same `AccumulationConfig`, loss layout and observer reduction.
+Use a representative microbatch to infer the layout without running a training step.
 
 ```python docs-test:requires=meristax,equinox
 window = axft.AccumulationConfig(steps=4)
@@ -424,8 +480,8 @@ def bundle_loss(trainable, images, labels):
     return axft.LossBundle(
         loss_sum=per_example.sum(),
         normalizer=jnp.asarray(per_example.shape[0], jnp.float32),
-        metrics_sums={},
-        metric_normalizers={},
+        metrics_sums={"correct": (jnp.argmax(logits, axis=-1) == labels).sum()},
+        metric_normalizers={"correct": jnp.asarray(labels.size)},
         new_model_state=None,
     )
 
@@ -436,7 +492,8 @@ window_step = eqx.filter_jit(
     )
 )
 trainable, opt_state = full_plan.trainable, full_optim.init(full_plan.trainable)
-window_state = axft.init_accumulation_state(trainable, window)
+layout = eqx.filter_eval_shape(bundle_loss, trainable, images[:4], labels[:4])
+window_state = axft.init_accumulation_state(trainable, window, loss_template=layout)
 for index in range(2):  # stop halfway through a window of four
     microbatch = (images[4 * index : 4 * index + 4], labels[4 * index : 4 * index + 4])
     trainable, opt_state, window_state, _ = window_step(
@@ -452,7 +509,9 @@ window_template = axft.make_state_checkpoint(
     full_optim,
     full_optim.init(full_plan.trainable),
     model_checkpoint_id="mid-window",
-    accumulation=axft.init_accumulation_state(full_plan.trainable, window),
+    accumulation=axft.init_accumulation_state(
+        full_plan.trainable, window, loss_template=layout
+    ),
 )
 loaded = axft.load_array_state_checkpoint(
     "window.axarr",
@@ -560,7 +619,32 @@ Adam's bias correction. Choose `counter_policy="continue_global_step"` to resume
 counts; under `"continue_optimizer_step_with_new_schedule"` the new schedule is evaluated at the continued count, not at
 zero. When source groups merge, their counts must agree to transfer the grouped state.
 
-The report is an `axft.OptimizerMigrationReport`:
+When a Schedule-Free iterate transfers, keep its interpolation coefficient with it. Otherwise evaluation can jump at the
+stage boundary even before the next update. The Polyak norm average follows its bias correction counter. Reset both
+together when restarting that clock.
+
+In a mixed Schedule-Free run, check `bundle.method_config["adam_b1"]` for the effective first momentum of plain AdamW
+groups, including quantizers. Even with the same Schedule-Free inner momentum, different AdamW betas are incompatible on
+strict resume. An explicit stage transfer resets affected AdamW moments and their shared bias-correction clock.
+Compatible Schedule-Free iterates or independent Kron factors can still transfer.
+
+Kron keeps a single first-fit flag and momentum count per group. Renaming a group preserves its fitted scale and random
+stream. A split or merge can retain compatible factors, but only a one-to-one transfer carries the source key. When the
+plan changes, fresh streams incorporate the destination plan fingerprint so an inserted group can safely take a retained
+group's old index. Adding unfitted weights to a fitted Kron group restarts that group. Put new weights in a separate
+group to keep the existing fit. Check `report.reset_param_leaves` after a change.
+
+The [Kron update rule](../optimizers/preconditioned.md#preconditioner-modes) is part of the checkpoint. Strict restore
+rejects a different rule even when the factor shapes agree. Switching rules through `transfer_optimizer_state` restarts
+the Kron factors, first moments and momentum count. The learning rate can still follow the continued schedule.
+Compatible AdamW groups retain their moments and rounding stream on a one-to-one transfer. Turning weight decay on or
+off also preserves those moments. With a continuing counter policy, their learning rate follows the same schedule
+position.
+
+APOLLO checkpoints retain the typed projection key when redraws are enabled and at least one matrix is projected. Verify
+a resumed update at the next refresh. An explicit regrouping may change which leaf receives each draw.
+
+The report is an `axft.OptimizerMigrationReport`.
 
 | Field                                                                                                     | Content                                                                                                                                                                                                                                                                                                     |
 | --------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -626,7 +710,7 @@ nonfinite static floats raise `ValueError`.
 - **Rollfast 1.x.** Auxinax does not restore checkpoints written by Rollfast 1.x, the package's name before 2.0.0. Their
   format tags do not match `"auxinax.finetune.optimizer_state"`, so loaders reject them with
   `OptimizerStateRestoreError` (`unsupported optimizer-state format`). Finish or restore those runs with Rollfast 1.x.
-- **Auxinax 2.x.** See [resuming a 2.x run](compatibility.md#resuming-a-2x-run).
+- **Auxinax 2.x.** See [starting from 2.x weights](compatibility.md#starting-from-2x-weights).
 - **Checkpoints without `state_schema`.** Logical checkpoints that use fingerprint format v1 but record no
   `state_schema` remain loadable through the trusted pickle path. Pass `template=` to `restore_state_checkpoint` to
   qualify such a checkpoint's tree. The array reader does not load them.

@@ -7,9 +7,9 @@ Magma masking and cautious updates.
 
 ## AdamW
 
-`ax.adamw` is Adam with decoupled weight decay. It differs from `optax.adamw` in one way that matters for low-precision
-training: both moments are updated and bias-corrected in FP32 whatever the parameter dtype, and are stored in FP32
-unless you ask otherwise.
+`ax.adamw` updates and bias-corrects its moments in FP32 for real parameters, including FP16 and BF16 weights. It also
+stores the moments in FP32 by default. Decoupled weight decay uses an FP32 coefficient so the product retains small
+contributions before the learning rate is applied.
 
 ```python
 import jax
@@ -90,10 +90,11 @@ for name, optimizer in variants.items():
 
 ### Store moments in BF16 or with a `StateCodec`
 
-`mu_dtype=jnp.bfloat16` halves moment memory with stochastic rounding. To compress further or keep 24-bit precision,
-pass any `StateCodec` to `mu_dtype`: `ax.CompandedCodec()` (FlashOptim 8-bit groupwise softsign/sqrt moments, ~1.0625
-B/elem), `ax.SplitCodec()` (24-bit `bf16+int8` moments, 3 B/elem), `ax.Blockwise8Codec()` (flat blockwise 8-bit codebook
-moments), or `ax.PairedStateCodec(mu=..., nu=...)` to mix codecs per role. Arithmetic stays FP32 in every case:
+`mu_dtype=jnp.bfloat16` halves moment memory with stochastic rounding. To choose the storage layout for each moment,
+pass a `StateCodec` to `mu_dtype`. Options include `ax.CompandedCodec()` (FlashOptim 8-bit groupwise softsign/sqrt
+moments, ~1.0625 B/elem), `ax.SplitCodec()` (24-bit `bf16+int8` moments, 3 B/elem), `ax.Blockwise8Codec()` (flat
+blockwise 8-bit codebook moments), or `ax.PairedStateCodec(mu=..., nu=...)` to mix codecs per role. Arithmetic stays
+FP32 in every case:
 
 ```python
 tree_state_nbytes = (
@@ -121,6 +122,13 @@ print(
 [Low precision](../low-precision.md) explains what `mu_dtype` stores for every optimizer that accepts it, and how to
 round BF16 parameters or pair codecs with custom `LignaxQSpecCodec` formats.
 
+**After a gradient spike**, a shared scale can round a small second moment to zero while its first moment survives.
+Dividing that momentum by `eps` alone can produce a large finite update. With `b2 > 0`, Auxinax discards this
+unsupported momentum before adding the next gradient in that coordinate. The step count stays unchanged. This applies to
+encoded and lower-precision second moments. FP32 remains the default. For spiky gradients, compare with FP32 or
+`SplitCodec` using [the replay benchmark](../../benchmarks/optimizer_state/adamw8.py). Four-bit moments remain
+experimental.
+
 ### Build your own chain with `scale_by_adam`
 
 `ax.scale_by_adam` is the direction without decay or learning rate, for use in `optax.chain`. It takes the same `b1`,
@@ -130,7 +138,7 @@ round BF16 parameters or pair codecs with custom `LignaxQSpecCodec` formats.
 custom = optax.chain(
     optax.clip_by_global_norm(1.0),
     ax.scale_by_adam(b2=0.95),
-    optax.add_decayed_weights(1e-2),
+    optax.add_decayed_weights(jnp.float32(1e-2)),
     optax.scale_by_learning_rate(1e-3),
 )
 loss, _ = fit(custom)
@@ -139,7 +147,8 @@ assert loss < start
 
 `scale_by_adam` also has `weight_decay` and `weight_decay_mask`, which fold the decay into the direction before Magma
 masks it. `ax.adamw` uses them only when `use_magma=True`; in your own chain, prefer `optax.add_decayed_weights` as
-above unless you are combining decay with Magma.
+above unless you are combining decay with Magma. A Python float can cause the multiplication to run in the weight's
+storage dtype. Use an explicit FP32 value for a constant or for each value returned by a decay schedule.
 
 ## AdamW with 8-bit moments
 
@@ -219,8 +228,12 @@ Behavior that differs from AdamW:
   is too slow. With scaling on, `update` requires `params`.
 - **Weight decay.** `weight_decay` is the fraction of the parameter subtracted each step, independent of the learning
   rate.
-- **Precision.** Gradients are cast to FP32 and every statistic is FP32, so BF16 and FP16 parameters are safe. Complex
-  parameters are rejected.
+- **Precision.** Gradients and statistics use FP32, including for BF16 and FP16 parameters. Choose a positive, normal
+  FP32 value for `eps`. The row scaling uses separate square roots to keep zero-gradient rows finite next to a large
+  row. The second moments themselves must fit in FP32. Complex parameters are rejected.
+- **Very small gradients.** To avoid overflow, the factored update divides each weighted square by the longer axis
+  length before summing. Hardware can flush terms below `1.18e-38` to zero, even if their sum would fit. Keep `eps` well
+  above that minimum times the axis length. The default `1e-30` leaves room for typical matrices.
 
 | Argument                      | Default | Meaning                                                                                  |
 | ----------------------------- | ------- | ---------------------------------------------------------------------------------------- |
@@ -233,6 +246,7 @@ Behavior that differs from AdamW:
 | `parameter_scale_floor`       | `1e-3`  | Lower bound of that RMS.                                                                 |
 | `momentum`                    | `None`  | A value in `[0, 1)` adds a dense FP32 first moment.                                      |
 | `weight_decay`                | `0.0`   | Per-step fraction of the parameter.                                                      |
+| `eps`                         | `1e-30` | Positive normal FP32 floor added to the second moment.                                   |
 
 Adafactor takes no `mu_dtype`, `weight_decay_mask` or Magma arguments. The implementation is checked against Optax's
 Adafactor; see [research profiles](../finetuning/research_profiles.md#adafactor-and-the-dion-family) for the evidence
@@ -311,7 +325,7 @@ masked_cautious_adamw = optax.chain(
         ax.scale_by_adam(),
         mask={"w": True, "b": False},
     ),
-    optax.add_decayed_weights(1e-2),
+    optax.add_decayed_weights(jnp.float32(1e-2)),
     optax.scale_by_learning_rate(1e-3),
 )
 loss, _ = fit(masked_cautious_adamw)
@@ -321,9 +335,12 @@ assert loss < start
 The wrapped transform owns all the state (`ScaleByAdamState` is unchanged). In `mask=`, static `False`, `None`, or
 `optax.MaskedNode` leaves (or prefix subtrees) bypass masking at trace time with zero collectives, static `True` masks
 the subtree, a traced 0-D `jnp.bool_` array selects with `jnp.where`, and a callable `mask(params)` requires `params` at
-`update`. The comparison uses sign bits, so a signed zero counts. Complex parameters, gradients, and directions are
-rejected at `init` and `update`. For local shards inside a named map, pass the mesh axes that partition the tensor as
-`partition_axis_names` so the kept fraction is counted over the whole tensor
+`update`. The comparison uses
+[HeavyBall's sign-bit rule](https://github.com/HomebrewML/HeavyBall/blob/44b4bb46483da14d81f2417c2bb39e0c9da42fb3/heavyball/utils.py#L3432-L3435).
+Positive zero agrees with a positive direction, and negative zero with a negative direction. A strict positive-product
+test would drop both. This detail matters with sparse gradients and values that round to zero. Complex parameters,
+gradients, and directions are rejected at `init` and `update`. For local shards inside a named map, pass the mesh axes
+that partition the tensor as `partition_axis_names` so the kept fraction is counted over the whole tensor
 ([multi-device training](../distributed.md)). `ax.soap(caution=True)` applies the same rule inside SOAP
 ([preconditioned optimizers](preconditioned.md)).
 

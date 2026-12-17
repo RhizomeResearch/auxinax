@@ -171,6 +171,7 @@ def test_kron_manifest_marks_psgd_profile_and_no_internal_adam_fallback():
     method_config = bundle.manifest()["method_config"]
 
     assert method_config["method"] == "kron"
+    assert method_config["preconditioner_mode"] == "Q0.5EQ1.5"
     assert method_config["implemented_profile"] == "auxinax_psgd_kron"
     assert (
         method_config["reference_algorithm"] == "psgd_kronecker_factored_preconditioner"
@@ -180,11 +181,11 @@ def test_kron_manifest_marks_psgd_profile_and_no_internal_adam_fallback():
     assert method_config["matrix_eligibility"] == "caller_routed_group_leaves"
     assert method_config["paper_profile"] is False
     assert method_config["known_deviations"] == (
-        "reference_parity_fixture_pending",
         "no_internal_adam_fallback_in_kron_transform",
     )
     assert method_config["reference_validated"] is False
-    assert any("psgd" in warning.lower() for warning in bundle.report.warnings)
+    assert method_config["reference_validation"] == "cpu_fp32_kronwhiten_shared_draws"
+    assert any("PyTorch replay" in warning for warning in bundle.report.warnings)
     assert any(
         "internal adam fallback" in warning.lower()
         for warning in bundle.report.warnings

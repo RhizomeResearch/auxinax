@@ -9,13 +9,14 @@ import jax.numpy as jnp
 import optax
 
 from auxinax.optim._projected_adam import (
-    bias_correction,
     corrected_step_size,
     decay_after_step,
     moments,
 )
 from auxinax.optim._tensor_factors import auto_partition_matrix_update, outer_sharding
-from auxinax.utils import _safe_increment
+from auxinax.utils import _bias_correction, _safe_increment
+
+from .schedules import build_schedule
 
 
 @dataclass(frozen=True)
@@ -95,31 +96,27 @@ def _pro_direction(a, b, ga, gb, scale, ridge, mu, nu, count, optimizer):
     btb = jnp.linalg.eigh(b.T @ b)
     ai = _inverse_gram(aat, ridge)
     bi = _inverse_gram(btb, ridge)
-    inv = 1.0 / scale**2
     # A fresh optimizer can start from trained factors. Only a zero B admits
     # the reference implementation's zero-initialization shortcut.
     zero_b = btb[0][-1] == 0
 
     def adjust(da, db):
         projected_b = db - b @ (bi @ (b.T @ db))
-        return jnp.where(zero_b, da, inv * (bi @ da)), inv * (
-            jnp.where(zero_b, db, projected_b) @ ai
-        )
+        return jnp.where(zero_b, da, bi @ da), jnp.where(zero_b, db, projected_b) @ ai
 
-    da, db = adjust(ga, gb)
+    # Each projection's 1/scale² cancels one factor of scale from the
+    # product rule. Divide the low-rank inputs and outputs once instead.
+    da, db = adjust(ga / scale, gb / scale)
     # A single rank-2r product avoids two concurrent output-by-input temporaries.
-    equiv = scale * (
-        jnp.concatenate((b, db), axis=1) @ jnp.concatenate((da, a), axis=0)
-    )
+    equiv = jnp.concatenate((b, db), axis=1) @ jnp.concatenate((da, a), axis=0)
     mu, nu = moments(equiv, mu, nu, optimizer.b1, optimizer.b2)
-    normalized = (mu / bias_correction(optimizer.b1, count)) / (
-        jnp.sqrt(nu / bias_correction(optimizer.b2, count)) + optimizer.eps
-    )
-    ga = scale * (b.T @ normalized)
-    gb = scale * (normalized @ a.T)
-    da, db = adjust(ga, gb)
-    x = jnp.where(zero_b, 0.0, _sylvester(btb, aat, -inv * bi @ ga @ a.T))
-    return da + x @ a, db - b @ x, mu, nu
+    # The corrected variance can overflow FP32 even when both nu and
+    # its corrected root are representable.
+    root = jnp.sqrt(nu) * jax.lax.rsqrt(_bias_correction(optimizer.b2, count))
+    normalized = (mu / _bias_correction(optimizer.b1, count)) / (root + optimizer.eps)
+    da, db = adjust(b.T @ normalized, normalized @ a.T)
+    x = jnp.where(zero_b, 0.0, _sylvester(btb, aat, -(da @ a.T)))
+    return (da + x @ a) / scale, (db - b @ x) / scale, mu, nu
 
 
 def adapter_transform(plan, config, optimizer, groups, schedule):
@@ -168,6 +165,23 @@ def adapter_transform(plan, config, optimizer, groups, schedule):
         else ()
     )
     group_map = {g.source_label: g for g in groups}
+    # AdamW groups pass through to the next transform. Their slots and bias
+    # correction are independent of the paired factors.
+    native_groups = {g.source_label: g for g in groups if g.optimizer != "adamw"}
+    native = tuple(i for i, label in enumerate(labels) if label in native_groups)
+    lr_multiplier = build_schedule(schedule, peak_lr=1.0)
+    if not fa:
+        maximum = (
+            1.0
+            if schedule.kind in ("constant", "adafactor_relative")
+            else max(1.0, schedule.end_lr_ratio)
+        )
+        for label in {labels[i] for i in used if labels[i] is not None}:
+            group = group_map[label]
+            if maximum * group.effective_lr * group.weight_decay_value > 1:
+                raise ValueError(
+                    f"LoRA-Pro requires lr * weight_decay <= 1 in group {label!r}."
+                )
     for ia, ib, _ in pairs:
         if labels[ib] is not None and group_map[labels[ib]].optimizer == "adamw":
             raise ValueError(
@@ -192,12 +206,10 @@ def adapter_transform(plan, config, optimizer, groups, schedule):
     @jax.default_matmul_precision("highest")
     def init(params):
         values = tree.flatten_up_to(params)
-        buffers = [
-            None
-            if p is None or (not fa and i in used)
-            else jnp.zeros_like(p, dtype=jnp.float32)
-            for i, p in enumerate(values)
-        ]
+        buffers = [None] * len(values)
+        for i in native:
+            if fa or i not in used:
+                buffers[i] = jnp.zeros_like(values[i], dtype=jnp.float32)
         corrections = []
         for frozen_factor in frozen_a:
             a = frozen_factor.astype(jnp.float32)
@@ -226,19 +238,19 @@ def adapter_transform(plan, config, optimizer, groups, schedule):
     @auto_partition_matrix_update
     @jax.default_matmul_precision("highest")
     def update(updates, state, params=None):
-        grads = updates
         if params is None:
             raise ValueError("Adapter optimizers require current params.")
         p = tree.flatten_up_to(params)
-        tree_grads = tree.flatten_up_to(grads)
-        g = [None if v is None else v.astype(jnp.float32) for v in tree_grads]
+        tree_grads = tree.flatten_up_to(updates)
+        g = list(tree_grads)
+        for i in native:
+            g[i] = g[i].astype(jnp.float32)
         mu, nu = list(state.mu), list(state.nu)
         count = _safe_increment(state.count)
-        deltas = [None] * len(p)
         for k, (ia, ib, scale) in enumerate(pairs):
             if fa:
                 if config.gradient_input == "raw":
-                    g[ib] = (g[ib] @ state.corrections[k]) / scale**2
+                    g[ib] = (g[ib] @ state.corrections[k]) / scale / scale
             else:
                 g[ia], g[ib], mu[ib], nu[ib] = _pro_direction(
                     p[ia].astype(jnp.float32),
@@ -252,22 +264,34 @@ def adapter_transform(plan, config, optimizer, groups, schedule):
                     count,
                     optimizer,
                 )
-        lr_scale = schedule(state.count)
-        for i, grad in enumerate(g):
-            if grad is None:
-                continue
-            group = group_map[labels[i]]
-            lr = lr_scale * group.effective_lr
+        lr_scale = lr_multiplier(state.count)
+        # A group can contain hundreds of factors. Trace the scalar learning
+        # rate and Adam correction just once per group.
+        rates = {k: lr_scale * group.effective_lr for k, group in native_groups.items()}
+        steps = {}
+        for i in native:
+            grad = g[i]
+            label = labels[i]
+            group = native_groups[label]
+            lr = rates[label]
             if not fa and i in used:
                 delta = -lr * grad
+                if group.weight_decay_value:
+                    # LoRA-Pro Algorithm 2 decays B @ A once. Rationalize
+                    # 1 - sqrt(1 - d) to keep sub-ULP factor updates.
+                    d = lr * group.weight_decay_value
+                    shrink = d / (1 + jnp.sqrt(1 - d))
+                    delta -= shrink * p[i].astype(jnp.float32)
             else:
                 mu[i], nu[i] = moments(grad, mu[i], nu[i], optimizer.b1, optimizer.b2)
-                step = corrected_step_size(lr, count, optimizer.b1, optimizer.b2)
-                delta = -step * mu[i] / (jnp.sqrt(nu[i]) + optimizer.eps)
-            deltas[i] = decay_after_step(
-                delta, p[i], lr, group.weight_decay_value
-            ).astype(jnp.result_type(tree_grads[i], jnp.float32))
-        return tree.unflatten(deltas), AdapterState(
+                if label not in steps:
+                    steps[label] = corrected_step_size(
+                        lr, count, optimizer.b1, optimizer.b2
+                    )
+                delta = -steps[label] * mu[i] / (jnp.sqrt(nu[i]) + optimizer.eps)
+                delta = decay_after_step(delta, p[i], lr, group.weight_decay_value)
+            g[i] = delta.astype(jnp.result_type(tree_grads[i], jnp.float32))
+        return tree.unflatten(g), AdapterState(
             count, tuple(mu), tuple(nu), state.corrections
         )
 

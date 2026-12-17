@@ -42,7 +42,9 @@ the scalable default using the state estimator for your own shapes.
 
 Both Shampoo profiles floor inverse-root eigenvalues at the FP32 resolution of each block. This matters for
 rank-deficient gradients, where roundoff in a nominally zero eigenvalue can amplify an update by orders of magnitude.
-Below that resolution, a smaller `matrix_epsilon` cannot recover the missing precision.
+Below that resolution, a smaller `matrix_epsilon` cannot recover the missing precision. SOAP and Shampoo also have
+analytic BF16 checks for large gradients whose raw Gram or its sum with its transpose would overflow. EIGH reads one
+triangle of each symmetric matrix. The stored statistics must still fit in FP32.
 
 ### Track 3 hidden-matrix optimizers
 
@@ -99,9 +101,12 @@ adds a dense first moment. Both entry points default to the paper's relative ste
 at `t=1`, update RMS clipping at 1, parameter RMS scaling with a floor of 0.001 and zero decay. Supply an explicit LR to
 the direct constructor or a `ScheduleConfig` to the plan to change the schedule. Set `factored=False` for dense
 statistics. When enabled, `weight_decay` is the fraction of the parameter subtracted each update, independent of LR.
-Four-step FP32 tests cover Optax's factored and dense paths, a changing LR, momentum and decay.
-[Adafactor paper](https://proceedings.mlr.press/v80/shazeer18a.html) and
-[Optax Adafactor](https://github.com/google-deepmind/optax/blob/v0.2.8/optax/_src/alias.py).
+Four-step FP32 tests cover Optax's factored and dense paths, a changing LR, momentum and decay. For sparse and large
+gradients, a separate FP64 calculation reconstructs the second moment and checks the clipped step. Auxinax evaluates the
+row scale as `sqrt(mean(row)) / sqrt(row)`. Dividing the two moments before taking the root can flush a row's ratio to
+zero. See the [Adafactor paper](https://proceedings.mlr.press/v80/shazeer18a.html),
+[Optax Adafactor](https://github.com/google-deepmind/optax/blob/v0.2.8/optax/_src/alias.py) and its
+[factored RMS update](https://github.com/google-deepmind/optax/blob/v0.2.8/optax/_src/factorized.py#L168-L204).
 
 | Method           | Matrix update and state                                                                                                     | Controls                                                                                                                                                                                       |
 | ---------------- | --------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -181,23 +186,81 @@ adjustment for both factors. A zero B uses the initialization formula. Meristax 
 custom-gradient mode. `auxinax.integrations.meristax.adapter_method_from_plan(plan, "lora_fa")` builds the method config
 from a Meristax plan ([adapter fine-tuning](adapters.md)).
 
+### ScheduleFree+ with learned quantizers
+
+The
+[reference implementation](https://github.com/facebookresearch/schedule_free/blob/70785b53e778d0e872c0bbb75ff4ee54ee10c291/schedulefree/adamc_schedulefree_plus_paper.py)
+multiplies the Polyak step by 1. `compile_optimizer` keeps the shared default base rate of 0.0025 when enabling
+`schedule_free_plus`. To select the reference multiplier, set it explicitly and choose the learning rates for every
+plain AdamW group. These groups use their rates directly. For a plan whose only AdamW groups are learned scales and zero
+points, this example uses 0.0025 before any per-group multipliers from the plan.
+
+```python
+import auxinax.finetune as axft
+
+
+def schedule_free_plus(plan):
+    return axft.compile_optimizer(
+        plan,
+        method=axft.ScheduleFreeConfig(schedule_free_plus=True),
+        optimizer=axft.OptimizerConfig(
+            name="schedule_free_adam",
+            base_lr=1.0,
+            b2=0.95,
+            eps=1e-8,
+            weight_decay=0.0,
+        ),
+        group_rules=(
+            axft.GroupRule(
+                terms_any=("quant.scale", "quant.zero_point"),
+                lr_multiplier=0.0025,
+            ),
+        ),
+    )
+```
+
+Inspect `bundle.report.groups`. The Polyak step needs the scalar objective that produced the gradients. Supply
+`bundle.update(grads, state, params, loss=loss)` directly. With accumulation, give the boundary call the objective over
+the same examples and with the same weighting as the accumulated gradient. The general step builders don't forward that
+objective. If you also anneal `sf_b1`, keep the same freeze horizon for all Schedule-Free groups until annealing
+finishes. Their evaluation weights depend on a shared interpolation coefficient. Plain AdamW groups can freeze
+independently. [Algorithm and numerical conventions](../schedules.md#schedulefree)
+
 ## Other optimizer families
 
 Muon, Aurora and PRISM route matrices and AdamW fallbacks by layout. Kron applies its preconditioner to every leaf in
 the selected group. Their typed method configs and `*_from_plan` builders share one compiler. Five successive Muon
 matrix updates match Optax 0.2.8 in FP32 on both tall and wide weights with decay. The matrix branch uses Optax's
-dimension convention and bias-corrected lookahead. Local tests also exercise matrix routing, numerical invariants and
-finite updates. Cross-framework training trajectories for these profiles remain unqualified.
+dimension convention and bias-corrected lookahead. Aurora follows the CANS-12 release with FP32 products. The
+tall-matrix path balances rows. The square and wide paths take a single polar pass. Independent SVD checks cover all
+three layouts.
+
+[PRISM](https://arxiv.org/abs/2602.03096) uses the raw innovation with a separate optional lookahead. An independent SVD
+checks the original polar block and two symmetric eigendecompositions check the bidirectional solver with unequal
+damping. Both tests include a case with a representable mean whose unscaled sum would overflow.
+
+[Kron whitening](../optimizers/preconditioned.md#psgd-kron) matches a five-step PyTorch replay for all three supported
+modes, including the final factors, momentum and Lipschitz estimates. The report's
+`reference_validation="cpu_fp32_kronwhiten_shared_draws"` describes that kernel check. The grouped optimizer remains
+experimental (`reference_validated=False`). Task-level training quality requires a separate evaluation.
 [Optax Muon](https://github.com/google-deepmind/optax/blob/v0.2.8/optax/contrib/_muon.py),
 [Muon](https://github.com/KellerJordan/Muon/tree/f98f1cacc0263b04290753e32be8d498c1efc806),
-[Aurora](https://github.com/tilde-research/aurora-release/tree/12e30810e1a2226fba77dcb7d6e23f3c4c79726b),
+[Aurora](https://github.com/tilde-research/aurora-release/tree/7496187484bc41ef89d4e78dbda859e616bf876a),
 [bidirectional PRISM](https://leloykun.github.io/ponder/shampoo-prism/) and
 [PSGD](https://github.com/lixilinx/psgd_torch/tree/5060d946587d3f79893ec8db74ccca685874c91b).
 
-NorMuon, ContraMuon and TrasMuon have separate normalization or trust-region policies. Hyperball, SODA, SAM/ASAM,
-EMA/SWA, 8-bit AdamW and the learning-rate schedules retain their family-specific tests. Combining these methods changes
-the experiment. Consult the algorithm's tests and the effective group and evaluation policies for the combination being
-trained. [Optimizer guides](../optimizers/index.md),
+[TrasMuon](../optimizers/references.md#trasmuon) uses the authors' momentum-based reference configuration with the five
+ordered Newton–Schulz polynomials, epsilon outside the row square root, RMS target 0.2 and a first-step gate. Its
+squared-learning-rate average uses previous applied multipliers and excludes warmup. The
+[eight-step replay](../../tests/reference/README.md#trasmuon) checks column multipliers, reference energy and updated
+weights as the learning rate changes. Auxinax performs Newton–Schulz in FP32. Replay against the PyTorch BF16 path
+allows a relative final weight error of 0.012, with a separate tight comparison at matched FP32 precision. The nonmatrix
+fallback uses the library's configurable AdamW defaults.
+
+NorMuon and ContraMuon have separate normalization policies. Hyperball, SODA, SAM/ASAM, EMA/SWA, 8-bit AdamW and the
+learning-rate schedules retain their family-specific tests. Combining these methods changes the experiment. Consult the
+algorithm's tests and the effective group and evaluation policies for the combination being trained.
+[Optimizer guides](../optimizers/index.md),
 [NorMuon reference](https://github.com/zichongli5/NorMuon/tree/c6989a8354730695d9f5a9faa6c55eeb24865209) and
 [test coverage](../dev/testing_audit.md).
 

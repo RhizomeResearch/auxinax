@@ -1,5 +1,6 @@
 import jax.numpy as jnp
 import optax
+import pytest
 
 import auxinax
 from auxinax.optim.sam import add_perturbation
@@ -15,6 +16,12 @@ def test_sam_perturbation_has_requested_global_l2_norm():
     assert jnp.allclose(perturbation_norm, 0.2, atol=1e-6)
     assert jnp.allclose(auxinax.global_l2_norm(perturbation), 0.2, atol=1e-6)
     assert perturbation["b"] is None
+
+
+@pytest.mark.parametrize("name", ["rho", "eta", "eps"])
+def test_sam_rejects_nonfinite_hyperparameters(name):
+    with pytest.raises(ValueError, match=name):
+        auxinax.sam_perturbation(jnp.ones(2), **{name: float("nan")})
 
 
 def test_sam_perturbation_respects_masked_leaves():

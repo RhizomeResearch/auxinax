@@ -3,83 +3,89 @@ import string
 from collections.abc import Callable
 from enum import Enum
 from functools import partial
+from numbers import Real
 from typing import Any, NamedTuple, cast
 
 import jax
+import jax.core
 import jax.numpy as jnp
 import numpy as np
 import optax
 from jax import vmap
-from optax import tree_utils as otu
-from optax._src import numerics
-from optax._src.utils import canonicalize_dtype
 
-from auxinax._storage import _needs_bf16_stochastic_key
-from auxinax.optim._matrix_runtime import _tree_where_scalar
+from auxinax.optim._matrix_runtime import (
+    _clip_per_tensor_rms,
+    _matrix_moment_storage,
+    _tree_where_scalar,
+    _with_global_clip,
+)
+from auxinax.optim._tensor_factors import (
+    auto_partition_matrix_update,
+    factor_sharding,
+    normal_draws,
+    place_factor,
+)
 from auxinax.optim.codecs import (
-    EncodedStateLeaf,
     MomentStorage,
     StateCodec,
-    _is_state_or_aux_leaf,
-    _resolve_moment_storage,
     tree_state_nbytes,
 )
 from auxinax.optim.magma import apply_magma_internal, validate_magma_args
 from auxinax.utils import (
     _apply_weight_decay_tree,
     _fresh_prng_key,
+    _global_clip,
     _has_nonzero_or_scheduled,
+    _init_first_moment_tree,
     _init_magma_state,
     _is_aux_leaf,
+    _map_with_keys,
+    _max_component,
+    _prepare_first_moment_runtime,
     _reject_complex_tree,
     _require_trainable_tree,
     _resolve_mask,
     _resolve_scalar,
     _run_if,
     _safe_increment,
-    _tree_stochastic_cast,
-    _tree_update_moment_f32,
-    _unzip_leaf_tuple_tree,
+    _shared_prng_key,
+    _squared_magnitude_f32,
+    _store_moment_tree,
+    _validate_beta_static_scalar,
     _validate_grad_clip_max_amps,
-    _validate_positive_static_scalar,
+    _validate_nonnegative_static_scalar,
     add_tiny,
     dist_reduce,
 )
 
 
 class PreconditionerMode(str, Enum):
-    """Supported preconditioner update geometries.
+    """Whitening geometries from Li's PSGD Kron.
 
-    These modes determine how the Preconditioner Matrix Q is updated based on the
-    computed covariance/Gram matrix G.
-
-    Attributes:
-        EQ: dQ = E * Q. Triangular preconditioner update.
-            Requires triangular solves.
-        Q0P5EQ1P5: dQ = Q^0.5 * E * Q^1.5. Uses Procrustes rotation to
-            update Q. Often more stable than EQ as it keeps Q closer to orthogonal.
-        QUAD: Quadratic form update. Ensures Q stays SPD.
-        NS: Newton-Schulz SPD projection. Iteratively projects Q onto the
-            SPD manifold. Exact but more expensive.
-        EXP: Matrix Exponential (Geodesic on SPD manifold).
-        TAYLOR2: 2nd-order Taylor approximation of the Matrix Exponential.
-        HYPER: Multiplicative Hyperbolic update.
+    Q0P5EQ1P5 fits Q with an online Procrustes rotation. EQ keeps Q upper
+    triangular and uses triangular solves. QUAD applies a two-sided
+    quadratic update and restores Hermitian symmetry.
     """
 
     EQ = "EQ"
     Q0P5EQ1P5 = "Q0.5EQ1.5"
     QUAD = "QUAD"
-    NS = "NS"
-    EXP = "EXP"
-    TAYLOR2 = "TAYLOR2"
-    HYPER = "HYPER"
+
+
+def _resolve_preconditioner_mode(mode: str | PreconditionerMode) -> PreconditionerMode:
+    if mode == "Q0p5EQ1p5":
+        return PreconditionerMode.Q0P5EQ1P5
+    try:
+        return PreconditionerMode(mode)
+    except ValueError as error:
+        raise ValueError(f"Invalid preconditioner_mode: {mode!r}.") from error
 
 
 class GradClipMode(str, Enum):
     """Supported gradient clipping modes."""
 
-    PER_TENSOR_RMS = "per_tensor_rms"  # Current: clip each tensor by its RMS
-    GLOBAL_RMS = "global_rms"  # Clip by global RMS across all tensors
+    PER_TENSOR_RMS = "per_tensor_rms"
+    GLOBAL_RMS = "global_rms"
 
 
 class KronState(NamedTuple):
@@ -103,110 +109,79 @@ class KronState(NamedTuple):
     key: jax.Array
 
 
-def _compute_global_norm(
-    grads: Any,
-    axis_name: str | None = None,
-) -> jax.Array:
-    _is_leaf = lambda x: isinstance(x, optax.MaskedNode) or x is None
-    leaves = [x for x in jax.tree.leaves(grads, is_leaf=_is_leaf) if not _is_leaf(x)]
+def _with_kron_clip(
+    tx: optax.GradientTransformation,
+    max_norm: float | None,
+    axis_name: str | None,
+    permissive: bool,
+    probability: optax.ScalarOrSchedule,
+    count: Callable[[Any], jax.Array],
+) -> optax.GradientTransformationExtraArgs:
+    """Kron accepts clipped steps only while it refits at every update."""
 
-    if not leaves:
-        return jnp.array(0.0)
+    def allow_spike(state):
+        return (
+            jnp.asarray(_resolve_scalar(probability, _safe_increment(count(state))))
+            >= 1
+        )
 
-    local_sq = sum(
-        (
-            jnp.sum(
-                numerics.abs_sq(
-                    x.astype(
-                        jnp.complex64
-                        if jnp.issubdtype(x.dtype, jnp.complexfloating)
-                        else jnp.float32
-                    )
-                )
-            )
-            for x in leaves
-        ),
-        start=jnp.array(0.0, dtype=jnp.float32),
-    )
-    total_sq = dist_reduce(local_sq, axis_name, "sum")
-    return jnp.sqrt(total_sq)
-
-
-def _compute_global_rms_scale(
-    precond_grads: list[jax.Array],
-    max_rms: float,
-    axis_name: str | None = None,
-) -> jax.Array:
-    """Computes scaling factor for global RMS constraint."""
-    _is_leaf = lambda x: (
-        (hasattr(x, "__class__") and x.__class__.__name__ == "MaskedNode") or x is None
-    )
-    valid_pgs = [pg for pg in precond_grads if not _is_leaf(pg)]
-
-    if not valid_pgs:
-        return jnp.array(1.0, dtype=jnp.float32)
-
-    local_sq = sum(
-        (jnp.sum(numerics.abs_sq(pg)) for pg in valid_pgs),
-        start=jnp.array(0.0, dtype=jnp.float32),
-    )
-    local_numel = sum(pg.size for pg in valid_pgs)
-
-    total_sq = dist_reduce(local_sq, axis_name, "sum")
-    total_numel = dist_reduce(
-        jnp.array(local_numel, dtype=jnp.float32), axis_name, "sum"
-    )
-
-    global_rms = jnp.sqrt(total_sq / total_numel)
-
-    return jnp.minimum(
-        1.0, max_rms / jnp.maximum(global_rms, jnp.finfo(global_rms.dtype).tiny)
+    return _with_global_clip(
+        tx, max_norm, axis_name, allow_spike if permissive else False
     )
 
 
-def _first_non_aux_dtype(leaves: list[Any]) -> jnp.dtype:
-    _is_leaf = lambda x: isinstance(x, optax.MaskedNode) or x is None
-    for leaf in leaves:
-        if not _is_leaf(leaf):
-            return leaf.dtype
-    return jnp.dtype(jnp.float32)
+# Reserve headroom for applying QᴴQ in FP32, even with no damping.
+_MAX_FACTOR_GAIN = 2.0**63
 
 
-def _compute_init_scale_from_grads(
-    grads: list[jax.Array],
+def _initial_scale(
+    gradients: list[jax.Array],
+    scanned: list[bool],
     damping: float,
-    dtype: jax.typing.DTypeLike = jnp.float32,
+    axis_name: str | None,
 ) -> jax.Array:
-    """Computes whitening init scale from first gradients.
-
-    Heuristic: scale = (max_leaf(mean(|g|^4)) + damping^4)^(-1/8).
-    This roughly aligns the preconditioner magnitude with the gradient curvature,
-    assuming a hyper-gaussian distribution of gradients.
-    """
-
-    def leaf_mean_fourth(g: jax.Array) -> jax.Array:
-        return jnp.mean(jnp.power(jnp.abs(g), 4))
-
-    mean_fourths = jnp.stack([leaf_mean_fourth(g) for g in grads])
-    max_mean_fourth = jnp.max(mean_fourths)
-
-    return jnp.power(max_mean_fourth + jnp.power(damping, 4), -1.0 / 8.0).astype(dtype)
+    """Li's (max_layer mean(|g|^4) + damping^4)^(-1/8), in FP32."""
+    # Normalize before taking fourth powers, including the damping term. A single
+    # scale across shards lets us reduce the moments before choosing the layer.
+    leaves = [
+        (g, s)
+        for g, s in zip(gradients, scanned, strict=True)
+        if not _is_aux_leaf(g) and g.size
+    ]
+    if not leaves:
+        return jnp.float32(1)
+    peak = jnp.max(jnp.stack([_max_component(g) for g, _ in leaves]))
+    peak = jnp.maximum(dist_reduce(peak, axis_name, "max"), jnp.float32(damping))
+    divisor = jnp.clip(peak, 2.0**-120, 2.0**120)
+    moments = []
+    for grad, is_scanned in leaves:
+        square = _squared_magnitude_f32(grad / divisor)
+        axes = tuple(range(1, grad.ndim)) if is_scanned else None
+        moments.append(jnp.atleast_1d(jnp.mean(jnp.square(square), axis=axes)))
+    fourth = dist_reduce(jnp.concatenate(moments), axis_name, "mean")
+    value = jnp.max(fourth) + jnp.square(jnp.square(damping / divisor))
+    # With no signal and no damping, retain the identity.
+    gain = jax.lax.rsqrt(divisor) * jnp.power(jnp.where(peak == 0, 1, value), -0.125)
+    return jnp.where(peak == 0, 1, jnp.minimum(gain, _MAX_FACTOR_GAIN))
 
 
 def precond_update_prob_schedule(
     max_prob=1.0, min_prob=0.03, decay=0.001, flat_start=500
 ):
-    """Anneals preconditioner update probability during beginning of training.
+    """Decay the refit probability from max_prob to min_prob after flat_start.
 
     Updates are expensive. It is often useful to update Q frequently early on
     to capture rapid curvature changes, then reduce frequency to save compute.
     """
 
+    if not 0 <= min_prob <= max_prob <= 1:
+        raise ValueError("Expected 0 <= min_prob <= max_prob <= 1.")
+    _validate_nonnegative_static_scalar("decay", decay)
+    _validate_nonnegative_static_scalar("flat_start", flat_start)
+
     def _schedule(n):
-        return jnp.minimum(
-            jnp.maximum(max_prob * jnp.exp(-decay * (n - flat_start)), min_prob),
-            max_prob,
-        )
+        elapsed = jnp.maximum(jnp.asarray(n, jnp.float32) - flat_start, 0)
+        return jnp.maximum(max_prob * jnp.exp(-decay * elapsed), min_prob)
 
     return _schedule
 
@@ -272,12 +247,13 @@ def _subspace_norm_lower_bound(
         )
     V = seed
     dots = jnp.sum(Aj * jnp.conj(V), axis=1, keepdims=True)
-    V = Aj + jnp.sign(jnp.real(dots)) * V
+    V = Aj + jnp.sign(dots) * V
 
     def iteration_body(V, _):
         V = V @ A
         V = V / (jnp.linalg.norm(V, axis=1, keepdims=True) + smallest_normal)
-        V = V @ A
+        # TF32 can round a unit vector up enough to exceed the spectral bound.
+        V = jnp.matmul(V, A, precision=jax.lax.Precision.HIGHEST)
         return V, None
 
     V, _ = jax.lax.scan(iteration_body, V, None, length=half_iters)
@@ -304,181 +280,98 @@ def _procrustes_step2(
     tr_RRQ = jnp.real(jnp.sum(jnp.diag(RRQ)))
 
     a = jnp.where(
-        tr_RRQ < 0, jnp.minimum(-tr_RQ / tr_RRQ, max_step_size), max_step_size
+        tr_RRQ < 0,
+        jnp.minimum(tr_RQ / jnp.where(tr_RRQ < 0, -tr_RRQ, 1.0), max_step_size),
+        max_step_size,
     )
 
     return Q + a * (RQ + 0.5 * a * RRQ)
 
 
-def _newton_schulz_spd(
-    Q: jax.Array, seed: jax.Array, n_iters: int = 5, axis_name: str | None = None
-) -> jax.Array:
-    """Projects matrix Q onto SPD manifold via Newton-Schultz polar decomposition.
+def _init_factors(
+    param: jax.Array,
+    scanned: bool,
+    scale: float,
+    max_size: int,
+    max_skew: float,
+    min_ndim: int,
+    memory_save_mode: str | None,
+    dtype: jax.typing.DTypeLike,
+) -> list[jax.Array]:
+    """Allocate one diagonal or dense factor per logical axis."""
+    if scanned and param.ndim == 0:
+        raise ValueError("A scanned Kron parameter requires a leading layer axis.")
+    if param.size == 0:
+        raise ValueError("Kron requires nonempty parameters.")
+    # KronWhiten fits squeezed tensors. Keep the original axis numbers for
+    # sharding and never squeeze the leading layer axis shared with vmap.
+    source_axes = tuple(
+        i for i in range(int(scanned), param.ndim) if param.shape[i] != 1
+    )
+    shape = tuple(param.shape[i] for i in source_axes)
+    if len(shape) > 13:
+        raise ValueError(f"Kron supports tensor rank <= 13, got {len(shape)}.")
+    if jnp.iscomplexobj(param):
+        dtype = jnp.complex64
+    if not shape:
+        scalar = jnp.full(param.shape[: int(scanned)], scale, dtype=dtype)
+        return [place_factor(scalar, param, *range(int(scanned)))]
 
-    Target: P = (Q^H Q)^{1/2}.
-    Iteration: X_{k+1} = 0.5 * X_k @ (3I - X_k^H X_k).
-    Guarantees quadratic convergence if initialized within spectral radius bound.
-    """
-    dtype_storage = Q.dtype
-    Q = Q.astype(jnp.float32)
-    d = Q.shape[0]
-    dtype = jnp.float32
-
-    # top eigenvalue of Q^H Q (sigma_max(Q)^2)
-    norm_sq = _norm_lower_bound_spd(jnp.conj(Q.T) @ Q, half_iters=2, seed=seed)
-    norm_est = jnp.sqrt(norm_sq)
-    norm_est = dist_reduce(norm_est, axis_name, "max")
-
-    # scale to <= 1.0. This is well within the sqrt(3) limit.
-    scale = norm_est + jnp.finfo(dtype).eps
-    X = Q / scale
-    I = jnp.eye(d, dtype=dtype)
-
-    def ns_iteration(X, _):
-        """Single Newton-Schulz iteration: X_{k+1} = 0.5 * X_k @ (3I - X_k^H X_k)"""
-        XHX = jnp.conj(X.T) @ X
-        X_new = 0.5 * X @ (3.0 * I - XHX)
-        return X_new, None
-
-    X, _ = jax.lax.scan(ns_iteration, X, None, length=n_iters)
-
-    # X converges to Unitary factor U. P = U^H @ Q.
-    P = jnp.conj(X.T) @ Q
-
-    # Symmetrization to eliminate numerical drift
-    P = (P + jnp.conj(P.T)) / 2.0
-
-    return P.astype(dtype_storage)
-
-
-def _init_Q_exprs(
-    t,
-    scale,
-    max_size,
-    max_skew,
-    min_ndim_triangular,
-    memory_save_mode,
-    dtype,
-    existing_Q=None,
-) -> Any:
-    """Initialize preconditioner Q and einsum expressions for a tensor t.
-
-    Splits a tensor shape into factors. Small dimensions become diagonal vectors;
-    large dimensions are paired to form square matrices for Kronecker product.
-    Strings are used to define Einsum ops dynamically (avoids JIT re-compilation).
-
-    Returns:
-        Qs: List of initialized matrices/vectors.
-        Exprs: (exprA, exprGs, exprP) for Einstein summation.
-    """
-    letters = string.ascii_lowercase + string.ascii_uppercase
-
-    shape = t.shape
-    if len(shape) == 0:
-        Q = (
-            [scale * jnp.ones_like(t, dtype=dtype)]
-            if existing_Q is None
-            else existing_Q
+    largest = max(range(len(shape)), key=lambda i: (shape[i], i))
+    elements = math.prod(shape)
+    value = scale ** (1 / len(shape))
+    factors = []
+    for i, size in enumerate(shape):
+        diagonal = (
+            size > max_size
+            or size**2 > max_skew * elements
+            or len(shape) < min_ndim
+            or memory_save_mode == "all_diag"
+            or (memory_save_mode == "one_diag" and i == largest)
         )
-        exprA = ",->"
-        exprGs = [",->"]
-        exprP = ",,->"
-    else:
-        if len(shape) > 13:
-            raise ValueError(
-                f"Got tensor with dim {len(t.shape)}; Einstein runs out of letters!"
-            )
+        q = (
+            jnp.full((size,), value, dtype=dtype)
+            if diagonal
+            else jnp.asarray(value, dtype) * jnp.eye(size, dtype=dtype)
+        )
+        if scanned:
+            q = jnp.broadcast_to(q, (param.shape[0], *q.shape))
+        axes = (0, source_axes[i]) if scanned else (source_axes[i],)
+        factors.append(place_factor(q, param, *(axes if diagonal else (*axes, None))))
+    return factors
 
-        scale = scale ** (1 / len(shape))
-        total_numel = t.size
 
-        if memory_save_mode is None:
-            dim_diag = [False for _ in shape]
-        elif memory_save_mode == "one_diag":
-            rev_sorted_dims = np.argsort(shape)[::-1]
-            dim_diag = [False for _ in shape]
-            dim_diag[rev_sorted_dims[0]] = True
-        elif memory_save_mode == "all_diag":
-            dim_diag = [True for _ in shape]
+def _kron_expressions(
+    factors: list[jax.Array],
+    scanned: bool,
+) -> tuple[str, tuple[str, ...], str]:
+    """Contractions for Qg, each mode's Gram matrix and QᴴQg."""
+    offset = int(scanned)
+    if factors[0].ndim == offset:
+        return ",->", (",->",), ",,->"
+    n = len(factors)
+    output = string.ascii_letters[:n]
+    inputs = []
+    direct = []
+    left, right = [], []
+    grams = []
+    for i, q in enumerate(factors):
+        a, b, k = (string.ascii_letters[j] for j in (i, i + n, i + 2 * n))
+        if q.ndim - offset == 1:
+            inputs.append(a)
+            direct.append(a)
+            left.append(a)
+            right.append(a)
+            grams.append(f"{output},{output}->{a}")
         else:
-            raise ValueError(
-                f"Invalid memory_save_mode: {memory_save_mode}, must be one of "
-                "[None, 'one_diag', 'all_diag']"
-            )
-
-        Q = [] if existing_Q is None else existing_Q
-        piece1A, piece2A, piece3A = ([], "", "")
-        exprGs = []
-        piece1P, piece2P, piece3P, piece4P = ([], [], "", "")
-
-        for i, (size, dim_d) in enumerate(zip(shape, dim_diag)):
-            is_diagonal = (
-                size <= 1
-                or size > max_size
-                or size**2 > max_skew * total_numel
-                or len(shape) < min_ndim_triangular
-                or dim_d
-            )
-
-            if is_diagonal:
-                if existing_Q is None:
-                    Q.append(scale * jnp.ones(size, dtype=dtype))
-
-                piece1A.append(letters[i])
-                piece2A = piece2A + letters[i]
-                piece3A = piece3A + letters[i]
-
-                piece1 = "".join(
-                    [
-                        (letters[i + 13] if j == i else letters[j])
-                        for j in range(len(shape))
-                    ]
-                )
-                exprGs.append(piece1 + "," + piece1 + "->" + letters[i + 13])
-
-                piece1P.append(letters[i + 13])
-                piece2P.append(letters[i + 13])
-                piece3P = piece3P + letters[i + 13]
-                piece4P = piece4P + letters[i + 13]
-            else:
-                if existing_Q is None:
-                    Q.append(scale * jnp.eye(size, dtype=dtype))
-
-                piece1A.append(letters[i] + letters[i + 13])
-                piece2A = piece2A + letters[i + 13]
-                piece3A = piece3A + letters[i]
-
-                piece1 = "".join(
-                    [
-                        (letters[i + 13] if j == i else letters[j])
-                        for j in range(len(shape))
-                    ]
-                )
-                piece2 = "".join(
-                    [
-                        (letters[i + 26] if j == i else letters[j])
-                        for j in range(len(shape))
-                    ]
-                )
-                exprGs.append(
-                    piece1 + "," + piece2 + "->" + letters[i + 13] + letters[i + 26]
-                )
-
-                a, b, c = (letters[i], letters[i + 13], letters[i + 26])
-                piece1P.append(a + b)
-                piece2P.append(a + c)
-                piece3P = piece3P + c
-                piece4P = piece4P + b
-
-        exprA = ",".join(piece1A) + "," + piece2A + "->" + piece3A
-        exprP = (
-            ",".join(piece1P) + "," + ",".join(piece2P) + "," + piece3P + "->" + piece4P
-        )
-
-    exprGs = tuple(exprGs)
-    if existing_Q is not None:
-        return exprA, exprGs, exprP
-    return [Q, (exprA, exprGs, exprP)]
+            inputs.append(b)
+            direct.append(a + b)
+            left.append(k + a)
+            right.append(k + b)
+            other = output[:i] + b + output[i + 1 :]
+            grams.append(f"{output},{other}->{a + b}")
+    suffix = f",{''.join(inputs)}->{output}"
+    return ",".join(direct) + suffix, tuple(grams), ",".join(left + right) + suffix
 
 
 def _solve_triangular_right(X: jax.Array, A: jax.Array) -> jax.Array:
@@ -490,7 +383,7 @@ def _solve_triangular_right(X: jax.Array, A: jax.Array) -> jax.Array:
     if X_ndim < 2:
         X = X[None, :]
 
-    dtype_in = jnp.promote_types(A.dtype, X.dtype)
+    dtype_in = jnp.result_type(A, X, jnp.float32)
     A, X = A.astype(dtype_in), X.astype(dtype_in)
 
     leading_dims = max(0, X.ndim - 2)
@@ -504,12 +397,12 @@ def _solve_triangular_right(X: jax.Array, A: jax.Array) -> jax.Array:
     return solution
 
 
-def _conjB(Q: list[jax.Array], G: jax.Array, V: jax.Array) -> jax.Array:
+def _conjB(Q: list[jax.Array], V: jax.Array) -> jax.Array:
     """Computes conjB = V @ inv(Q) for EQ mode.
 
     Needed for the A^T A - B^T B update rule in EQ mode.
     """
-    order = G.ndim
+    order = V.ndim
     p = list(range(order))
     conjB = jnp.transpose(V.conj(), p[1:] + p[:1])
 
@@ -541,72 +434,63 @@ def _batched_factor_seeds(
     """Draw every factor's norm-estimator noise with shared RNG programs.
 
     Threefry dominates XLA compile time when it is expanded separately for each
-    factor. Vmapping over keys returns exactly the values of separate draws, so
-    each stage is batched: factor keys by factor count, then noise by matrix
-    dimension and dtype. Compile time then follows distinct shapes, not leaves.
+    factor. Group the key splits by factor count and the noise draws by
+    shape and dtype while preserving independent per-factor streams.
     """
-    leaf_keys: dict[int, list[jax.Array]] = {}
-    by_factor_count: dict[int, list[int]] = {}
-    for index, Q in enumerate(Qs):
-        if not _is_aux_leaf(Q):
-            by_factor_count.setdefault(len(Q), []).append(index)
-    for count, indices in by_factor_count.items():
-        split_keys = vmap(partial(jax.random.split, num=count))(
-            layer_keys[jnp.asarray(indices)]
-        )
-        for position, index in enumerate(indices):
-            leaf_keys[index] = list(split_keys[position])
-
-    # One (key, dim, dtype) request per seed, addressed by leaf, factor and role.
-    matrix_factors: list[tuple[int, int, int, Any]] = []
-    for index in leaf_keys:
-        offset = 1 if scanned_layers[index] else 0
-        for factor, q in enumerate(Qs[index]):
-            if q.ndim - offset >= 2:
-                matrix_factors.append((index, factor, q.shape[offset], q.dtype))
-
-    requests: dict[tuple[int, Any], list[tuple[int, int, str, jax.Array]]] = {}
-
-    def request(index, factor, role, key, dim, dtype):
-        requests.setdefault((dim, dtype), []).append((index, factor, role, key))
-
-    if mode == "EQ":
-        for index, factor, dim, _ in matrix_factors:
-            key = leaf_keys[index][factor]
-            request(index, factor, "lipschitz", key, dim, jnp.float32)
-    elif matrix_factors:
-        pairs = vmap(jax.random.split)(
-            jnp.stack([leaf_keys[i][f] for i, f, _, _ in matrix_factors])
-        )
-        for pair, (index, factor, dim, q_dtype) in zip(pairs, matrix_factors):
-            request(index, factor, "lipschitz", pair[0], dim, jnp.float32)
-            if mode == "NS":
-                request(index, factor, "geometry", pair[1], dim, jnp.float32)
-            elif mode not in ("QUAD", "EXP", "TAYLOR2", "HYPER"):
-                geometry_dtype = jnp.promote_types(q_dtype, jnp.float32)
-                request(index, factor, "geometry", pair[1], dim, geometry_dtype)
-
-    drawn: dict[tuple[int, int, str], jax.Array] = {}
-    for (dim, dtype), group in requests.items():
-        noise = vmap(partial(jax.random.normal, shape=(k, dim), dtype=dtype))(
-            jnp.stack([key for _, _, _, key in group])
-        )
-        for position, (index, factor, role, _) in enumerate(group):
-            drawn[(index, factor, role)] = noise[position]
-
     seeds: list[list[_FactorSeeds | None] | None] = [None] * len(Qs)
-    for index in leaf_keys:
-        offset = 1 if scanned_layers[index] else 0
-        seeds[index] = [
-            _FactorSeeds(
-                drawn[(index, factor, "lipschitz")],
-                drawn.get((index, factor, "geometry")),
-            )
-            if q.ndim - offset >= 2
-            else None
-            for factor, q in enumerate(Qs[index])
-        ]
+    by_count: dict[int, list[int]] = {}
+    for i, factors in enumerate(Qs):
+        if not _is_aux_leaf(factors):
+            seeds[i] = [None] * len(factors)
+            by_count.setdefault(len(factors), []).append(i)
+
+    keys = []
+    locations = []
+    specs = []
+    for count, indices in by_count.items():
+        splits = _map_with_keys(
+            partial(jax.random.split, num=count), layer_keys[jnp.asarray(indices)]
+        )
+        for i, split in zip(indices, splits, strict=True):
+            for f, q in enumerate(Qs[i]):
+                if q.ndim - int(scanned_layers[i]) < 2:
+                    continue
+                locations.append((i, f))
+                keys.append(split[f])
+                specs.append(
+                    (
+                        (*q.shape[:-2], k, q.shape[-1]),
+                        jnp.promote_types(q.dtype, jnp.float32),
+                    )
+                )
+
+    if not keys:
+        return seeds
+    streams = jnp.stack(keys)
+    geometry = mode == "Q0.5EQ1.5"
+    if mode != "EQ":
+        pairs = _map_with_keys(jax.random.split, streams)
+        streams = pairs[:, 0]
+        if geometry:
+            streams = jnp.concatenate((streams, pairs[:, 1]))
+            specs *= 2
+
+    values = normal_draws(streams, specs)
+    for position, (i, f) in enumerate(locations):
+        leaf = seeds[i]
+        assert leaf is not None
+        leaf[f] = _FactorSeeds(
+            values[position], values[position + len(locations)] if geometry else None
+        )
     return seeds
+
+
+def _working_precision(x: jax.Array) -> jax.Array:
+    return x.astype(jnp.complex64 if jnp.iscomplexobj(x) else jnp.float32)
+
+
+# Reserve 48 bits of exponent headroom for QᴴQ after near-zero gradients.
+_FACTOR_SHIFT = 24
 
 
 def _update_precond_generic(
@@ -618,172 +502,91 @@ def _update_precond_generic(
     exprs: tuple[str, tuple[str, ...], str],
     precond_lr: float,
     seeds: list[_FactorSeeds | None],
+    input_scale: jax.Array,
+    *,
     mode: str,
-    conjB: jax.Array | None = None,
-    beta_l: float = 0.9,
-    axis_name: str | None = None,
-    damping: float = 1e-9,
-    ns_iters: int = 5,
+    beta_l: float,
+    axis_name: str | None,
 ) -> tuple[list[jax.Array], list[jax.Array] | None]:
-    """Unified dense/triangular preconditioner update kernel.
+    """Fit one logical tensor. EQ uses Qg and Q⁻ᴴv, dense modes use QᴴQg."""
+    # A finite preconditioned gradient can still overflow its Gram matrix
+    # after a large change of scale. Scale both terms and the running bound
+    # by the same factor. The relative step is unchanged.
+    peak = _max_component(X)
+    if Y is not None:
+        peak = jnp.maximum(peak, _max_component(Y))
+    peak = dist_reduce(peak, axis_name, "max")
+    scale = jnp.reciprocal(jnp.maximum(1, peak * 2.0**-12))
+    if Y is not None:
+        # In EQ both projections can be tiny, leaving no representable
+        # curvature. Only enlarge them if the saved bounds also have room.
+        small = peak < 2.0**-40
+        if L is not None:
+            small &= jnp.max(jnp.stack(L)) < 2.0**40
+        scale = jnp.where(small, 2.0**40, scale)
+    X = _working_precision(X) * scale
+    if Y is not None:
+        Y = _working_precision(Y) * scale
 
-    Args:
-        Q: List of current preconditioner factors.
-        L: List of current Lipschitz constants (or None).
-        X: Input vector for covariance computation.
-           - Dense Modes: X = Pg (Preconditioned Gradient, P*G)
-           - EQ Mode: X = A (Whitened Gradient, Q*G)
-        Y: Whitening source for EQ Mode (conjB), None for Dense.
-        total_numel: Number of elements in the parameter tensor.
-        exprs: Einsum expressions.
-        precond_lr: Learning rate for Q.
-        mode: Update mode (EQ, NS, QUAD, etc.).
-        beta_l: EMA decay for Lipschitz tracking.
-        ns_iters: Iterations for Newton-Schulz.
-    """
-    _, exprGs, _ = exprs
-
-    X_f32 = X.astype(jnp.float32)
-    X_conj = X_f32.conj()
-
+    scale = scale * input_scale
     new_Qs = []
     new_Ls = [] if L is not None else None
-
-    for i, q in enumerate(Q):
-        l = L[i] if L is not None else None
-
-        # Term 1 is always X @ X^H (Gram matrix of inputs)
-        term1_local = jnp.einsum(exprGs[i], X_f32, X_conj)
-        term1 = dist_reduce(term1_local, axis_name, "mean")
-
-        # Term 2: Damping or Whitening subtraction term
-        if Y is not None:
-            # EQ Mode: term2 is derived from Y (conjB) to form (A^T A - B^T B)
-            Y_f32 = Y.astype(jnp.float32)
-            Y_conj = Y_f32.conj()
-            term2_local = jnp.einsum(exprGs[i], Y_conj, Y_f32)
-            term2 = dist_reduce(term2_local, axis_name, "mean")
-            term1_reg = term1
+    for i, (q, gram) in enumerate(zip(Q, exprs[1], strict=True)):
+        q = _working_precision(q)
+        covariance = dist_reduce(jnp.einsum(gram, X, X.conj()), axis_name, "mean")
+        diagonal = q.ndim < 2
+        if Y is None:
+            # Scalar multiple of the identity, not an elementwise offset.
+            target = (
+                (total_numel / (q.size if diagonal else q.shape[0])) * scale * scale
+            )
+            curvature = covariance
+            offset = target
         else:
-            # Dense Modes: term2 is scalar identity (regularization)
-            term1_reg = term1 + damping  # Apply LM Damping
-            if q.ndim < 2:
-                term2 = total_numel / q.size
-            else:
-                term2 = total_numel / q.shape[0]
+            target = dist_reduce(jnp.einsum(gram, Y.conj(), Y), axis_name, "mean")
+            curvature = covariance + target
+            offset = 0
 
-        # Diagonal vs Matrix
-        if q.ndim < 2:
-            if mode == "EQ":
-                # EQ Diagonal: dQ = (A^2 - B^2) Q
-                diff = term1 - term2
-                ell_local = jnp.max(jnp.real(term1 + term2))
-            else:
-                # Dense Diagonal: dQ = (G^2 - mean(G^2)) Q
-                diff = term1_reg - term2
-                ell_local = jnp.max(jnp.abs(term1_reg)) + term2
-
-            ell = dist_reduce(ell_local, axis_name, "max")
-
-            if l is not None:
-                new_l = jnp.maximum(beta_l * l + (1 - beta_l) * ell, ell)
-                step = precond_lr / new_l
-            else:
-                step = precond_lr / add_tiny(ell)
-                new_l = None
-
-            # Multiplicative update
-            new_q = q * (1 - step * diff)
-            new_q = jnp.abs(new_q)  # Maintain positivity
-
+        seed = cast(_FactorSeeds, seeds[i])
+        if diagonal:
+            ell = jnp.max(curvature.real)
         else:
-            d = q.shape[0]
-            factor_seeds = cast(_FactorSeeds, seeds[i])
+            ell = _norm_lower_bound_spd(curvature, seed=seed.lipschitz)
+        ell = dist_reduce(ell + offset, axis_name, "max")
+        if new_Ls is not None and L is not None:
+            previous = L[i] * scale * scale
+            ell = jnp.maximum(beta_l * previous + (1 - beta_l) * ell, ell)
+            # A bound beyond the range of the FP32 slot still gives a
+            # well-defined relative step. Saturate only the stored estimate.
+            maximum = jnp.finfo(jnp.float32).max
+            threshold = jnp.minimum(scale, 1)
+            saturated = ell >= maximum * threshold * threshold
+            divisor = jnp.where(saturated, 1, scale)
+            new_Ls.append(jnp.where(saturated, maximum, ell / divisor / divisor))
+        rate = precond_lr / add_tiny(ell)
 
-            # Lipschitz Estimation
-            if mode == "EQ":
-                ell_local = _norm_lower_bound_spd(
-                    term1 + term2, seed=factor_seeds.lipschitz
-                )
+        if diagonal:
+            diff = (covariance - target).real
+            if mode == "QUAD":
+                new_q = q * jnp.square(1 - 0.5 * rate * diff)
             else:
-                # Spectral Norm: Precise O(k*N^2)
-                ell_local = (
-                    _norm_lower_bound_spd(term1_reg, seed=factor_seeds.lipschitz)
-                    + term2
-                )
-
-            ell = dist_reduce(ell_local, axis_name, "max")
-
-            if l is not None:
-                new_l = jnp.maximum(beta_l * l + (1 - beta_l) * ell, ell)
-                lr_scaled = precond_lr / new_l
+                new_q = q - rate * diff * q
+        elif Y is not None:
+            new_q = q - (rate * jnp.triu(covariance - target)) @ q
+        else:
+            # At large input scales the Gram and Q can both be tiny. Apply
+            # the relative rate before the contraction to avoid flushing it.
+            covariance = rate * covariance
+            target = rate * target
+            step = covariance @ q - target * q
+            if mode == "QUAD":
+                p = q - 0.5 * step
+                p = p - 0.5 * (p @ covariance - target * p)
+                new_q = 0.5 * (p + p.T.conj())
             else:
-                lr_scaled = precond_lr / add_tiny(ell)
-                new_l = None
-
-            if mode == "EQ":
-                # Triangular Update: triu(A A' - B B')
-                grad_term = jnp.triu(term1 - term2)
-                new_q = q - lr_scaled * (grad_term @ q)
-
-            else:
-                # Standard Dense Modes
-                step = lr_scaled * (term1_reg @ q - term2 * q)
-
-                if mode == "NS":
-                    # SPD Projection
-                    new_q = q - step
-                    new_q = _newton_schulz_spd(
-                        new_q,
-                        cast(jax.Array, factor_seeds.geometry),
-                        n_iters=ns_iters,
-                        axis_name=axis_name,
-                    )
-                elif mode == "QUAD":
-                    # Quadratic form update
-                    p = q - 0.5 * step
-                    p = p - 0.5 * lr_scaled * (p @ term1_reg - p * term2)
-                    new_q = (p + jnp.conj(p.T)) / 2.0
-                elif mode == "EXP":
-                    # Matrix Exponential
-                    G_sym = (term1_reg + jnp.conj(term1_reg.T)) / 2.0 - term2 * jnp.eye(
-                        d, dtype=jnp.float32
-                    )
-                    new_q = q @ jax.scipy.linalg.expm(-lr_scaled * G_sym)
-                    new_q = (new_q + jnp.conj(new_q.T)) / 2.0
-                elif mode == "TAYLOR2":
-                    # Second-Order Taylor Expansion of Geodesic Flow
-                    G_sym = (term1_reg + jnp.conj(term1_reg.T)) / 2.0 - term2 * jnp.eye(
-                        d, dtype=jnp.float32
-                    )
-                    # Limit step size to trust region of Taylor expansion
-                    safe_lr = jnp.minimum(lr_scaled, 0.5 / add_tiny(ell - term2))
-                    H = safe_lr * G_sym
-                    update_mat = jnp.eye(d, dtype=jnp.float32) - H @ (
-                        jnp.eye(d, dtype=jnp.float32) - 0.5 * H
-                    )
-                    new_q = q @ update_mat
-                    new_q = (new_q + jnp.conj(new_q.T)) / 2.0
-                elif mode == "HYPER":
-                    # Hyperbolic/Multiplicative
-                    G_sym = (term1_reg + jnp.conj(term1_reg.T)) / 2.0 - term2 * jnp.eye(
-                        d, dtype=jnp.float32
-                    )
-                    safe_lr = jnp.minimum(lr_scaled, 0.9 / add_tiny(ell - term2))
-                    update_mat = jnp.eye(d, dtype=jnp.float32) - safe_lr * G_sym
-                    new_q = q @ update_mat
-                    new_q = (new_q + jnp.conj(new_q.T)) / 2.0
-                else:  # Q0.5EQ1.5
-                    new_q = q - step
-                    new_q = _procrustes_step2(
-                        new_q, cast(jax.Array, factor_seeds.geometry)
-                    )
-
+                assert seed.geometry is not None
+                new_q = _procrustes_step2(q - step, seed.geometry)
         new_Qs.append(new_q)
-
-        if new_Ls is not None:
-            new_Ls.append(new_l)
-
     return new_Qs, new_Ls
 
 
@@ -793,18 +596,13 @@ def _precond_grad(
     exprs: tuple[str, tuple[str, ...], str],
 ) -> jax.Array:
     """Preconditions gradient G with preconditioner Q: P @ G = Q^H @ Q @ G."""
-    exprP = exprs[-1]
-    return jnp.einsum(exprP, *[q.conj() for q in Q], *Q, G)
-
-
-def _precond_grad_eq(
-    Q: list[jax.Array],
-    G: jax.Array,
-    exprs: tuple[str, tuple[str, ...], str],
-) -> jax.Array:
-    """Compute whitened gradient for EQ mode: A = Q @ G."""
-    exprA = exprs[0]
-    return jnp.einsum(exprA, *Q, G)
+    g = _working_precision(G.squeeze())
+    if len(Q) == 1 and Q[0].ndim < 2:
+        # Contract the gradient first. A valid diagonal can square to zero.
+        result = (g * Q[0]) * Q[0].conj()
+    else:
+        result = jnp.einsum(exprs[-1], *[q.conj() for q in Q], *Q, g)
+    return result.reshape(G.shape)
 
 
 def _balance_Q(Q: list[jax.Array], axis_name: str | None = None) -> list[jax.Array]:
@@ -813,24 +611,40 @@ def _balance_Q(Q: list[jax.Array], axis_name: str | None = None) -> list[jax.Arr
     Rescales factors so their norms are approximately equal, without changing
     the product of the factors.
     """
-    if len(Q) <= 1:
-        return Q
-
     norms = jnp.array([jnp.max(jnp.abs(q)) for q in Q], dtype=jnp.float32)
     norms = dist_reduce(norms, axis_name, op="max")
 
-    gmean = jnp.prod(norms) ** (1.0 / len(norms))
-    to_mul = gmean / norms
+    safe = jnp.where(norms > 0, norms, 1)
+    gmean = jnp.exp(jnp.mean(jnp.log(safe)))
+    return [(q / norm) * gmean for q, norm in zip(Q, safe, strict=True)]
 
-    return [q * x.astype(q.dtype) for q, x in zip(Q, to_mul)]
+
+def _preconditioner_dtype(value: jax.typing.DTypeLike | None) -> jnp.dtype:
+    """Kron stores real factors in FP32 or BF16 to retain the exponent range."""
+    dtype = jnp.dtype(jnp.float32 if value is None else value)
+    if dtype not in (jnp.float32, jnp.bfloat16):
+        raise ValueError(f"precond_dtype must be float32 or bfloat16, got {dtype}.")
+    return dtype
 
 
-_DEFAULT_SCALE_BY_KRON_SCHEDULE = precond_update_prob_schedule()
+def _mirror_quad_rounding(scanned: bool, factors):
+    """Keep QUAD symmetric by sharing one BF16 rounding draw per mirrored pair."""
+    if _is_aux_leaf(factors):
+        return factors
+    return [
+        jnp.where(jnp.tri(q.shape[-1], dtype=bool), q, q.mT)
+        if q.dtype == jnp.bfloat16 and q.ndim - int(scanned) == 2
+        else q
+        for q in factors
+    ]
+
+
+_DEFAULT_KRON_SCHEDULE = precond_update_prob_schedule()
 
 
 def scale_by_kron(
     b1: float = 0.9,
-    preconditioner_update_probability: optax.ScalarOrSchedule = _DEFAULT_SCALE_BY_KRON_SCHEDULE,
+    preconditioner_update_probability: optax.ScalarOrSchedule = _DEFAULT_KRON_SCHEDULE,
     max_size_triangular: int = 8192,
     max_skew_triangular: float = 1.0,
     min_ndim_triangular: int = 2,
@@ -841,8 +655,8 @@ def scale_by_kron(
     update_preconditioner_first: bool = True,
     mu_dtype: MomentStorage = None,
     precond_dtype: jax.typing.DTypeLike | None = None,
-    precond_update_precision: str | None = "tensorfloat32",
-    precond_grads_precision: str | None = None,
+    precond_update_precision: str | None = "highest",
+    precond_grads_precision: str | None = "highest",
     scanned_layers: optax.Params | None = None,
     lax_map_scanned_layers: bool = False,
     lax_map_batch_size: int = 8,
@@ -854,7 +668,6 @@ def scale_by_kron(
     grad_clip_mode: str | GradClipMode = GradClipMode.PER_TENSOR_RMS,
     raw_global_grad_clip: float | None = None,
     permissive_spike_protection: bool = True,
-    newton_schulz_iters: int = 5,
     use_magma: bool = False,
     magma_p: float = 0.5,
     magma_tau: float = 2.0,
@@ -876,13 +689,15 @@ def scale_by_kron(
         min_ndim_triangular: Minimum tensor rank required for dense preconditioning.
         memory_save_mode: Strategy to force diagonal approximations to save RAM.
             Values: [None, 'one_diag', 'all_diag'].
-        whiten_grad: If True, preconditioner applies to raw gradient.
-            If False, applies to momentum (requires b1 > 0).
+        whiten_grad: Fit on gradients if True, or momentum if False (requires
+            b1 > 0). The fitted operator acts on momentum whenever b1 > 0.
         preconditioner_lr: Learning rate for the preconditioner matrix Q.
-        preconditioner_init_scale: Initial scale for Q. If None, computed on-the-fly.
+        preconditioner_init_scale: Initial scale for Q in [2**-63, 2**63]. If None,
+            estimate it from the first accepted step.
         update_preconditioner_first: Update Q before applying it to the gradient.
         mu_dtype: Dtype for momentum accumulator.
-        precond_dtype: Dtype for preconditioner storage (e.g. float32, bfloat16).
+        precond_dtype: FP32 by default, or BF16 for rounded real factors.
+            Complex factors use complex64.
         precond_update_precision: JAX precision for Q update matmuls.
         precond_grads_precision: JAX precision for gradient application matmuls.
         scanned_layers: PyTree mask indicating layers that are vmapped/scanned.
@@ -894,9 +709,9 @@ def scale_by_kron(
         damping: Numerical damping for stability.
         grad_clip_max_amps: (max_rms, max_val) for gradient clipping.
         grad_clip_mode: Strategy for clipping ('per_tensor_rms' or 'global_rms').
-        raw_global_grad_clip: Threshold for global gradient norm clipping (spike protection).
+        raw_global_grad_clip: Threshold for global gradient norm clipping.
+            When configured, a nonfinite norm always rejects the full step.
         permissive_spike_protection: If True, allows updates during spikes if prob=1.0.
-        newton_schulz_iters: Iterations for NS mode (default 5).
         use_magma: If True, applies Momentum-aligned gradient masking (Magma).
         magma_p: Survival probability for the block-wise Bernoulli masking.
             Dictates the likelihood (0.0 <= p <= 1.0) that a parameter block's update
@@ -912,8 +727,8 @@ def scale_by_kron(
         optax.GradientTransformationExtraArgs
 
     References:
-        Li, X. (2023). Preconditioned Stochastic Gradient Descent.
-        URL: https://github.com/lixilinx/psgd_torch
+        Li, X. PSGD KronWhiten, psgd.py.
+        https://github.com/lixilinx/psgd_torch
 
         Joo, T., Xia, W., Kim, C., Zhang, M., & Ie, E. (2026).
         On Surprising Effectiveness of Masking Updates in Adaptive Optimizers.
@@ -925,21 +740,40 @@ def scale_by_kron(
         )
     if use_magma:
         validate_magma_args(magma_p, magma_tau)
-    _validate_positive_static_scalar("raw_global_grad_clip", raw_global_grad_clip)
-    _validate_grad_clip_max_amps(grad_clip_max_amps)
+    if (
+        preconditioner_init_scale is not None
+        and not isinstance(preconditioner_init_scale, jax.core.Tracer)
+        and not 1 / _MAX_FACTOR_GAIN <= preconditioner_init_scale <= _MAX_FACTOR_GAIN
+    ):
+        raise ValueError("preconditioner_init_scale must be in [2**-63, 2**63].")
 
-    resolved_mu_storage = _resolve_moment_storage(
+    _validate_grad_clip_max_amps(grad_clip_max_amps)
+    resolved_mu_storage = _matrix_moment_storage(
         mu_dtype,
-        allow_ema_codec=True,
-        allow_split_codec=True,
+        momentum_accumulator="ema",
+        use_magma=use_magma,
         caller="scale_by_kron",
     )
-    if isinstance(resolved_mu_storage, StateCodec) and use_magma:
-        raise ValueError(
-            "scale_by_kron does not support use_magma=True with StateCodec "
-            f"{type(resolved_mu_storage).__name__}."
-        )
-    precond_dtype = canonicalize_dtype(precond_dtype)
+    precond_dtype = _preconditioner_dtype(precond_dtype)
+    for name, value in (
+        ("max_size_triangular", max_size_triangular),
+        ("max_skew_triangular", max_skew_triangular),
+    ):
+        if not value >= 0:
+            raise ValueError(f"{name} must be nonnegative, got {value!r}.")
+    if min_ndim_triangular < 0:
+        raise ValueError("min_ndim_triangular must be nonnegative.")
+    if lax_map_scanned_layers and lax_map_batch_size < 1:
+        raise ValueError("lax_map_batch_size must be positive.")
+    _validate_beta_static_scalar("b1", b1)
+    _validate_beta_static_scalar("beta_lipschitz", beta_lipschitz)
+    _validate_nonnegative_static_scalar("damping", damping)
+    _validate_beta_static_scalar("preconditioner_lr", preconditioner_lr)
+    if (
+        isinstance(preconditioner_update_probability, Real)
+        and not 0 <= float(preconditioner_update_probability) <= 1
+    ):
+        raise ValueError("preconditioner_update_probability must be in [0, 1].")
 
     if not whiten_grad and b1 <= 0:
         raise ValueError(
@@ -951,177 +785,169 @@ def scale_by_kron(
             f"whiten_grad=False: Recommend reducing learning_rate by ~{lr_reduction}x"
         )
 
-    # Normalize mode
-    if isinstance(preconditioner_mode, str):
-        mode_map = {
-            "EQ": PreconditionerMode.EQ,
-            "Q0.5EQ1.5": PreconditionerMode.Q0P5EQ1P5,
-            "Q0p5EQ1p5": PreconditionerMode.Q0P5EQ1P5,
-            "QUAD": PreconditionerMode.QUAD,
-            "NS": PreconditionerMode.NS,
-            "EXP": PreconditionerMode.EXP,
-            "TAYLOR2": PreconditionerMode.TAYLOR2,
-            "HYPER": PreconditionerMode.HYPER,
-        }
-        try:
-            preconditioner_mode = mode_map[preconditioner_mode]
-        except KeyError as error:
-            supported = "', '".join(mode_map)
-            raise ValueError(
-                f"preconditioner_mode must be one of '{supported}', "
-                f"got {preconditioner_mode!r}."
-            ) from error
-
+    if memory_save_mode not in (None, "all_diag", "one_diag"):
+        raise ValueError(f"Invalid memory_save_mode: {memory_save_mode!r}.")
+    preconditioner_mode = _resolve_preconditioner_mode(preconditioner_mode)
+    clip_mode = GradClipMode(grad_clip_mode)
+    max_rms, max_val = (
+        grad_clip_max_amps
+        if isinstance(grad_clip_max_amps, tuple)
+        else (grad_clip_max_amps, 10.0)
+    )
     lazy_init = preconditioner_init_scale is None
-    _init_scale = 1.0 if lazy_init else preconditioner_init_scale
+    _init_scale = (
+        preconditioner_init_scale if preconditioner_init_scale is not None else 1.0
+    )
 
-    def map_fn(do_map, fn, *args):
-        """Maybe map a fn along first axis."""
-        if do_map:
-            if lax_map_scanned_layers:
-                return jax.lax.map(
-                    lambda xs: fn(*xs),
-                    xs=args,
-                    batch_size=lax_map_batch_size if lax_map_batch_size > 1 else None,
+    # Tiny damping can give QᴴQ nearly the entire FP32 exponent range.
+    # Check factor magnitudes only in that case, or with a large explicit Q.
+    large_gain_possible = (
+        not isinstance(damping, Real)
+        or damping < 2.0**-40
+        or not isinstance(_init_scale, Real)
+        or _init_scale > 2.0**20
+    )
+
+    def factor_gain(qs):
+        return math.prod(_max_component(q) for q in qs)
+
+    def projection_scale(peak, factors):
+        peak = dist_reduce(peak, axis_name, "max")
+        scale = jnp.where(peak > 2.0**72, 2.0 ** (-2 * _FACTOR_SHIFT), 1.0).astype(
+            jnp.float32
+        )
+        if large_gain_possible:
+            gains = [factor_gain(qs) for qs in factors if not _is_aux_leaf(qs)]
+            if gains:
+                gain = dist_reduce(jnp.max(jnp.stack(gains)), axis_name, "max")
+                scale = jnp.where(
+                    gain > 2.0**20, 1 / jnp.clip(peak, 1, 2.0**126), scale
                 )
-            else:
-                return vmap(fn)(*args)
-        else:
+        return scale
+
+    def scan_flags(tree):
+        if scanned_layers is not None:
+            return scanned_layers
+        return jax.tree.map(lambda _: False, tree, is_leaf=_is_aux_leaf)
+
+    def map_fn(scanned, fn, *args):
+        if not scanned:
             return fn(*args)
+        if not lax_map_scanned_layers:
+            return vmap(fn)(*args)
+        return jax.lax.map(
+            lambda xs: fn(*xs),
+            xs=args,
+            batch_size=lax_map_batch_size if lax_map_batch_size > 1 else None,
+        )
+
+    def maybe_balance(factors, scanned, key):
+        eligible = [not _is_aux_leaf(qs) and len(qs) > 1 for qs in factors]
+        groups = sum(eligible)
+        if groups == 0:
+            return factors
+
+        # KronWhiten samples once per logical tensor. Keep the draw order
+        # across single-axis and scanned leaves, but share one branch so
+        # most refits can skip the reductions and collectives.
+        sizes = [
+            qs[0].shape[0] if scan and not _is_aux_leaf(qs) else 1
+            for qs, scan in zip(factors, scanned, strict=True)
+        ]
+        draws = jax.random.uniform(key, (sum(sizes),), dtype=jnp.float32)
+        selected = draws < 0.01
+        if 1 < groups < len(factors):
+            selected &= np.repeat(eligible, sizes)
+
+        def balance_layer(qs, active):
+            return _tree_where_scalar(active, _balance_Q(qs, axis_name), qs)
+
+        def balance(tree):
+            masks = jax.lax.split(selected, sizes)
+            return [
+                map_fn(scan, balance_layer, qs, mask if scan else mask[0])
+                if use
+                else qs
+                for qs, scan, mask, use in zip(
+                    tree, scanned, masks, eligible, strict=True
+                )
+            ]
+
+        # For a single set, a separate loop can cost more than the reductions.
+        if groups == 1:
+            return balance(factors)
+        return _run_if(jnp.any(selected), balance, factors)
 
     def init_fn(params):
         _require_trainable_tree(params, caller="scale_by_kron")
         if isinstance(resolved_mu_storage, StateCodec):
             _reject_complex_tree(params, "scale_by_kron with a StateCodec")
         state_key = _fresh_prng_key(key)
-        _is_psgd_leaf = lambda x: isinstance(x, optax.MaskedNode) or x is None
-
-        scanned_layers_ = scanned_layers
-        if scanned_layers is None:
-            scanned_layers_ = jax.tree.map(
-                lambda _: False, params, is_leaf=_is_psgd_leaf
-            )
-
+        scanned = scan_flags(params)
         mu = None
         if b1 > 0:
             if isinstance(resolved_mu_storage, StateCodec):
                 mu = jax.tree.map(
                     lambda x, s: (
                         x
-                        if _is_psgd_leaf(x)
+                        if _is_aux_leaf(x)
                         else resolved_mu_storage.init_leaf(
-                            x,
-                            role="mu",
-                            forbidden_axes=(0,) if s else (),
+                            x, role="mu", forbidden_axes=(0,) if s else ()
                         )
                     ),
                     params,
-                    scanned_layers_,
-                    is_leaf=_is_psgd_leaf,
+                    scanned,
+                    is_leaf=_is_aux_leaf,
                 )
             else:
-                mu = jax.tree.map(
-                    lambda x: (
-                        x
-                        if _is_psgd_leaf(x)
-                        else jnp.zeros_like(x, dtype=resolved_mu_storage)
-                    ),
-                    params,
-                    is_leaf=_is_psgd_leaf,
-                )
+                mu = _init_first_moment_tree(params, resolved_mu_storage)
 
-        leaves_params, treedef = jax.tree.flatten(params, is_leaf=_is_psgd_leaf)
-        leaves_scanned, _ = jax.tree.flatten(scanned_layers_, is_leaf=_is_psgd_leaf)
-
-        Qs = []
-        for t, s in zip(leaves_params, leaves_scanned):
-            if _is_psgd_leaf(t):
-                Qs.append(t)
-            else:
-                Qs.append(
-                    _init_Q_exprs(
-                        t[0] if s else t,
-                        _init_scale,
-                        max_size_triangular,
-                        max_skew_triangular,
-                        min_ndim_triangular,
-                        memory_save_mode,
-                        precond_dtype,
-                    )[0]
-                )
-
-        Qs = [
-            (
-                jax.tree.map(
-                    lambda d, repeats=t.shape[0]: jnp.repeat(
-                        jnp.expand_dims(d, 0), repeats, axis=0
-                    ),
-                    q,
-                )
-                if s
-                else q
+        leaves, structure = jax.tree.flatten(params, is_leaf=_is_aux_leaf)
+        factors = []
+        estimates = []
+        for p, s in zip(leaves, structure.flatten_up_to(scanned), strict=True):
+            if _is_aux_leaf(p):
+                factors.append(p)
+                estimates.append(p)
+                continue
+            qs = _init_factors(
+                p,
+                s,
+                _init_scale,
+                max_size_triangular,
+                max_skew_triangular,
+                min_ndim_triangular,
+                memory_save_mode,
+                precond_dtype,
             )
-            if not _is_psgd_leaf(t)
-            else q
-            for q, t, s in zip(Qs, leaves_params, leaves_scanned)
-        ]
-
-        Ls = None
-        if track_lipschitz:
-            Ls = [
-                (
-                    [jnp.zeros([], dtype=jnp.float32) for _ in q]
-                    if not _is_psgd_leaf(q)
-                    else q
+            factors.append(qs)
+            if track_lipschitz:
+                estimates.append(
+                    [
+                        jnp.zeros(
+                            p.shape[:1] if s else (),
+                            dtype=jnp.float32,
+                            device=factor_sharding(p, 0) if s else None,
+                        )
+                        for _ in qs
+                    ]
                 )
-                for q in Qs
-            ]
-            Ls = [
-                (
-                    [jnp.repeat(jnp.expand_dims(l, 0), t.shape[0], axis=0) for l in ls]
-                    if s
-                    else ls
-                )
-                if not _is_psgd_leaf(t)
-                else ls
-                for ls, t, s in zip(Ls, leaves_params, leaves_scanned)
-            ]
-            Ls = treedef.unflatten(Ls)
 
-        Qs = treedef.unflatten(Qs)
+        Qs = structure.unflatten(factors)
+        Ls = structure.unflatten(estimates) if track_lipschitz else None
 
-        valid_Qs = [
-            q
-            for q in jax.tree.leaves(Qs, is_leaf=_is_psgd_leaf)
-            if not _is_psgd_leaf(q)
-        ]
-        Qs_n_elements = sum([q.size for q in valid_Qs])
-        Qs_size_MB = sum([q.size * q.dtype.itemsize / (2**20) for q in valid_Qs])
         if verbose and jax.process_index() == 0:
+            elements = sum(q.size for q in jax.tree.leaves(Qs))
+            size = tree_state_nbytes(Qs) / 2**20
             init_msg = "on-the-fly" if lazy_init else f"{_init_scale}"
-            mode_info = preconditioner_mode.value
-            if preconditioner_mode == PreconditionerMode.NS:
-                mode_info += f", {newton_schulz_iters} iters"
+            mode = preconditioner_mode.value
             print(
-                f"PSGD Preconditioners ({mode_info}, init_scale={init_msg}): {Qs_n_elements} elements, {Qs_size_MB:.2f} MB"
+                f"PSGD Preconditioners ({mode}, init_scale={init_msg}): {elements} elements, {size:.2f} MiB"
             )
-        if mu is not None:
-            valid_mu = [
-                p
-                for p in jax.tree.leaves(mu, is_leaf=_is_state_or_aux_leaf)
-                if not _is_psgd_leaf(p)
-            ]
-            mu_n_elements = sum(
-                math.prod(p.logical_shape)
-                if isinstance(p, EncodedStateLeaf)
-                else int(p.size)
-                for p in valid_mu
-            )
-            mu_size_MB = tree_state_nbytes(mu) / (2**20)
-            if verbose and jax.process_index() == 0:
-                print(
-                    f"PSGD Momentum size: {mu_n_elements} elements, {mu_size_MB:.2f} MB"
-                )
+            if mu is not None:
+                elements = sum(p.size for p in jax.tree.leaves(params))
+                size = tree_state_nbytes(mu) / 2**20
+                print(f"PSGD Momentum size: {elements} elements, {size:.2f} MiB")
 
         magma_s = _init_magma_state(params) if use_magma else ()
 
@@ -1135,9 +961,9 @@ def scale_by_kron(
             key=state_key,
         )
 
+    @auto_partition_matrix_update
     def update_fn(updates, state, params=None):
-        raw_gradients = updates
-
+        raw_gradients_for_magma = updates
         count_inc = _safe_increment(state.count)
 
         if use_magma:
@@ -1146,438 +972,261 @@ def scale_by_kron(
             key, key_next = jax.random.split(state.key, 2)
             magma_key = None
 
-        is_spike = jnp.array(False, dtype=jnp.bool_)
-        if raw_global_grad_clip is not None:
-            g_norm = _compute_global_norm(updates, axis_name)
-            is_spike = g_norm > raw_global_grad_clip
-            clip_scale = jnp.where(
-                is_spike, raw_global_grad_clip / add_tiny(g_norm), 1.0
-            )
-            updates = jax.tree.map(lambda g: g * clip_scale, updates)
-
-        scanned_layers_ = scanned_layers
-        if scanned_layers is None:
-            scanned_layers_ = jax.tree.map(lambda _: False, updates)
-
-        update_prob_in = preconditioner_update_probability
-        if isinstance(preconditioner_update_probability, Callable):
-            update_prob_fn = cast(
-                Callable[[jax.typing.ArrayLike], jax.typing.ArrayLike],
-                preconditioner_update_probability,
-            )
-            update_prob_in = update_prob_fn(count_inc)
-        update_prob = jnp.asarray(update_prob_in, dtype=jnp.float32)
+        scanned = scan_flags(updates)
+        update_prob = jnp.asarray(
+            _resolve_scalar(preconditioner_update_probability, count_inc),
+            dtype=jnp.float32,
+        )
 
         mu_to_save = None
-        mu_f32 = None
         momentum_updates = updates
         if state.mu is not None:
-            beta = jnp.minimum(
-                state.count.astype(jnp.float32)
-                / (1.0 + state.count.astype(jnp.float32)),
-                b1,
-            )
+            t = state.count.astype(jnp.float32)
+            beta = jnp.minimum(t / (1.0 + t), b1)
             if isinstance(resolved_mu_storage, StateCodec):
                 _reject_complex_tree(updates, "scale_by_kron with a StateCodec")
-                mu_leaves, mu_treedef = jax.tree.flatten(
-                    state.mu, is_leaf=_is_state_or_aux_leaf
-                )
-                any_bf16_fallback = any(
-                    (not _is_state_or_aux_leaf(leaf))
-                    and hasattr(leaf, "dtype")
-                    and leaf.dtype == jnp.bfloat16
-                    for leaf in mu_leaves
-                )
-                needs_sr = resolved_mu_storage.needs_prng_key("mu") or any_bf16_fallback
-                if needs_sr and mu_leaves:
-                    key, sr_key = jax.random.split(key)
-                    leaf_keys = list(jax.random.split(sr_key, len(mu_leaves)))
-                else:
-                    leaf_keys = [None] * len(mu_leaves)
-                leaf_keys_tree = jax.tree.unflatten(mu_treedef, leaf_keys)
-
-                def _update_kron_mu_leaf(g, m_stored, leaf_key):
-                    if _is_aux_leaf(g) or _is_aux_leaf(m_stored):
-                        return g, m_stored
-                    m_prev = resolved_mu_storage.decode_leaf(m_stored, role="mu")
-                    compute_dtype = (
-                        jnp.complex64
-                        if jnp.issubdtype(g.dtype, jnp.complexfloating)
-                        or jnp.issubdtype(m_prev.dtype, jnp.complexfloating)
-                        else jnp.float32
-                    )
-                    m_new = (jnp.float32(1.0) - beta) * g.astype(
-                        compute_dtype
-                    ) + beta * m_prev.astype(compute_dtype)
-                    m_next = resolved_mu_storage.encode_leaf(
-                        m_new, m_stored, role="mu", key=leaf_key
-                    )
-                    return m_new, m_next
-
-                mapped_mu = jax.tree.map(
-                    _update_kron_mu_leaf,
-                    updates,
-                    state.mu,
-                    leaf_keys_tree,
-                    is_leaf=_is_state_or_aux_leaf,
-                )
-                mu_f32, mu_to_save = _unzip_leaf_tuple_tree(
-                    mapped_mu, 2, like=updates, is_leaf=_is_state_or_aux_leaf
-                )
-                momentum_updates = mu_f32
-            else:
-                key, sr_key = jax.random.split(key)
-                # Enforce strict FP32 momentum accumulation to prevent truncation
-                mu_f32 = _tree_update_moment_f32(updates, state.mu, beta)
-                momentum_updates = mu_f32
-
-                if _needs_bf16_stochastic_key(resolved_mu_storage):
-                    mu_to_save = _tree_stochastic_cast(
-                        mu_f32, resolved_mu_storage, sr_key
-                    )
-                else:
-                    mu_to_save = otu.tree_cast(mu_f32, resolved_mu_storage)
-        else:
-            # Defensive fallback: use raw grads as surrogate first moment
-            _is_psgd_leaf = lambda x: isinstance(x, optax.MaskedNode) or x is None
-            mu_f32 = jax.tree.map(
-                lambda g: g.astype(jnp.float32) if not _is_psgd_leaf(g) else g,
+            moment = _prepare_first_moment_runtime(
                 updates,
-                is_leaf=_is_psgd_leaf,
+                state.mu,
+                state.count,
+                key,
+                beta,
+                resolved_mu_storage,
+                nesterov=False,
+                bias_correction=False,
+                momentum_accumulator="ema",
+                reserve_sr_key=not isinstance(resolved_mu_storage, StateCodec),
             )
+            key = cast(jax.Array, moment.key)
+            momentum_updates = moment.direction
+            mu_to_save = moment.mu_stored
 
-        _is_psgd_leaf = lambda x: isinstance(x, optax.MaskedNode) or x is None
-
-        updates_flat, grads_structure = jax.tree.flatten(updates, is_leaf=_is_psgd_leaf)
+        updates_flat, grads_structure = jax.tree.flatten(updates, is_leaf=_is_aux_leaf)
         momentum_updates_flat = grads_structure.flatten_up_to(momentum_updates)
         Qs_flat = grads_structure.flatten_up_to(state.Qs_preconditioners)
-        scanned_layers_flat = grads_structure.flatten_up_to(scanned_layers_)
-
-        Ls_flat = None
-        if track_lipschitz and state.Ls_lipschitz is not None:
-            Ls_flat = grads_structure.flatten_up_to(state.Ls_lipschitz)
-
-        def apply_init_scale(Qs_in):
-            grads_for_scale = [
-                (g[0] if s else g)
-                for g, s in zip(updates_flat, scanned_layers_flat)
-                if not _is_psgd_leaf(
-                    g
-                )  # Drop masked nodes for global scale calculation
-            ]
-            if not grads_for_scale:
-                return Qs_in
-
-            computed_scale = _compute_init_scale_from_grads(
-                grads_for_scale, damping, precond_dtype or jnp.float32
-            )
-            computed_scale = dist_reduce(computed_scale, axis_name, "mean")
-
-            def scale_q_list(q_list, grad, is_scanned):
-                if _is_psgd_leaf(grad):
-                    return q_list
-                grad_shape = grad[0].shape if is_scanned else grad.shape
-                ndim = len(grad_shape)
-                factor_scale = (
-                    computed_scale
-                    if ndim == 0
-                    else jnp.power(computed_scale, 1.0 / ndim)
-                )
-                return [q * factor_scale.astype(q.dtype) for q in q_list]
-
-            return [
-                scale_q_list(q, g, s)
-                for q, g, s in zip(Qs_in, updates_flat, scanned_layers_flat)
-            ]
-
-        # Select instead of branching: a lax.cond captured into a CUDA graph costs
-        # ~390 ms per update on H100 GPUs (driver 595), far more than one
-        # reduction over the gradients.
-        Qs_flat = _tree_where_scalar(
-            state.needs_scale_init, apply_init_scale(Qs_flat), Qs_flat
-        )
-        needs_scale_init = jnp.array(False, dtype=jnp.bool_)
-
-        # Bypass expression compilation for non-differentiable/masked leaves to prevent
-        # t.shape attribute resolution failures. Downstream functions ignore the None sentinel.
-        expressions = [
-            _init_Q_exprs(
-                t[0] if s else t,
-                _init_scale,
-                max_size_triangular,
-                max_skew_triangular,
-                min_ndim_triangular,
-                memory_save_mode,
-                precond_dtype,
-                existing_Q=jax.tree.map(lambda d: d[0], Q) if s else Q,
-            )
-            if not _is_psgd_leaf(t)
+        scanned_layers_flat = grads_structure.flatten_up_to(scanned)
+        Ls_flat = (
+            grads_structure.flatten_up_to(state.Ls_lipschitz)
+            if track_lipschitz
             else None
-            for t, s, Q in zip(updates_flat, scanned_layers_flat, Qs_flat)
+        )
+
+        def apply_init_scale(factors):
+            scale = _initial_scale(
+                updates_flat, scanned_layers_flat, damping, axis_name
+            )
+
+            def scaled(qs):
+                if _is_aux_leaf(qs):
+                    return qs
+                per_factor = scale if len(qs) == 1 else scale ** (1 / len(qs))
+                return [(q * per_factor).astype(q.dtype) for q in qs]
+
+            return [scaled(qs) for qs in factors]
+
+        if lazy_init:
+            Qs_flat = _run_if(state.needs_scale_init, apply_init_scale, Qs_flat)
+
+        expressions = [
+            None if _is_aux_leaf(qs) else _kron_expressions(qs, s)
+            for qs, s in zip(Qs_flat, scanned_layers_flat, strict=True)
         ]
+
+        def precondition(factors, gradients):
+            global_scale = None
+            if clip_mode == GradClipMode.GLOBAL_RMS:
+                peaks = [_max_component(g) for g in gradients if not _is_aux_leaf(g)]
+                peak = jnp.max(jnp.stack(peaks)) if peaks else jnp.float32(0)
+                global_scale = projection_scale(peak, factors)
+
+            def apply(qs, g, *, exprs):
+                scale = (
+                    global_scale
+                    if global_scale is not None
+                    else projection_scale(_max_component(g), [qs])
+                )
+                if len(qs) == 1 or large_gain_possible:
+                    # A scalar or vector factor can have a square near FP32 tiny.
+                    direction = _precond_grad(qs, _working_precision(g) * scale, exprs)
+                else:
+                    # Spread the shift over Q. Scaling g itself would materialize
+                    # a second full FP32 gradient before the contraction.
+                    shift, extra = divmod(_FACTOR_SHIFT, len(qs))
+                    factors = [
+                        q
+                        * jnp.where(
+                            scale == 1, 1, 2.0 ** (-shift - int(i < extra))
+                        ).astype(jnp.float32)
+                        for i, q in enumerate(qs)
+                    ]
+                    direction = _precond_grad(factors, g, exprs)
+                if global_scale is not None:
+                    return direction
+                return _clip_per_tensor_rms(
+                    direction, max_rms, max_val, axis_name, input_scale=scale
+                )
+
+            directions = [
+                g if exprs is None else map_fn(s, partial(apply, exprs=exprs), qs, g)
+                for s, exprs, qs, g in zip(
+                    scanned_layers_flat, expressions, factors, gradients, strict=True
+                )
+            ]
+            if global_scale is None:
+                return directions
+            directions, _, _ = _global_clip(
+                directions, max_rms, axis_name, rms=True, input_scale=global_scale
+            )
+            return directions
 
         def update_preconditioner(key, Qs, Ls):
             with jax.default_matmul_precision(precond_update_precision):
-                precond_updates_in = (
-                    updates_flat if whiten_grad else momentum_updates_flat
-                )
-
+                gradients = updates_flat if whiten_grad else momentum_updates_flat
                 key, key_noise = jax.random.split(key)
-                Vs_keys = jax.random.split(key_noise, len(precond_updates_in))
-                Vs = [
-                    jax.random.normal(k, shape=g.shape, dtype=g.dtype)
-                    if not _is_psgd_leaf(g)
-                    else g
-                    for k, g in zip(Vs_keys, precond_updates_in)
-                ]
-                if all(_is_psgd_leaf(g) for g in precond_updates_in):
-                    return Qs, Ls
-                eps = jnp.finfo(_first_non_aux_dtype(precond_updates_in)).eps
-                precond_updates_in = [
-                    (g + (damping + eps * jnp.abs(g)) * v)
-                    if not _is_psgd_leaf(g)
-                    else g
-                    for g, v in zip(precond_updates_in, Vs)
-                ]
-
                 key, key_updates = jax.random.split(key)
                 layer_keys = jax.random.split(key_updates, len(Qs))
-
-                def safe_vector_eq(s, exprs, Q, g):
-                    if _is_psgd_leaf(g):
-                        return g
-                    return map_fn(s, partial(_precond_grad_eq, exprs=exprs), Q, g)
-
-                def safe_vector_dense(s, exprs, Q, g):
-                    if _is_psgd_leaf(g):
-                        return g
-                    return map_fn(s, partial(_precond_grad, exprs=exprs), Q, g)
-
-                if preconditioner_mode in [
-                    PreconditionerMode.EQ,
-                    PreconditionerMode.TAYLOR2,
-                ]:
-                    # For EQ mode: Vector = Q * G (Whitened Gradient, 'A')
-                    Vectors = [
-                        safe_vector_eq(s, exprs, Q, g)
-                        for s, exprs, Q, g in zip(
-                            scanned_layers_flat, expressions, Qs, precond_updates_in
-                        )
-                    ]
-                else:
-                    # For Dense modes: Vector = Q^H * Q * G (Natural Gradient, 'Pg')
-                    Vectors = [
-                        safe_vector_dense(s, exprs, Q, g)
-                        for s, exprs, Q, g in zip(
-                            scanned_layers_flat, expressions, Qs, precond_updates_in
-                        )
-                    ]
-
-                # Determine if we need conjB (Only EQ Mode uses it for A'A - B'B)
-                if preconditioner_mode == PreconditionerMode.EQ:
-                    conjBs = [
-                        map_fn(s, _conjB, Q, g, v) if not _is_psgd_leaf(g) else g
-                        for s, Q, g, v in zip(
-                            scanned_layers_flat, Qs, precond_updates_in, Vs
-                        )
-                    ]
-                else:
-                    # Dense modes do not use the auxiliary buffer Y
-                    conjBs = [None] * len(Qs)
-
-                mode_str = (
-                    preconditioner_mode.value
-                    if hasattr(preconditioner_mode, "value")
-                    else preconditioner_mode
+                leaf_seeds = _batched_factor_seeds(
+                    layer_keys, Qs, scanned_layers_flat, preconditioner_mode.value
                 )
 
-                def _update_wrapper(
-                    Q, L, Vector, conjB, total_numel, exprs, factor_seeds
-                ):
-                    if _is_psgd_leaf(Q):
-                        return Q, L
-                    return _update_precond_generic(
-                        Q,
-                        L,
-                        Vector,
-                        conjB,
-                        total_numel,
+                def fit_layer(qs, lipschitz, g, noise, seeds, *, exprs, eps):
+                    # Fit each layer separately. The scan axis contributes neither
+                    # to the Gram matrices nor to their isotropic target.
+                    g = _working_precision(g.squeeze())
+                    v = _working_precision(noise.squeeze())
+                    scale = projection_scale(_max_component(g), [qs])
+                    g = g * scale
+                    perturbed = g + (damping * scale + eps * jnp.abs(g)) * v
+                    if preconditioner_mode == PreconditionerMode.EQ:
+                        signal = jnp.einsum(exprs[0], *qs, perturbed)
+                        inverse_noise = _conjB(qs, v * scale)
+                    else:
+                        if large_gain_possible:
+                            # At the smallest normal input scale a maximum FP32
+                            # gradient still reaches four. Leave room for the
+                            # perturbation and QᴴQ before forming the Gram.
+                            shift = jnp.where(scale < 2.0**-96, 2.0**-24, 1.0)
+                            perturbed = perturbed * shift
+                            scale = scale * shift
+                        signal = _precond_grad(qs, perturbed, exprs)
+                        inverse_noise = None
+                    fitted, estimates = _update_precond_generic(
+                        qs,
+                        lipschitz,
+                        signal,
+                        inverse_noise,
+                        g.size,
                         exprs,
                         preconditioner_lr,
-                        factor_seeds,
-                        mode=mode_str,
+                        seeds,
+                        scale,
+                        mode=preconditioner_mode.value,
                         beta_l=beta_lipschitz,
                         axis_name=axis_name,
-                        damping=damping,
-                        ns_iters=newton_schulz_iters,
                     )
+                    if large_gain_possible:
+                        # Without damping the whitening objective has no finite
+                        # optimum in a null space. Keep QᴴQ in range even after
+                        # many refits on zero gradients.
+                        gain = dist_reduce(factor_gain(fitted), axis_name, "max")
+                        excess = jnp.maximum(gain / _MAX_FACTOR_GAIN, 1)
+                        shrink = jnp.power(excess, -1 / len(fitted))
+                        fitted = [q * shrink for q in fitted]
+                    return fitted, estimates
 
-                leaf_seeds = _batched_factor_seeds(
-                    layer_keys, Qs, scanned_layers_flat, mode_str
+                keys = jax.random.split(key_noise, len(gradients))
+                noises = normal_draws(
+                    keys,
+                    [
+                        None if _is_aux_leaf(g) else (g.shape, g.dtype)
+                        for g in gradients
+                    ],
                 )
-
-                results = [
-                    map_fn(
-                        s,
-                        partial(
-                            _update_wrapper,
-                            # Eager attribute evaluation during partial binding crashes on None.
-                            # The 0 sentinel is safe as _update_wrapper returns early for _is_psgd_leaf.
-                            total_numel=g.size if not _is_psgd_leaf(g) else 0,
-                            exprs=exprs,
-                            factor_seeds=seeds,
-                        ),
-                        Q,
-                        L if Ls is not None else None,
-                        Vector,
-                        conjB,
+                results = []
+                for i, g in enumerate(gradients):
+                    ls = None if Ls is None else Ls[i]
+                    if _is_aux_leaf(g):
+                        results.append((Qs[i], ls))
+                        continue
+                    fit = partial(
+                        fit_layer,
+                        exprs=expressions[i],
+                        eps=jnp.finfo(g.dtype).eps,
                     )
-                    for s, exprs, Q, L, g, Vector, conjB, seeds in zip(
-                        scanned_layers_flat,
-                        expressions,
-                        Qs,
-                        Ls if Ls is not None else [None] * len(Qs),
-                        precond_updates_in,
-                        Vectors,
-                        conjBs,
-                        leaf_seeds,
+                    results.append(
+                        map_fn(
+                            scanned_layers_flat[i],
+                            fit,
+                            Qs[i],
+                            ls,
+                            g,
+                            noises[i],
+                            leaf_seeds[i],
+                        )
                     )
-                ]
-
-                key, key_balance, key_sr_q = jax.random.split(key, 3)
 
                 new_Qs = [r[0] for r in results]
                 new_Ls = [r[1] for r in results] if track_lipschitz else None
 
-                if _needs_bf16_stochastic_key(precond_dtype):
-                    new_Qs = _tree_stochastic_cast(new_Qs, precond_dtype, key_sr_q)
-                else:
-                    new_Qs = otu.tree_cast(new_Qs, precond_dtype)
-
-                def balance_Qs(Qs_in):
-                    return [
-                        Q
-                        if _is_psgd_leaf(Q)
-                        else (
-                            map_fn(s, partial(_balance_Q, axis_name=axis_name), Q)
-                            if len(Q) > 1
-                            else Q
-                        )
-                        for Q, s in zip(Qs_in, scanned_layers_flat)
-                    ]
-
-                do_balances = jax.random.uniform(key_balance) < 0.01
-                # Select instead of branching, for the same H100 cost as above.
-                new_Qs = _tree_where_scalar(do_balances, balance_Qs(new_Qs), new_Qs)
-
-                return new_Qs, new_Ls
-
-        key, key_dec, key_upd = jax.random.split(key, 3)
-        do_update = jax.random.uniform(key_dec) < update_prob
-
-        # Use >= 1.0 to be safe against tiny float precision issues, though == 1.0 usually works for manually set schedules.
-        is_early_training = update_prob >= 1.0
-        permissive = jnp.logical_and(permissive_spike_protection, is_early_training)
-        # protect curvature state but still keep updates early in the training
-        # Note: raw_global_grad_clip is static (Python variable), so 'is not None' is safe.
-        skip_condition = jnp.logical_and(
-            raw_global_grad_clip is not None, jnp.logical_not(permissive)
-        )
-        should_skip = jnp.logical_and(skip_condition, is_spike)
-
-        # Only update if we were going to update AND we shouldn't skip
-        do_update = jnp.logical_and(do_update, jnp.logical_not(should_skip))
-
-        Qs_next, Ls_next = _run_if(
-            do_update,
-            lambda factors: update_preconditioner(key_upd, *factors),
-            (Qs_flat, Ls_flat),
-        )
-
-        # The skipped update already returns Qs_flat.
-        Qs_for_grad = Qs_next if update_preconditioner_first else Qs_flat
-
-        with jax.default_matmul_precision(precond_grads_precision):
-
-            def safe_precond(s, exprs, Q, g):
-                if _is_psgd_leaf(g):
-                    return g
-                return map_fn(s, partial(_precond_grad, exprs=exprs), Q, g)
-
-            precond_gs = [
-                safe_precond(s, exprs, Q, g)
-                for s, exprs, Q, g in zip(
-                    scanned_layers_flat, expressions, Qs_for_grad, momentum_updates_flat
+                _, key_balance, key_sr_q = jax.random.split(key, 3)
+                new_Qs = maybe_balance(new_Qs, scanned_layers_flat, key_balance)
+                stored, _ = _store_moment_tree(
+                    new_Qs, precond_dtype, None, sr_key=key_sr_q
                 )
-            ]
+                if preconditioner_mode == PreconditionerMode.QUAD:
+                    stored = jax.tree.map(
+                        _mirror_quad_rounding,
+                        scanned_layers_flat,
+                        stored,
+                        is_leaf=_is_aux_leaf,
+                    )
+                return stored, new_Ls
 
-        # Clipping
-        clip_mode = grad_clip_mode
-        if isinstance(clip_mode, str):
-            clip_mode = GradClipMode(clip_mode)
-
-        if clip_mode == GradClipMode.GLOBAL_RMS:
-            max_amp = (
-                grad_clip_max_amps[0]
-                if isinstance(grad_clip_max_amps, tuple)
-                else grad_clip_max_amps
-            )
-            clip_scale = _compute_global_rms_scale(
-                precond_gs, max_amp, axis_name=axis_name
-            )
-            precond_gs = [
-                (pg * clip_scale if not _is_psgd_leaf(pg) else pg) for pg in precond_gs
-            ]
-
-        elif clip_mode == GradClipMode.PER_TENSOR_RMS:
-            if isinstance(grad_clip_max_amps, (float, int)):
-                max_rms_amp, max_element_amp = (grad_clip_max_amps, 10.0)
-            else:
-                max_rms_amp, max_element_amp = grad_clip_max_amps
-
-            def _clip_fn(u):
-                # REQUIRED PATCH: Shield clipping logic
-                if _is_psgd_leaf(u):
-                    return u
-                rms = jnp.sqrt(jnp.mean(numerics.abs_sq(u)))
-                scale_factor = jnp.minimum(1.0, max_rms_amp / add_tiny(rms))
-                u = u * scale_factor
-                if jnp.iscomplexobj(u):
-                    mag = jnp.abs(u)
-                    clamp_scale = jnp.minimum(1.0, max_element_amp / add_tiny(mag))
-                    u = u * clamp_scale
-                else:
-                    u = jnp.clip(u, -max_element_amp, max_element_amp)
-                return u
-
-            precond_gs = [_clip_fn(pg) for pg in precond_gs]
-
+        # Refits contain collectives. Every replica must enter the same branch
+        # and fit the same factors, even with independent local optimizer keys.
+        _, key_dec, key_upd = jax.random.split(_shared_prng_key(key, axis_name), 3)
+        if (
+            isinstance(preconditioner_update_probability, Real)
+            and preconditioner_update_probability == 0
+        ):
+            Qs_next, Ls_next = Qs_flat, Ls_flat
+        elif (
+            isinstance(preconditioner_update_probability, Real)
+            and preconditioner_update_probability == 1
+        ):
+            Qs_next, Ls_next = update_preconditioner(key_upd, Qs_flat, Ls_flat)
         else:
-            raise ValueError(f"Unknown gradient clipping mode: {grad_clip_mode}")
+            Qs_next, Ls_next = _run_if(
+                jax.random.uniform(key_dec) < update_prob,
+                lambda factors: update_preconditioner(key_upd, *factors),
+                (Qs_flat, Ls_flat),
+            )
+
+        Qs_for_grad = Qs_next if update_preconditioner_first else Qs_flat
+        with jax.default_matmul_precision(precond_grads_precision):
+            precond_gs = precondition(Qs_for_grad, momentum_updates_flat)
 
         updates = grads_structure.unflatten(precond_gs)
 
-        if _has_nonzero_or_scheduled(weight_decay) and params is None:
-            raise ValueError(
-                "`params` must be provided to `scale_by_kron.update` when "
-                "`weight_decay` is nonzero or scheduled."
-            )
-
         if _has_nonzero_or_scheduled(weight_decay):
-            params = cast(optax.Params, params)
+            if params is None:
+                raise ValueError(
+                    "`params` must be provided to `scale_by_kron.update` when "
+                    "`weight_decay` is nonzero or scheduled."
+                )
             wd_step = _resolve_scalar(weight_decay, state.count)
             updates = _apply_weight_decay_tree(
                 updates,
                 params,
                 wd_step,
                 _resolve_mask(weight_decay_mask, params),
-                is_leaf=_is_psgd_leaf,
+                is_leaf=_is_aux_leaf,
             )
 
         if use_magma:
             final_updates, new_magma_s = apply_magma_internal(
-                raw_gradients=raw_gradients,
-                first_moments=mu_f32,
+                raw_gradients=raw_gradients_for_magma,
+                first_moments=momentum_updates,
                 base_updates=updates,
                 magma_s_prev=state.magma_s,
                 key=magma_key,
@@ -1589,43 +1238,29 @@ def scale_by_kron(
             final_updates = updates
             new_magma_s = state.magma_s
 
-        final_updates = jax.tree.map(
-            lambda u: (
-                jnp.where(should_skip, jnp.zeros_like(u), u)
-                if not _is_psgd_leaf(u)
-                else u
-            ),
-            final_updates,
-            is_leaf=_is_psgd_leaf,
-        )
-
         Qs_to_save = grads_structure.unflatten(Qs_next)
-        Ls_to_save = grads_structure.unflatten(Ls_next) if Ls_next else None
+        Ls_to_save = grads_structure.unflatten(Ls_next) if Ls_next is not None else None
 
         candidate_state = KronState(
             count=count_inc,
             mu=mu_to_save,
             Qs_preconditioners=Qs_to_save,
             Ls_lipschitz=Ls_to_save,
-            needs_scale_init=needs_scale_init,
+            needs_scale_init=jnp.array(False),
             magma_s=new_magma_s,
             key=key_next,
         )
-        new_state = jax.tree.map(
-            lambda new, old: (
-                old if _is_psgd_leaf(new) else jax.lax.select(should_skip, old, new)
-            ),
-            candidate_state,
-            state,
-            is_leaf=_is_psgd_leaf,
-        )
+        return final_updates, candidate_state
 
-        return final_updates, new_state
-
-    return optax.GradientTransformationExtraArgs(init_fn, update_fn)
-
-
-_DEFAULT_KRON_SCHEDULE = precond_update_prob_schedule()
+    tx = optax.GradientTransformation(init_fn, update_fn)
+    return _with_kron_clip(
+        tx,
+        raw_global_grad_clip,
+        axis_name,
+        permissive_spike_protection,
+        preconditioner_update_probability,
+        lambda state: state.count,
+    )
 
 
 def kron(
@@ -1644,8 +1279,8 @@ def kron(
     preconditioner_init_scale: float | None = None,
     mu_dtype: MomentStorage = None,
     precond_dtype: str | jnp.dtype | None = None,
-    precond_update_precision: str | None = "tensorfloat32",
-    precond_grads_precision: str | None = None,
+    precond_update_precision: str | None = "highest",
+    precond_grads_precision: str | None = "highest",
     scanned_layers: optax.Params | None = None,
     lax_map_scanned_layers: bool = False,
     lax_map_batch_size: int = 8,
@@ -1657,7 +1292,6 @@ def kron(
     grad_clip_mode: str | GradClipMode = GradClipMode.PER_TENSOR_RMS,
     raw_global_grad_clip: float | None = None,
     permissive_spike_protection: bool = True,
-    newton_schulz_iters: int = 5,
     use_magma: bool = False,
     magma_p: float = 0.5,
     magma_tau: float = 2.0,
@@ -1668,17 +1302,17 @@ def kron(
     """Implements PSGD Kron from https://github.com/lixilinx/psgd_torch.
 
     See `scale_by_kron` for detailed argument descriptions.
-    This wrapper adds weight decay and learning rate scaling to the chain.
+    This wrapper composes the preconditioner with learning rate scaling and decay.
 
     References:
-        Li, X. (2023). Preconditioned Stochastic Gradient Descent.
+        Li, X. PSGD KronWhiten, psgd.py.
         URL: https://github.com/lixilinx/psgd_torch
 
         Joo, T., Xia, W., Kim, C., Zhang, M., & Ie, E. (2026).
         On Surprising Effectiveness of Masking Updates in Adaptive Optimizers.
         arXiv preprint arXiv:2602.15322.
     """
-    optimizer: list[Any] = [
+    tx = optax.chain(
         scale_by_kron(
             b1=b1,
             preconditioner_update_probability=preconditioner_update_probability,
@@ -1703,22 +1337,22 @@ def kron(
             damping=damping,
             grad_clip_max_amps=grad_clip_max_amps,
             grad_clip_mode=grad_clip_mode,
-            raw_global_grad_clip=raw_global_grad_clip,
-            permissive_spike_protection=permissive_spike_protection,
-            newton_schulz_iters=newton_schulz_iters,
             use_magma=use_magma,
             magma_p=magma_p,
             magma_tau=magma_tau,
-            weight_decay=weight_decay if use_magma else 0.0,
-            weight_decay_mask=weight_decay_mask if use_magma else None,
+            weight_decay=weight_decay,
+            weight_decay_mask=weight_decay_mask,
             axis_name=axis_name,
             verbose=verbose,
             key=key,
-        )
-    ]
-
-    if _has_nonzero_or_scheduled(weight_decay) and not use_magma:
-        optimizer.append(optax.add_decayed_weights(weight_decay, weight_decay_mask))
-
-    optimizer.append(optax.scale_by_learning_rate(learning_rate))
-    return optax.chain(*optimizer)
+        ),
+        optax.scale_by_learning_rate(learning_rate),
+    )
+    return _with_kron_clip(
+        tx,
+        raw_global_grad_clip,
+        axis_name,
+        permissive_spike_protection,
+        preconditioner_update_probability,
+        lambda state: state[0].count,
+    )

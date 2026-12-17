@@ -12,12 +12,23 @@ PyTree = Any
 class GroupSpecProtocol(Protocol):
     """Minimum group metadata Auxinax consumes from a model library."""
 
-    label: str
-    role: str
-    depth: int | None
-    lr_multiplier: float
-    weight_decay: bool
-    tags: tuple[str, ...]
+    @property
+    def label(self) -> str: ...
+
+    @property
+    def role(self) -> str: ...
+
+    @property
+    def depth(self) -> int | None: ...
+
+    @property
+    def lr_multiplier(self) -> float: ...
+
+    @property
+    def weight_decay(self) -> bool: ...
+
+    @property
+    def tags(self) -> tuple[str, ...]: ...
 
 
 @runtime_checkable
@@ -28,11 +39,20 @@ class FineTunePlanProtocol(Protocol):
     import Meristax to check it.
     """
 
-    trainable: PyTree
-    frozen: PyTree
-    labels: PyTree
-    group_specs: Mapping[str, GroupSpecProtocol]
-    identities: PyTree
+    @property
+    def trainable(self) -> PyTree: ...
+
+    @property
+    def frozen(self) -> PyTree: ...
+
+    @property
+    def labels(self) -> PyTree: ...
+
+    @property
+    def group_specs(self) -> Mapping[str, GroupSpecProtocol]: ...
+
+    @property
+    def identities(self) -> PyTree: ...
 
 
 @runtime_checkable

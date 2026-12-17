@@ -1,28 +1,27 @@
 # Spectral and geometric optimizers
 
-These optimizers treat a weight as a matrix and control its *spectrum* (its singular values) instead of scaling entries
-one by one. PRISM and Aurora shape the singular values of the update; Pion rotates the weight itself so that its
-singular values never change. Read this page when [Muon](muon.md) already trains your model and you want to try a
-different matrix geometry.
+PRISM and Aurora shape the singular values of the update. Pion approximately preserves the singular values of the weight
+itself. Try these optimizers when [Muon](muon.md) already trains your model and you want to explore how matrix geometry
+affects learning.
 
 All four route parameters the way Muon does: real rank-2 leaves go to the matrix update and every other leaf goes to an
 AdamW fallback. [Shared conventions](index.md) covers that routing, `ax.MatrixDimensionNumbers` for higher-rank tensors,
 complex parameters and the clipping arguments. Every optimizer on this page also accepts `momentum_accumulator="ema"`
 (the default) or `"heavy_ball"`.
 
-| Optimizer              | Matrix update                                                                      | State per managed matrix                    | Try it when                                                 |
-| ---------------------- | ---------------------------------------------------------------------------------- | ------------------------------------------- | ----------------------------------------------------------- |
-| `ax.prism`             | Momentum orthogonalized together with the innovation (gradient minus momentum)     | One momentum buffer                         | You want an orthogonalized step that damps noisy directions |
-| `ax.aurora`            | Polar factor of the momentum, rebalanced along the long side of a rectangular leaf | One momentum buffer                         | Most managed matrices are far from square                   |
-| `ax.riemannian_aurora` | The same balanced target, solved iteratively                                       | One momentum buffer                         | You need a reference for Aurora on moderate matrix sizes    |
-| `ax.pion`              | Left and right rotations of the weight                                             | Two square moments, rows×rows and cols×cols | The spectrum set at initialization should survive training  |
+| Optimizer              | Matrix update                                                                  | State per managed matrix                    | Try it when                                                 |
+| ---------------------- | ------------------------------------------------------------------------------ | ------------------------------------------- | ----------------------------------------------------------- |
+| `ax.prism`             | Momentum orthogonalized together with the innovation (gradient minus momentum) | One momentum buffer                         | You want an orthogonalized step that damps noisy directions |
+| `ax.aurora`            | Polar factor of the momentum, with row balancing for tall matrices             | One momentum buffer                         | Most managed matrices are far from square                   |
+| `ax.riemannian_aurora` | The same balanced target, solved iteratively                                   | One momentum buffer                         | You need a reference for Aurora on moderate matrix sizes    |
+| `ax.pion`              | Left and right rotations of the weight                                         | Two square moments, rows×rows and cols×cols | The spectrum set at initialization should survive training  |
 
 ## PRISM
 
-`ax.prism` keeps a momentum `M` and the innovation `D = gradient - M`, which measures how much the new gradient
-disagrees with the running direction. It orthogonalizes the two together and keeps the momentum part, so directions with
-a large innovation receive a smaller step. With `gamma=0` the innovation drops out and the update is the orthogonalized
-momentum.
+PRISM compares a gradient with the running momentum *after* incorporating that gradient. The difference
+`D = gradient - raw_momentum` is the innovation. By default the matrix `M` to shape is the Nesterov lookahead. With
+`nesterov=False`, it is the raw momentum. A large innovation along a direction damps that part of the update. Set
+`gamma=0` to remove this damping in the original algorithm.
 
 ```python
 import jax
@@ -79,7 +78,10 @@ _ = run(
 )
 ```
 
-Each mode reads its own arguments and ignores the other's:
+Both modes approximate the following formulas. The second scales the signal and weighted innovation to unit joint
+Frobenius norm before adding the `eps_gram` ridge. Each Gram matrix then gets its own normalization and the solver ridge
+`inv_eps`. A finite iteration count and the two ridges affect the spectrum. Use the original mode when square Gram
+buffers on both sides would exceed your memory budget.
 
 |                           | `mode="original"` (default)                                       | `mode="bidirectional"`                                                                                |
 | ------------------------- | ----------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
@@ -116,38 +118,43 @@ Anisotropic Spectral Shaping* ([Cesista, 2026](https://leloykun.github.io/ponder
 
 ## Aurora
 
-`ax.aurora` replaces the momentum of a matrix with its polar factor, the nearest matrix whose singular values are all
-one. For a rectangular matrix it also rescales rows between polar passes, pushing every row on the long side towards the
-same norm, so that no row of a tall or wide layer is left with a vanishing share of the step. A square matrix receives
-the plain polar factor. The result is multiplied by `sqrt(max(1, rows / cols))`.
+`ax.aurora` approximates the polar factor of the momentum. For a tall matrix it first normalizes the rows, then
+rebalances them between polar passes so that their squared norms approach `cols / rows`. The final multiplication by
+`sqrt(rows / cols)` brings the target row norm to one. Square and wide matrices go through one polar pass without row
+balancing.
 
 ```python
 _ = run("Aurora", ax.aurora(learning_rate=3e-2))
 ```
 
-Aurora deliberately takes no `ns_coeffs`: it keeps the fixed quintic polar iteration of its reference implementation.
-Tune `polar_ns_iters` and the balancing arguments instead. Its default `weight_decay` is `0.025`, not zero, and it
-shares PRISM's `nesterov` and `shape_nesterov` arguments.
+The default follows the
+[authors' CANS-12 release](https://github.com/tilde-research/aurora-release/tree/7496187484bc41ef89d4e78dbda859e616bf876a).
+Keep FP32 for the CANS-12 products. To experiment with the earlier fixed quintic, pass a positive integer as
+`polar_ns_iters`. That path also accepts narrower compute dtypes. Aurora shares PRISM's `nesterov` and `shape_nesterov`
+arguments.
 
-| Argument                          | Default        | Meaning                                                                                                                     |
-| --------------------------------- | -------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| `learning_rate`                   | required       | Step size of the Aurora branch; a number or an Optax schedule                                                               |
-| `b1`                              | `0.95`         | Momentum decay                                                                                                              |
-| `weight_decay`                    | `0.025`        | Decoupled decay on both branches                                                                                            |
-| `pp_iterations`                   | `2`            | Polar passes per rectangular matrix; the row multipliers are updated between passes                                         |
-| `pp_beta`                         | `0.5`          | Exponent of the row-multiplier update                                                                                       |
-| `polar_ns_iters`                  | `12`           | Iterations of each polar pass                                                                                               |
-| `polar_compute_dtype`             | `jnp.bfloat16` | Dtype of the polar matrix products. The Frobenius normalization runs in FP32, and the result is FP32 (`polar_output_dtype`) |
-| `guard_nonfinite`                 | `True`         | Replace a leaf's update with zeros when any entry of it is not finite                                                       |
-| `adam_learning_rate`              | `None`         | Fallback learning rate; `None` uses `learning_rate`                                                                         |
-| `aurora_weight_dimension_numbers` | `None`         | Which leaves Aurora manages; `None` selects real rank-2 leaves                                                              |
+| Argument                          | Default                     | Meaning                                                                   |
+| --------------------------------- | --------------------------- | ------------------------------------------------------------------------- |
+| `learning_rate`                   | required                    | Step size of the Aurora branch; a number or an Optax schedule             |
+| `b1`                              | `0.95`                      | Momentum decay                                                            |
+| `weight_decay`                    | `0.025`                     | Decoupled decay on both branches                                          |
+| `pp_iterations`                   | `2`                         | Polar passes per tall matrix, with a row multiplier update between passes |
+| `pp_beta`                         | `0.5`                       | Exponent of the row-multiplier update                                     |
+| `polar_ns_iters`                  | `"cans12"`                  | CANS-12 schedule or a positive number of fixed quintic steps              |
+| `polar_compute_dtype`             | `jnp.float32`               | Dtype for the polar products. Normalize in FP32 before casting            |
+| `polar_output_dtype`              | `jnp.float32`               | Precision of the polar result before FP32 shaping                         |
+| `precision`                       | `jax.lax.Precision.HIGHEST` | Matrix multiplication precision                                           |
+| `eps`                             | `1e-7`                      | Stabilizes Frobenius and row normalization                                |
+| `guard_nonfinite`                 | `True`                      | Replace a leaf's update with zeros when any entry of it is not finite     |
+| `adam_learning_rate`              | `None`                      | Fallback learning rate; `None` uses `learning_rate`                       |
+| `aurora_weight_dimension_numbers` | `None`                      | Which leaves Aurora manages; `None` selects real rank-2 leaves            |
 
 ### Switch to Riemannian Aurora
 
 `ax.riemannian_aurora` solves for the same balanced target on the manifold of semi-orthogonal matrices with equal row
 norms (the balanced Stiefel manifold) instead of alternating a fixed number of rescalings. Each of its `outer_steps`
-runs a conjugate-gradient solve and `retraction_steps` further polar passes, so with the defaults a rectangular matrix
-costs seven polar factorizations per step where Aurora uses two. Use it as a reference on moderate matrix sizes.
+runs a conjugate-gradient solve and `retraction_steps` further polar passes, so with the defaults a tall matrix costs
+seven polar factorizations per step where Aurora uses two. Use it as a reference on moderate matrix sizes.
 
 ```python
 _ = run(
@@ -170,10 +177,10 @@ Reference: *Aurora: A Leverage-Aware Optimizer for Rectangular Matrices*
 
 ## Pion
 
-`ax.pion` does not add an update to a matrix. It multiplies the weight on the left and on the right by matrices that are
-orthogonal up to a second-order approximation, `W <- E_out W E_in`. Rotations cannot change singular values, so a
-managed matrix keeps the spectrum it was initialized with. Try it when that spectrum is part of your design, for example
-an orthogonal or carefully scaled initialization that you do not want training to erode.
+Pion forms `W_next = E_out @ W @ E_in` and returns the FP32 delta `W_next - W`. Each factor approximates a rotation with
+the quadratic polynomial `E = I + X + X²/2` for a skew-symmetric generator `X`. In exact arithmetic `Eᵀ E = I + X⁴/4`,
+so a finite step can still change singular values. Larger steps, more iterations and rounding the weights can all
+increase drift. Keep FP32 master weights when the initial spectrum matters.
 
 ```python
 trained = run("Pion", ax.pion(learning_rate=3e-2))
@@ -195,11 +202,16 @@ singular values before: 1.7180 1.6285 1.3299 0.6012
 singular values after:  1.7180 1.6285 1.3299 0.6012
 ```
 
-The weight moved and the loss fell, but the singular values agree to the approximation error of the update, which
-shrinks with the learning rate. Three consequences follow:
+The weight moved and the loss fell. Here the singular values agree to the displayed precision.
 
-- **Initialization matters.** Pion cannot repair a zero, rank-deficient or badly scaled matrix. Leaves that need to
-  change magnitude (biases, normalization scales, gates) belong on the AdamW fallback, where they go by default.
+- **Initialization matters.** A zero matrix stays zero. Use a well-scaled initialization with the desired rank. Leaves
+  that need to change magnitude (biases, normalization scales, gates) belong on the AdamW fallback, where they go by
+  default.
+- **Watch for cancellation near repeated singular values.** The default bilateral update divides both generators by the
+  norm of their combined action. For `W = diag(1, 1.0001)` and a symmetric gradient with unit off-diagonal entries, the
+  actions nearly cancel. The quadratic approximation can then increase the weight norm by a factor of about 17 in one
+  step even at `learning_rate=1e-3`. Use `alternating=True` for such weights and monitor the spectrum. The two update
+  rules are compared in [Appendix G.3](https://arxiv.org/abs/2605.12492).
 - **Weight decay applies only to the AdamW fallback.** `ax.pion(..., weight_decay=...)` never decays a Pion-managed
   matrix, because additive decay would change its spectrum.
 - **State is square.** A managed `(rows, cols)` matrix stores a `cols×cols` and a `rows×rows` moment, and twice that

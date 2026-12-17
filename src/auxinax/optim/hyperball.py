@@ -25,8 +25,10 @@ import jax.numpy as jnp
 import optax
 
 import auxinax.optim.muon as optax_muon
+from auxinax.optim._matrix_runtime import _with_global_clip
 from auxinax.optim.adam import scale_by_adam
 from auxinax.optim.aurora import (
+    AuroraPolarSteps,
     AuroraWeightDimNumOrFn,
     _build_unscaled_aurora_branch,
 )
@@ -45,9 +47,10 @@ from auxinax.optim.prism import (
     _build_unscaled_prism_branch,
 )
 from auxinax.optim.psgd import (
+    _DEFAULT_KRON_SCHEDULE,
     GradClipMode,
     PreconditionerMode,
-    precond_update_prob_schedule,
+    _with_kron_clip,
     scale_by_kron,
 )
 from auxinax.optim.rmnp import _build_unscaled_rmnp_branch
@@ -62,7 +65,9 @@ from auxinax.utils import (
     _resolve_mask,
     _resolve_scalar,
     _safe_increment,
+    _scaled_array_l2_norm,
     _validate_nonnegative_static_scalar,
+    _validate_positive_static_scalar,
     dist_reduce,
 )
 
@@ -94,14 +99,10 @@ def _sphere_axes(param, layout):
     return None if len(axes) == param.ndim else axes
 
 
-def _sum_squares(x, axes):
-    return jnp.sum(
-        jnp.square(x.astype(jnp.float32)), axis=axes, keepdims=axes is not None
+def _sphere_norm(x, axes, axis_name):
+    return _scaled_array_l2_norm(
+        x, axes, keepdims=axes is not None, axis_name=axis_name
     )
-
-
-def _norm(x, axes, axis_name):
-    return jnp.sqrt(dist_reduce(_sum_squares(x, axes), axis_name, "sum"))
 
 
 def _initial_radius(param, layout, selected, axis_name):
@@ -113,7 +114,8 @@ def _initial_radius(param, layout, selected, axis_name):
         return optax.MaskedNode()
     axes = _sphere_axes(param, layout)
     grouped = layout.group(param) if isinstance(layout, ConvLayout) else param
-    return _norm(grouped, axes, axis_name)
+    norm, scale = _sphere_norm(grouped, axes, axis_name)
+    return norm / scale
 
 
 def validate_hyperball_radii(state: optax.OptState) -> None:
@@ -233,27 +235,24 @@ def _hyperball_leaf_update(
     grouped = isinstance(layout, ConvLayout)
     if grouped:
         direction, p = layout.group(direction), layout.group(p)
+    norm_floor = jnp.float32(eps)
     if caution:
         grad = update if _is_aux_leaf(raw_grad) else raw_grad
         if grouped:
             grad = layout.group(grad)
         direction, accepted, size = _cautious_mask(grad, direction, axes)
-        stats = jnp.stack((_sum_squares(direction, axes), accepted, size))
-        square, accepted, size = dist_reduce(stats, axis_name, "sum")
-        # Positive cautious rescaling cancels in normalization, except at the eps floor.
-        divisor = jnp.maximum(
-            jnp.sqrt(square), eps * jnp.maximum(accepted, 1) / jnp.maximum(size, 1)
-        )
-    else:
-        divisor = jnp.maximum(_norm(direction, axes, axis_name), eps)
-    unit = direction / divisor
+        accepted, size = dist_reduce(jnp.stack((accepted, size)), axis_name, "sum")
+        # A positive cautious rescaling cancels in normalization, except at the eps floor.
+        norm_floor = norm_floor * jnp.maximum(accepted, 1) / jnp.maximum(size, 1)
+    norm, scale = _sphere_norm(direction, axes, axis_name)
+    unit = (direction * scale) / jnp.maximum(norm, norm_floor * scale)
     step = -jnp.asarray(learning_rate, jnp.float32) * init_norm * unit
     candidate = p + step
-    length = _norm(candidate, axes, axis_name)
+    length, scale = _sphere_norm(candidate, axes, axis_name)
     # The origin has no radial projection. The previous point is feasible.
-    projected = candidate * (init_norm / jnp.where(length == 0, 1.0, length))
+    projected = (candidate * scale) / jnp.where(length == 0, 1.0, length) * init_norm
     # Returning the original step on the sphere also preserves exact no-ops on GPU.
-    delta = jnp.where(length == init_norm, step, projected - p)
+    delta = jnp.where(length == init_norm * scale, step, projected - p)
     delta = jnp.where(length == 0, 0.0, delta)
     if grouped:
         delta = layout.ungroup(delta, param.shape)
@@ -313,8 +312,7 @@ def apply_hyperball(
     Returns:
         A terminal ``GradientTransformationExtraArgs``.
     """
-    if eps <= 0.0:
-        raise ValueError(f"eps must be positive, got {eps}")
+    _validate_positive_static_scalar("eps", eps)
     if isinstance(weight_decay, (int, float)):
         _validate_nonnegative_static_scalar("weight_decay", weight_decay)
 
@@ -806,15 +804,12 @@ def rmnp_hyperball(
     )
 
 
-_DEFAULT_KRON_HYPERBALL_SCHEDULE = precond_update_prob_schedule()
-
-
 def kron_hyperball(
     learning_rate: optax.ScalarOrSchedule = 0.001,
     b1: float = 0.9,
     weight_decay: optax.ScalarOrSchedule = 0.0,
     weight_decay_mask: MaskOrFn = None,
-    preconditioner_update_probability: optax.ScalarOrSchedule = _DEFAULT_KRON_HYPERBALL_SCHEDULE,
+    preconditioner_update_probability: optax.ScalarOrSchedule = _DEFAULT_KRON_SCHEDULE,
     max_size_triangular: int = 8192,
     max_skew_triangular: float = 1.0,
     min_ndim_triangular: int = 2,
@@ -825,8 +820,8 @@ def kron_hyperball(
     preconditioner_init_scale: float | None = None,
     mu_dtype: MomentStorage = None,
     precond_dtype: str | jnp.dtype | None = None,
-    precond_update_precision: str | None = "tensorfloat32",
-    precond_grads_precision: str | None = None,
+    precond_update_precision: str | None = "highest",
+    precond_grads_precision: str | None = "highest",
     scanned_layers: optax.Params | None = None,
     lax_map_scanned_layers: bool = False,
     lax_map_batch_size: int = 8,
@@ -838,7 +833,6 @@ def kron_hyperball(
     grad_clip_mode: str | GradClipMode = GradClipMode.PER_TENSOR_RMS,
     raw_global_grad_clip: float | None = None,
     permissive_spike_protection: bool = True,
-    newton_schulz_iters: int = 5,
     use_magma: bool = False,
     magma_p: float = 0.5,
     magma_tau: float = 2.0,
@@ -877,9 +871,6 @@ def kron_hyperball(
         damping=damping,
         grad_clip_max_amps=grad_clip_max_amps,
         grad_clip_mode=grad_clip_mode,
-        raw_global_grad_clip=raw_global_grad_clip,
-        permissive_spike_protection=permissive_spike_protection,
-        newton_schulz_iters=newton_schulz_iters,
         use_magma=use_magma,
         magma_p=magma_p,
         magma_tau=magma_tau,
@@ -888,7 +879,7 @@ def kron_hyperball(
         axis_name=axis_name,
         key=key,
     )
-    return _chain_hyperball(
+    tx = _chain_hyperball(
         caution,
         optax.GradientTransformation(kron_transform.init, kron_transform.update),
         apply_hyperball(
@@ -903,6 +894,14 @@ def kron_hyperball(
             eps=hyperball_eps,
             axis_name=axis_name,
         ),
+    )
+    return _with_kron_clip(
+        tx,
+        raw_global_grad_clip,
+        axis_name,
+        permissive_spike_protection,
+        preconditioner_update_probability,
+        lambda state: state[0].count,
     )
 
 
@@ -979,8 +978,6 @@ def prism_hyperball(
         bias_correction=bias_correction,
         momentum_accumulator=momentum_accumulator,
         mu_dtype=mu_dtype,
-        raw_global_grad_clip=raw_global_grad_clip,
-        permissive_spike_protection=permissive_spike_protection,
         grad_clip_max_amps=grad_clip_max_amps,
         weight_dimension_numbers=partition.masked_specs,
         use_magma=use_magma,
@@ -1004,7 +1001,7 @@ def prism_hyperball(
         key=key_adam,
     )
 
-    return _partitioned_matrix_hyperball(
+    tx = _partitioned_matrix_hyperball(
         matrix_label="prism",
         matrix_branch=prism_branch,
         adam_branch=adam_branch,
@@ -1024,6 +1021,9 @@ def prism_hyperball(
         hyperball_eps=hyperball_eps,
         axis_name=axis_name,
     )
+    return _with_global_clip(
+        tx, raw_global_grad_clip, axis_name, permissive_spike_protection
+    )
 
 
 def _partitioned_aurora_hyperball(
@@ -1039,7 +1039,7 @@ def _partitioned_aurora_hyperball(
     cg_steps: int,
     riemannian_eta: float,
     retraction_steps: int,
-    polar_ns_iters: int,
+    polar_ns_iters: AuroraPolarSteps,
     polar_compute_dtype: jax.typing.DTypeLike,
     polar_output_dtype: jax.typing.DTypeLike,
     precision: jax.lax.PrecisionLike,
@@ -1100,8 +1100,6 @@ def _partitioned_aurora_hyperball(
         bias_correction=bias_correction,
         momentum_accumulator=momentum_accumulator,
         grad_clip_max_amps=grad_clip_max_amps,
-        raw_global_grad_clip=raw_global_grad_clip,
-        permissive_spike_protection=permissive_spike_protection,
         mu_dtype=mu_dtype,
         axis_name=axis_name,
         use_magma=use_magma,
@@ -1124,7 +1122,7 @@ def _partitioned_aurora_hyperball(
         key=key_adam,
     )
 
-    return _partitioned_matrix_hyperball(
+    tx = _partitioned_matrix_hyperball(
         matrix_label="aurora",
         matrix_branch=aurora_transform,
         adam_branch=adam_branch,
@@ -1144,6 +1142,9 @@ def _partitioned_aurora_hyperball(
         hyperball_eps=hyperball_eps,
         axis_name=axis_name,
     )
+    return _with_global_clip(
+        tx, raw_global_grad_clip, axis_name, permissive_spike_protection
+    )
 
 
 def aurora_hyperball(
@@ -1153,10 +1154,10 @@ def aurora_hyperball(
     weight_decay_mask: MaskOrFn = None,
     pp_iterations: int = 2,
     pp_beta: float = 0.5,
-    polar_ns_iters: int = 12,
-    polar_compute_dtype: jax.typing.DTypeLike = jnp.bfloat16,
+    polar_ns_iters: AuroraPolarSteps = "cans12",
+    polar_compute_dtype: jax.typing.DTypeLike = jnp.float32,
     polar_output_dtype: jax.typing.DTypeLike = jnp.float32,
-    precision: jax.lax.PrecisionLike = jax.lax.Precision.DEFAULT,
+    precision: jax.lax.PrecisionLike = jax.lax.Precision.HIGHEST,
     eps: float = 1e-7,
     nesterov: bool = True,
     shape_nesterov: bool = True,
@@ -1240,10 +1241,10 @@ def riemannian_aurora_hyperball(
     cg_steps: int = 20,
     riemannian_eta: float = 0.1,
     retraction_steps: int = 2,
-    polar_ns_iters: int = 12,
-    polar_compute_dtype: jax.typing.DTypeLike = jnp.bfloat16,
+    polar_ns_iters: AuroraPolarSteps = "cans12",
+    polar_compute_dtype: jax.typing.DTypeLike = jnp.float32,
     polar_output_dtype: jax.typing.DTypeLike = jnp.float32,
-    precision: jax.lax.PrecisionLike = jax.lax.Precision.DEFAULT,
+    precision: jax.lax.PrecisionLike = jax.lax.Precision.HIGHEST,
     eps: float = 1e-7,
     nesterov: bool = True,
     shape_nesterov: bool = True,

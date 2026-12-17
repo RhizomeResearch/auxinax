@@ -4,45 +4,45 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
-from dataclasses import dataclass, replace
-from typing import Any, Literal, NamedTuple, cast
+from dataclasses import dataclass, field, replace
+from typing import Any, Literal, NamedTuple
 
 import jax
 import jax.numpy as jnp
 import optax
-from optax._src import utils
 
 from auxinax.utils import (
+    _has_nonzero_or_scheduled,
     _is_aux_leaf,
     _reject_complex_tree,
     _require_trainable_tree,
-    _resolve_mask,
     _resolve_scalar,
     _run_if,
     _safe_increment,
 )
 
-from ._projected_adam import corrected_step_size, decay_after_step
-from ._projected_adam import moments as adam_moments
+from ._projected_adam import (
+    corrected_step_size,
+    decode_moments,
+    direction_and_moments,
+    init_moments,
+    moment_pair_nbytes,
+    resolve_storage,
+    update_leaves,
+    validate_adam,
+)
 from ._tensor_factors import (
-    _parameter_sharding,
     auto_partition_matrix_update,
     factor_sharding,
+    validate_dimension,
 )
-from .codecs import (
-    EncodedStateLeaf,
-    MomentStorage,
-    SplitCodec,
-    StateCodec,
-    _resolve_moment_storage,
-    tree_state_nbytes,
-)
+from .codecs import MomentStorage, StateCodec
 
 Projection = Literal["std", "auto", "left", "right", "two_sided"]
 StateOnRefresh = Literal["reuse_coordinates", "reset", "transport"]
 
 
-@jax.tree_util.register_pytree_with_keys_class
+@jax.tree_util.register_dataclass
 @dataclass(frozen=True)
 class GaLoreLeafState:
     """Per-leaf projected or fallback Adam state."""
@@ -51,35 +51,9 @@ class GaLoreLeafState:
     basis_right: jax.Array
     mu: Any
     nu: Any
-    orientation: Literal["left", "right", "full"]
-    projected: bool
-    shape: tuple[int, ...]
-
-    def tree_flatten(self):
-        return (self.basis_left, self.basis_right, self.mu, self.nu), (
-            self.orientation,
-            self.projected,
-            self.shape,
-        )
-
-    def tree_flatten_with_keys(self):
-        children, metadata = self.tree_flatten()
-        keys = map(jax.tree_util.GetAttrKey, ("basis_left", "basis_right", "mu", "nu"))
-        return tuple(zip(keys, children, strict=True)), metadata
-
-    @classmethod
-    def tree_unflatten(cls, aux_data, children):
-        orientation, projected, shape = aux_data
-        basis_left, basis_right, mu, nu = children
-        return cls(
-            basis_left=basis_left,
-            basis_right=basis_right,
-            mu=mu,
-            nu=nu,
-            orientation=orientation,
-            projected=projected,
-            shape=shape,
-        )
+    orientation: Literal["left", "right", "full"] = field(metadata={"static": True})
+    projected: bool = field(metadata={"static": True})
+    shape: tuple[int, ...] = field(metadata={"static": True})
 
 
 class ScaleByGaLoreState(NamedTuple):
@@ -89,10 +63,36 @@ class ScaleByGaLoreState(NamedTuple):
     leaves: Any
 
 
-@dataclass(frozen=True)
-class _LeafUpdateResult:
-    update: Any
-    state: Any
+def _validate_galore_projection(
+    *,
+    update_interval,
+    scale,
+    projection,
+    basis_method,
+    basis_dtype,
+    state_on_basis_refresh,
+    min_matrix_size,
+):
+    validate_dimension("GaLore update_interval", update_interval)
+    validate_dimension("GaLore min_matrix_size", min_matrix_size, minimum=0)
+    if not 0.0 < scale < math.inf:
+        raise ValueError("GaLore scale must be finite and positive.")
+    if projection not in {"std", "auto", "left", "right", "two_sided"}:
+        raise ValueError(
+            "GaLore projection must be 'std', 'auto', 'left', 'right', or 'two_sided'."
+        )
+    if basis_method != "svd":
+        raise NotImplementedError("GaLore currently supports basis_method='svd'.")
+    if state_on_basis_refresh not in {"reuse_coordinates", "reset", "transport"}:
+        raise ValueError(
+            "GaLore state_on_basis_refresh must be 'reuse_coordinates', "
+            "'reset', or 'transport'."
+        )
+
+    basis_dtype = jax.dtypes.canonicalize_dtype(basis_dtype)
+    if not jnp.issubdtype(basis_dtype, jnp.floating):
+        raise ValueError("GaLore basis_dtype must be a real floating dtype.")
+    return basis_dtype
 
 
 def galore_adamw(
@@ -118,44 +118,24 @@ def galore_adamw(
     """AdamW with GaLore low-rank moment states for eligible matrices.
 
     ``weight_decay_mask`` is a tree with the structure of the params, or a
-    callable returning one, whose boolean leaves select the leaves to decay.
-    By default every leaf decays.
+    callable returning one. Boolean scalars select whole leaves, and arrays
+    select individual entries. By default every leaf decays.
     """
 
-    if rank < 1:
-        raise ValueError("GaLore rank must be >= 1.")
-    if update_interval < 1:
-        raise ValueError("GaLore update_interval must be >= 1.")
-    if scale <= 0.0:
-        raise ValueError("GaLore scale must be positive.")
-    if min_matrix_size < 0:
-        raise ValueError("GaLore min_matrix_size must be non-negative.")
-    if projection not in {"std", "auto", "left", "right", "two_sided"}:
-        raise ValueError(
-            "GaLore projection must be 'std', 'auto', 'left', 'right', or 'two_sided'."
-        )
-    if basis_method != "svd":
-        raise NotImplementedError("GaLore currently supports basis_method='svd'.")
-    if state_on_basis_refresh not in {"reuse_coordinates", "reset", "transport"}:
-        raise ValueError(
-            "GaLore state_on_basis_refresh must be 'reuse_coordinates', "
-            "'reset', or 'transport'."
-        )
-
-    basis_dtype = cast(jax.typing.DTypeLike, utils.canonicalize_dtype(basis_dtype))
-    resolved_mu_storage = _resolve_moment_storage(
-        mu_dtype,
-        allow_ema_codec=False,
-        allow_split_codec=True,
-        caller="galore_adamw",
+    validate_adam(b1, b2, eps, eps_root, weight_decay)
+    validate_dimension("GaLore rank", rank)
+    basis_dtype = _validate_galore_projection(
+        update_interval=update_interval,
+        scale=scale,
+        projection=projection,
+        basis_method=basis_method,
+        basis_dtype=basis_dtype,
+        state_on_basis_refresh=state_on_basis_refresh,
+        min_matrix_size=min_matrix_size,
     )
+    resolved_mu_storage = resolve_storage(mu_dtype, caller="galore_adamw")
     codec = resolved_mu_storage if isinstance(resolved_mu_storage, StateCodec) else None
-    if codec is not None and (codec.needs_prng_key("mu") or codec.needs_prng_key("nu")):
-        raise ValueError(
-            "galore_adamw does not support stochastic StateCodecs such as "
-            f"{type(codec).__name__}(stochastic_rounding=True)."
-        )
-    decay_requires_params = callable(weight_decay) or weight_decay != 0.0
+    decay_requires_params = _has_nonzero_or_scheduled(weight_decay)
 
     def init_fn(params):
         _require_trainable_tree(params, caller="galore_adamw")
@@ -180,23 +160,9 @@ def galore_adamw(
         _reject_complex_tree(updates, "GaLore")
         if params is not None:
             _reject_complex_tree(params, "GaLore")
-        if not decay_requires_params:
-            params = jax.tree.map(lambda _: None, updates)
-        elif params is None:
-            raise ValueError(
-                "`params` must be provided to `galore_adamw` when weight_decay "
-                "is nonzero or scheduled."
-            )
-        elif weight_decay_mask is not None:
-            # Leaves without params are not decayed.
-            params = jax.tree.map(
-                lambda param, decays: param if decays else None,
-                params,
-                _resolve_mask(weight_decay_mask, params),
-                is_leaf=_is_aux_leaf,
-            )
         count_inc = _safe_increment(state.count)
-        should_refresh = (state.count % update_interval) == 0
+        age = state.count % update_interval
+        should_refresh = age == 0
         wd_step = _resolve_scalar(weight_decay, state.count)
         lr = _resolve_scalar(learning_rate, state.count)
 
@@ -206,70 +172,41 @@ def galore_adamw(
             should_refresh=should_refresh,
             canonicalize_basis=canonicalize_basis,
             transport=state_on_basis_refresh == "transport",
+            b2=b2,
             basis_dtype=basis_dtype,
             codec=codec,
         )
-        results = jax.tree.map(
-            lambda grad, leaf_state, param: _update_leaf(
+        step_size = corrected_step_size(lr, count_inc, b1, b2)
+        reset = state_on_basis_refresh == "reset"
+        # Only the projected leaves restart Adam at each basis change.
+        projected_step_size = (
+            corrected_step_size(lr, age + 1, b1, b2) if reset else step_size
+        )
+        new_updates, new_leaves = update_leaves(
+            updates,
+            leaves,
+            params,
+            caller="galore_adamw",
+            step=lambda grad, leaf: _update_leaf(
                 grad,
-                leaf_state,
-                param,
-                count_inc=count_inc,
-                should_refresh=should_refresh,
-                state_on_basis_refresh=state_on_basis_refresh,
+                leaf,
+                step_size=projected_step_size if leaf.projected else step_size,
+                reset=should_refresh if reset and leaf.projected else None,
                 b1=b1,
                 b2=b2,
                 eps=eps,
                 eps_root=eps_root,
                 scale=scale,
-                weight_decay=wd_step,
-                learning_rate=lr,
                 mu_storage=resolved_mu_storage,
             ),
-            updates,
-            leaves,
-            params,
-            is_leaf=_is_state_or_passthrough,
-        )
-        new_updates = jax.tree.map(
-            lambda result: result.update,
-            results,
-            is_leaf=lambda x: isinstance(x, _LeafUpdateResult),
-        )
-        new_leaves = jax.tree.map(
-            lambda result: result.state,
-            results,
-            is_leaf=lambda x: isinstance(x, _LeafUpdateResult),
+            learning_rate=lr,
+            weight_decay=wd_step,
+            weight_decay_mask=weight_decay_mask,
+            decay_requires_params=decay_requires_params,
         )
         return new_updates, ScaleByGaLoreState(count=count_inc, leaves=new_leaves)
 
     return optax.GradientTransformation(init_fn, update_fn)
-
-
-def _moment_pair_nbytes(
-    moment_shape: tuple[int, ...],
-    moment_storage: MomentStorage,
-) -> int:
-    resolved = _resolve_moment_storage(
-        moment_storage,
-        allow_ema_codec=False,
-        allow_split_codec=True,
-        caller="projected_state_nbytes",
-    )
-    numel = math.prod(moment_shape)
-    if isinstance(resolved, SplitCodec):
-        elem_bytes = (
-            3
-            if numel >= resolved.min_size
-            else resolved.resolved_fallback_dtype(jnp.float32).itemsize
-        )
-        return int(numel * elem_bytes * 2)
-    if isinstance(resolved, StateCodec):
-        struct = jax.ShapeDtypeStruct(moment_shape, jnp.float32)
-        mu_s = jax.eval_shape(lambda x: resolved.init_leaf(x, role="mu"), struct)
-        nu_s = jax.eval_shape(lambda x: resolved.init_leaf(x, role="nu"), struct)
-        return tree_state_nbytes((mu_s, nu_s))
-    return int(numel * jnp.dtype(resolved).itemsize * 2)
 
 
 def projected_state_nbytes(
@@ -283,8 +220,10 @@ def projected_state_nbytes(
 ) -> int:
     """Estimate GaLore basis plus two projected moment buffers for one leaf."""
 
+    validate_dimension("GaLore rank", rank)
+    validate_dimension("GaLore min_matrix_size", min_matrix_size, minimum=0)
     if len(shape) != 2 or math.prod(shape) < min_matrix_size:
-        return _moment_pair_nbytes(shape, moment_dtype)
+        return moment_pair_nbytes(shape, moment_dtype, caller="projected_state_nbytes")
     rows, cols = shape
     rank = min(rank, rows, cols)
     orientation = _resolve_orientation(rows, cols, projection)
@@ -298,9 +237,9 @@ def projected_state_nbytes(
         if orientation == "full"
         else ((rank, cols) if orientation == "left" else (rows, rank))
     )
-    return int(basis_items * jnp.dtype(basis_dtype).itemsize) + _moment_pair_nbytes(
-        coord_shape, moment_dtype
-    )
+    return int(
+        basis_items * jax.dtypes.canonicalize_dtype(basis_dtype).itemsize
+    ) + moment_pair_nbytes(coord_shape, moment_dtype, caller="projected_state_nbytes")
 
 
 def _init_leaf_state(
@@ -316,12 +255,7 @@ def _init_leaf_state(
         return param
     if not _eligible(param, min_matrix_size=min_matrix_size):
         empty = jnp.zeros((0,), dtype=basis_dtype)
-        if isinstance(mu_storage, StateCodec):
-            mu = mu_storage.init_leaf(param, role="mu")
-            nu = mu_storage.init_leaf(param, role="nu")
-        else:
-            mu = jnp.zeros_like(param, dtype=mu_storage)
-            nu = jnp.zeros_like(mu)
+        mu, nu = init_moments(param, mu_storage)
         return GaLoreLeafState(
             empty,
             jnp.zeros_like(empty),
@@ -356,15 +290,9 @@ def _init_leaf_state(
     else:
         coord_shape, axes = (rank, rank), (None, None)
     subspace_sharding = factor_sharding(param, *axes)
-    if isinstance(mu_storage, StateCodec):
-        coord_struct = jax.ShapeDtypeStruct(
-            coord_shape, jnp.float32, sharding=subspace_sharding
-        )
-        mu = mu_storage.init_leaf(coord_struct, role="mu")
-        nu = mu_storage.init_leaf(coord_struct, role="nu")
-    else:
-        mu = jnp.zeros(coord_shape, dtype=mu_storage, device=subspace_sharding)
-        nu = jnp.zeros_like(mu)
+    mu, nu = init_moments(
+        param, mu_storage, shape=coord_shape, sharding=subspace_sharding
+    )
     return GaLoreLeafState(
         basis_left,
         basis_right,
@@ -379,88 +307,30 @@ def _init_leaf_state(
 def _update_leaf(
     grad: Any,
     state: Any,
-    param: Any,
     *,
-    count_inc,
-    should_refresh,
-    state_on_basis_refresh: StateOnRefresh,
+    step_size,
+    reset,
     b1,
     b2,
     eps,
     eps_root,
     scale: float,
-    weight_decay,
-    learning_rate,
     mu_storage: MomentStorage,
-) -> _LeafUpdateResult:
-    """Update one leaf whose basis and moments ``_refresh_projected_leaves`` refreshed."""
-    if _is_aux_leaf(grad) or _is_aux_leaf(state):
-        return _LeafUpdateResult(grad, state)
-    codec = mu_storage if isinstance(mu_storage, StateCodec) else None
-    projected = isinstance(state, GaLoreLeafState) and state.projected
+) -> tuple[jax.Array, GaLoreLeafState]:
+    projected = state.projected
     basis_left, basis_right = state.basis_left, state.basis_right
     # Project and square in float32: low-precision matmuls and squares lose
     # the small gradient components the moments accumulate.
     moment_grad = grad.astype(jnp.float32)
-    mu_prev, nu_prev = state.mu, state.nu
     if projected:
         moment_grad = _project(moment_grad, basis_left, basis_right, state.orientation)
-        if state_on_basis_refresh == "reset":
-            if codec is not None:
-                coord_shape = (
-                    state.mu.logical_shape
-                    if isinstance(state.mu, EncodedStateLeaf)
-                    else state.mu.shape
-                )
-                ref_buf = (
-                    state.mu.buffers[0]
-                    if isinstance(state.mu, EncodedStateLeaf)
-                    else state.mu
-                )
-                coord_struct = jax.ShapeDtypeStruct(
-                    coord_shape, jnp.float32, sharding=_parameter_sharding(ref_buf)
-                )
-                zero_mu = codec.init_leaf(coord_struct, role="mu")
-                zero_nu = codec.init_leaf(coord_struct, role="nu")
-                mu_prev = jax.tree.map(
-                    lambda z, m: jnp.where(should_refresh, z, m), zero_mu, state.mu
-                )
-                nu_prev = jax.tree.map(
-                    lambda z, n: jnp.where(should_refresh, z, n), zero_nu, state.nu
-                )
-            else:
-                mu_prev = jnp.where(should_refresh, jnp.zeros_like(state.mu), state.mu)
-                nu_prev = jnp.where(should_refresh, jnp.zeros_like(state.nu), state.nu)
-    mu, nu = adam_moments(moment_grad, mu_prev, nu_prev, b1, b2, codec=codec)
-    update = mu / (jnp.sqrt(nu + eps_root) + eps)
+    update, mu, nu = direction_and_moments(
+        moment_grad, state.mu, state.nu, b1, b2, eps, eps_root, mu_storage, reset=reset
+    )
     if projected:
         update = _reconstruct(update, basis_left, basis_right, state.orientation)
         update = update * scale
-    step_size = corrected_step_size(learning_rate, count_inc, b1, b2)
-    update = decay_after_step(-step_size * update, param, learning_rate, weight_decay)
-    update = update.astype(jnp.result_type(grad, jnp.float32))
-    mu_next = (
-        codec.encode_leaf(mu, state.mu, role="mu")
-        if codec is not None
-        else mu.astype(mu_storage)
-    )
-    nu_next = (
-        codec.encode_leaf(nu, state.nu, role="nu")
-        if codec is not None
-        else nu.astype(mu_storage)
-    )
-    return _LeafUpdateResult(
-        update,
-        GaLoreLeafState(
-            basis_left,
-            basis_right,
-            mu_next,
-            nu_next,
-            state.orientation,
-            state.projected,
-            state.shape,
-        ),
-    )
+    return -step_size * update, replace(state, mu=mu, nu=nu)
 
 
 def _refresh_projected_leaves(
@@ -469,6 +339,7 @@ def _refresh_projected_leaves(
     *,
     should_refresh,
     transport: bool,
+    b2,
     canonicalize_basis: bool = False,
     basis_dtype,
     codec: StateCodec | None = None,
@@ -497,7 +368,9 @@ def _refresh_projected_leaves(
                 flat_grads[index], state, basis_dtype, canonicalize_basis
             )
             moments = (
-                _transported_moments(state, *bases, codec=codec) if transport else ()
+                _transported_moments(state, *bases, b2=b2, codec=codec)
+                if transport
+                else ()
             )
             refreshed.append((*bases, *moments))
         return refreshed
@@ -522,12 +395,8 @@ def _refresh_projected_leaves(
 def _fresh_basis(
     grad: jax.Array, state: GaLoreLeafState, basis_dtype, canonicalize_basis
 ) -> tuple[jax.Array, jax.Array]:
-    coord_shape = (
-        state.mu.logical_shape
-        if isinstance(state.mu, EncodedStateLeaf)
-        else state.mu.shape
-    )
-    basis_left, basis_right = _basis_from_grad(grad, state.orientation, coord_shape)
+    basis = state.basis_right if state.orientation == "right" else state.basis_left
+    basis_left, basis_right = _basis_from_grad(grad, state.orientation, basis.shape[1])
     if canonicalize_basis:
         if state.orientation != "right":
             basis_left = _canonicalize_basis(basis_left)
@@ -548,41 +417,26 @@ def _transported_moments(
     basis_left: jax.Array,
     basis_right: jax.Array,
     *,
+    b2,
     codec: StateCodec | None = None,
 ) -> tuple[Any, Any]:
     """Express ``state``'s moments in the new bases."""
 
-    mu_in = (
-        codec.decode_leaf(state.mu, role="mu")
-        if codec is not None
-        else state.mu.astype(jnp.float32)
-    )
-    nu_in = (
-        codec.decode_leaf(state.nu, role="nu")
-        if codec is not None
-        else state.nu.astype(jnp.float32)
-    )
-    if state.orientation == "left":
+    mu, nu = decode_moments(state.mu, state.nu, b2, codec=codec)
+    # Transform the diagonal second moment under the same change of basis.
+    # This drops off-diagonal covariance terms, as in diagonal Adam.
+    if state.orientation != "right":
         overlap = basis_left.T.astype(jnp.float32) @ state.basis_left.astype(
             jnp.float32
         )
-        mu = overlap @ mu_in
-        nu = jnp.square(overlap) @ nu_in
-    elif state.orientation == "right":
+        mu = overlap @ mu
+        nu = jnp.square(overlap) @ nu
+    if state.orientation != "left":
         overlap = state.basis_right.T.astype(jnp.float32) @ basis_right.astype(
             jnp.float32
         )
-        mu = mu_in @ overlap
-        nu = nu_in @ jnp.square(overlap)
-    else:
-        left_overlap = basis_left.T.astype(jnp.float32) @ state.basis_left.astype(
-            jnp.float32
-        )
-        right_overlap = state.basis_right.T.astype(jnp.float32) @ basis_right.astype(
-            jnp.float32
-        )
-        mu = left_overlap @ mu_in @ right_overlap
-        nu = jnp.square(left_overlap) @ nu_in @ jnp.square(right_overlap)
+        mu = mu @ overlap
+        nu = nu @ jnp.square(overlap)
     if codec is not None:
         return (
             codec.encode_leaf(mu, state.mu, role="mu"),
@@ -594,17 +448,14 @@ def _transported_moments(
 def _basis_from_grad(
     grad: jax.Array,
     orientation: Literal["left", "right", "full"],
-    coord_shape: tuple[int, ...],
+    rank: int,
 ) -> tuple[jax.Array, jax.Array]:
     grad32 = grad.astype(jnp.float32)
     u, _, vh = jnp.linalg.svd(grad32, full_matrices=False)
     if orientation == "left":
-        rank = coord_shape[0]
         return u[:, :rank], jnp.zeros((0,), dtype=grad32.dtype)
     if orientation == "right":
-        rank = coord_shape[1]
         return jnp.zeros((0,), dtype=grad32.dtype), vh[:rank].T
-    rank = coord_shape[0]
     return u[:, :rank], vh[:rank].T
 
 

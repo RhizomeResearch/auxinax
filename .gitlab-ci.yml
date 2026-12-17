@@ -6,7 +6,7 @@ stages:
 
 variables:
   UV_CACHE_DIR: .cache/uv
-  MIN_JAX_VERSION: "0.11.1"
+  MIN_JAX_VERSION: "0.11.2"
   MIN_OPTAX_VERSION: "0.2.8"
 
 default:

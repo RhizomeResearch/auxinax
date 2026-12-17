@@ -7,18 +7,33 @@ grouped optimizer with schedules, clipping, checkpoints and reports. This page g
 
 ## Installation
 
+Auxinax 3.0 needs Python 3.12 or newer, JAX 0.11.2 or newer and Optax `>=0.2.8,<0.3.0`. To use the base package from
+source before publication, run these commands from the Auxinax checkout.
+
 ```bash
-pip install auxinax
+uv venv .venv --python 3.12
+uv pip install --python .venv/bin/python -e .
+.venv/bin/python examples/adamw_quickstart.py
 ```
 
-Auxinax needs Python 3.12 or newer, JAX 0.11.1 or newer and Optax `>=0.2.8,<0.3.0`. The base import pulls in nothing
-else.
+For joint development, put matching Lignax 0.3 and Meristax 3.0 checkouts alongside Auxinax. In the same environment,
+install them explicitly along with the test dependencies. Use this interpreter directly to avoid resolving the
+unpublished releases from the index.
 
-| You want                                                                                 | Install                                |
-| ---------------------------------------------------------------------------------------- | -------------------------------------- |
-| Optimizers and schedules on your own PyTrees                                             | `pip install auxinax`                  |
-| Convolution layouts and matrix specs derived from an Equinox model                       | `pip install "auxinax[equinox]"`       |
-| Plan-aware fine-tuning of [Meristax](https://github.com/RhizomeResearch/meristax) models | `pip install auxinax "meristax>=3,<4"` |
+```bash
+uv pip install --python .venv/bin/python -e . -e ../lignax -e ../meristax --group dev
+.venv/bin/python -m pytest tests/integrations tests/test_meristax_integration.py
+```
+
+See the [release checklist](release-checklist.md#candidate-wheels) to test packaged wheels. Once the corresponding
+versions are published, choose the PyPI install that matches your workload.
+
+| You want                                                                                 | Install                                              |
+| ---------------------------------------------------------------------------------------- | ---------------------------------------------------- |
+| Optimizers and schedules on your own PyTrees                                             | `pip install "auxinax>=3,<4"`                        |
+| Convolution layouts and matrix specs derived from an Equinox model                       | `pip install "auxinax[equinox]>=3,<4"`               |
+| Plan-aware fine-tuning of [Meristax](https://github.com/RhizomeResearch/meristax) models | `pip install "auxinax>=3,<4" "meristax>=3,<4"`       |
+| Lignax optimizer slots on your own PyTrees                                               | `pip install "auxinax>=3,<4" "lignax>=0.3.0,<0.4.0"` |
 
 Auxinax never imports Meristax at import time, and Meristax never imports Auxinax. `auxinax.finetune` reads a plan
 through a small structural contract, so the two libraries only have to agree on that contract

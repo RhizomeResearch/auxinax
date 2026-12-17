@@ -23,6 +23,49 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def test_blockwise_moments_keep_complete_shards_through_resumed_updates():
+    from auxinax.optim.adam8 import scale_by_adam8
+
+    devices = jax.devices()
+    n = len(devices)
+    mesh = Mesh(np.asarray(devices), ("d",), axis_types=(AxisType.Explicit,))
+    # Two rows per block, a block across columns, and a padded tail.
+    cases = (
+        ((4 * n, 32), P("d", None), P("d", None), P("d")),
+        ((2, 4, 64), P(None, None, "d"), P(None, "d"), P()),
+        ((n, 19), P("d", None), P(), P()),
+    )
+    tx = scale_by_adam8(
+        min_size=1, block_size=64, stochastic_rounding=True, key=jax.random.key(42)
+    )
+    step = jax.jit(tx.update)
+    for shape, param_spec, codes_spec, scale_spec in cases:
+        g = jnp.arange(np.prod(shape), dtype=jnp.float32).reshape(shape) % 17 - 8
+        _, first = step(g, tx.init(g))
+        expected, state = step(-g, first)
+        with jax.set_mesh(mesh):
+            sharding = NamedSharding(mesh, param_spec)
+            grads = jax.device_put(g, sharding)
+            template = jax.jit(tx.init)(grads)
+            restored = jax.tree.map(
+                lambda x, t: jax.device_put(x, t.sharding), first, template
+            )
+            actual, updated = step(-grads, restored)
+            assert actual.sharding.is_equivalent_to(sharding, len(shape))
+            np.testing.assert_allclose(actual, expected, rtol=2e-6, atol=1e-7)
+            for moments in (template.mu, template.nu, updated.mu, updated.nu):
+                codes, scales = moments.buffers
+                assert codes.sharding.is_equivalent_to(
+                    NamedSharding(mesh, codes_spec), 2
+                )
+                assert scales.sharding.is_equivalent_to(
+                    NamedSharding(mesh, scale_spec), 1
+                )
+            for got, want in ((updated.mu, state.mu), (updated.nu, state.nu)):
+                np.testing.assert_array_equal(got.buffers[0], want.buffers[0])
+                np.testing.assert_allclose(got.buffers[1], want.buffers[1], rtol=2e-6)
+
+
 def test_collective_norm_clipping_and_sam_use_all_devices():
     device_count = jax.local_device_count()
     values = jnp.arange(1, device_count * 2 + 1, dtype=jnp.float32).reshape(
@@ -210,21 +253,25 @@ def test_companded_and_split_multidevice_spmd_and_cross_mesh_restore(
     from auxinax import CompandedCodec
     from auxinax.optim.codecs import EncodedStateLeaf
 
-    devices = jax.devices()
-    mesh_4 = Mesh(np.asarray(devices), ("devices",), axis_types=(axis_type,))
+    # An even mesh fits both whole and half groups per shard at group_size=32.
+    devices = jax.devices()[: 2 * (jax.device_count() // 2)]
+    mesh = Mesh(np.asarray(devices), ("devices",), axis_types=(axis_type,))
     mesh_1 = Mesh(np.asarray(devices[:1]), ("devices",))
 
-    # (64, 128) divisible by 4*32 along axis 1; (64, 64) triggers halo on P(None, "devices").
-    w_div_f32 = jnp.linspace(-0.5, 0.5, 64 * 128, dtype=jnp.float32).reshape(64, 128)
-    w_halo_f32 = jnp.linspace(-0.4, 0.4, 64 * 64, dtype=jnp.float32).reshape(64, 64)
-    g_div = jnp.linspace(-0.1, 0.1, 64 * 128, dtype=jnp.float32).reshape(64, 128)
-    g_halo = jnp.linspace(-0.1, 0.1, 64 * 64, dtype=jnp.float32).reshape(64, 64)
+    def matrix(amplitude, shard_width):
+        width = shard_width * len(devices)
+        return jnp.linspace(
+            -amplitude, amplitude, 64 * width, dtype=jnp.float32
+        ).reshape(64, width)
+
+    w_div_f32, w_halo_f32 = matrix(0.5, 32), matrix(0.4, 16)
+    g_div, g_halo = matrix(0.1, 32), matrix(0.1, 16)
 
     vis1, res1 = axft.split_bf16_params({"div": w_div_f32, "halo": w_halo_f32})
-    sh_col = NamedSharding(mesh_4, P(None, "devices"))
-    vis4 = {k: jax.device_put(v, sh_col) for k, v in vis1.items()}
-    res4 = {k: jax.device_put(v, sh_col) for k, v in res1.items()}
-    grads4 = {
+    sh_col = NamedSharding(mesh, P(None, "devices"))
+    vis_sh = {k: jax.device_put(v, sh_col) for k, v in vis1.items()}
+    res_sh = {k: jax.device_put(v, sh_col) for k, v in res1.items()}
+    grads_sh = {
         "div": jax.device_put(g_div, sh_col),
         "halo": jax.device_put(g_halo, sh_col),
     }
@@ -251,21 +298,21 @@ def test_companded_and_split_multidevice_spmd_and_cross_mesh_restore(
         precision=prec,
         state_quantization=sq,
     )
-    b4 = axft.adamw_from_plan(
-        _make_plan(vis4),
+    b_sh = axft.adamw_from_plan(
+        _make_plan(vis_sh),
         total_steps=4,
         schedule="constant",
         clip_global_norm=None,
         precision=prec,
         state_quantization=sq,
     )
-    # Report warns about halo on (64, 64) sharded by 4 along axis 1 (16 % 32 != 0),
+    # Report the half-group per shard (16 % 32 != 0),
     # including when CompandedCodec is paired only on the second moment (nu).
-    assert any("halo" in w for w in b4.report.warnings)
+    assert any("halo" in w for w in b_sh.report.warnings)
     from auxinax import PairedStateCodec, SplitCodec
 
-    b4_paired = axft.adamw_from_plan(
-        _make_plan(vis4),
+    b_sh_paired = axft.adamw_from_plan(
+        _make_plan(vis_sh),
         total_steps=4,
         schedule="constant",
         clip_global_norm=None,
@@ -277,15 +324,22 @@ def test_companded_and_split_multidevice_spmd_and_cross_mesh_restore(
             ),
         ),
     )
-    assert any("halo" in w for w in b4_paired.report.warnings)
+    assert any("halo" in w for w in b_sh_paired.report.warnings)
 
     s1 = jax.jit(b1.init)(vis1)
-    with jax.set_mesh(mesh_4):
-        s4 = jax.jit(b4.init)(vis4) if axis_type == AxisType.Explicit else b4.init(vis4)
-    # Compiled factor placement check immediately after init.
-    mu4 = find_adam_mu(s4)
-    div_mu = mu4["div"]
-    halo_mu = mu4["halo"]
+    with jax.set_mesh(mesh):
+        s_sh = b_sh.init(vis_sh)
+        if axis_type == AxisType.Explicit:
+            compiled = jax.jit(b_sh.init)(vis_sh)
+            for eager, traced in zip(
+                jax.tree.leaves(find_adam_mu(s_sh)),
+                jax.tree.leaves(find_adam_mu(compiled)),
+                strict=True,
+            ):
+                assert eager.sharding.is_equivalent_to(traced.sharding, eager.ndim)
+    mu_sh = find_adam_mu(s_sh)
+    div_mu = mu_sh["div"]
+    halo_mu = mu_sh["halo"]
     assert isinstance(div_mu, EncodedStateLeaf) and isinstance(
         halo_mu, EncodedStateLeaf
     )
@@ -293,56 +347,58 @@ def test_companded_and_split_multidevice_spmd_and_cross_mesh_restore(
     assert div_mu.buffers[1].sharding.is_equivalent_to(sh_col, 2)
     assert halo_mu.buffers[0].sharding.is_equivalent_to(sh_col, 2)
     assert halo_mu.buffers[1].sharding.is_equivalent_to(
-        NamedSharding(mesh_4, P(None, None)), 2
+        NamedSharding(mesh, P(None, None)), 2
     )
     # Diagnostics distinguishes mixed_placement and conserves bytes across buckets.
-    summary4 = axft.optimizer_state_memory_summary(b4, s4)
+    summary_sh = axft.optimizer_state_memory_summary(b_sh, s_sh)
     assert (
-        summary4.replicated_bytes
-        + summary4.globally_sharded_bytes
-        + summary4.unsharded_bytes
-        == summary4.total_bytes
+        summary_sh.replicated_bytes
+        + summary_sh.globally_sharded_bytes
+        + summary_sh.unsharded_bytes
+        == summary_sh.total_bytes
     )
     halo_summary = next(
         leaf
-        for leaf in summary4.leaves
+        for leaf in summary_sh.leaves
         if leaf.category == "first_moment" and leaf.path.endswith("key:halo")
     )
     assert halo_summary.placement == "mixed_placement"
 
-    # 1-device vs 4-device global GSPMD numerical parity.
+    # Compare sharded updates with the single-device reference.
     u1, s1 = jax.jit(b1.update)(
         {"div": g_div, "halo": g_halo}, s1, vis1, master_residuals=res1
     )
     v1_next, r1_next = jax.jit(b1.apply_split_updates)(vis1, res1, u1)
-    with jax.set_mesh(mesh_4):
-        u4, s4 = jax.jit(b4.update)(grads4, s4, vis4, master_residuals=res4)
-        v4_next, r4_next = jax.jit(b4.apply_split_updates)(vis4, res4, u4)
+    with jax.set_mesh(mesh):
+        u_sh, s_sh = jax.jit(b_sh.update)(
+            grads_sh, s_sh, vis_sh, master_residuals=res_sh
+        )
+        v_sh_next, r_sh_next = jax.jit(b_sh.apply_split_updates)(vis_sh, res_sh, u_sh)
         # codec_state_health works under jit even on Explicit halo leaves.
-        health4 = jax.jit(axft.codec_state_health)(s4, master_residuals=r4_next)
-        assert int(health4["nonfinite_scale_count"]) == 0
-        assert int(health4["nonfinite_value_count"]) == 0
+        health_sh = jax.jit(axft.codec_state_health)(s_sh, master_residuals=r_sh_next)
+        assert int(health_sh["nonfinite_scale_count"]) == 0
+        assert int(health_sh["nonfinite_value_count"]) == 0
     # Atomic host offload preserves mixed per-child shardings on halo EncodedStateLeaf.
     offload_policy = axft.StateOffloadPolicy(enabled=True, target="host", min_bytes=64)
-    offloaded4 = axft.offload_optimizer_state(s4, policy=offload_policy)
-    restored_off4 = axft.restore_offloaded_optimizer_state(
-        offloaded4, policy=offload_policy, reference=s4
+    offloaded_sh = axft.offload_optimizer_state(s_sh, policy=offload_policy)
+    restored_off_sh = axft.restore_offloaded_optimizer_state(
+        offloaded_sh, policy=offload_policy, reference=s_sh
     )
-    halo_restored = find_adam_mu(restored_off4)["halo"]
+    halo_restored = find_adam_mu(restored_off_sh)["halo"]
     assert isinstance(halo_restored, EncodedStateLeaf)
     assert halo_restored.buffers[0].sharding.is_equivalent_to(sh_col, 2)
     assert halo_restored.buffers[1].sharding.is_equivalent_to(
-        NamedSharding(mesh_4, P(None, None)), 2
+        NamedSharding(mesh, P(None, None)), 2
     )
     for key_name in ("div", "halo"):
         np.testing.assert_allclose(
-            np.asarray(axft.reconstruct_split_params(v4_next, r4_next)[key_name]),
+            np.asarray(axft.reconstruct_split_params(v_sh_next, r_sh_next)[key_name]),
             np.asarray(axft.reconstruct_split_params(v1_next, r1_next)[key_name]),
             rtol=1e-5,
             atol=1e-6,
         )
 
-    # Cross-mesh array checkpoint restore: save on 4-device mesh, restore on 1-device mesh!
+    # Restore the sharded checkpoint on a single device.
     ckpt_dir = tmp_path / f"cross_mesh_companded_split_{axis_type.name}"
     limits = axft.ArrayCheckpointLimits(
         max_manifest_bytes=1024 * 1024,
@@ -351,10 +407,10 @@ def test_companded_and_split_multidevice_spmd_and_cross_mesh_restore(
         max_array_bytes=16 * 1024 * 1024,
         max_total_bytes=64 * 1024 * 1024,
     )
-    ckpt4 = axft.make_state_checkpoint(
-        b4, s4, model_checkpoint_id="cross-mesh", master_params=r4_next
+    ckpt_sh = axft.make_state_checkpoint(
+        b_sh, s_sh, model_checkpoint_id="cross-mesh", master_params=r_sh_next
     )
-    axft.save_array_state_checkpoint(ckpt_dir, ckpt4, limits=limits)
+    axft.save_array_state_checkpoint(ckpt_dir, ckpt_sh, limits=limits)
     sh_1 = NamedSharding(mesh_1, P(None, None))
     vis1_tpl = {k: jax.device_put(v, sh_1) for k, v in vis1.items()}
     res1_tpl = {k: jax.device_put(v, sh_1) for k, v in res1.items()}
@@ -370,11 +426,11 @@ def test_companded_and_split_multidevice_spmd_and_cross_mesh_restore(
         limits=limits,
     )
     np.testing.assert_array_equal(
-        np.asarray(restored.master_params["div"]), np.asarray(r4_next["div"])
+        np.asarray(restored.master_params["div"]), np.asarray(r_sh_next["div"])
     )
     np.testing.assert_array_equal(
         np.asarray(find_adam_mu(restored.state)["div"].buffers[0]),
-        np.asarray(find_adam_mu(s4)["div"].buffers[0]),
+        np.asarray(find_adam_mu(s_sh)["div"].buffers[0]),
     )
     # Verify next compiled update succeeds on restored cross-mesh checkpoint.
     u_after, _ = jax.jit(b1.update)(
@@ -481,6 +537,23 @@ def test_accumulated_loss_bundle_window_is_skipped_on_every_partition():
 
     np.testing.assert_array_equal(info.update_applied, [False] * count)
     np.testing.assert_array_equal(params["w"], np.ones((count, 2)))
+
+
+def test_compiled_adam_init_accepts_parameters_created_before_the_mesh():
+    from auxinax import scale_by_adam
+
+    devices = np.asarray(jax.devices())
+    mesh = Mesh(devices, ("model",), axis_types=(AxisType.Explicit,))
+    sharding = NamedSharding(mesh, P("model", None))
+    head = jnp.ones((2 * devices.size, 4), dtype=jnp.bfloat16)
+    params = {"head": head, "body": jax.device_put(head, sharding)}
+    tx = scale_by_adam()
+    with jax.set_mesh(mesh):
+        state = jax.jit(tx.init)(params)
+    for moment in (state.mu, state.nu):
+        assert moment["body"].sharding.is_equivalent_to(sharding, 2)
+        assert moment["head"].shape == head.shape
+        np.testing.assert_array_equal(moment["head"], 0)
 
 
 def test_eager_bundle_init_places_parameter_state_like_parameters():
@@ -745,6 +818,44 @@ def test_matrix_factor_storage_on_a_two_dimensional_mesh(matrix_init):
             )
 
 
+@pytest.mark.parametrize("axis_type", [AxisType.Explicit, AxisType.Auto])
+def test_kron_scanned_factors_and_refit_follow_the_parameter_mesh(axis_type):
+    import auxinax as ax
+
+    mesh = _matrix_mesh(axis_type)
+    data = np.random.default_rng(42).standard_normal((4, 16, 8), dtype=np.float32)
+    rows = NamedSharding(mesh, P("data", None, "model"))
+    p = jax.device_put(data, rows)
+    tx = ax.scale_by_kron(
+        scanned_layers=True,
+        preconditioner_update_probability=1.0,
+        key=jax.random.key(42),
+    )
+    dense = jnp.asarray(data)
+    step = jax.jit(tx.update)
+    reference = tx.init(dense)
+    with jax.set_mesh(mesh):
+        state = jax.jit(tx.init)(p) if axis_type == AxisType.Explicit else tx.init(p)
+    for gradient in (data, np.roll(data, 1, axis=1)):
+        expected, reference = step(jnp.asarray(gradient), reference, dense)
+        with jax.set_mesh(mesh):
+            delta, state = step(jax.device_put(gradient, rows), state, p)
+        for actual, control in zip(
+            (delta, *state.Qs_preconditioners, *state.Ls_lipschitz),
+            (expected, *reference.Qs_preconditioners, *reference.Ls_lipschitz),
+            strict=True,
+        ):
+            np.testing.assert_allclose(actual, control, rtol=3e-5, atol=2e-6)
+    for factor, spec in zip(
+        state.Qs_preconditioners,
+        (P("data", None), P("data", "model", None)),
+        strict=True,
+    ):
+        assert factor.sharding.is_equivalent_to(NamedSharding(mesh, spec), factor.ndim)
+    for estimate in state.Ls_lipschitz:
+        assert estimate.sharding.is_equivalent_to(NamedSharding(mesh, P("data")), 1)
+
+
 def test_projected_moments_follow_the_uncontracted_parameter_axis(matrix_init):
     from auxinax.optim.apollo import apollo_adamw
     from auxinax.optim.galore import galore_adamw
@@ -934,6 +1045,40 @@ def test_bundle_finite_guard_agrees_only_across_partition_axes():
     np.testing.assert_array_equal(delta[1], [0.0, 0.0])
 
 
+@pytest.mark.skipif(jax.local_device_count() < 4, reason="requires a 2-by-2 mesh")
+def test_flora_restores_both_explicit_matrix_axes_at_the_window_boundary():
+    from auxinax.finetune.flora import flora_multisteps
+
+    config = axft.AccumulationConfig(
+        steps=2, flora_rank=2, flora_min_dim=2, flora_seed=7
+    )
+    tx = flora_multisteps(optax.identity(), config)
+    mesh = Mesh(
+        np.array(jax.devices()[:4]).reshape(2, 2),
+        ("x", "y"),
+        axis_types=(AxisType.Explicit, AxisType.Explicit),
+    )
+    tiled = NamedSharding(mesh, P("x", "y"))
+    matrix = jnp.arange(128, dtype=jnp.bfloat16).reshape(16, 8)
+    with jax.set_mesh(mesh):
+        grads = tuple(jax.device_put(x, tiled) for x in (matrix, matrix.T))
+        state = jax.jit(tx.init)(grads)
+        tall, wide = state.acc_grads.data
+        assert tall.sharding.spec == P("x", None)
+        assert wide.sharding.spec == P(None, "y")
+        update = jax.jit(tx.update)
+        _, state = update(grads, state)
+        delta, _ = update(grads, state)
+    k1, k2 = jax.random.split(jax.random.PRNGKey(config.flora_seed))
+    right = np.asarray(jax.random.normal(k1, (8, 2))) / np.sqrt(2.0)
+    left = np.asarray(jax.random.normal(k2, (2, 8))) / np.sqrt(2.0)
+    x = np.asarray(matrix, dtype=np.float64)
+    expected = ((x @ right) @ right.T, left.T @ (left @ x.T))
+    for value, reference in zip(delta, expected, strict=True):
+        assert value.sharding.is_equivalent_to(tiled, 2)
+        np.testing.assert_allclose(value, reference, rtol=2e-5, atol=3e-5)
+
+
 def test_dion3_fractional_update_keeps_independent_shards_and_runs_local_kernels():
     import auxinax as ax
 
@@ -958,7 +1103,7 @@ def test_dion3_fractional_update_keeps_independent_shards_and_runs_local_kernels
     out = exe(placed)
     assert out.sharding.is_equivalent_to(placed.sharding, out.ndim)
     if triangular:
-        assert "dion_symmetric_gemm" in exe.as_text()
+        assert "dion_symmetric_gemm/pallas_call" in exe.as_text()
     reference = ax.dion3(fraction=0.5, weight_decay=0, use_symmetric_kernels=False)
     dense = jax.jit(lambda g: reference.update(g, reference.init(g), g)[0])(g)
     np.testing.assert_array_equal(
@@ -983,7 +1128,8 @@ def test_dion3_auto_mesh_without_context_preserves_global_fractional_update():
         .compile()
     )
     out, _ = exe(sharded, state, sharded)
-    assert "dion_symmetric_gemm" not in (exe.as_text() or "")
+    # The HLO can also list unrelated source names from the trace cache.
+    assert "dion_symmetric_gemm/pallas_call" not in (exe.as_text() or "")
     assert out.sharding.is_equivalent_to(rows, 2)
     selected = np.argsort(-np.sum(np.abs(g), axis=1))[:256]
     np.testing.assert_array_equal(

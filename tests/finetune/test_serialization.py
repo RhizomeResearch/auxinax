@@ -116,6 +116,7 @@ def test_state_checkpoint_rejects_mismatched_model_checkpoint_id():
         ("ema", "ema"),
         ("swa", "swa"),
         ("structured_method", "method_config"),
+        ("kron_geometry", "method_config"),
     ),
 )
 def test_state_checkpoint_rejects_state_defining_mismatch(case, field):
@@ -150,6 +151,13 @@ def test_state_checkpoint_rejects_state_defining_mismatch(case, field):
         saved = axft.adamw_from_plan(plan, **adamw_kwargs)
         target = axft.adamw_from_plan(
             plan, **adamw_kwargs, swa=axft.SWAConfig(enabled=True, start_step=1)
+        )
+    elif case == "kron_geometry":
+        saved = axft.hybrid_kron_adam_from_plan(
+            plan, total_steps=10, preconditioner_mode="EQ"
+        )
+        target = axft.hybrid_kron_adam_from_plan(
+            plan, total_steps=10, preconditioner_mode="QUAD"
         )
     else:
         saved = axft.schedule_free_adam_from_plan(
@@ -320,6 +328,17 @@ def test_state_checkpoint_rejects_mismatched_logical_id_table_hash():
             incompatible,
             model_checkpoint_id="model-step-1",
         )
+
+
+def test_strict_restore_rejects_in_place_edits_to_nested_method_config():
+    plan = tiny_plan()
+    bundle = axft.schedule_free_adam_from_plan(plan, total_steps=10, sf_b1=0.9)
+    checkpoint = axft.make_state_checkpoint(
+        bundle, bundle.init(plan.trainable), model_checkpoint_id="model-1"
+    )
+    checkpoint.manifest["method_config"]["config"]["sf_b1"] = 0.8
+    with pytest.raises(axft.OptimizerStateRestoreError, match="method_config"):
+        axft.restore_state_checkpoint(bundle, checkpoint, model_checkpoint_id="model-1")
 
 
 def test_state_checkpoint_rejects_mismatched_quantization_metadata():
@@ -672,6 +691,15 @@ def test_state_checkpoint_manifest_records_runtime_counters():
     assert checkpoint.manifest["counters"]["microstep"] == 3
     assert checkpoint.manifest["counters"]["successful_update"] == 2
     assert checkpoint.manifest["components"]["counters"] is True
+
+    stale = replace(counters, schedule_step=jnp.int32(1))
+    with pytest.raises(axft.OptimizerStateRestoreError, match="counters mismatch"):
+        axft.restore_state_checkpoint(
+            bundle,
+            replace(checkpoint, counters=stale),
+            model_checkpoint_id="model-step-3",
+            applied_updates=2,
+        )
 
 
 @pytest.mark.parametrize("version", [None, 0, 2, True])

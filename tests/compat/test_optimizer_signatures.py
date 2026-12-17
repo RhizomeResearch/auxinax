@@ -275,7 +275,6 @@ _MOMENTUM = {
     "bias_correction",
     "momentum_accumulator",
 }
-_KRON_DEFAULTS = {"preconditioner_update_probability"}
 
 
 @pytest.mark.parametrize(
@@ -302,7 +301,7 @@ _KRON_DEFAULTS = {"preconditioner_update_probability"}
             set(),
             set(),
         ),
-        (auxinax.kron_hyperball, auxinax.kron, {"verbose"}, _KRON_DEFAULTS),
+        (auxinax.kron_hyperball, auxinax.kron, {"verbose"}, set()),
         (
             auxinax.soda_adam,
             auxinax.adamw,
@@ -316,7 +315,7 @@ _KRON_DEFAULTS = {"preconditioner_update_probability"}
             auxinax.soda_kron,
             auxinax.kron,
             _DECAY | _MAGMA | {"verbose"},
-            _KRON_DEFAULTS | {"learning_rate"},
+            {"learning_rate"},
         ),
         (
             auxinax.schedule_free_adam,
@@ -334,7 +333,7 @@ _KRON_DEFAULTS = {"preconditioner_update_probability"}
             auxinax.schedule_free_kron,
             auxinax.kron,
             _MAGMA | {"b1", "mu_dtype", "whiten_grad", "verbose"},
-            _KRON_DEFAULTS | {"learning_rate"},
+            {"learning_rate"},
         ),
         (
             auxinax.schedule_free_aurora,

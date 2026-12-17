@@ -16,6 +16,7 @@ import jax
 
 from ._checkpoint_tree import (
     OPTIONAL_COMPONENTS,
+    _strict_json_equal,
     checkpoint_parts,
     describe_tree,
     match_tree_schema,
@@ -29,6 +30,7 @@ from .config import (
     RNGStreams,
     StepCounters,
 )
+from .update_status import _validate_window_position
 
 _CHECKPOINT_FORMAT = "auxinax.finetune.optimizer_state"
 _COMPATIBILITY_FIELDS = (
@@ -195,6 +197,11 @@ def make_step_state_checkpoint(
     state with ``step_state_from_checkpoint``.
     """
 
+    _validate_window_position(
+        step_state.optimizer_state,
+        step_state.accumulation,
+        bundle.accumulation_config.steps,
+    )
     return make_state_checkpoint(
         bundle,
         step_state.optimizer_state,
@@ -260,6 +267,8 @@ def restore_state_checkpoint(
         base_model_value_hash=base_model_value_hash,
         applied_updates=applied_updates,
     )
+    if strict:
+        _validate_checkpoint_counters(checkpoint)
     window = checkpoint.accumulation
     if (
         strict
@@ -450,6 +459,8 @@ def load_state_checkpoint(
         raise OptimizerStateRestoreError("file does not contain an Auxinax checkpoint.")
     if bundle is None:
         _validate_checkpoint_schema(checkpoint)
+        if strict:
+            _validate_checkpoint_counters(checkpoint)
         return checkpoint
     if model_checkpoint_id is None:
         raise ValueError("model_checkpoint_id is required when restoring a checkpoint.")
@@ -554,6 +565,26 @@ def _compatibility_view(manifest: Mapping[str, Any]) -> dict[str, Any]:
 
 def _requires_schedule_free_state(bundle: OptimizerBundle) -> bool:
     return "schedule_free" in bundle.eval_views
+
+
+def _validate_checkpoint_counters(checkpoint: OptimizerStateCheckpoint) -> None:
+    """Compare materialized counters only, since a restore template may start at zero."""
+    actual = _counters_to_dict(checkpoint.counters)
+    if not _strict_json_equal(actual, checkpoint.manifest.get("counters", {})):
+        raise OptimizerStateRestoreError(
+            "optimizer-state checkpoint counters mismatch with manifest."
+        )
+    window = checkpoint.accumulation
+    # A standalone weighted window owns its gradient buffer and clock.
+    if isinstance(window, AccumulationState) and window.grad_numerator is None:
+        try:
+            _validate_window_position(
+                checkpoint.state, window, checkpoint.manifest["accumulation"]["steps"]
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise OptimizerStateRestoreError(
+                f"Invalid optimizer accumulation window: {exc}"
+            ) from exc
 
 
 def _counters_to_dict(counters: Any | None) -> dict[str, int]:

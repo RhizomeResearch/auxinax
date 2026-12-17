@@ -33,7 +33,11 @@ Repository-specific reference for `auxinax` (Python 3.12+ JAX/Optax optimizers, 
   `src/auxinax/utils.py` and `src/auxinax/optim/_matrix_runtime.py`). Run sensitive reductions, norms, moments, bias
   correction, and matrix iterations in `float32` (or `complex64`) before casting to storage dtypes. Apply parameter
   deltas with `auxinax.apply_updates` / `apply_updates_prefix` (pass `stochastic=False` on deterministic paths; reserve
-  `optax.apply_updates` for reference/compatibility tests).
+  `optax.apply_updates` for reference/compatibility tests). Conjugate complex JAX cotangents once in the step for a real
+  loss. Direct optimizer calls expect Euclidean gradients.
+- **Weight decay:** Use `_add_decayed_weights` when chaining decay. A weak scalar in `optax.add_decayed_weights` can
+  underflow in FP16 before the FP32 addition. Test the returned delta with zero gradients before applying it to a
+  low-precision parameter.
 - **CUDA-graph-safe control flow & batched PRNG:** Avoid top-level `jax.lax.cond` in traced update paths (causes ~390 ms
   CUDA-graph capture stalls on some H100 drivers; guarded by `tests/test_optimizer_performance.py`). Use `jnp.where` for
   cheap elementwise or EMA/SWA selection, and gate expensive idle work once across all leaves with
@@ -56,6 +60,8 @@ uv run mdformat --check --wrap 120 ./*.md benchmarks docs examples src tests
 uv run pytest tests/test_docs_snippets.py -q                                # run README/docs examples, check links
 ```
 
+- When copying tests into a fresh checkout, exclude `__pycache__`. Pytest's rewritten bytecode can retain the original
+  filename, which breaks warning location checks against `__file__`. A fresh `PYTHONPYCACHEPREFIX` isolates the run.
 - **Executable docs:** `tests/test_docs_snippets.py` runs every ```` ```python ```` fence of `README.md` and `docs/`
   (except `docs/releases/`, `docs/dev/` and the migration guides), one namespace per page, and checks relative links and
   heading anchors in all tracked Markdown. Tag Meristax- or Equinox-dependent fences
@@ -65,7 +71,7 @@ uv run pytest tests/test_docs_snippets.py -q                                # ru
   the Meristax checkout. Its adapter bundle is a directory whose `adapter_config.json` records each weight shard's
   digest.
 - **Gitignored `uv.lock` & dual-version CI matrix:** `uv.lock` is gitignored, so CI resolves newest allowed dependencies
-  while local runs use the local lock, and `.gitlab-ci.yml` (`test-minimum`) tests `jax==0.11.1` and `optax==0.2.8` with
+  while local runs use the local lock, and `.gitlab-ci.yml` (`test-minimum`) tests `jax==0.11.2` and `optax==0.2.8` with
   Meristax and four CPU devices. Code and `ty` annotations must work across both bounds. To reproduce CI's fresh
   resolution, install `--group pyproject.toml:dev` into an external venv and run `ty check --python <venv>/bin/python`.
 - **Reference parity:** CPU traces in `tests/reference/` contain upstream inputs, outputs and source revisions. Compare
@@ -79,7 +85,8 @@ uv run pytest tests/test_docs_snippets.py -q                                # ru
 - **State size estimates:** A plan family whose state is not two moments per parameter needs a traced estimate: list it
   in `_TRACED_STATE_FAMILIES` and in the traced report estimate of `compile_optimizer`
   (`src/auxinax/finetune/builders.py`). Check a new family by comparing `bundle.report.estimated_state_bytes` and
-  `estimate_optimizer_state_memory` with the bytes of an initialized state.
+  `estimate_optimizer_state_memory` with the logical bytes of an initialized state. For device budgets use
+  `shard.data.on_device_size_in_bytes()`. `dtype.itemsize` counts a full byte for native four-bit codes.
 - **Dion2/3 selection:** Top-k on a global automatic mesh needs the whole score axis for each quota. Include
   auto-sharded BF16 row and column selections in GPU checks because a CPU reference can pass while XLA GPU fails to
   compile.
@@ -89,19 +96,29 @@ uv run pytest tests/test_docs_snippets.py -q                                # ru
   a multi-device mesh when `get_abstract_mesh()` is empty.
 - **Coordinate-dependent state:** Qualify stage transfers with the next update on at least two same-shaped parameters
   with distinct gradients. A shape check alone cannot detect swapped moments or a moment paired with the wrong basis.
+  Toggle weight decay on an AdamW group and compare the next rounding key and learning rate. The optional decay
+  transform shifts the schedule's chain index. Nested Muon and AdamW schedules still need distinct identities.
+- **FP16 master gradients:** On XLA GPU an FP32→FP16→FP32 round trip can disappear in both the forward pass and its
+  transpose. Keep the FP16 barrier in `finetune/step.py` and test a compiled finite loss whose scaled gradient overflows
+  before unscaling. The CPU run alone misses this failure.
 - **Convolution layouts:** Group counts and packed channel axes come from the layer or an explicit layout. For new
   matrix paths, check both output- and input-sharded kernels, including eager and compiled initialization. Fourier
   reference parity uses a full spatial DFT and a singular-value polynomial.
 - **Sharded resume:** Eager optimizer initialization can produce uncommitted single-device counters alongside mesh
   arrays. JIT can move those counters. Array checkpoint restore must preserve that behavior. Use the logical sharding
   index map for typed RNG keys, whose shard indices can include a physical key-word axis. Verify the next compiled
-  update when changing restoration logic.
+  update when changing restoration logic. For mid-window resumes, put the largest observer value before the save. A
+  matching parameter update alone can hide a lost pending maximum.
 - **Compiled factor placement:** Test `jax.jit(tx.init)` inside `jax.set_mesh(mesh)` with explicit axes. Assert factor
   layouts immediately after initialization. The first update can repartition an accidentally replicated buffer.
 - **Frozen backbones:** For composite steps, pass `plan.frozen` through the outermost JIT and exclude it from donation.
   Closing over a quantized model can embed every frozen array in the compiled step.
 - **CUDA qualification with callbacks:** Set `JAX_PLATFORMS=cuda,cpu` and assert that the default devices are GPUs. The
   host-side observer in the loss-bundle boundary test requires a CPU backend even when every training step runs on CUDA.
+- **Stochastic storage keys:** Check both seed and per-leaf variation under `rbg`. JAX repeats the pair of seed words in
+  split keys. XOR of the halves alone collapses the entire batch to one stream. Compare key words and integer counters
+  exactly on restart. Floating tolerances can hide different streams. For stochastic parameter rounding, use
+  `GradientPolicy.resolve_partition_axes()`. Reading only `partition_axis_names` repeats draws on inferred shards.
 - **Local `Meristax` integration testing:** Integration tests default to the `meristax` release in `uv.lock`; test an
   unreleased checkout by installing `uv pip install --python <venv>/bin/python -e . -e <meristax-checkout> --group dev`
   into a separate virtual environment. Run its `python -m pytest tests/test_meristax_integration.py tests/integrations`.

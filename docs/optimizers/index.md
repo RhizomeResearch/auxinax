@@ -24,10 +24,10 @@ for biases and other non-matrix leaves.
 These are research optimizers. The [stability policy](../stability.md) covers their API, state layout and checkpoints
 for the 3.x series; it does not promise that a method matches its paper or trains your model well.
 [Research profiles](../finetuning/research_profiles.md) says what each implementation was checked against. Fixed-input
-reference comparisons exist for Muon's matrix update (against Optax), Adafactor, Dion, Dion2, Dion3, Pion, SOAP, both
-Shampoo profiles, GaLore, APOLLO and AdamW with Magma. The other matrix optimizers are covered by local tests of
-routing, numerical invariants and finite updates. A reference comparison checks the update equations over a few steps,
-not convergence or throughput: validate those on your workload, and tune the learning rate separately for each method.
+reference comparisons exist for Muon's matrix update (against Optax), Aurora, Kron, TrasMuon, Adafactor, Dion, Dion2,
+Dion3, Pion, SOAP, both Shampoo profiles, GaLore, APOLLO and AdamW with Magma. The other matrix optimizers are covered
+by local tests of routing, numerical invariants and finite updates. A reference comparison checks update equations over
+a few steps. Measure convergence and throughput on your workload and tune the learning rate separately for each method.
 
 Every factory builds an optimizer with the same interface, so trying them all on a small tree is a loop:
 
@@ -115,7 +115,7 @@ because `ax.pion` rotates a weight and cannot move one that is zero.
 | `ax.contranormuon`     | ContraMuon correction, then NorMuon normalization                          | Matrix leaves                                                                              | AdamW                           | Dense momentum, one value per row                                                      | [Muon](muon.md)                     |
 | `ax.trasmuon`          | Muon with RMS calibration and trust-region damping of high-energy columns  | Matrix leaves                                                                              | AdamW                           | Dense momentum, per-row and per-column statistics                                      | [Muon](muon.md)                     |
 | `ax.rmnp`              | Row-normalizes the momentum instead of orthogonalizing it                  | Matrix leaves                                                                              | AdamW                           | One dense momentum                                                                     | [Muon](muon.md)                     |
-| `ax.pion`              | Rotates the weight on both sides, preserving its singular values           | Matrix leaves                                                                              | AdamW (the only decayed leaves) | For an `(a, b)` matrix, one `(a, a)` and one `(b, b)` moment; twice that with `b2` set | [Spectral](spectral.md)             |
+| `ax.pion`              | Approximates rotations of the weight on both sides                         | Matrix leaves                                                                              | AdamW (the only decayed leaves) | For an `(a, b)` matrix, one `(a, a)` and one `(b, b)` moment; twice that with `b2` set | [Spectral](spectral.md)             |
 | `ax.prism`             | Anisotropic spectral shaping (`mode="original"` or `"bidirectional"`)      | Matrix leaves                                                                              | AdamW                           | One dense momentum                                                                     | [Spectral](spectral.md)             |
 | `ax.aurora`            | Polar update with leverage-aware balancing for rectangular matrices        | Matrix leaves                                                                              | AdamW                           | One dense momentum                                                                     | [Spectral](spectral.md)             |
 | `ax.riemannian_aurora` | Aurora's more expensive balanced-Stiefel variant                           | Matrix leaves                                                                              | AdamW                           | One dense momentum                                                                     | [Spectral](spectral.md)             |
@@ -249,14 +249,33 @@ transform ([wrappers](wrappers.md), [spectral optimizers](spectral.md)).
 
 ## Complex parameters
 
-Matrix optimizers operate on real matrix geometry. Route complex parameters to an Adam branch, or represent them as real
-tensors, before using a matrix branch. The policy per surface:
+For a real loss,
+[JAX returns the conjugate of the steepest ascent direction](https://docs.jax.dev/en/latest/301/cookbook.html#complex-numbers-and-differentiation)
+on complex leaves. [Fine-tuning steps](../finetuning/training_steps.md) handle this conversion. If you call
+`optimizer.update` yourself, conjugate the result of `jax.grad` once. Conjugation leaves real gradients unchanged.
+
+```python
+z = jnp.full((2, 2), 1j, dtype=jnp.complex64)
+
+
+def energy(z):
+    return jnp.sum(jnp.abs(z) ** 2)
+
+
+optimizer = ax.kron(0.1, preconditioner_update_probability=0.0)
+grads = jax.tree.map(jnp.conj, jax.grad(energy)(z))
+delta, _ = optimizer.update(grads, optimizer.init(z), z)
+assert energy(ax.apply_updates(z, delta, stochastic=False)) < energy(z)
+```
+
+Choose the transform according to the leaves it will receive.
 
 | Surface                                                                                         | Complex-parameter policy                        |
 | ----------------------------------------------------------------------------------------------- | ----------------------------------------------- |
 | `ax.adamw` (`caution=False`, plain dtype `mu_dtype`), `ax.scale_by_adam`, with or without Magma | Supported                                       |
+| `ax.kron`, `ax.scale_by_kron` without a state codec                                             | Supported with complex64 factors                |
 | Muon family, `ax.prism`, `ax.aurora`, `ax.riemannian_aurora`, `ax.pion` wrappers                | Complex leaves route to the AdamW fallback      |
-| Direct matrix transforms                                                                        | Rejected                                        |
+| Direct transforms for the Muon family, PRISM, Aurora and Pion                                   | Rejected                                        |
 | SAM / ASAM and global-norm clipping                                                             | Supported with Hermitian magnitude              |
 | Plain fine-tuning AdamW (`caution=False`, without `StateQuantizationConfig`), including masters | Supported; complex leaves keep complex masters  |
 | Any optimizer or plan with a `StateCodec` (`CompandedCodec`, `SplitCodec`, `Blockwise8Codec`)   | Rejected (`ValueError`)                         |
@@ -276,9 +295,10 @@ their direct transforms and their Hyperball, SODA and Schedule-Free wrappers:
 | `grad_clip_max_amps`          | `(2.0, 10.0)`      | Clipping of the optimizer's output, per tensor: scale it so its RMS is at most the first value, then clamp each element to the second. A single float sets the RMS bound and keeps `10.0`. |
 | `grad_clip_mode`              | `"per_tensor_rms"` | `ax.kron` family only. `"global_rms"` applies one scale to all tensors so their joint RMS is at most the first value of `grad_clip_max_amps`, with no element clamp.                       |
 
-Two details: on PRISM and Aurora `grad_clip_max_amps=None` disables the output clipping, which is applied before weight
-decay. `ax.kron` is stricter about spikes: with `permissive_spike_protection=True` it proceeds only while its
-preconditioner update probability is still `1.0`, and skips spikes once that probability has decayed.
+When `raw_global_grad_clip` is set, a nonfinite norm rejects the step even in permissive mode. Every branch returns zero
+and keeps its optimizer state. Finite gradients retain their input dtype after clipping. `ax.kron` accepts a clipped
+step in permissive mode only while the refit probability is `1.0`. On PRISM and Aurora `grad_clip_max_amps=None`
+disables output clipping, which otherwise runs before weight decay.
 
 The Adam family, the Muon family, `ax.pion`, `ax.soap`, `ax.shampoo`, the Dion family, GaLore and APOLLO take none of
 these arguments. Chain `optax.clip_by_global_norm` in front of them, or on a fine-tuning plan set the clipping in the

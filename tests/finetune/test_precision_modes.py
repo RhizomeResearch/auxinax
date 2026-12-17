@@ -11,7 +11,7 @@ import pytest
 
 import auxinax.finetune as axft
 
-from .helpers import TinyGroup, TinyPlan, assert_rng_equal, assert_tree_allclose
+from .helpers import TinyGroup, TinyPlan, assert_tree_allclose
 
 
 def _plan(dtype, values=(1.0, -2.0, 0.5, 3.0)) -> TinyPlan:
@@ -123,7 +123,7 @@ def test_stochastic_rounding_stream_advances_only_with_applied_updates():
     )
     assert not bool(info.update_applied)
     assert_tree_allclose(params, plan.trainable)
-    assert_rng_equal(rejected.rng, initial.rng)
+    assert_tree_allclose(rejected.rng, initial.rng)
 
     params, accepted, info = step(params, rejected, plan.frozen, jnp.asarray(1.0))
     assert bool(info.update_applied)
@@ -195,6 +195,32 @@ def test_candidate_overflow_is_rejected_without_lowering_the_loss_scale():
     assert int(state.counters.successful_update) == 0
 
 
+def test_nonfinite_moments_roll_back_the_step_with_a_finite_direction():
+    plan = _plan(jnp.bfloat16)
+    precision = replace(
+        axft.bf16_mixed_precision(),
+        loss_scale="dynamic",
+        static_loss_scale=2.0,
+        growth_interval=1,
+    )
+    bundle = _bundle(plan, precision)
+    initial = axft.init_finetune_step_state(bundle, plan.trainable, rng_seed=9)
+    step = jax.jit(axft.make_finetune_update_step(_scaled_linear_loss, bundle))
+    params, state, info = step(plan.trainable, initial, plan.frozen, jnp.float32(1e30))
+    assert (
+        bool(info.grads_finite)
+        and not bool(info.all_finite)
+        and not bool(info.update_applied)
+    )
+    assert_tree_allclose(params, plan.trainable)
+    assert_tree_allclose(state.optimizer_state, initial.optimizer_state)
+    assert_tree_allclose(state.rng, initial.rng)
+    assert state.loss_scale.loss_scale == 2.0
+    _, recovered, info = step(params, state, plan.frozen, jnp.float32(1.0))
+    assert bool(info.update_applied)
+    assert recovered.loss_scale.loss_scale == 4.0
+
+
 def test_dynamic_loss_scale_stays_within_its_bounds():
     plan = _plan(jnp.float16)
     precision = axft.PrecisionConfig(
@@ -248,7 +274,7 @@ def test_finetune_sam_step_matches_stateful_sam_without_masters():
     assert float(info.perturbed_loss) > float(info.loss)
     assert_tree_allclose(params, expected)
     assert_tree_allclose(state.optimizer_state, opt_state)
-    assert_rng_equal(state.rng, rng)
+    assert_tree_allclose(state.rng, rng)
     assert int(state.counters.successful_update) == 1
 
 
@@ -379,7 +405,31 @@ def test_complex_low_precision_trainables_keep_complex_masters():
     assert bool(info.update_applied)
     assert state.master_params["z"].dtype == jnp.complex64
     assert params["z"].dtype == jnp.complex64
-    assert bool(jnp.all(jnp.imag(params["z"]) != jnp.imag(trainable["z"])))
+    assert jnp.all(jnp.abs(params["z"].imag) < jnp.abs(trainable["z"].imag))
+
+
+def test_complex_sam_perturbs_uphill_and_kron_descends():
+    plan = _plan(jnp.complex64, values=((1j, 1j), (1j, 1j)))
+    bundle = axft.hybrid_kron_adam_from_plan(
+        plan,
+        total_steps=2,
+        base_lr=0.1,
+        schedule="constant",
+        weight_decay=0.0,
+        clip_global_norm=None,
+        preconditioner_update_probability=0.0,
+    )
+    step = axft.make_sam_step(
+        plan=plan,
+        base_optimizer=bundle,
+        config=axft.SAMConfig(rho=0.2),
+        loss_fn=lambda m: jnp.sum(jnp.abs(m["w"]) ** 2),
+    )
+    params, _, info = jax.jit(step)(plan.trainable, bundle.init(plan.trainable))
+    # Equal gradients split the perturbation radius over four entries.
+    # With no refit Kron's initial gain normalizes the second gradient to 1j.
+    np.testing.assert_allclose(info.perturbed_loss, 4 * (1 + 0.2 / 2) ** 2, rtol=1e-6)
+    np.testing.assert_allclose(params["w"], (1 - 0.1) * 1j, rtol=1e-6)
 
 
 @pytest.mark.parametrize(
@@ -522,35 +572,43 @@ def test_compile_inherits_moment_dtype_for_state_quantization_fallback():
     assert mu_w.dtype == jnp.bfloat16
 
 
-def test_stochastic_rounding_noise_differs_across_partitions_not_replicas():
+@pytest.mark.parametrize("split", [False, True], ids=["master_free", "split"])
+def test_stochastic_rounding_noise_differs_across_partitions_not_replicas(split):
     plan = _plan(jnp.bfloat16, values=np.ones(256))
-    bundle = axft.compile_optimizer(
-        plan,
-        optimizer=axft.OptimizerConfig(base_lr=2.0**-10, weight_decay=0.0),
-        schedule=axft.ScheduleConfig(kind="constant", total_steps=10),
-        gradient_policy=axft.GradientPolicy(
-            clip_global_norm=None,
-            axis_name=("data", "model"),
-            partition_axis_names=("model",),
-            replicated_axis_names=("data",),
-        ),
-        precision=axft.bf16_master_free_precision(),
+    axes = ("data", "model", "tensor")
+    precision = (
+        axft.bf16_split_master_precision(stochastic_rounding=True)
+        if split
+        else axft.bf16_master_free_precision()
     )
-    state = axft.init_finetune_step_state(bundle, plan.trainable, rng_seed=0)
-    step = axft.make_finetune_update_step(_scaled_linear_loss, bundle)
 
-    def shard_step(params, state):
-        return step(params, state, plan.frozen, jnp.asarray(1.0))[0]["w"]
-
-    replicated = (None, None)
-    params = jax.jit(
-        jax.vmap(
-            jax.vmap(shard_step, in_axes=replicated, axis_name="model", axis_size=2),
-            in_axes=replicated,
-            axis_name="data",
-            axis_size=2,
+    def rounded(partition_axes):
+        bundle = axft.compile_optimizer(
+            plan,
+            # Leave a fractional step on both the BF16 and residual grids.
+            optimizer=axft.OptimizerConfig(base_lr=0.00103, weight_decay=0.0),
+            schedule=axft.ScheduleConfig(kind="constant", total_steps=10),
+            gradient_policy=axft.GradientPolicy(
+                clip_global_norm=None,
+                axis_name=axes,
+                partition_axis_names=partition_axes,
+                replicated_axis_names="data",
+            ),
+            precision=precision,
         )
-    )(plan.trainable, state)
+        state = axft.init_finetune_step_state(bundle, plan.trainable, rng_seed=0)
+        step = axft.make_finetune_update_step(_scaled_linear_loss, bundle)
 
-    np.testing.assert_array_equal(params[0], params[1])
-    assert not jnp.array_equal(params[0, 0], params[0, 1])
+        def shard_step(params, state):
+            params, state, _ = step(params, state, plan.frozen, jnp.asarray(1.0))
+            return state.master_params["w"] if split else params["w"]
+
+        mapped = shard_step
+        for axis in reversed(axes):
+            mapped = jax.vmap(mapped, in_axes=(None, None), axis_name=axis, axis_size=2)
+        return np.asarray(jax.jit(mapped)(plan.trainable, state))
+
+    shards = rounded(axes[1:])
+    np.testing.assert_array_equal(rounded(None), shards)
+    np.testing.assert_array_equal(shards[0], shards[1])
+    assert len({row.tobytes() for row in shards[0].reshape(4, -1)}) == 4

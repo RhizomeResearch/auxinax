@@ -629,10 +629,10 @@ A shorthand left at its default defers to an explicit `gradient_policy`; one tha
 - **`nonfinite="skip"`.** A guard wraps the optimizer. A nonfinite gradient yields zero updates and leaves moments and
   counts untouched (the schedule too, under the default clock), whatever the threshold. The guard's state,
   `AlwaysSkipNonFiniteState`, records `consecutive_nonfinite`, `total_nonfinite`, `last_finite` and `threshold_reached`,
-  which turns true once `max_consecutive_nonfinite` rejections happen in a row. `optim.update_with_status` and the step
-  helpers report the outcome without reaching into the state
-  ([training steps](training_steps.md#when-an-update-is-rejected)). The composite steps require this mode for
-  accumulation.
+  which turns true after `max_consecutive_nonfinite` consecutive guard rejections. Loss-scaled and stateful steps also
+  check the whole candidate. A rollback of that candidate restores the previous guard state, including its counters. Use
+  the [step result](training_steps.md#when-an-update-is-rejected) to detect those rejections. Composite steps require
+  this guard for accumulation.
 - **`nonfinite="none"`.** No guard: `optim.update` and the standard steps apply every update, so that your loop can stop
   on a nonfinite loss instead. The composite steps still reject nonfinite gradients themselves.
 - **`nonfinite="raise"`.** Rejected with `ValueError` when a bundle is compiled: a jitted Optax transformation cannot

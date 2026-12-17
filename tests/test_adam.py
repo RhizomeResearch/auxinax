@@ -9,6 +9,10 @@ import optax
 import pytest
 
 from auxinax import (
+    Blockwise8Codec,
+    CompandedCodec,
+    StateCodec,
+    adamw8,
     adamw_hyperball,
     apply_hyperball,
     apply_updates,
@@ -28,15 +32,89 @@ def _assert_tree_allclose(left, right, *, atol=1e-6):
         assert jnp.allclose(left_leaf, right_leaf, atol=atol)
 
 
-def test_scale_by_adam():
+def test_first_adam_direction_is_independent_of_moment_storage():
     params = {"w": jnp.ones((2, 2))}
-    grads = {"w": jnp.ones((2, 2)) * 0.1}
+    grads = {"w": jnp.array([[0.1, -0.5], [0.0, 3.0]], dtype=jnp.float16)}
+    g = np.asarray(grads["w"], np.float64)
+    expected = g / (np.abs(g) + 1e-8)
+    for tx in (
+        scale_by_adam(),
+        scale_by_adam(leaf_storage={"w": jnp.float32}),
+        scale_by_adam(mu_dtype=CompandedCodec(min_size=1, group_size=2)),
+    ):
+        updates, _ = jax.jit(tx.update)(grads, tx.init(params), params)
+        direction = as_array_dict(updates)["w"]
+        assert direction.shape == (2, 2) and direction.dtype == jnp.float32
+        np.testing.assert_allclose(direction, expected, rtol=2e-7)
+
+
+@pytest.mark.parametrize("beta", [0.999, 1.0 - 1e-9])
+def test_constant_gradient_cancels_both_adam_bias_factors(beta):
+    gx = jnp.array([0.75, -1.5], jnp.float32)
+    tx = scale_by_adam(b1=beta, b2=beta, eps=1e-4)
+    state = tx.init(gx)
+    update = jax.jit(tx.update)
+    for _ in range(4):
+        direction, state = update(gx, state)
+        np.testing.assert_allclose(direction, gx / (jnp.abs(gx) + 1e-4), rtol=5e-7)
+
+
+@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.complex64])
+def test_adam_retains_representable_weighted_variance(dtype):
+    g = jnp.asarray([2.0**66, -(2.0**65)], dtype)
+    if dtype == jnp.complex64:
+        g *= 0.6 + 0.8j
     tx = scale_by_adam()
-    state = tx.init(params)
-    updates, state = tx.update(grads, state, params)
-    updates = as_array_dict(updates)
-    assert "w" in updates
-    assert updates["w"].shape == (2, 2)
+    update, state = jax.jit(tx.update)(g, tx.init(g))
+    reference = np.asarray(g, np.complex128)
+    np.testing.assert_allclose(state.nu, 0.001 * np.abs(reference) ** 2, rtol=3e-7)
+    np.testing.assert_allclose(update, reference / np.abs(reference), rtol=3e-7)
+
+
+@pytest.mark.parametrize(
+    ("storage", "small"),
+    [
+        pytest.param(CompandedCodec(min_size=1), 0.0013, id="companded"),
+        pytest.param(Blockwise8Codec(block_size=32, min_size=1), 1e-4, id="blockwise"),
+        pytest.param(jnp.float16, 0.0013, id="fp16"),
+    ],
+)
+def test_adam_restarts_only_coordinates_that_lost_their_variance(storage, small):
+    # The spike erases its neighbours' variance codes, but leaves momentum.
+    tx = scale_by_adam(mu_dtype=storage)
+    step = jax.jit(tx.update)
+    zero = jnp.zeros(32)
+    state = tx.init(zero)
+    for spike in (0.0, 1.0):
+        _, state = step(zero.at[:3].set(jnp.array([spike, small, small])), state)
+    m, v = state.mu, state.nu
+    if isinstance(storage, StateCodec):
+        m, v = storage.decode_leaf(m, role="mu"), storage.decode_leaf(v, role="nu")
+    assert m[1] > 0 and v[1] == 0
+    direction, _ = step(zero.at[2].set(small), state)
+
+    # Retain bias correction at the real step number and all fresh gradients.
+    expected_m = np.array([0.09, 0, 0.1 * small]) / (1 - 0.9**3)
+    expected_v = np.array([0.000999, 0, 0.001 * small**2]) / (1 - 0.999**3)
+    np.testing.assert_allclose(
+        direction[:3], expected_m / (np.sqrt(expected_v) + 1e-8), rtol=0.01
+    )
+
+
+def test_compressed_momentum_keeps_nonfinite_values_and_instant_variance_history():
+    zero = jnp.zeros(1)
+    tx = scale_by_adam(mu_dtype=jnp.float16)
+    state = tx.init(zero)._replace(mu=jnp.asarray([jnp.nan], jnp.float16))
+    direction, _ = tx.update(zero, state)
+    assert jnp.isnan(direction[0])
+
+    # With b2=0 a zero second moment records only the last gradient.
+    tx = scale_by_adam(mu_dtype=jnp.float16, b2=0.0)
+    state = tx.init(zero)
+    for grad in (jnp.ones(1), zero, jnp.ones(1)):
+        direction, state = tx.update(grad, state)
+    expected = (0.9 * float(np.float16(0.9 * np.float16(0.1))) + 0.1) / (1 - 0.9**3)
+    np.testing.assert_allclose(direction, expected, rtol=1e-6)
 
 
 def test_scale_by_adam_matches_optax_direction():
@@ -57,15 +135,33 @@ def test_scale_by_adam_matches_optax_direction():
         _assert_tree_allclose(auxinax_updates, optax_updates)
 
 
-def test_adamw():
-    params = {"w": jnp.ones((2, 2))}
-    grads = {"w": jnp.ones((2, 2)) * 0.1}
-    tx = adamw(learning_rate=0.01)
-    state = tx.init(params)
-    updates, state = tx.update(grads, state, params)
-    updates = as_array_dict(updates)
-    assert "w" in updates
-    assert updates["w"].shape == (2, 2)
+@pytest.mark.parametrize("compressed", [False, True])
+def test_adamw_multiplies_weight_decay_in_fp32(compressed):
+    params = {
+        "w": jnp.array([1e-4, 0.01, 1, 200], jnp.float16),
+        "v": jnp.array([1e-4, 0.01, 1, 200], jnp.bfloat16),
+        "b": jnp.ones((2, 2)),
+    }
+    grads = jax.tree.map(jnp.zeros_like, params)
+    if compressed:
+        tx = adamw8(
+            learning_rate=0.01,
+            min_size=1,
+            block_size=4,
+            weight_decay=lambda t: jnp.where(t == 0, 1e-4, 2e-4),
+            weight_decay_mask={"w": True, "v": True, "b": False},
+        )
+    else:
+        tx = adamw(learning_rate=0.01)
+    for step in (tx.update, jax.jit(tx.update)):
+        state = tx.init(params)
+        for i in range(2 if compressed else 1):
+            updates, state = step(grads, state, params)
+            updates = as_array_dict(updates)
+            for name, p in params.items():
+                decay = 0 if compressed and name == "b" else (i + 1) * 1e-4
+                expected = -0.01 * decay * np.asarray(p, dtype=np.float64)
+                np.testing.assert_allclose(updates[name], expected, rtol=2e-7, atol=0)
 
 
 @pytest.mark.parametrize("explicit_key", (False, True))

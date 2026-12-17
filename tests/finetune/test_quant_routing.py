@@ -5,7 +5,7 @@ from __future__ import annotations
 import enum
 import sys
 import types
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import jax
@@ -525,6 +525,18 @@ def test_all_18_families_protect_quant_scales_and_match_state_estimates(
         leaf.path.endswith("attr:freeze_count") and leaf.category == "counter"
         for leaf in measured.leaves
     )
+    if is_adapter:
+        # AdamW slots for the scale and zero point must be allocated only once.
+        assert {"quant_scale_group", "quant_zp_group"} <= measured.by_group.keys()
+        assert estimate.by_group == measured.by_group
+        shapes = {k: v.shape for k, v in plan.trainable.items() if v is not None}
+        if family == "lora_pro":
+            a, b = shapes.pop("lora_a"), shapes.pop("lora_b")
+            shapes["dense"] = (b[0], a[1])
+        for role in ("first_moment", "second_moment"):
+            slots = [leaf for leaf in measured.leaves if leaf.category == role]
+            assert sorted(leaf.shape for leaf in slots) == sorted(shapes.values())
+            assert all(leaf.dtype == "float32" for leaf in slots)
 
     # Verify quantizer scale moments are FP32 and scale updates freeze after step 2.
     params = plan.trainable
@@ -655,6 +667,30 @@ def test_freeze_groups_zero_step_clip_nan_and_step_counters():
             assert bool(jnp.any(u2["scale_ch"] != 0.0))
 
 
+@pytest.mark.parametrize(
+    ("scale", "gradient"),
+    [(1.0, 5e20), (1e-20, 1.0), (1e20, 1.0)],
+)
+def test_mixed_lora_pro_preserves_representable_product_steps(scale, gradient):
+    plan = _quant_plan(include_adapter_pair=True)
+    # For orthonormal A and zero B the first step of scale * B matches
+    # AdamW on the selected columns. Either g² or 1/scale² can exceed FP32.
+    params = {**plan.trainable, "lora_b": jnp.zeros_like(plan.trainable["lora_b"])}
+    plan = replace(plan, trainable=params)
+    bundle = axft.compile_optimizer(
+        plan,
+        method=axft.LoRAProConfig((axft.AdapterPair("lora_a", "lora_b", scale),)),
+        optimizer=axft.OptimizerConfig(base_lr=0.01, weight_decay=0.0, eps=1e-6),
+    )
+    grads = jax.tree.map(jnp.zeros_like, params)
+    grads["lora_b"] = jnp.full_like(params["lora_b"], scale * gradient)
+    grads["scale_ch"] = jnp.full_like(params["scale_ch"], gradient)
+    updates, _ = jax.jit(bundle.update)(grads, bundle.init(params), params)
+    expected = -0.01 * gradient / (gradient + 1e-6)
+    np.testing.assert_allclose(scale * updates["lora_b"], expected, rtol=2e-6)
+    np.testing.assert_allclose(updates["scale_ch"], expected, rtol=2e-6)
+
+
 def test_freeze_groups_schedule_free_and_adapter_validation():
     plan = _quant_plan()
     # Freeze the Schedule-Free participating groups while scale group stays active.
@@ -709,8 +745,7 @@ def test_freeze_groups_schedule_free_and_adapter_validation():
             group_rules=(axft.GroupRule(label="adapters_decay", optimizer="adamw"),),
         )
 
-    # Runtime freeze on AdapterState: freeze non-paired scales while keeping paired LoRA-Pro active,
-    # and freeze all groups to verify AdapterState.count stays frozen too.
+    # Freezing scales leaves the paired LoRA-Pro update active.
     pro_bundle = axft.compile_optimizer(
         a_plan,
         method=axft.LoRAProConfig(pairs=(axft.AdapterPair("lora_a", "lora_b", 1.0),)),
@@ -726,24 +761,25 @@ def test_freeze_groups_schedule_free_and_adapter_validation():
     assert bool(jnp.any(pro_u2["lora_b"] != 0.0))
     assert int(_find_state(pro_st2, AdapterState).count) == 2
 
-    all_frozen_pro = axft.compile_optimizer(
+    # Freeze all native groups first. AdamW continues with independent clocks.
+    frozen_pro = axft.compile_optimizer(
         a_plan,
         method=axft.LoRAProConfig(pairs=(axft.AdapterPair("lora_a", "lora_b", 1.0),)),
         schedule=axft.ScheduleConfig(kind="constant", total_steps=4),
-        group_rules=(axft.GroupRule(freeze_after_steps=1),),
+        group_rules=(
+            axft.GroupRule(freeze_after_steps=1),
+            axft.GroupRule(tag="quant.scale", freeze_after_steps=2, priority=1),
+        ),
     )
-    af_st1 = all_frozen_pro.update(
-        pro_grads, all_frozen_pro.init(a_plan.trainable), a_plan.trainable
-    )[1]
-    af_u2, af_st2 = all_frozen_pro.update(pro_grads, af_st1, a_plan.trainable)
-    assert all(
-        jnp.all(u == 0.0)
-        for u in jax.tree.leaves(af_u2, is_leaf=lambda x: x is None)
-        if u is not None
-    )
-    assert int(_find_state(af_st2, AdapterState).count) == int(
-        _find_state(af_st1, AdapterState).count
-    )
+    update = jax.jit(frozen_pro.update)
+    _, s1 = update(pro_grads, frozen_pro.init(a_plan.trainable), a_plan.trainable)
+    u2, s2 = update(pro_grads, s1, a_plan.trainable)
+    assert jnp.all(u2["lora_b"] == 0.0)
+    assert jnp.any(u2["scale_ch"] != 0.0)
+    u3, s3 = update(pro_grads, s2, a_plan.trainable)
+    assert all(jnp.all(u == 0.0) for u in jax.tree.leaves(u3))
+    for state in (s1, s2, s3):
+        assert int(_find_state(state, AdapterState).count) == 1
 
     split_plan = TinyPlan(
         trainable={

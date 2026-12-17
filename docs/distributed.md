@@ -147,13 +147,32 @@ assert jnp.allclose(on_mesh, exact)
 | ------------------------------------------------------------ | ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
 | `axis_name`                                                  | `ax.adamw`, `ax.adamw8` (`quantize=False`), `ax.muon`                   | Magma statistics and mask, with `use_magma=True` only.                                                       |
 | `axis_name`                                                  | `ax.prism`, `ax.aurora`, `ax.riemannian_aurora`                         | The gradient norm of `raw_global_grad_clip`, and Magma.                                                      |
-| `axis_name`                                                  | `ax.kron`                                                               | Clipping norms (summed) and preconditioner statistics (averaged or maximized).                               |
+| `axis_name`                                                  | `ax.kron`                                                               | Clipping norms, whitening statistics and the key used to decide and perform each refit.                      |
 | `axis_name`                                                  | Hyperball variants, `ax.scale_by_hyperball`, `ax.apply_hyperball`       | Norms and cautious-mask counts within each logical matrix.                                                   |
 | `axis_name`, `partition_axis_names`, `replicated_axis_names` | `ax.global_l2_norm`, `ax.sam_perturbation`                              | The squared norm, as resolved above.                                                                         |
 | `partition_axis_names`                                       | `ax.cautious_preconditioner`, `ax.adamw` / `ax.adamw8` (`caution=True`) | The count of entries kept by the sign mask, so the rescaling uses the whole tensor.                          |
 | `replica_axis_name`                                          | `ax.dion`, `ax.dion2`, `ax.dion3`                                       | Averages gradients across replicas. Dion averages its thin factors when smaller. Supply unreduced gradients. |
 | `selection_shards`                                           | `ax.dion2`, `ax.dion3`                                                  | Nothing: gives each contiguous partition of the selection axis its own top-k quota. `1` is a global top-k.   |
 | `polyak_axis_name`                                           | `ax.schedule_free` and the `ax.schedule_free_*` optimizers              | Polyak statistics of partitioned parameters: gradient L1 norm and correction summed, loss averaged.          |
+
+For Kron, prefer global arrays under `jax.jit`. Eager initialization places each dense factor's rows along the
+corresponding parameter axis. A leading scanned axis carries independent factors and Lipschitz estimates. On an
+automatic mesh, the compiler can partition the columns of a factor instead. Moving that factor to a new plan's initial
+layout preserves its values exactly, but the next reduction can round differently. For reproducible comparisons, use
+explicit mesh axes or set output shardings and check the returned factor layouts on both runs.
+
+When comparing one device with a sharded run, start with the default FP32 factors. Hold the parameters fixed, replay the
+same gradients and refit keys, and compare the update directions before applying the learning rate. With BF16 factors, a
+small change in a reduction can cross a stochastic rounding threshold even with identical keys. On six successive refits
+of a 1,024 × 1,024 BF16 weight, the largest relative L2 difference between one B200 and a 2 × 2 mesh was 1.26e−6 with
+FP32 factors and 3.59e−4 with BF16 factors. These maxima cover all three Kron modes and both automatic and explicit
+meshes on JAX 0.11.2 and 0.12.1. Use them as an example of the sensitivity to storage precision. Set tolerances for your
+own workload.
+
+On a manually mapped `axis_name`, keep optimizer clocks and refit schedules synchronized. All participants use the first
+replica's key for the refit, including its random decision. The fit averages corresponding local Gram matrices. This
+requires matching factor shapes and coordinates across participants. Use global arrays to compute the full Gram matrix
+of a split layer.
 
 On a global multi-device mesh Dion3 uses partitionable XLA contractions for Gram Newton–Schulz. A manual `shard_map`
 over independent whole matrices can dispatch the triangular GEMM on each GPU.
@@ -172,11 +191,12 @@ gradients.
 
 A compiled fine-tuning optimizer clips and guards the whole trainable tree, so its axes are set once, on
 `axft.GradientPolicy(axis_name=..., partition_axis_names=..., replicated_axis_names=...)`. The fields resolve as above
-and apply to global-norm clipping and to the nonfinite guard: a nonfinite value on one shard rejects the update on every
-participant of the partition axes. `axis_name` is also forwarded to the group optimizers that take one, and under a
-stochastic-rounding precision policy `partition_axis_names` makes each parameter shard draw independent noise
-([precision policies](finetuning/precision.md#distributed-training)). `axft.SAMConfig` and `axft.ASAMConfig` carry the
-same three fields for the perturbation norm ([SAM](finetuning/sam.md)).
+for global-norm clipping, the finite-update guard and
+[stochastic parameter rounding](finetuning/precision.md#distributed-training). A nonfinite value on one shard rejects
+the update across its partition axes. Each parameter shard draws independent rounding noise. Replicas share the draw.
+Declare replica axes even if you have already averaged their gradients. Group optimizers that take an `axis_name` also
+receive that argument. `axft.SAMConfig` and `axft.ASAMConfig` carry the same three fields for the perturbation norm
+([SAM](finetuning/sam.md)).
 
 `axft.ShardingPolicy` describes the mesh to the compiler. It is a declaration: it does not create a mesh, move arrays or
 change where `optim.init` puts state, which always follows the parameters you pass (next section).
@@ -292,9 +312,10 @@ For fully replicated optimizer state on an automatic mesh, pass the desired outp
 shapes can otherwise allocate its outputs on a single GPU until the first update. Use per-leaf output shardings when
 state is partitioned.
 
-To compile initialization, call `jax.jit(tx.init)` inside `jax.set_mesh(mesh)` on a mesh with explicit axes, and check
-the layout immediately: the first update can repartition a buffer that was replicated by accident, which hides the
-mistake.
+To compile initialization, call `jax.jit(tx.init)` inside `jax.set_mesh(mesh)` on a mesh with explicit axes. Entering
+the mesh does not assign partitions to arrays created earlier. A new head can start without a partition while the
+backbone retains its layout. Use `jax.device_put` for each parameter you want to partition. Check the state layout
+immediately because the first update can repartition an accidentally replicated buffer and hide the mistake.
 
 ```python
 grid = devices.reshape(2, -1) if devices.size % 2 == 0 else devices.reshape(1, -1)

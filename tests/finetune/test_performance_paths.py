@@ -64,16 +64,20 @@ def test_complex_window_keeps_imaginary_terms_from_earlier_microbatches():
         np.testing.assert_array_equal(delta, [1j * 2.0**-31])
 
 
-def test_fp16_mean_avoids_overflow_between_opposite_microbatches():
+@pytest.mark.parametrize(
+    ("dtype", "value"),
+    [(jnp.float16, 60_000.0), (jnp.bfloat16, 3e38), (jnp.float32, 3e38)],
+)
+def test_mean_avoids_overflow_between_opposite_microbatches(dtype, value):
     tx = accumulate_gradients(
         optax.identity(),
-        axft.AccumulationConfig(steps=2, accumulate_dtype=jnp.float16),
+        axft.AccumulationConfig(steps=2, accumulate_dtype=dtype),
         has_collectives=False,
     )
-    grad = jnp.array(60_000.0, jnp.float16)
+    grad = jnp.array(value, dtype)
     update = jax.jit(tx.update)
     _, state = update(grad, tx.init(grad), grad)
-    assert state.acc_grads.dtype == jnp.float16
+    assert state.acc_grads.dtype == dtype
     mean, _ = update(-grad, state, grad)
     assert float(mean) == 0
 

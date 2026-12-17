@@ -73,7 +73,7 @@ def test_fourier_steps_match_full_dft_singular_values(shape, groups, family):
             nu = 0.95 * nu + 0.05 * np.mean(
                 direction**2, axis=tuple(range(1, g.ndim)), keepdims=True
             )
-            direction /= np.sqrt(nu + 1e-8)
+            direction /= np.sqrt(nu) + 1e-8
         direction *= 0.2 / (np.sqrt(np.mean(direction**2)) + 1e-8)
         delta, state = update(jnp.asarray(g), state, jnp.asarray(w))
         np.testing.assert_allclose(

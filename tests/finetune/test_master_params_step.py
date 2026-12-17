@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import astuple
-
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -11,7 +9,7 @@ import pytest
 
 import auxinax.finetune as axft
 
-from .helpers import TinyGroup, TinyPlan, assert_tree_allclose
+from .helpers import TinyGroup, TinyPlan, assert_tree_allclose, precision_bundle
 
 
 def _plan(dtype) -> TinyPlan:
@@ -27,21 +25,6 @@ def _plan(dtype) -> TinyPlan:
                 weight_decay=False,
             )
         },
-    )
-
-
-def _bundle(plan: TinyPlan, precision: axft.PrecisionConfig) -> axft.OptimizerBundle:
-    return axft.compile_optimizer(
-        plan,
-        optimizer=axft.OptimizerConfig(
-            base_lr=1e-3,
-            weight_decay=0.0,
-            b1=0.0,
-            b2=0.0,
-        ),
-        schedule=axft.ScheduleConfig(kind="constant", total_steps=10),
-        gradient_policy=axft.GradientPolicy(clip_global_norm=None),
-        precision=precision,
     )
 
 
@@ -92,8 +75,8 @@ def test_static_loss_scaled_master_step_matches_unscaled_step():
         loss_scale="static",
         static_loss_scale=8.0,
     )
-    base_bundle = _bundle(plan, base_precision)
-    scaled_bundle = _bundle(plan, scaled_precision)
+    base_bundle = precision_bundle(plan, base_precision)
+    scaled_bundle = precision_bundle(plan, scaled_precision)
     base_master = axft.make_master_params(plan.trainable, base_precision)
     scaled_master = axft.make_master_params(plan.trainable, scaled_precision)
     base_state = base_bundle.init(base_master)
@@ -136,7 +119,7 @@ def test_dynamic_loss_scale_skips_nonfinite_update_and_backs_off():
         static_loss_scale=8.0,
         backoff_factor=0.5,
     )
-    bundle = _bundle(plan, precision)
+    bundle = precision_bundle(plan, precision)
     master = axft.make_master_params(plan.trainable, precision)
     state = bundle.init(master)
     scale_state = axft.init_loss_scale_state(precision)
@@ -158,6 +141,37 @@ def test_dynamic_loss_scale_skips_nonfinite_update_and_backs_off():
     assert_tree_allclose(visible, plan.trainable)
     assert_tree_allclose(new_master, master)
     assert_tree_allclose(new_state, state)
+
+
+@pytest.mark.parametrize("storage", ["never", "always", "split"])
+def test_projection_waits_for_an_applied_update(storage):
+    plan = _plan(jnp.bfloat16)
+    bundle = axft.compile_optimizer(
+        plan,
+        optimizer=axft.OptimizerConfig(base_lr=0.01, weight_decay=0.0),
+        schedule=axft.ScheduleConfig(kind="constant", total_steps=4),
+        precision=axft.PrecisionConfig(master_params=storage),
+        accumulation=axft.AccumulationConfig(steps=2),
+        project_params_fn=lambda p: {"w": jnp.clip(p["w"], -0.25, 0.25)},
+    )
+
+    def loss(params, offset):
+        return jnp.mean(params["w"].astype(jnp.float32)) + offset
+
+    visible = plan.trainable
+    master = axft.make_master_params(visible, bundle.precision_config)
+    original = master
+    state = bundle.init(master if storage == "always" else visible)
+    step = jax.jit(axft.make_master_update_step(loss, bundle))
+    # One discarded window, then one clean window. Applying even a zero
+    # update would move these weights to the bound before the second loss.
+    for offset in (0.0, jnp.nan, 0.0):
+        visible, master, state, _ = step(visible, master, state, offset)
+        assert_tree_allclose(visible, plan.trainable)
+        assert_tree_allclose(master, original)
+    visible, _, _, value = step(visible, master, state, 0.0)
+    assert float(value) == 1.0
+    np.testing.assert_array_equal(visible["w"], 0.25)
 
 
 @pytest.mark.parametrize("bad_position", [0, 1])
@@ -203,7 +217,7 @@ def test_dynamic_loss_scale_grows_after_successful_updates():
         growth_factor=2.0,
         growth_interval=2,
     )
-    bundle = _bundle(plan, precision)
+    bundle = precision_bundle(plan, precision)
     master = axft.make_master_params(plan.trainable, precision)
     state = bundle.init(master)
     scale_state = axft.init_loss_scale_state(precision)
@@ -237,7 +251,7 @@ def test_loss_scaled_master_aux_commit_and_overflow_rollback(compiled, stateful)
     precision = axft.PrecisionConfig(
         master_params="always", loss_scale="dynamic", static_loss_scale=8.0
     )
-    bundle = _bundle(plan, precision)
+    bundle = precision_bundle(plan, precision)
 
     def loss(params, factor):
         # Nonfinite diagnostic values must not veto a finite primary loss.
@@ -258,22 +272,6 @@ def test_loss_scaled_master_aux_commit_and_overflow_rollback(compiled, stateful)
         if stateful
         else axft.make_loss_scaled_master_update_step(loss, bundle, has_aux=True)
     )
-    if stateful:
-        stateful_step = step
-
-        def step(visible, master, state, model_state, scale, rng_values, factor):
-            # RNGStreams is a host dataclass; pass its array fields across JIT.
-            result = stateful_step(
-                visible,
-                master,
-                state,
-                model_state,
-                scale,
-                axft.RNGStreams(*rng_values),
-                factor,
-            )
-            return (*result[:5], astuple(result[5]), result[6])
-
     if compiled:
         step = jax.jit(step)
     visible = plan.trainable
@@ -281,7 +279,7 @@ def test_loss_scaled_master_aux_commit_and_overflow_rollback(compiled, stateful)
     state = bundle.init(master)
     scale = axft.init_loss_scale_state(precision)
     model_state = {"count": jnp.asarray(0)}
-    rng = astuple(axft.init_rng_streams(0))
+    rng = axft.init_rng_streams(0)
 
     for factor in (1.0, jnp.inf):
         previous = visible, master, state, model_state, rng
@@ -303,7 +301,7 @@ def test_loss_scaled_master_aux_commit_and_overflow_rollback(compiled, stateful)
             assert scale.loss_scale == 8.0
             if stateful:
                 assert model_state["count"] == 1
-                assert not jnp.array_equal(rng[0], previous[4][0])
+                assert not jnp.array_equal(rng.forward, previous[4].forward)
         else:
             assert_tree_allclose((visible, master, state, model_state, rng), previous)
             assert scale.loss_scale == 4.0
@@ -318,7 +316,7 @@ def test_master_steps_keep_their_argument_structure_across_jitted_calls(
     precision = axft.PrecisionConfig(
         loss_scale="static" if loss_scaled else "none", static_loss_scale=8.0
     )
-    bundle = _bundle(plan, precision)
+    bundle = precision_bundle(plan, precision)
     traces = []
 
     def loss(params):

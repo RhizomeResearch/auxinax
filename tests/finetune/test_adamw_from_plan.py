@@ -161,11 +161,11 @@ def test_nonfinite_skip_rejects_every_bad_update_and_recovers(use_jit):
     state = bundle.init(plan.trainable)
     params = plan.trainable
     update = jax.jit(bundle.update) if use_jit else bundle.update
-    nan_grads = {"w": jnp.full_like(params["w"], jnp.nan)}
-
-    for rejected_count in range(1, 4):
+    # The last input is finite but squaring it overflows the variance.
+    for rejected_count, value in enumerate((jnp.nan, jnp.inf, 1e30), start=1):
         previous_inner_state = state.inner_state
-        updates, state = update(nan_grads, state, params)
+        grads = {"w": jnp.full_like(params["w"], value)}
+        updates, state = update(grads, state, params)
         next_params = apply_updates(params, updates, stochastic=False)
 
         assert jnp.array_equal(updates["w"], jnp.zeros_like(updates["w"]))

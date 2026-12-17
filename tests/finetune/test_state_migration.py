@@ -8,7 +8,13 @@ import pytest
 import auxinax.finetune as axft
 from auxinax.finetune import state_migration as migration_module
 
-from .helpers import TinyGroup, TinyPlan, ones_like_trainable, tiny_plan
+from .helpers import (
+    TinyGroup,
+    TinyPlan,
+    assert_tree_allclose,
+    ones_like_trainable,
+    tiny_plan,
+)
 
 
 def _head_only_plan() -> TinyPlan:
@@ -89,37 +95,12 @@ def _state_leaf(state, *needles):
     raise AssertionError(f"state leaf not found for {needles!r}")
 
 
-def _count_leaves(state, group_label):
-    leaves = []
-    global_leaves = []
-    for path, leaf in jax.tree_util.tree_flatten_with_path(
-        state,
-        is_leaf=lambda x: x is None,
-    )[0]:
-        text = _path_text(path)
-        if text.endswith("attr:count") and hasattr(leaf, "shape"):
-            if group_label in text:
-                leaves.append(leaf)
-            elif "_FactorizedAdamWState" not in text:
-                global_leaves.append(leaf)
-    if leaves:
-        return leaves
-    del group_label
-    return global_leaves
-    return leaves
-
-
-def _counter_leaves(state):
-    leaves = {}
-    for path, leaf in jax.tree_util.tree_flatten_with_path(
-        state,
-        is_leaf=lambda x: x is None,
-    )[0]:
-        tokens = tuple(_path_text((part,)) for part in path)
-        owner = migration_module._counter_owner(tokens)
-        if owner is not None and hasattr(leaf, "shape"):
-            leaves[_path_text(path)] = (owner, leaf)
-    return leaves
+def _optimizer_counts(state):
+    return {
+        int(leaf)
+        for path, leaf in jax.tree_util.tree_leaves_with_path(state)
+        if _path_text(path).endswith("attr:count") and leaf.dtype == jnp.int32
+    }
 
 
 def _advance_clock_fixture(bundle, params):
@@ -151,7 +132,8 @@ class _MysteryCounterState(NamedTuple):
     mystery_count: jax.Array
 
 
-def test_reconfigure_preserves_shared_head_moments_and_initializes_backbone():
+@pytest.fixture
+def head_to_full():
     old_plan = _head_only_plan()
     new_plan = tiny_plan()
     old_bundle = axft.adamw_from_plan(
@@ -169,20 +151,27 @@ def test_reconfigure_preserves_shared_head_moments_and_initializes_backbone():
     old_state = old_bundle.init(old_plan.trainable)
     grads = ones_like_trainable(old_plan.trainable)
     _, old_state = old_bundle.update(grads, old_state, old_plan.trainable)
+    return {
+        "old_plan": old_plan,
+        "old_bundle": old_bundle,
+        "old_state": old_state,
+        "new_plan": new_plan,
+        "new_bundle": new_bundle,
+    }
 
+
+def test_reconfigure_preserves_shared_head_moments_and_initializes_backbone(
+    head_to_full,
+):
     _, migrated_state, migration = axft.reconfigure_optimizer(
-        old_plan=old_plan,
-        old_bundle=old_bundle,
-        old_state=old_state,
-        new_plan=new_plan,
-        new_bundle=new_bundle,
+        **head_to_full,
         state_policy="preserve_shared",
         counter_policy="restart_schedule",
     )
 
     assert jnp.allclose(
         _state_leaf(migrated_state, "attr:mu", "key:head", "key:w"),
-        _state_leaf(old_state, "attr:mu", "key:head", "key:w"),
+        _state_leaf(head_to_full["old_state"], "attr:mu", "key:head", "key:w"),
     )
     assert jnp.allclose(
         _state_leaf(migrated_state, "attr:mu", "key:blocks", "idx:0", "key:w"),
@@ -198,34 +187,9 @@ def test_reconfigure_preserves_shared_head_moments_and_initializes_backbone():
     assert migration.new_state_bytes >= migration.old_state_bytes
 
 
-def test_transfer_optimizer_state_reports_new_preserved_and_warnings():
-    old_plan = _head_only_plan()
-    new_plan = tiny_plan()
-    old_bundle = axft.adamw_from_plan(
-        old_plan,
-        total_steps=10,
-        schedule="constant",
-        clip_global_norm=None,
-    )
-    new_bundle = axft.adamw_from_plan(
-        new_plan,
-        total_steps=20,
-        schedule="constant",
-        clip_global_norm=None,
-    )
-    old_state = old_bundle.init(old_plan.trainable)
-    _, old_state = old_bundle.update(
-        ones_like_trainable(old_plan.trainable),
-        old_state,
-        old_plan.trainable,
-    )
-
+def test_transfer_optimizer_state_reports_new_preserved_and_warnings(head_to_full):
     _, migrated_state, transfer = axft.transfer_optimizer_state(
-        old_plan=old_plan,
-        old_bundle=old_bundle,
-        old_state=old_state,
-        new_plan=new_plan,
-        new_bundle=new_bundle,
+        **head_to_full,
         state_policy="preserve_shared",
         counter_policy="restart_schedule",
     )
@@ -247,13 +211,14 @@ def test_transfer_optimizer_state_reports_new_preserved_and_warnings():
     assert any("new trainable parameters" in warning for warning in transfer.warnings)
     assert jnp.allclose(
         _state_leaf(migrated_state, "attr:mu", "key:head", "key:w"),
-        _state_leaf(old_state, "attr:mu", "key:head", "key:w"),
+        _state_leaf(head_to_full["old_state"], "attr:mu", "key:head", "key:w"),
     )
 
 
-def test_transfer_optimizer_state_can_be_exact_for_identical_stage():
+@pytest.mark.parametrize("build", [axft.adamw_from_plan, axft.muon_adam_from_plan])
+def test_transfer_optimizer_state_can_be_exact_for_identical_stage(build):
     plan = tiny_plan()
-    bundle = axft.adamw_from_plan(
+    bundle = build(
         plan,
         total_steps=10,
         schedule="constant",
@@ -279,99 +244,156 @@ def test_transfer_optimizer_state_can_be_exact_for_identical_stage():
     assert transfer.reset_ids == ()
     assert transfer.source_state_bytes == transfer.target_state_bytes
     assert transfer.to_dict()["exact"] is True
-    assert jnp.allclose(
-        _state_leaf(migrated_state, "attr:mu", "key:head", "key:w"),
-        _state_leaf(state, "attr:mu", "key:head", "key:w"),
-    )
+    assert jax.tree.all(jax.tree.map(jnp.array_equal, migrated_state, state))
 
 
-def test_transfer_optimizer_state_reports_group_conversion():
-    old_plan = tiny_plan()
-    new_plan = _renamed_groups_plan()
-    old_bundle = axft.hybrid_kron_adam_from_plan(
-        old_plan,
-        total_steps=10,
-        schedule="constant",
-        clip_global_norm=None,
-        preconditioner_update_probability=1.0,
-    )
-    new_bundle = axft.hybrid_kron_adam_from_plan(
-        new_plan,
-        total_steps=20,
-        schedule="constant",
-        clip_global_norm=None,
-        preconditioner_update_probability=1.0,
-    )
-    old_state = old_bundle.init(old_plan.trainable)
-    _, old_state = old_bundle.update(
-        ones_like_trainable(old_plan.trainable),
-        old_state,
-        old_plan.trainable,
+@pytest.mark.parametrize(
+    ("mode", "decay", "reset_ids"), [("QUAD", 0.05, ("logical/w",)), ("EQ", 0.0, ())]
+)
+def test_kron_geometry_and_decay_changes_keep_independent_adamw_state(
+    mode, decay, reset_ids
+):
+    from auxinax import PreconditionerMode
+
+    params = {
+        "w": jnp.ones((2, 2)),
+        "s": jnp.ones(1),
+        "head": jnp.array([0.34113, 0.92265, 1.628, 1.2725]) / 16,
+    }
+    plan = TinyPlan(
+        params,
+        {k: k for k in params},
+        {
+            "w": TinyGroup("w", "backbone", None, 1.0, False),
+            "s": TinyGroup("s", "quant.scale", None, 1.0, False),
+            "head": TinyGroup("head", "head", None, 1.0, True),
+        },
     )
 
-    _, migrated_state, transfer = axft.transfer_optimizer_state(
-        old_plan=old_plan,
-        old_bundle=old_bundle,
-        old_state=old_state,
-        new_plan=new_plan,
-        new_bundle=new_bundle,
-        state_policy="preserve_shared",
-        counter_policy="restart_schedule",
+    def build(rule, weight_decay):
+        return axft.hybrid_kron_adam_from_plan(
+            plan,
+            total_steps=8,
+            schedule="constant",
+            clip_global_norm=None,
+            moment_dtype=jnp.bfloat16,
+            group_rules=(axft.GroupRule(role="head", optimizer="adamw"),),
+            weight_decay=weight_decay,
+            preconditioner_mode=rule,
+        )
+
+    source = build(PreconditionerMode.EQ, 0.05)
+    target = build(mode, decay)
+    grads = jax.tree.map(lambda p: 0.7 * p, params)
+    _, state = source.update(grads, source.init(params), params)
+    q = _state_leaf(state, "attr:Qs_preconditioners", "key:w")
+    assert q[0, 1] != 0 and q[1, 0] == 0
+    assert source.manifest()["method_config"]["preconditioner_mode"] == "EQ"
+
+    _, migrated, report = axft.transfer_optimizer_state(
+        old_plan=plan,
+        old_bundle=source,
+        old_state=state,
+        new_plan=plan,
+        new_bundle=target,
+        counter_policy="continue_global_step",
+    )
+    assert target.manifest()["method_config"]["preconditioner_mode"] == mode
+    assert report.reset_ids == reset_ids
+    assert jnp.array_equal(
+        _state_leaf(migrated, "attr:mu", "key:s"),
+        _state_leaf(state, "attr:mu", "key:s"),
+    )
+    # The BF16 head needs its own advanced stochastic rounding key.
+    _, control = source.update(params, state, params)
+    resumed, continued = target.update(params, migrated, params)
+    for field in ("attr:key", "attr:mu", "attr:nu"):
+        assert jnp.array_equal(
+            _state_leaf(continued, "key:head", field),
+            _state_leaf(control, "key:head", field),
+        )
+
+    if reset_ids:
+        # A new geometry needs a fresh scale and momentum age.
+        fresh, _ = target.update(params, target.init(params), params)
+        assert jnp.allclose(resumed["w"], fresh["w"])
+
+
+@pytest.mark.parametrize("role", ["backbone", "quant.scale"])
+def test_new_group_cannot_repeat_an_unadvanced_kron_stream(role):
+    def group(name, role):
+        return TinyGroup(name, role, None, 1.0, False)
+
+    p = jnp.ones(2)
+    old = TinyPlan({"w": p}, {"w": "z"}, {"z": group("z", "backbone")})
+    new = TinyPlan(
+        {"w": p, "q": p},
+        {"w": "z", "q": "a"},
+        {**old.group_specs, "a": group("a", role)},
+    )
+    method = axft.KronConfig(preconditioner_mode="Q0p5EQ1p5")
+    source = axft.compile_optimizer(old, method=method, total_steps=8)
+    state = source.init(old.trainable)
+    _, moved, _ = axft.transfer_optimizer_state(
+        old_plan=old,
+        old_bundle=source,
+        old_state=state,
+        new_plan=new,
+        method=axft.KronConfig(),
+        total_steps=8,
     )
 
-    assert not transfer.exact
-    assert "logical/blocks.0.w" in transfer.converted_ids
-    assert "logical/blocks.0.w" in transfer.preserved_ids
-    assert any("deliberately transferred" in warning for warning in transfer.warnings)
-    assert jnp.allclose(
-        _state_leaf(
-            migrated_state,
-            "attr:Qs_preconditioners",
-            "key:blocks",
-            "idx:0",
-            "key:w",
-            "idx:0",
-        ),
-        _state_leaf(
-            old_state,
-            "attr:Qs_preconditioners",
-            "key:blocks",
-            "idx:0",
-            "key:w",
-            "idx:0",
-        ),
-    )
+    def words(tree, label):
+        return jax.random.key_data(_state_leaf(tree, "key:" + label, "attr:key"))
+
+    assert jnp.array_equal(words(state, "z"), words(moved, "z"))
+    assert not jnp.array_equal(words(moved, "a"), words(moved, "z"))
 
 
-def test_reconfigure_reset_all_initializes_shared_state():
-    old_plan = _head_only_plan()
-    new_plan = tiny_plan()
-    old_bundle = axft.adamw_from_plan(
-        old_plan,
-        total_steps=10,
-        schedule="constant",
-        clip_global_norm=None,
-    )
-    new_bundle = axft.adamw_from_plan(
-        new_plan,
-        total_steps=20,
-        schedule="constant",
-        clip_global_norm=None,
-    )
-    old_state = old_bundle.init(old_plan.trainable)
-    _, old_state = old_bundle.update(
-        ones_like_trainable(old_plan.trainable),
-        old_state,
-        old_plan.trainable,
-    )
+def test_splitting_kron_groups_keeps_independent_keys_and_resets_mixed_age_factors():
+    def plan(labels):
+        return TinyPlan(
+            {k: jnp.full((2,), 0.0625) for k in labels},
+            labels,
+            {
+                g: TinyGroup(g, "weight", None, 1.0, False)
+                for g in sorted(set(labels.values()))
+            },
+        )
 
+    old = plan({"a": "pair", "b": "pair", "c": "other"})
+    new = plan({"a": "left", "b": "right", "c": "other", "d": "other"})
+    method = axft.KronConfig(preconditioner_update_probability=0.0)
+    source = axft.compile_optimizer(old, method=method, total_steps=8)
+    _, state = source.update(old.trainable, source.init(old.trainable), old.trainable)
+    target, migrated, report = axft.transfer_optimizer_state(
+        old_plan=old,
+        old_bundle=source,
+        old_state=state,
+        new_plan=new,
+        method=method,
+        total_steps=8,
+        counter_policy="continue_global_step",
+    )
+    assert report.preserved_ids == ("logical/a", "logical/b")
+    assert report.reset_ids == ("logical/c",)
+    assert report.new_ids == ("logical/d",)
+    left, right = (
+        _state_leaf(migrated, "key:" + g, "attr:key") for g in ("left", "right")
+    )
+    assert not jnp.array_equal(jax.random.key_data(left), jax.random.key_data(right))
+    assert not _state_leaf(migrated, "key:left", "attr:needs_scale_init")
+    assert _state_leaf(migrated, "key:other", "attr:needs_scale_init")
+    actual, _ = target.update(new.trainable, migrated, new.trainable)
+    expected, _ = target.update(
+        new.trainable, target.init(new.trainable), new.trainable
+    )
+    assert_tree_allclose(actual, expected)
+
+
+def test_reconfigure_reset_all_initializes_shared_state(head_to_full):
     _, migrated_state, migration = axft.reconfigure_optimizer(
-        old_plan=old_plan,
-        old_bundle=old_bundle,
-        old_state=old_state,
-        new_plan=new_plan,
-        new_bundle=new_bundle,
-        state_policy="reset_all",
+        **head_to_full, state_policy="reset_all"
     )
 
     assert jnp.allclose(
@@ -381,51 +403,16 @@ def test_reconfigure_reset_all_initializes_shared_state():
     assert migration.preserved_state_leaves == ()
 
 
-def test_reconfigure_counter_policy_is_explicit():
-    old_plan = _head_only_plan()
-    new_plan = tiny_plan()
-    old_bundle = axft.adamw_from_plan(
-        old_plan,
-        total_steps=10,
-        schedule="constant",
-        clip_global_norm=None,
-    )
-    new_bundle = axft.adamw_from_plan(
-        new_plan,
-        total_steps=20,
-        schedule="constant",
-        clip_global_norm=None,
-    )
-    old_state = old_bundle.init(old_plan.trainable)
-    _, old_state = old_bundle.update(
-        ones_like_trainable(old_plan.trainable),
-        old_state,
-        old_plan.trainable,
-    )
-
+def test_reconfigure_counter_policy_is_explicit(head_to_full):
     _, restart_state, _ = axft.reconfigure_optimizer(
-        old_plan=old_plan,
-        old_bundle=old_bundle,
-        old_state=old_state,
-        new_plan=new_plan,
-        new_bundle=new_bundle,
-        counter_policy="restart_schedule",
+        **head_to_full, counter_policy="restart_schedule"
     )
     _, continued_state, _ = axft.reconfigure_optimizer(
-        old_plan=old_plan,
-        old_bundle=old_bundle,
-        old_state=old_state,
-        new_plan=new_plan,
-        new_bundle=new_bundle,
-        counter_policy="continue_global_step",
+        **head_to_full, counter_policy="continue_global_step"
     )
 
-    assert all(
-        jnp.all(count == 0) for count in _count_leaves(restart_state, "head_decay")
-    )
-    assert any(
-        jnp.all(count > 0) for count in _count_leaves(continued_state, "head_decay")
-    )
+    assert _optimizer_counts(restart_state) == {0}
+    assert _optimizer_counts(continued_state) == {1}
 
 
 @pytest.mark.parametrize(
@@ -477,31 +464,36 @@ def test_reconfigure_applies_clock_policy_by_owner(counter_policy, preserved_own
         expected = jax.tree.leaves(getattr(expected_averages, field))
         actual = jax.tree.leaves(getattr(migrated_state, field))
         assert all(jnp.array_equal(a, b) for a, b in zip(actual, expected, strict=True))
-    old_counters = _counter_leaves(old_state)
-    initial_counters = _counter_leaves(initial_state)
-    migrated_counters = _counter_leaves(migrated_state)
-    assert old_counters.keys() == initial_counters.keys() == migrated_counters.keys()
-    assert {owner for owner, _ in old_counters.values()} == {
-        "optimizer_algorithm_schedule",
-        "finite_guard",
-        "accumulation",
-        "averaging",
+    # Classify this fixture's clocks independently of the migration code.
+    owners = {
+        "count": "optimizer_algorithm_schedule",
+        "consecutive_nonfinite": "finite_guard",
+        "total_nonfinite": "finite_guard",
+        "mini_step": "accumulation",
+        "gradient_step": "accumulation",
+        "step": "averaging",
+        "ema_count": "averaging",
+        "swa_count": "averaging",
     }
-    for path, (owner, migrated) in migrated_counters.items():
-        expected = (
-            old_counters[path][1]
-            if owner in preserved_owners
-            else initial_counters[path][1]
-        )
-        assert jnp.array_equal(migrated, expected), path
+    observed = set()
+
+    def check_clock(path, old, initial, migrated):
+        if getattr(old, "shape", None) != () or not jnp.issubdtype(
+            old.dtype, jnp.integer
+        ):
+            return
+        field = path[-1].name
+        observed.add(field)
+        expected = old if owners[field] in preserved_owners else initial
+        assert jnp.array_equal(migrated, expected), _path_text(path)
+
+    jax.tree_util.tree_map_with_path(
+        check_clock, old_state, initial_state, migrated_state
+    )
+    assert observed == owners.keys()
     assert report.clock_behavior == {
         owner: "preserved" if owner in preserved_owners else "reset"
-        for owner in (
-            "optimizer_algorithm_schedule",
-            "finite_guard",
-            "accumulation",
-            "averaging",
-        )
+        for owner in set(owners.values())
     }
     serialized = report.to_dict()
     assert serialized["counter_policy"] == counter_policy
@@ -567,62 +559,44 @@ def test_counter_classification_covers_supported_legacy_names():
     )
 
 
-def test_reconfigure_preserves_kron_preconditioners_across_group_relabel():
-    old_plan = tiny_plan()
-    new_plan = _renamed_groups_plan()
-    old_bundle = axft.hybrid_kron_adam_from_plan(
-        old_plan,
-        total_steps=10,
-        schedule="constant",
-        clip_global_norm=None,
-        preconditioner_update_probability=1.0,
-    )
-    new_bundle = axft.hybrid_kron_adam_from_plan(
-        new_plan,
-        total_steps=20,
-        schedule="constant",
-        clip_global_norm=None,
-        preconditioner_update_probability=1.0,
-    )
-    old_state = old_bundle.init(old_plan.trainable)
-    _, old_state = old_bundle.update(
-        ones_like_trainable(old_plan.trainable),
-        old_state,
-        old_plan.trainable,
-    )
+def test_reconfigure_preserves_kron_fit_across_group_relabel():
+    old, new = tiny_plan(), _renamed_groups_plan()
 
-    _, migrated_state, migration = axft.reconfigure_optimizer(
-        old_plan=old_plan,
-        old_bundle=old_bundle,
-        old_state=old_state,
-        new_plan=new_plan,
-        new_bundle=new_bundle,
-        state_policy="preserve_shared",
-        counter_policy="restart_schedule",
-    )
+    def build(plan, steps):
+        return axft.hybrid_kron_adam_from_plan(
+            plan,
+            total_steps=steps,
+            schedule="constant",
+            clip_global_norm=None,
+            preconditioner_mode="EQ",
+        )
 
-    assert jnp.allclose(
-        _state_leaf(
-            migrated_state,
-            "attr:Qs_preconditioners",
-            "key:blocks",
-            "idx:0",
-            "key:w",
-            "idx:0",
-        ),
-        _state_leaf(
-            old_state,
-            "attr:Qs_preconditioners",
-            "key:blocks",
-            "idx:0",
-            "key:w",
-            "idx:0",
-        ),
+    source, target = build(old, 10), build(new, 20)
+    # A non-unit initial gain exposes a second application of lazy scaling.
+    grads = jax.tree.map(lambda p: jnp.full_like(p, 0.0625), old.trainable)
+    _, state = source.update(grads, source.init(old.trainable), old.trainable)
+    _, migrated, migration = axft.reconfigure_optimizer(
+        old_plan=old,
+        old_bundle=source,
+        old_state=state,
+        new_plan=new,
+        new_bundle=target,
+        counter_policy="continue_global_step",
     )
+    transfer = migration.to_state_transfer_report()
+    assert not transfer.exact
+    assert "logical/blocks.0.w" in transfer.converted_ids
+    assert "logical/blocks.0.w" in transfer.preserved_ids
+    assert any("deliberately transferred" in warning for warning in transfer.warnings)
     assert any(
         "attr:Qs_preconditioners" in path for path in migration.preserved_state_leaves
     )
     assert "logical/blocks.0.w" in migration.changed_group_leaves
+    factor = ("attr:Qs_preconditioners", "key:blocks", "idx:0", "key:w")
+    assert jnp.array_equal(_state_leaf(migrated, *factor), _state_leaf(state, *factor))
+    expected, _ = source.update(grads, state, old.trainable)
+    actual, _ = target.update(grads, migrated, new.trainable)
+    assert_tree_allclose(actual, expected)
 
 
 def test_reconfigure_rejects_incompatible_shared_parameter_shape():
@@ -805,10 +779,13 @@ def test_merging_groups_requires_matching_algorithm_clocks(
     old = plan({"a": "left", "b": "right", **other})
     new = plan({"a": "both", "b": "both", **other})
 
-    def build(p):
-        return axft.compile_optimizer(p, method=axft.SOAPConfig(), total_steps=8)
+    def build(p, rules=()):
+        return axft.compile_optimizer(
+            p, method=axft.SOAPConfig(), total_steps=8, group_rules=rules
+        )
 
-    source, target = build(old), build(new)
+    source = build(old)
+    target = build(new, (axft.GroupRule(role="weight", freeze_after_steps=6),))
     state = source.init(old.trainable)
     for _ in range(2):
         _, state = source.update(old.trainable, state, old.trainable)
@@ -836,6 +813,9 @@ def test_merging_groups_requires_matching_algorithm_clocks(
     if independent:
         assert int(_state_leaf(state, "key:other", "attr:count")) == 2
     assert report.clock_behavior["optimizer_algorithm_schedule"] == clock_behavior
+    assert int(state.freeze_count) == (0 if conflict else 2)
+    messages = report.to_state_transfer_report().warnings
+    assert any("unique global step" in msg for msg in messages) == conflict
 
 
 def test_restarting_accumulation_clears_the_pending_gradient_with_its_clock():
@@ -859,31 +839,55 @@ def test_restarting_accumulation_clears_the_pending_gradient_with_its_clock():
 
 
 @pytest.mark.parametrize("freeze_a", [False, True])
-def test_adapter_moments_follow_factor_ids_when_flattened_positions_shift(freeze_a):
+def test_adapter_history_survives_adding_and_removing_adamw_groups(freeze_a):
     from tests.test_research_profiles import adapter_plan
 
     old = adapter_plan(jnp.eye(2), jnp.ones((2, 2)), freeze_a=freeze_a)
-    extra = TinyPlan({"0": jnp.eye(2)}, {"0": "adapters"}, old.group_specs)
-    new = replace(
-        old,
+    # The new head shifts both factor indices. A and B may have distinct
+    # labels even though LoRA-Pro updates them together.
+    extra = TinyPlan(
+        {"0": jnp.float32(0.25), "scale": jnp.float32(0.5)},
+        {"0": "head", "scale": "scales"},
+        {
+            "head": TinyGroup("head", "other", None, 1.0, True, ("head",)),
+            "scales": TinyGroup("scales", "quant.scale", None, 1.0, True),
+        },
+    )
+    labels = extra.labels | old.labels
+    groups = extra.group_specs | old.group_specs
+    if not freeze_a:
+        labels["a"] = "factor_a"
+        groups["factor_a"] = TinyGroup("factor_a", "peft", None, 1.0, True)
+    new = TinyPlan(
         trainable=extra.trainable | old.trainable,
         frozen=extra.frozen | old.frozen,
-        labels=extra.labels | old.labels,
+        labels=labels,
+        group_specs=groups,
         identities=extra.identities | old.identities,
     )
     pairs = (axft.AdapterPair("a", "b", 1.0),)
     method = axft.LoRAFAConfig(pairs) if freeze_a else axft.LoRAProConfig(pairs)
-    source, target = (
-        axft.compile_optimizer(
-            p, method=method, gradient_policy=axft.GradientPolicy(clip_global_norm=None)
+
+    def build(plan, rules=(), *, clip=None):
+        return axft.compile_optimizer(
+            plan,
+            method=method,
+            optimizer=axft.OptimizerConfig(base_lr=0.04, weight_decay=0.1, eps=1e-6),
+            schedule=axft.ScheduleConfig(
+                kind="warmup_cosine", total_steps=8, warmup_steps=4
+            ),
+            gradient_policy=axft.GradientPolicy(clip_global_norm=clip),
+            group_rules=rules,
         )
-        for p in (old, new)
-    )
+
+    source = build(old)
+    # Adding clipping changes the chain index of the joint adapter transform.
+    target = build(new, (axft.GroupRule(tag="head", optimizer="adamw"),), clip=10.0)
 
     state = source.init(old.trainable)
     grads = jax.tree.map(jnp.ones_like, old.trainable)
-    _, state = source.update(grads, state, old.trainable)
-    expected, _ = source.update(grads, state, old.trainable)
+    update = jax.jit(source.update)
+    _, state = update(grads, state, old.trainable)
     _, migrated, report = axft.reconfigure_optimizer(
         old_plan=old,
         old_bundle=source,
@@ -893,9 +897,29 @@ def test_adapter_moments_follow_factor_ids_when_flattened_positions_shift(freeze
         counter_policy="continue_global_step",
     )
     assert report.to_state_transfer_report().reset_ids == ()
-    actual, _ = target.update(extra.trainable | grads, migrated, new.trainable)
+    actual, mixed_state = jax.jit(target.update)(
+        grads | {"0": jnp.float32(-1e-6), "scale": jnp.float32(1e-7)},
+        migrated,
+        new.trainable,
+    )
+    # New AdamW groups are on the second warmup step but first bias correction.
+    # A tiny gradient distinguishes epsilon placement, and only the head decays.
+    lr = 0.04 * 2 / 4
+    assert float(actual["scale"]) == pytest.approx(-lr * 1e-7 / (1e-7 + 1e-6))
+    assert float(actual["0"]) == pytest.approx(-lr * (-0.5 + 0.1 * 0.25))
+    expected, state = update(grads, state, old.trainable)
     for k in ("b",) if freeze_a else ("a", "b"):
         assert jnp.array_equal(actual[k], expected[k])
+
+    _, restored, _ = axft.reconfigure_optimizer(
+        old_plan=new,
+        old_bundle=target,
+        old_state=mixed_state,
+        new_plan=old,
+        new_bundle=source,
+        counter_policy="continue_global_step",
+    )
+    assert jax.tree.all(jax.tree.map(jnp.array_equal, restored, state))
 
 
 def test_freeze_groups_migration_roundtrip_with_averaging_and_multisteps():
@@ -1027,7 +1051,7 @@ def test_freeze_groups_migration_roundtrip_with_averaging_and_multisteps():
     assert not jnp.allclose(u_mig["blocks"][0]["w"], u_mig["blocks"][1]["w"])
 
 
-def test_schedule_free_averaging_mask_non_same_layout_transfer_preserves_coordinates():
+def test_schedule_free_preserves_annealed_coordinates_and_polyak_history_when_adding_a_leaf():
     from auxinax.schedules.schedulefree import ScheduleFreeState
 
     old_plan = TinyPlan(
@@ -1052,15 +1076,17 @@ def test_schedule_free_averaging_mask_non_same_layout_transfer_preserves_coordin
         labels={**old_plan.labels, "w3": "backbone_decay"},
         group_specs=old_plan.group_specs,
     )
-    old_bundle = axft.compile_optimizer(
-        old_plan,
-        method=axft.ScheduleFreeConfig(),
-        schedule=axft.ScheduleConfig(kind="constant", total_steps=10),
+    beta_max = 0.98
+    method = axft.ScheduleFreeConfig(
+        sf_b1_anneal_steps=4, sf_b1_max=beta_max, polyak=True, polyak_beta=0.5
     )
+    schedule = axft.ScheduleConfig(kind="constant", total_steps=10)
+    old_bundle = axft.compile_optimizer(old_plan, method=method, schedule=schedule)
     new_bundle = axft.compile_optimizer(
         new_plan,
-        method=axft.ScheduleFreeConfig(),
-        schedule=axft.ScheduleConfig(kind="constant", total_steps=10),
+        method=method,
+        schedule=schedule,
+        ema=axft.EMAConfig(enabled=True, source_view="optimizer"),
     )
     st = old_bundle.init(old_plan.trainable)
     g1 = {
@@ -1069,8 +1095,8 @@ def test_schedule_free_averaging_mask_non_same_layout_transfer_preserves_coordin
         "scale": jnp.full((2, 1), 0.1, dtype=jnp.float32),
     }
     p = old_plan.trainable
-    for _ in range(2):
-        u, st = old_bundle.update(g1, st, p)
+    for loss in (1.0, 0.5, 1.5):
+        u, st = old_bundle.update(g1, st, p, loss=loss)
         p = old_bundle.apply_updates(p, u, stochastic=False)
 
     _, migrated, transfer = axft.transfer_optimizer_state(
@@ -1098,18 +1124,26 @@ def test_schedule_free_averaging_mask_non_same_layout_transfer_preserves_coordin
     assert jnp.array_equal(sf_new.z["w2"], sf_old.z["w2"])
     assert sf_new.z["scale"] is None
 
+    # After three updates the zero-based annealing clock is halfway through.
+    # Reconstruct the old average from y and z independently of the migration.
+    beta = 1.0 - ((1.0 - method.sf_b1) * (1.0 - beta_max)) ** 0.5
+    expected_x = (p["w1"] - (1.0 - beta) * sf_old.z["w1"]) / beta
+    p_new = {**p, "w3": new_plan.trainable["w3"]}
+    x_new = new_bundle.eval_params(p_new, migrated, view="schedule_free")
+    assert jnp.allclose(x_new["w1"], expected_x, atol=2e-7, rtol=0)
+
     # Qualify with next update on both same-shaped parameters w1 and w2 with distinct gradients.
     g_next_old = {
         "w1": jnp.full((2, 2), 0.4, dtype=jnp.float32),
         "w2": jnp.full((2, 2), -0.3, dtype=jnp.float32),
         "scale": jnp.full((2, 1), 0.2, dtype=jnp.float32),
     }
-    u_ref, _ = old_bundle.update(g_next_old, st, p)
-    p_new = {**p, "w3": new_plan.trainable["w3"]}
+    u_ref, _ = old_bundle.update(g_next_old, st, p, loss=1.0)
     u_mig, _ = new_bundle.update(
         {**g_next_old, "w3": jnp.zeros((2, 2), dtype=jnp.float32)},
         migrated,
         p_new,
+        loss=1.0,
     )
     assert jnp.allclose(u_mig["w1"], u_ref["w1"], atol=1e-6)
     assert jnp.allclose(u_mig["w2"], u_ref["w2"], atol=1e-6)
@@ -1118,7 +1152,16 @@ def test_schedule_free_averaging_mask_non_same_layout_transfer_preserves_coordin
 
 
 def test_factorized_adamw_to_freeze_groups_seeds_optimizer_clock_after_rejected_attempt():
-    plan = tiny_plan()
+    # A model field name can coincide with a clock in the enclosing state.
+    class Params(NamedTuple):
+        count: jax.Array | str
+        freeze_count: jax.Array | str
+
+    plan = TinyPlan(
+        Params(jnp.ones(2), jnp.ones(())),
+        Params("backbone", "head"),
+        {k: TinyGroup(k, k, None, 1.0, False) for k in ("backbone", "head")},
+    )
     old_bundle = axft.compile_optimizer(
         plan,
         optimizer=axft.OptimizerConfig(name="adamw", base_lr=1e-3),
@@ -1126,19 +1169,12 @@ def test_factorized_adamw_to_freeze_groups_seeds_optimizer_clock_after_rejected_
         gradient_policy=axft.GradientPolicy(nonfinite="skip"),
     )
     old_state = old_bundle.init(plan.trainable)
-    ones = jax.tree.map(
-        lambda x: None if x is None else jnp.ones_like(x),
-        plan.trainable,
-        is_leaf=lambda x: x is None,
-    )
-    nans = jax.tree.map(
-        lambda x: None if x is None else jnp.full_like(x, jnp.nan),
-        plan.trainable,
-        is_leaf=lambda x: x is None,
-    )
+    ones = ones_like_trainable(plan.trainable)
+    nans = jax.tree.map(lambda x: jnp.full_like(x, jnp.nan), ones)
     for _ in range(3):
         _, old_state = old_bundle.update(ones, old_state, plan.trainable)
     _, old_state = old_bundle.update(nans, old_state, plan.trainable)
+    assert _optimizer_counts(old_state) == {3, 4}
 
     _, migrated, report = axft.reconfigure_optimizer(
         old_plan=plan,
@@ -1151,7 +1187,118 @@ def test_factorized_adamw_to_freeze_groups_seeds_optimizer_clock_after_rejected_
         group_rules=(axft.GroupRule(role="backbone", freeze_after_steps=5),),
     )
     assert int(migrated.freeze_count) == 3
+    assert _optimizer_counts(migrated) == {3}
     assert report.clock_behavior["freeze_schedule"] == "preserved"
+
+
+def _plans_before_and_after_quantization():
+    fp = TinyPlan(
+        {"w": jnp.ones(2), "head": jnp.ones(1)},
+        {"w": "w", "head": "head"},
+        {k: TinyGroup(k, k, None, 1.0, False) for k in ("w", "head")},
+    )
+    qat = TinyPlan(
+        fp.trainable | {"s": jnp.ones(1)},
+        fp.labels | {"s": "s"},
+        fp.group_specs | {"s": TinyGroup("s", "quant.scale", None, 1.0, False)},
+    )
+    return fp, qat
+
+
+@pytest.mark.parametrize(
+    "method",
+    [axft.ScheduleFreeConfig(), axft.KronConfig(preconditioner_update_probability=0.0)],
+)
+def test_adding_and_retuning_adamw_preserves_independent_groups(method):
+    fp, qat = _plans_before_and_after_quantization()
+    optimizer = axft.OptimizerConfig(base_lr=0.01, b1=0.7, eps=1e-8)
+    schedule = axft.ScheduleConfig(kind="warmup_cosine", total_steps=8, warmup_steps=4)
+    source = axft.compile_optimizer(
+        fp, method=method, optimizer=optimizer, schedule=schedule
+    )
+    params = fp.trainable
+    state = source.init(params)
+    for _ in range(2):
+        delta, state = source.update(fp.trainable, state, params)
+        params = source.apply_updates(params, delta, stochastic=False)
+
+    def transfer(plan, bundle, state, config):
+        return axft.transfer_optimizer_state(
+            old_plan=plan,
+            old_bundle=bundle,
+            old_state=state,
+            new_plan=qat,
+            method=method,
+            optimizer=config,
+            schedule=schedule,
+            counter_policy="continue_global_step",
+        )
+
+    mixed, migrated, report = transfer(fp, source, state, optimizer)
+    assert report.reset_ids == ()
+    reference, _ = source.update(fp.trainable, state, params)
+    params = params | {"s": qat.trainable["s"]}
+    delta, state = mixed.update(qat.trainable, migrated, params)
+    assert jnp.allclose(delta["w"], reference["w"])
+    params = mixed.apply_updates(params, delta, stochastic=False)
+
+    retuned, migrated, report = transfer(qat, mixed, state, replace(optimizer, b1=0.9))
+    assert report.reset_ids == ("logical/s",)
+    grads = jax.tree.map(jnp.negative, qat.trainable)
+    reference, _ = mixed.update(grads, state, params)
+    delta, _ = retuned.update(grads, migrated, params)
+    assert jnp.allclose(delta["w"], reference["w"])
+    # AdamW starts at age one, while the fourth warmup step uses the full rate.
+    assert jnp.allclose(delta["s"], optimizer.base_lr)
+
+
+@pytest.mark.parametrize("history", ["direct", "factorized_reset", "frozen_head"])
+def test_fresh_quantizer_uses_global_schedule_for_warmup_and_freeze(history):
+    fp, qat = _plans_before_and_after_quantization()
+    schedule = axft.ScheduleConfig(kind="warmup_cosine", total_steps=8, warmup_steps=4)
+    optimizer = axft.OptimizerConfig(base_lr=0.01, eps=1e-6)
+    rules = (
+        (axft.GroupRule(role="head", freeze_after_steps=1),)
+        if history == "frozen_head"
+        else ()
+    )
+    source = axft.compile_optimizer(
+        fp, optimizer=optimizer, schedule=schedule, group_rules=rules
+    )
+    state = source.init(fp.trainable)
+    for _ in range(3):
+        _, state = source.update(fp.trainable, state, fp.trainable)
+
+    def transfer(old, bundle, state, *, rules=()):
+        return axft.reconfigure_optimizer(
+            old_plan=old,
+            old_bundle=bundle,
+            old_state=state,
+            new_plan=qat,
+            counter_policy="continue_global_step",
+            optimizer=optimizer,
+            schedule=schedule,
+            group_rules=rules,
+        )
+
+    if history == "factorized_reset":
+        # A factorized transfer resets the shared Adam age to zero, while
+        # the accepted-update schedule stays at three.
+        source, state, _ = transfer(fp, source, state)
+    target, migrated, report = transfer(
+        qat if history == "factorized_reset" else fp,
+        source,
+        state,
+        rules=(axft.GroupRule(role="quant.scale", freeze_after_steps=4),),
+    )
+    assert int(migrated.freeze_count) == 3
+    assert report.clock_behavior["freeze_schedule"] == "preserved"
+    grads = jax.tree.map(jnp.zeros_like, qat.trainable)
+    grads["s"] = jnp.full((1,), 1e-7)
+    before, state = target.update(grads, migrated, qat.trainable)
+    after, _ = target.update(grads, state, qat.trainable)
+    assert float(before["s"][0]) == pytest.approx(-0.01 * 1e-7 / (1e-7 + 1e-6))
+    assert float(after["s"][0]) == 0.0
 
 
 def test_hybrid_qat_to_adamw_e2eqp_preserves_adam_clock_and_resets_mismatched_clocks():

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Mapping
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from importlib import metadata as importlib_metadata
 from numbers import Integral, Real
@@ -14,6 +15,9 @@ import jax.numpy as jnp
 import optax
 
 from auxinax.optim._dion_polar import PolarDType
+from auxinax.optim._tensor_factors import validate_dimension
+from auxinax.optim.apollo import _validate_apollo_projection
+from auxinax.optim.aurora import AuroraPolarSteps
 from auxinax.optim.codecs import (
     Blockwise8Codec,
     CompandedCodec,
@@ -21,7 +25,9 @@ from auxinax.optim.codecs import (
     SplitCodec,
     StateCodec,
 )
+from auxinax.optim.galore import _validate_galore_projection
 from auxinax.optim.magma import validate_magma_args
+from auxinax.optim.psgd import PreconditionerMode, _resolve_preconditioner_mode
 from auxinax.schedules.cosine_annealing import AfterEnd
 from auxinax.schedules.wsd import ScheduleShape, _validate_shape
 from auxinax.utils import (
@@ -301,21 +307,17 @@ class OptimizerConfig:
     caution: bool = False
 
     def __post_init__(self) -> None:
-        if self.base_lr <= 0.0:
-            raise ValueError("base_lr must be positive.")
-        if self.weight_decay < 0.0:
-            raise ValueError("weight_decay must be non-negative.")
+        _check_positive_finite("base_lr", self.base_lr)
+        _check_nonnegative_finite("weight_decay", self.weight_decay)
         if not 0.0 <= self.b1 < 1.0:
             raise ValueError("b1 must satisfy 0 <= b1 < 1.")
         if not 0.0 <= self.b2 < 1.0:
             raise ValueError("b2 must satisfy 0 <= b2 < 1.")
-        if self.eps < 0.0:
-            raise ValueError("eps must be non-negative.")
-        if self.eps_root < 0.0:
-            raise ValueError("eps_root must be non-negative.")
+        _check_nonnegative_finite("eps", self.eps)
+        _check_nonnegative_finite("eps_root", self.eps_root)
         validate_magma_args(self.magma_p, self.magma_tau)
-        if self.lora_b_lr_ratio is not None and self.lora_b_lr_ratio <= 0.0:
-            raise ValueError("lora_b_lr_ratio must be positive when provided.")
+        if self.lora_b_lr_ratio is not None:
+            _check_positive_finite("lora_b_lr_ratio", self.lora_b_lr_ratio)
         if type(self.caution) is not bool:
             raise TypeError(
                 f"caution must be a bool, got {type(self.caution).__name__}."
@@ -396,14 +398,14 @@ class GradientPolicy:
     replicated_axis_names: AxisName | None = None
 
     def __post_init__(self) -> None:
-        if self.clip_global_norm is not None and self.clip_global_norm <= 0.0:
-            raise ValueError("clip_global_norm must be positive when provided.")
+        if self.clip_global_norm is not None:
+            _check_positive_finite("clip_global_norm", self.clip_global_norm)
         if self.max_consecutive_nonfinite <= 0:
             raise ValueError("max_consecutive_nonfinite must be positive.")
         self.resolve_partition_axes()  # Validate the partition and replica axes at construction.
 
     def resolve_partition_axes(self) -> AxisName | None:
-        """Axes across which a global norm or finite decision needs agreement."""
+        """Parameter shard axes for global norms, finite votes and rounding keys."""
         return resolve_partition_norm_axis_name(
             axis_name=self.axis_name,
             partition_axis_names=self.partition_axis_names,
@@ -471,8 +473,23 @@ class AccumulationConfig:
                 raise ValueError(
                     "Flora requires a positive minimum dimension and FP32 accumulation."
                 )
-        if self.steps <= 0:
-            raise ValueError("steps must be positive.")
+        if (
+            isinstance(self.steps, bool)
+            or not isinstance(self.steps, Integral)
+            or self.steps <= 0
+        ):
+            raise ValueError("steps must be a positive integer.")
+        if self.normalization not in (
+            "examples",
+            "tokens",
+            "pairs",
+            "pixels",
+            "custom",
+            "none",
+        ):
+            raise ValueError(
+                f"Unknown accumulation normalization {self.normalization!r}."
+            )
         if self.remainder != "error":
             raise NotImplementedError(
                 "AccumulationConfig.remainder supports only 'error'; "
@@ -488,7 +505,8 @@ class AccumulationConfig:
                 "AccumulationConfig.finite_policy supports only 'discard_window'; "
                 f"got {self.finite_policy!r}."
             )
-        _canonical_dtype(self.accumulate_dtype)
+        if not jnp.issubdtype(_canonical_dtype(self.accumulate_dtype), jnp.floating):
+            raise ValueError("accumulate_dtype must be a real floating dtype.")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -539,7 +557,7 @@ class PrecisionConfig:
     updates. ``"stochastic"`` adds each update in float32 and stochastically
     rounds BF16 leaves back to BF16, drawing keys from the step's
     ``RNGStreams.stochastic_rounding`` stream. It requires
-    ``master_params="never"``.
+    ``master_params="never"`` or a BF16 split master.
 
     ``expected_model_compute_dtype`` is recorded metadata: Auxinax never casts
     the model. ``accumulation_dtype`` must match
@@ -973,7 +991,8 @@ class EMAConfig:
             raise ValueError(
                 "EMA source_view must be 'optimizer' or 'schedule_free_eval'."
             )
-        _canonical_dtype(self.state_dtype)
+        if not jnp.issubdtype(_canonical_dtype(self.state_dtype), jnp.inexact):
+            raise ValueError("EMA state_dtype must be a floating dtype.")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1014,7 +1033,8 @@ class SWAConfig:
             raise ValueError(
                 "SWA source_view must be 'optimizer' or 'schedule_free_eval'."
             )
-        _canonical_dtype(self.state_dtype)
+        if not jnp.issubdtype(_canonical_dtype(self.state_dtype), jnp.inexact):
+            raise ValueError("SWA state_dtype must be a floating dtype.")
 
     def resolved_start_step(self, total_steps: int | None) -> int:
         if self.start_step is not None:
@@ -1051,12 +1071,10 @@ class SAMConfig:
     replicated_axis_names: AxisName | None = None
 
     def __post_init__(self) -> None:
-        if self.rho <= 0.0:
-            raise ValueError("SAM rho must be positive.")
+        _check_positive_finite("SAM rho", self.rho)
         if self.norm != "global_l2":
             raise ValueError("SAM currently supports only norm='global_l2'.")
-        if self.eps <= 0.0:
-            raise ValueError("SAM eps must be positive.")
+        _check_positive_finite("SAM eps", self.eps)
         resolve_partition_norm_axis_name(
             axis_name=self.axis_name,
             partition_axis_names=self.partition_axis_names,
@@ -1120,14 +1138,11 @@ class ASAMConfig:
     replicated_axis_names: AxisName | None = None
 
     def __post_init__(self) -> None:
-        if self.rho <= 0.0:
-            raise ValueError("ASAM rho must be positive.")
-        if self.eta < 0.0:
-            raise ValueError("ASAM eta must be non-negative.")
+        _check_positive_finite("ASAM rho", self.rho)
+        _check_nonnegative_finite("ASAM eta", self.eta)
         if self.norm != "global_l2":
             raise ValueError("ASAM currently supports only norm='global_l2'.")
-        if self.eps <= 0.0:
-            raise ValueError("ASAM eps must be positive.")
+        _check_positive_finite("ASAM eps", self.eps)
         resolve_partition_norm_axis_name(
             axis_name=self.axis_name,
             partition_axis_names=self.partition_axis_names,
@@ -1428,7 +1443,7 @@ class FineTuneStepState:
 @dataclass(frozen=True)
 class AuroraConfig:
     beta: float = 0.95
-    polar_ns_iters: int = 12
+    polar_ns_iters: AuroraPolarSteps = "cans12"
 
 
 @dataclass(frozen=True)
@@ -1440,8 +1455,16 @@ class PrismConfig:
 
 @dataclass(frozen=True)
 class KronConfig:
+    """PSGD settings for Kron groups. AdamW groups keep the recipe's settings."""
+
     beta: float = 0.9
     preconditioner_update_probability: float = 1.0
+    preconditioner_mode: str | PreconditionerMode = PreconditionerMode.Q0P5EQ1P5
+
+    def __post_init__(self) -> None:
+        # Equivalent spellings must produce identical checkpoint manifests.
+        mode = _resolve_preconditioner_mode(self.preconditioner_mode)
+        object.__setattr__(self, "preconditioner_mode", mode.value)
 
 
 @dataclass(frozen=True)
@@ -1565,19 +1588,23 @@ class GaLoreConfig:
             rank = cast(Mapping[str, int], self.rank)
             if not rank:
                 raise ValueError("GaLore rank mapping must not be empty.")
-            if any(int(value) < 1 for value in rank.values()):
-                raise ValueError("GaLore ranks must be >= 1.")
-        elif self.rank < 1:
-            raise ValueError("GaLore rank must be >= 1.")
-        if self.update_interval < 1:
-            raise ValueError("GaLore update_interval must be >= 1.")
-        if self.scale <= 0.0:
-            raise ValueError("GaLore scale must be positive.")
-        if self.min_matrix_size < 0:
-            raise ValueError("GaLore min_matrix_size must be non-negative.")
-        if self.basis_method != "svd":
-            raise NotImplementedError("GaLore currently supports basis_method='svd'.")
-        _canonical_dtype(self.basis_dtype)
+            for label, dimension in rank.items():
+                validate_dimension(f"GaLore rank for {label!r}", dimension)
+        else:
+            validate_dimension("GaLore rank", self.rank)
+        _validate_galore_projection(
+            update_interval=self.update_interval,
+            scale=self.scale,
+            projection=self.projection,
+            basis_method=self.basis_method,
+            basis_dtype=self.basis_dtype,
+            state_on_basis_refresh=self.state_on_basis_refresh,
+            min_matrix_size=self.min_matrix_size,
+        )
+        if self.target != "matrix_only" or self.fallback_optimizer != "adamw":
+            raise NotImplementedError(
+                "GaLore supports matrix_only with AdamW fallback."
+            )
 
 
 @dataclass(frozen=True)
@@ -1598,29 +1625,19 @@ class APOLLOConfig:
     norm_growth_limiter: float = 1.01
 
     def __post_init__(self) -> None:
-        if self.rank < 1:
-            raise ValueError("APOLLO rank must be >= 1.")
-        if (
-            self.projection_refresh_interval is not None
-            and self.projection_refresh_interval < 1
-        ):
-            raise ValueError(
-                "APOLLO projection_refresh_interval must be >= 1 when provided."
-            )
-        if self.scaling not in {"channel", "tensor"}:
-            raise ValueError("APOLLO scaling must be 'channel' or 'tensor'.")
-        if self.scale is not None and self.scale <= 0.0:
-            raise ValueError("APOLLO scale must be positive when provided.")
-        if self.eps < 0.0:
-            raise ValueError("APOLLO eps must be non-negative.")
-        if self.weight_decay < 0.0:
-            raise ValueError("APOLLO weight_decay must be non-negative.")
+        _validate_apollo_projection(
+            rank=self.rank,
+            projection_refresh_interval=self.projection_refresh_interval,
+            scaling=self.scaling,
+            scale=self.scale,
+            norm_growth_limiter=self.norm_growth_limiter,
+        )
+        _check_nonnegative_finite("APOLLO eps", self.eps)
+        _check_nonnegative_finite("APOLLO weight_decay", self.weight_decay)
         if self.fallback_optimizer != "adamw":
             raise NotImplementedError(
                 "APOLLO currently supports fallback_optimizer='adamw'."
             )
-        if self.norm_growth_limiter <= 1.0:
-            raise ValueError("APOLLO norm_growth_limiter must be greater than 1.")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -2029,7 +2046,7 @@ class OptimizerBundle:
             updates,
             stochastic=use_stochastic,
             key=key,
-            partition_axes=self.gradient_policy.partition_axis_names,
+            partition_axes=self.gradient_policy.resolve_partition_axes(),
             project_params_fn=(
                 self.project_params_fn
                 if "schedule_free" not in self.eval_views
@@ -2120,7 +2137,7 @@ class OptimizerBundle:
             "sharding": self.sharding_policy.to_dict(),
             "state_offload": self.offload_policy.to_dict(),
             "state_quantization": self.quantization_config.to_dict(),
-            "method_config": dict(self.method_config),
+            "method_config": deepcopy(dict(self.method_config)),
             "ema": self.ema_config.to_dict(),
             "swa": self.swa_config.to_dict(),
             "eval_params_kind": self.eval_params_kind,
@@ -2150,6 +2167,11 @@ def _auxinax_revision() -> str:
 def _check_fraction(name: str, value: float) -> None:
     if not 0.0 <= value <= 1.0:
         raise ValueError(f"{name} must satisfy 0 <= {name} <= 1.")
+
+
+def _check_nonnegative_finite(name: str, value: float) -> None:
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(f"{name} must be finite and non-negative.")
 
 
 def _check_positive_finite(name: str, value: float) -> None:

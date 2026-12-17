@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import jax
@@ -32,6 +33,34 @@ from auxinax.optim.galore import galore_adamw, projected_state_nbytes
 from .finetune.helpers import TinyGroup, TinyPlan, find_adam_mu, ones_like_trainable
 
 _COMPANDED_REF = Path(__file__).parent / "reference" / "flashoptim_companded.json"
+
+
+@pytest.mark.parametrize("scale_dtype", [jnp.bfloat16, jnp.float16, jnp.float32])
+@pytest.mark.parametrize("role", ["mu", "nu"])
+def test_companded_moments_preserve_finite_scales_at_both_extremes(scale_dtype, role):
+    codec = CompandedCodec(scale_dtype=scale_dtype, min_size=1)
+    power = 1 if role == "mu" else 2
+    limit = np.finfo(np.float32).max
+    if scale_dtype == jnp.float16:
+        limit = np.float32(65504) ** power
+    peaks = jnp.asarray(
+        [0.0, 2.0 ** (-24 * power), 2.0 ** (-23 * power), 0.12345, limit], jnp.float32
+    )
+    values = jnp.broadcast_to(peaks[:, None], (len(peaks), 32))
+    template = codec.init_leaf(values, role=role)
+
+    @jax.jit
+    def roundtrip(x):
+        stored = codec.encode_leaf(x, template, role=role)
+        fraction = axft.codec_state_health(stored)["floor_clamped_scale_fraction"]
+        return codec.decode_leaf(stored, role=role), stored, fraction
+
+    actual, stored, fraction = roundtrip(values)
+    np.testing.assert_array_equal(actual, codec.decode_leaf(stored, role=role))
+    np.testing.assert_allclose(actual, values, rtol=0.008, atol=0)
+    # FP16 supports the next subnormal above its floor of 2**-24.
+    expected = 1 / len(peaks) if scale_dtype == jnp.float16 else 0.0
+    np.testing.assert_allclose(fraction, expected)
 
 
 def test_companded_codec_matches_pinned_flashoptim_reference_trace():
@@ -190,8 +219,26 @@ def test_companded_axis_selection_fallbacks_nonfinite_and_validation():
         CompandedCodec(group_size=True)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="group_size"):
         CompandedCodec(group_size=1)
-    with pytest.raises(ValueError, match="scale_dtype"):
-        CompandedCodec(scale_dtype=jnp.int8)
+    for codec_type in (CompandedCodec, Blockwise8Codec):
+        for dtype in (jnp.int8, jnp.float8_e4m3fn):
+            with pytest.raises(ValueError, match="scale_dtype"):
+                codec_type(scale_dtype=dtype)
+
+
+def test_moment_storage_requires_negative_values_and_zero():
+    params = jnp.ones((2,), dtype=jnp.float32)
+    with pytest.raises(ValueError, match="direct moment storage.*float8_e8m0fnu"):
+        scale_by_adam(mu_dtype=jnp.float8_e8m0fnu)
+    with pytest.raises(ValueError, match="fallback_dtype.*float8_e8m0fnu"):
+        SplitCodec(fallback_dtype=jnp.float8_e8m0fnu)
+    codec = SplitCodec(min_size=32)
+    with pytest.raises(ValueError, match="fallback_dtype.*float8_e8m0fnu"):
+        codec.init_leaf(params, role="nu", resolved_fallback=jnp.float8_e8m0fnu)
+
+    state = scale_by_adam(mu_dtype=jnp.float8_e4m3fn).init(params)
+    for moment in (state.mu, state.nu):
+        assert moment.dtype == jnp.float8_e4m3fn
+        np.testing.assert_array_equal(moment.astype(jnp.float32), 0)
 
 
 def test_blockwise8_zero_gather_dynamic_codebook_matches_reference():
@@ -512,6 +559,10 @@ def test_standalone_optimizer_codec_compatibility_matrix():
     scanned_fallback = {"stack": jnp.ones((32, 4, 4), dtype=jnp.float32)}
     sk_fb = tx_kron_scan.init(scanned_fallback)
     assert not isinstance(sk_fb[0].mu["stack"], EncodedStateLeaf)
+    flat = Blockwise8Codec(block_size=32, min_size=0)
+    for stack, expected in ((scanned_params, True), (scanned_fallback, False)):
+        leaf = flat.init_leaf(stack["stack"], role="mu", forbidden_axes=(0,))
+        assert isinstance(leaf, EncodedStateLeaf) is expected
 
 
 def test_state_quantization_config_roundtrip_fallback_migration_and_checkpoint(
@@ -731,11 +782,14 @@ def test_state_quantization_config_roundtrip_fallback_migration_and_checkpoint(
     assert mu_migrated["w"].codec_id == "split"
 
 
-def test_checkpoint_tree_preserves_metadata_value_key_and_strict_bool_vs_int():
-    """Ensure _schema_without_scalar_values does not strip 'value' inside metadata
-    and match_tree_schema treats 1 != True strictly."""
+def test_registered_parameter_tree_validates_nested_codec_role_and_typed_metadata():
     from auxinax.finetune._checkpoint_tree import describe_tree, match_tree_schema
     from auxinax.finetune.array_storage import _schema_without_scalar_values
+
+    @jax.tree_util.register_dataclass
+    @dataclass(frozen=True)
+    class Layer:
+        weight: EncodedStateLeaf
 
     leaf_int = EncodedStateLeaf(
         buffers=(jnp.zeros((4,), jnp.int8),),
@@ -744,19 +798,16 @@ def test_checkpoint_tree_preserves_metadata_value_key_and_strict_bool_vs_int():
         logical_shape=(4,),
         metadata_items=(("flag", 1), ("value", 42)),
     )
-    leaf_bool = EncodedStateLeaf(
-        buffers=(jnp.zeros((4,), jnp.int8),),
-        codec_id="custom",
-        role="mu",
-        logical_shape=(4,),
-        metadata_items=(("flag", True), ("value", 42)),
-    )
-    schema_int, _ = describe_tree(leaf_int)
-    schema_bool, _ = describe_tree(leaf_bool)
-    assert schema_int["metadata"]["value"] == 42
-    assert _schema_without_scalar_values(schema_int)["metadata"]["value"] == 42
-    with pytest.raises(ValueError, match="schema mismatch"):
-        match_tree_schema(schema_int, schema_bool)
+    schema, _ = describe_tree(Layer(leaf_int))
+    child = _schema_without_scalar_values(schema)["children"][0]
+    assert child["metadata"]["value"] == 42
+    for changed in (
+        replace(leaf_int, metadata_items=(("flag", True), ("value", 42))),
+        replace(leaf_int, role="nu"),
+    ):
+        other, _ = describe_tree(Layer(changed))
+        with pytest.raises(ValueError, match="schema mismatch"):
+            match_tree_schema(schema, other)
 
 
 @pytest.mark.parametrize("role", ["mu", "nu"])

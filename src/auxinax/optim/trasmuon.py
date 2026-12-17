@@ -6,15 +6,20 @@ to a global RMS target, and damps high-energy columns with a trust-region clip.
 Non-matrix leaves are routed to AdamW by the public ``trasmuon`` helper.
 """
 
+import math
 from collections.abc import Callable
+from numbers import Real
 from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
 import optax
-from optax._src import numerics
 
-from auxinax.optim._tensor_factors import auto_partition_matrix_update
+from auxinax.optim._tensor_factors import (
+    auto_partition_matrix_update,
+    factor_sharding,
+    validate_dimension,
+)
 from auxinax.optim.adam import adamw
 from auxinax.optim.codecs import MomentStorage, _resolve_moment_storage
 from auxinax.optim.dimension_numbers import (
@@ -27,24 +32,23 @@ from auxinax.optim.dimension_numbers import (
     _resolve_update_dimension_numbers,
     _validate_matrix_operand,
 )
-from auxinax.optim.muon import (
-    MuonDimensionNumbers,
-)
 from auxinax.optim.orthogonalization import (
-    MUON_NS_COEFFS,
     MuonNsCoeffs,
     MuonPreconditioning,
-    orthogonalize_via_newton_schulz,
+    quintic_newton_schulz,
     resolve_ns_coeffs,
 )
 from auxinax.utils import (
     MomentumAccumulator,
+    _add_decayed_weights,
     _fresh_prng_key,
     _has_nonzero_or_scheduled,
     _init_first_moment_tree,
     _is_aux_leaf,
     _prepare_first_moment_runtime,
     _require_trainable_tree,
+    _resolve_scalar,
+    _scaled_array_l2_norm,
     _unzip_leaf_tuple_tree,
     _validate_beta_static_scalar,
     _validate_nonnegative_static_scalar,
@@ -58,84 +62,94 @@ class ScaleByTrasMuonState(NamedTuple):
     count: jax.Array
     mu: optax.Updates
     v_row: optax.Updates
-    energy_ref: optax.Updates
+    # Store sqrt(reference energy / rows) to cover the full FP32 input range.
+    energy_rms: optax.Updates
     clip_ema: optax.Updates
-    clip_last: optax.Updates
+    clip_average: optax.Updates
+    lr_squared_sum: jax.Array
     key: jax.Array | None
 
 
-def _stat_shapes(
-    param: Any,
-    dim_nums: MatrixDimensionNumbers | None,
-) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]] | None:
+def _initial_stats(param, dim_nums, min_columns, averaging):
     if _is_aux_leaf(param) or dim_nums is None:
-        return None
-    reshape_fn, _ = _compute_matrix_reshape(param, dim_nums)
-    matrix = reshape_fn(param)
-    return (
-        (*matrix.shape[:-1], 1),
-        (*matrix.shape[:-2], 1, 1),
-        (*matrix.shape[:-2], 1, matrix.shape[-1]),
+        return (param,) * 4
+    reshape, _ = _compute_matrix_reshape(param, dim_nums)
+    matrix = reshape(param)
+    batch, rows, cols = matrix.shape
+    v_row = jnp.zeros(
+        (batch, rows, 1), jnp.float32, device=factor_sharding(matrix, 0, 1, None)
+    )
+    if cols < min_columns:
+        return v_row, None, None, None
+    energy_rms = jnp.zeros(
+        (batch, 1, 1), jnp.float32, device=factor_sharding(matrix, 0, None, None)
+    )
+    clip = jnp.ones(
+        (batch, 1, cols), jnp.float32, device=factor_sharding(matrix, 0, None, 2)
+    )
+    return v_row, energy_rms, clip, jnp.ones_like(clip) if averaging else None
+
+
+def _column_clip(
+    matrix,
+    energy_rms,
+    clip_ema,
+    clip_average,
+    *,
+    energy_beta,
+    clip_alpha,
+    trigger,
+    clip_min,
+    clip_beta,
+    mix,
+    average_weights,
+    refresh,
+    count,
+):
+    """Update the robust reference each step and the gate only on refreshes."""
+    rows, cols = matrix.shape[-2:]
+    # Normalize per column. A single extreme value must not erase the other
+    # columns when computing the reference or silently bias the lower median.
+    norm, scale = _scaled_array_l2_norm(matrix, axis=-2, keepdims=True)
+    rms = (norm / math.sqrt(rows)) / scale
+    mid = (cols - 1) // 2
+    current = jnp.sort(rms, axis=-1)[..., mid : mid + 1]
+
+    # Only the reduced columns need enough exponent range to square an FP32
+    # amplitude. The trigger controls eligibility, not the strength of the gate.
+    with jax.enable_x64(True):
+        previous = jnp.square(energy_rms.astype(jnp.float64))
+        median = jnp.square(current.astype(jnp.float64))
+        reference = jnp.where(
+            count == 1, median, energy_beta * previous + (1 - energy_beta) * median
+        )
+        energy_rms = jnp.sqrt(reference).astype(jnp.float32)
+        ratio = jnp.square(rms.astype(jnp.float64)) / (reference + 1e-12 / rows)
+        log_ratio = jnp.log1p(ratio).astype(jnp.float32)
+        active = ratio > trigger
+    damped = jnp.clip(1 / (1 + clip_alpha * log_ratio), clip_min, 1)
+    raw = jnp.where(active, damped, 1)
+    next_ema = jnp.where(
+        refresh, clip_beta * clip_ema + (1 - clip_beta) * raw, clip_ema
     )
 
-
-def _zeros_for_v_row(
-    param: Any,
-    dim_nums: MatrixDimensionNumbers | None,
-    dtype: jax.typing.DTypeLike,
-) -> Any:
-    shapes = _stat_shapes(param, dim_nums)
-    if shapes is None:
-        return param
-    return jnp.zeros(shapes[0], dtype=dtype)
-
-
-def _zeros_for_energy_ref(
-    param: Any,
-    dim_nums: MatrixDimensionNumbers | None,
-    dtype: jax.typing.DTypeLike,
-) -> Any:
-    shapes = _stat_shapes(param, dim_nums)
-    if shapes is None:
-        return param
-    return jnp.zeros(shapes[1], dtype=dtype)
-
-
-def _ones_for_clip(
-    param: Any,
-    dim_nums: MatrixDimensionNumbers | None,
-    dtype: jax.typing.DTypeLike,
-) -> Any:
-    shapes = _stat_shapes(param, dim_nums)
-    if shapes is None:
-        return param
-    return jnp.ones(shapes[2], dtype=dtype)
-
-
-def _orthogonalize_muon(
-    x: jax.Array,
-    ns_iters: int,
-    eps: jax.typing.ArrayLike,
-    ns_coeffs: jax.Array,
-    preconditioning: MuonPreconditioning,
-) -> jax.Array:
-    return orthogonalize_via_newton_schulz(
-        x,
-        ns_coeffs,
-        ns_steps=ns_iters,
-        preconditioning=preconditioning,
-        eps=eps,
-        dimension_numbers=MuonDimensionNumbers(reduction_axis=-2, output_axis=-1),
-    )
+    if clip_average is None:
+        return next_ema, energy_rms, next_ema, None
+    # History averages the previously applied clip with squared learning-rate
+    # weights. Reconstruct it from the two components to save one column buffer.
+    previous_clip = (1 - mix) * clip_ema + mix * clip_average
+    old, new = average_weights
+    average = old * clip_average + new * previous_clip
+    return (1 - mix) * next_ema + mix * average, energy_rms, next_ema, average
 
 
 def _trasmuon_leaf_update(
     mu: Any,
     dim_nums: MatrixDimensionNumbers | None,
     v_row: Any,
-    energy_ref: Any,
+    energy_rms: Any,
     clip_ema: Any,
-    clip_last: Any,
+    clip_average: Any,
     count: jax.Array,
     *,
     beta2: jax.typing.ArrayLike,
@@ -148,81 +162,43 @@ def _trasmuon_leaf_update(
     energy_beta: jax.typing.ArrayLike,
     clip_min: jax.typing.ArrayLike,
     trigger: jax.typing.ArrayLike,
-    update_period: int,
-    warmup_steps: int,
+    refresh: jax.Array,
+    average_weights: tuple[jax.Array, jax.Array],
+    rms_constant: jax.typing.ArrayLike,
     mix: jax.typing.ArrayLike,
 ) -> tuple[Any, Any, Any, Any, Any]:
     if _is_aux_leaf(mu) or dim_nums is None:
-        return mu, v_row, energy_ref, clip_ema, clip_last
-    _validate_matrix_operand(mu, dim_nums, "scale_by_trasmuon")
-    if mu.ndim < 2:
-        raise ValueError(
-            f"TrasMuon optimized parameters must have rank >= 2, got {mu.ndim=}."
-        )
-
+        return mu, v_row, energy_rms, clip_ema, clip_average
     reshape_fn, inverse_fn = _compute_matrix_reshape(mu, dim_nums)
     matrix = reshape_fn(mu).astype(jnp.float32)
-    eps32 = jnp.asarray(eps, dtype=jnp.float32)
-
-    ortho = _orthogonalize_muon(matrix, ns_iters, eps32, ns_coeffs, preconditioning)
-    beta2_32 = jnp.asarray(beta2, dtype=jnp.float32)
-    v_row_new = beta2_32 * v_row.astype(jnp.float32) + (1.0 - beta2_32) * jnp.mean(
-        numerics.abs_sq(ortho), axis=-1, keepdims=True
+    ortho = quintic_newton_schulz(
+        matrix, ns_coeffs, ns_steps=ns_iters, preconditioning=preconditioning, eps=eps
     )
-    base_direction = ortho / jnp.sqrt(v_row_new + eps32)
-
-    rows = matrix.shape[-2]
-    cols = matrix.shape[-1]
-    target_norm = jnp.sqrt(jnp.asarray(rows * cols, dtype=jnp.float32))
-    direction_norm = jnp.linalg.norm(base_direction, axis=(-2, -1), keepdims=True)
-    calibrated_direction = base_direction * (target_norm / (direction_norm + eps32))
-
-    energy = jnp.sum(numerics.abs_sq(matrix), axis=-2, keepdims=True)
-    energy_cur = jnp.median(energy, axis=-1, keepdims=True)
-    energy_beta32 = jnp.asarray(energy_beta, dtype=jnp.float32)
-    energy_ref_new = jnp.where(
-        count <= 1,
-        energy_cur,
-        energy_beta32 * energy_ref.astype(jnp.float32)
-        + (1.0 - energy_beta32) * energy_cur,
+    v_row = beta2 * v_row + (1 - beta2) * jnp.mean(
+        jnp.square(ortho), axis=-1, keepdims=True
     )
-
-    trigger32 = jnp.asarray(trigger, dtype=jnp.float32)
-    ratio = energy / (energy_ref_new + eps32)
-    active_ratio = jnp.maximum(ratio / jnp.maximum(trigger32, eps32), 1.0)
-    clip_raw = jnp.where(
-        ratio <= trigger32,
-        jnp.ones_like(ratio),
-        1.0 / (1.0 + jnp.asarray(clip_alpha, jnp.float32) * jnp.log1p(active_ratio)),
-    )
-    clip_raw = jnp.clip(clip_raw, jnp.asarray(clip_min, jnp.float32), 1.0)
-
-    clip_beta32 = jnp.asarray(clip_beta, dtype=jnp.float32)
-    clip_ema_new = (
-        clip_beta32 * clip_ema.astype(jnp.float32) + (1.0 - clip_beta32) * clip_raw
-    )
-
-    period = max(1, int(update_period))
-    past_warmup = count > jnp.asarray(warmup_steps, dtype=count.dtype)
-    period_step = jnp.equal(
-        jnp.mod(count - jnp.asarray(warmup_steps, dtype=count.dtype), period), 0
-    )
-    update_clip = jnp.logical_and(past_warmup, period_step)
-    clip_candidate = (1.0 - jnp.asarray(mix, dtype=jnp.float32)) * clip_last.astype(
-        jnp.float32
-    ) + jnp.asarray(mix, dtype=jnp.float32) * clip_ema_new
-    clip_last_new = jnp.where(
-        update_clip, clip_candidate, clip_last.astype(jnp.float32)
-    )
-    clipped_direction = calibrated_direction * clip_last_new
-
-    return (
-        inverse_fn(clipped_direction).astype(mu.dtype),
-        v_row_new,
-        energy_ref_new,
-        clip_ema_new,
-        clip_last_new,
-    )
+    direction = ortho / (jnp.sqrt(v_row) + eps)
+    target = rms_constant * math.sqrt(matrix.shape[-2] * matrix.shape[-1])
+    norm = jnp.linalg.norm(direction, axis=(-2, -1), keepdims=True)
+    direction = direction * (target / (norm + 1e-12))
+    if energy_rms is not None:
+        clip, energy_rms, clip_ema, clip_average = _column_clip(
+            matrix,
+            energy_rms,
+            clip_ema,
+            clip_average,
+            energy_beta=energy_beta,
+            clip_alpha=clip_alpha,
+            trigger=trigger,
+            clip_min=clip_min,
+            clip_beta=clip_beta,
+            mix=mix,
+            average_weights=average_weights,
+            refresh=refresh,
+            count=count,
+        )
+        direction = direction * clip
+    return inverse_fn(direction), v_row, energy_rms, clip_ema, clip_average
 
 
 def scale_by_trasmuon(
@@ -230,16 +206,19 @@ def scale_by_trasmuon(
     beta2: jax.typing.ArrayLike = 0.95,
     eps: jax.typing.ArrayLike = 1e-8,
     ns_iters: int = 5,
-    ns_coeffs: MuonNsCoeffs = MUON_NS_COEFFS,
+    ns_coeffs: MuonNsCoeffs = "dion",
     *,
     clip_alpha: jax.typing.ArrayLike = 1.0,
-    energy_beta: jax.typing.ArrayLike = 0.95,
+    energy_beta: jax.typing.ArrayLike = 0.99,
     clip_beta: jax.typing.ArrayLike = 0.9,
-    clip_min: jax.typing.ArrayLike = 0.1,
-    trigger: jax.typing.ArrayLike = 1.0,
-    update_period: int = 1,
+    clip_min: jax.typing.ArrayLike = 0.7,
+    trigger: jax.typing.ArrayLike = 3.0,
+    min_columns: int = 8,
+    update_period: int = 4,
     warmup_steps: int = 0,
-    mix: jax.typing.ArrayLike = 1.0,
+    mix: jax.typing.ArrayLike = 0.3,
+    rms_constant: jax.typing.ArrayLike = 0.2,
+    averaging_lr: optax.ScalarOrSchedule = 1.0,
     preconditioning: MuonPreconditioning = "frobenius",
     momentum_accumulator: MomentumAccumulator = "ema",
     mu_dtype: MomentStorage = None,
@@ -250,32 +229,30 @@ def scale_by_trasmuon(
 
     The returned updates are positive descent directions. Compose with
     ``optax.scale_by_learning_rate`` or use ``trasmuon`` for a complete
-    optimizer with AdamW fallback.
+    optimizer with AdamW fallback. ``averaging_lr`` only weights the history
+    of past column multipliers. Pass the training rate or schedule to match
+    the reference denominator, especially for rates near 1e-6 and smaller.
+    Set ``mix=0`` to keep only the exponential average.
     """
-    if ns_iters < 1:
-        raise ValueError(f"ns_iters must be >= 1, got {ns_iters}")
-    if update_period < 1:
-        raise ValueError(f"update_period must be >= 1, got {update_period}")
-    if warmup_steps < 0:
-        raise ValueError(f"warmup_steps must be nonnegative, got {warmup_steps}")
+    validate_dimension("ns_iters", ns_iters)
+    validate_dimension("min_columns", min_columns)
+    validate_dimension("update_period", update_period)
+    validate_dimension("warmup_steps", warmup_steps, minimum=0)
+    _validate_positive_static_scalar("rms_constant", rms_constant)
+    if not callable(averaging_lr):
+        _validate_nonnegative_static_scalar("averaging_lr", averaging_lr)
     _validate_beta_static_scalar("beta1", beta1)
     _validate_beta_static_scalar("beta2", beta2)
     _validate_positive_static_scalar("eps", eps)
     _validate_nonnegative_static_scalar("clip_alpha", clip_alpha)
-    _validate_nonnegative_static_scalar("energy_beta", energy_beta)
-    if isinstance(energy_beta, (int, float)) and energy_beta >= 1.0:
-        raise ValueError(f"energy_beta must be in [0, 1), got {energy_beta!r}.")
-    _validate_nonnegative_static_scalar("clip_beta", clip_beta)
-    if isinstance(clip_beta, (int, float)) and clip_beta >= 1.0:
-        raise ValueError(f"clip_beta must be in [0, 1), got {clip_beta!r}.")
-    _validate_nonnegative_static_scalar("clip_min", clip_min)
-    if isinstance(clip_min, (int, float)) and clip_min > 1.0:
-        raise ValueError(f"clip_min must be <= 1, got {clip_min!r}.")
+    _validate_beta_static_scalar("energy_beta", energy_beta)
+    _validate_beta_static_scalar("clip_beta", clip_beta)
     _validate_positive_static_scalar("trigger", trigger)
-    _validate_nonnegative_static_scalar("mix", mix)
-    if isinstance(mix, (int, float)) and mix > 1.0:
-        raise ValueError(f"mix must be <= 1, got {mix!r}.")
+    for name, value in (("clip_min", clip_min), ("mix", mix)):
+        if isinstance(value, Real) and not 0 <= float(value) <= 1:
+            raise ValueError(f"{name} must be in [0, 1], got {value!r}.")
 
+    averaging = not isinstance(mix, Real) or mix != 0
     resolved_mu_storage = _resolve_moment_storage(
         mu_dtype,
         allow_ema_codec=(momentum_accumulator == "ema"),
@@ -290,33 +267,23 @@ def scale_by_trasmuon(
         _require_trainable_tree(params, caller="scale_by_trasmuon")
         state_key = _fresh_prng_key(key)
         dim_nums = resolve_dim_nums(params)
+        stats = jax.tree.map(
+            lambda p, d: _initial_stats(p, d, min_columns, averaging),
+            params,
+            dim_nums,
+            is_leaf=_is_dimension_numbers_leaf,
+        )
+        v_row, energy_rms, clip_ema, clip_average = _unzip_leaf_tuple_tree(
+            stats, 4, like=params, is_leaf=_is_dimension_numbers_leaf
+        )
         return ScaleByTrasMuonState(
             count=jnp.zeros([], jnp.int32),
             mu=_init_first_moment_tree(params, resolved_mu_storage),
-            v_row=jax.tree.map(
-                lambda p, d: _zeros_for_v_row(p, d, jnp.float32),
-                params,
-                dim_nums,
-                is_leaf=_is_dimension_numbers_leaf,
-            ),
-            energy_ref=jax.tree.map(
-                lambda p, d: _zeros_for_energy_ref(p, d, jnp.float32),
-                params,
-                dim_nums,
-                is_leaf=_is_dimension_numbers_leaf,
-            ),
-            clip_ema=jax.tree.map(
-                lambda p, d: _ones_for_clip(p, d, jnp.float32),
-                params,
-                dim_nums,
-                is_leaf=_is_dimension_numbers_leaf,
-            ),
-            clip_last=jax.tree.map(
-                lambda p, d: _ones_for_clip(p, d, jnp.float32),
-                params,
-                dim_nums,
-                is_leaf=_is_dimension_numbers_leaf,
-            ),
+            v_row=v_row,
+            energy_rms=energy_rms,
+            clip_ema=clip_ema,
+            clip_average=clip_average,
+            lr_squared_sum=jnp.float32(0),
             key=state_key,
         )
 
@@ -345,11 +312,23 @@ def scale_by_trasmuon(
             nesterov=False,
             bias_correction=False,
             momentum_accumulator=momentum_accumulator,
-            keep_mu_f32=False,
         )
         mu = runtime.direction
         count_inc = runtime.count
 
+        active = count_inc > warmup_steps
+        refresh = active & ((count_inc == 1) | (count_inc % update_period == 0))
+        lr_squared_sum = state.lr_squared_sum
+        average_weights = (jnp.float32(1), jnp.float32(0))
+        if averaging:
+            lr = jnp.float32(_resolve_scalar(averaging_lr, state.count))
+            weight = jnp.where(active, jnp.square(lr), 0)
+            lr_squared_sum = lr_squared_sum + weight
+            # Upstream adds epsilon to the cumulative denominator. The initial
+            # all-ones gate contributes no numerator until the first nonzero LR.
+            fraction = weight / (lr_squared_sum + 1e-12)
+            first = (state.lr_squared_sum == 0) & (weight > 0)
+            average_weights = (jnp.where(first, 0, 1 - fraction), fraction)
         resolved_ns_coeffs = resolve_ns_coeffs(ns_coeffs, ns_iters)
         tras_result = jax.tree.map(
             lambda m, d, v, e, ce, cl: _trasmuon_leaf_update(
@@ -370,29 +349,33 @@ def scale_by_trasmuon(
                 energy_beta=energy_beta,
                 clip_min=clip_min,
                 trigger=trigger,
-                update_period=update_period,
-                warmup_steps=warmup_steps,
+                refresh=refresh,
+                average_weights=average_weights,
+                rms_constant=rms_constant,
                 mix=mix,
             ),
             mu,
             dim_nums,
             state.v_row,
-            state.energy_ref,
+            state.energy_rms,
             state.clip_ema,
-            state.clip_last,
+            state.clip_average,
             is_leaf=_is_dimension_numbers_leaf,
         )
-        tras_updates, v_row, energy_ref, clip_ema, clip_last = _unzip_leaf_tuple_tree(
-            tras_result, 5, like=mu, is_leaf=_is_dimension_numbers_leaf
+        tras_updates, v_row, energy_rms, clip_ema, clip_average = (
+            _unzip_leaf_tuple_tree(
+                tras_result, 5, like=mu, is_leaf=_is_dimension_numbers_leaf
+            )
         )
 
         return tras_updates, ScaleByTrasMuonState(
             count=count_inc,
             mu=runtime.mu_stored,
             v_row=v_row,
-            energy_ref=energy_ref,
+            energy_rms=energy_rms,
             clip_ema=clip_ema,
-            clip_last=clip_last,
+            clip_average=clip_average,
+            lr_squared_sum=lr_squared_sum,
             key=runtime.key,
         )
 
@@ -407,16 +390,18 @@ def trasmuon(
     weight_decay: optax.ScalarOrSchedule = 0.0,
     weight_decay_mask: Any | Callable[[optax.Params], Any] | None = None,
     ns_iters: int = 5,
-    ns_coeffs: MuonNsCoeffs = MUON_NS_COEFFS,
+    ns_coeffs: MuonNsCoeffs = "dion",
     *,
     clip_alpha: jax.typing.ArrayLike = 1.0,
-    energy_beta: jax.typing.ArrayLike = 0.95,
+    energy_beta: jax.typing.ArrayLike = 0.99,
     clip_beta: jax.typing.ArrayLike = 0.9,
-    clip_min: jax.typing.ArrayLike = 0.1,
-    trigger: jax.typing.ArrayLike = 1.0,
-    update_period: int = 1,
+    clip_min: jax.typing.ArrayLike = 0.7,
+    trigger: jax.typing.ArrayLike = 3.0,
+    min_columns: int = 8,
+    update_period: int = 4,
     warmup_steps: int = 0,
-    mix: jax.typing.ArrayLike = 1.0,
+    mix: jax.typing.ArrayLike = 0.3,
+    rms_constant: jax.typing.ArrayLike = 0.2,
     preconditioning: MuonPreconditioning = "frobenius",
     momentum_accumulator: MomentumAccumulator = "ema",
     mu_dtype: MomentStorage = None,
@@ -430,7 +415,13 @@ def trasmuon(
     key: jax.Array | None = None,
     adam_nesterov: bool = False,
 ) -> optax.GradientTransformation:
-    """TrasMuon optimizer with automatic matrix/AdamW partitioning."""
+    """TrasMuon with RMS calibration and AdamW fallback for nonmatrix leaves.
+
+    Follow Cheng et al.'s reference profile on matrix momentum. The gate
+    uses the lower median energy for matrices with at least ``min_columns``.
+    Refresh on step one and on multiples of ``update_period`` after warmup.
+    ``mix`` weights past gates averaged with the squared learning rate.
+    """
     if adam_learning_rate is None:
         adam_learning_rate = learning_rate
     effective_adam_weight_decay = (
@@ -455,6 +446,9 @@ def trasmuon(
             clip_beta=clip_beta,
             clip_min=clip_min,
             trigger=trigger,
+            min_columns=min_columns,
+            rms_constant=rms_constant,
+            averaging_lr=learning_rate,
             update_period=update_period,
             warmup_steps=warmup_steps,
             mix=mix,
@@ -467,7 +461,7 @@ def trasmuon(
     ]
     if _has_nonzero_or_scheduled(weight_decay):
         trasmuon_components.append(
-            optax.add_decayed_weights(weight_decay, weight_decay_mask)
+            _add_decayed_weights(weight_decay, weight_decay_mask)
         )
     trasmuon_components.append(optax.scale_by_learning_rate(learning_rate))
 

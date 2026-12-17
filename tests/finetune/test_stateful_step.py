@@ -9,22 +9,7 @@ import pytest
 
 import auxinax.finetune as axft
 
-from .helpers import assert_rng_equal, assert_tree_allclose, tiny_plan
-
-
-def _bundle(plan, precision):
-    return axft.compile_optimizer(
-        plan,
-        optimizer=axft.OptimizerConfig(
-            base_lr=1e-3,
-            weight_decay=0.0,
-            b1=0.0,
-            b2=0.0,
-        ),
-        schedule=axft.ScheduleConfig(kind="constant", total_steps=10),
-        gradient_policy=axft.GradientPolicy(clip_global_norm=None),
-        precision=precision,
-    )
+from .helpers import assert_tree_allclose, precision_bundle, tiny_plan
 
 
 def _loss_with_state(model, model_state, key):
@@ -66,7 +51,7 @@ def _aggregate_updates(old_state, proposed_state):
 def test_stateful_step_commits_model_state_and_advances_rng_on_success():
     plan = tiny_plan()
     precision = axft.PrecisionConfig(master_params="always")
-    bundle = _bundle(plan, precision)
+    bundle = precision_bundle(plan, precision)
     master = axft.make_master_params(plan.trainable, precision)
     state = bundle.init(master)
     model_state = {"updates": jnp.asarray(0, dtype=jnp.int32)}
@@ -103,7 +88,7 @@ def test_stateful_step_skips_state_and_rng_on_nonfinite_update():
         loss_scale="dynamic",
         static_loss_scale=8.0,
     )
-    bundle = _bundle(plan, precision)
+    bundle = precision_bundle(plan, precision)
     master = axft.make_master_params(plan.trainable, precision)
     state = bundle.init(master)
     model_state = {"updates": jnp.asarray(0, dtype=jnp.int32)}
@@ -132,12 +117,12 @@ def test_stateful_step_skips_state_and_rng_on_nonfinite_update():
     assert_tree_allclose(visible, plan.trainable)
     assert_tree_allclose(new_master, master)
     assert_tree_allclose(new_state, state)
-    assert_rng_equal(rng_after, rng)
+    assert_tree_allclose(rng_after, rng)
 
 
 def test_stateful_step_rejects_aggregate_policy_without_hook():
     plan = tiny_plan()
-    bundle = _bundle(plan, axft.PrecisionConfig())
+    bundle = precision_bundle(plan, axft.PrecisionConfig())
 
     with pytest.raises(NotImplementedError, match="aggregation hook"):
         axft.make_stateful_loss_scaled_master_update_step(
@@ -151,7 +136,7 @@ def test_stateful_step_rejects_aggregate_policy_without_hook():
 def test_stateful_step_aggregate_policy_commits_via_hook():
     plan = tiny_plan()
     precision = axft.PrecisionConfig(master_params="always")
-    bundle = _bundle(plan, precision)
+    bundle = precision_bundle(plan, precision)
     master = axft.make_master_params(plan.trainable, precision)
     state = bundle.init(master)
     model_state = {"updates": jnp.asarray(5, dtype=jnp.int32)}
@@ -181,7 +166,7 @@ def test_stateful_step_aggregate_policy_commits_via_hook():
 def test_stateful_step_aggregate_policy_withholds_nonfinite_hook_result():
     plan = tiny_plan()
     precision = axft.PrecisionConfig(master_params="always")
-    bundle = _bundle(plan, precision)
+    bundle = precision_bundle(plan, precision)
     master = axft.make_master_params(plan.trainable, precision)
     state = bundle.init(master)
     model_state = {"updates": jnp.asarray(5, dtype=jnp.int32)}
@@ -215,7 +200,7 @@ def test_finetune_step_state_initializes_master_loss_scale_accumulators_and_rng(
         loss_scale="static",
         static_loss_scale=16.0,
     )
-    bundle = _bundle(plan, precision)
+    bundle = precision_bundle(plan, precision)
 
     state = axft.init_finetune_step_state(
         bundle,
@@ -245,7 +230,7 @@ def test_finetune_step_state_initializes_master_loss_scale_accumulators_and_rng(
 def test_finetune_update_step_advances_success_counters_and_commits_state():
     plan = tiny_plan()
     precision = axft.PrecisionConfig(master_params="always")
-    bundle = _bundle(plan, precision)
+    bundle = precision_bundle(plan, precision)
     step_state = axft.init_finetune_step_state(
         bundle,
         plan.trainable,
@@ -279,7 +264,7 @@ def test_finetune_update_step_skips_success_counters_on_nonfinite_update():
         loss_scale="dynamic",
         static_loss_scale=8.0,
     )
-    bundle = _bundle(plan, precision)
+    bundle = precision_bundle(plan, precision)
     step_state = axft.init_finetune_step_state(
         bundle,
         plan.trainable,
@@ -309,7 +294,7 @@ def test_finetune_update_step_skips_success_counters_on_nonfinite_update():
     assert_tree_allclose(visible, plan.trainable)
     assert_tree_allclose(step_state.master_params, old_master)
     assert_tree_allclose(step_state.optimizer_state, old_optimizer_state)
-    assert_rng_equal(step_state.rng, old_rng)
+    assert_tree_allclose(step_state.rng, old_rng)
 
 
 def test_gradient_cast_overflow_rolls_back_then_accepts_next_step():
@@ -353,7 +338,7 @@ def test_gradient_cast_overflow_rolls_back_then_accepts_next_step():
     assert_tree_allclose(rejected_params, plan.trainable)
     assert_tree_allclose(rejected.optimizer_state, initial.optimizer_state)
     assert rejected.model_state["updates"] == 0
-    assert_rng_equal(rejected.rng, initial.rng)
+    assert_tree_allclose(rejected.rng, initial.rng)
     assert rejected.counters.attempted_update == 1
     assert rejected.counters.successful_update == 0
     assert rejected.counters.schedule_step == 0
@@ -378,7 +363,7 @@ def test_gradient_cast_overflow_rolls_back_then_accepts_next_step():
 def test_jitted_stateful_step_rejects_gradient_cast_overflow():
     plan = tiny_plan()
     precision = axft.PrecisionConfig(gradient_dtype=jnp.float16)
-    bundle = _bundle(plan, precision)
+    bundle = precision_bundle(plan, precision)
     step = jax.jit(
         axft.make_stateful_loss_scaled_master_update_step(
             plan,
@@ -413,7 +398,7 @@ def test_equinox_state_is_preserved_for_forward_rollback():
         1, axis_name="batch", mode="batch"
     )
     plan = tiny_plan()
-    bundle = _bundle(plan, axft.PrecisionConfig())
+    bundle = precision_bundle(plan, axft.PrecisionConfig())
 
     def loss(model, model_state, key, factor):
         del key
@@ -534,7 +519,7 @@ def test_rng_streams_quantization_derivation_and_pass_quantization_key_contracts
     np.testing.assert_array_equal(rng.quantization, ref_quant)
 
     plan = tiny_plan()
-    bundle = _bundle(plan, axft.PrecisionConfig())
+    bundle = precision_bundle(plan, axft.PrecisionConfig())
 
     # pass_quantization_key=False leaves rng.quantization unchanged and info.quantization_key None.
     step_off = axft.make_finetune_update_step(_loss_with_state, bundle)
@@ -916,7 +901,7 @@ def test_leaf_state_aggregator_globs_flattened_keys_and_freeze_horizon():
 
     # steps == 1 bypasses reduce_window and calls commit_step directly.
     plan = tiny_plan()
-    b1 = _bundle(plan, axft.PrecisionConfig())
+    b1 = precision_bundle(plan, axft.PrecisionConfig())
     agg_ema = axft.make_leaf_state_aggregator(rules={"v": ("ema", 0.5)})
     step1 = axft.make_finetune_update_step(
         lambda m, ms, k: (jnp.sum(m["head"]["w"] ** 2), {"v": jnp.asarray(10.0)}),
@@ -950,7 +935,7 @@ def test_leaf_state_aggregator_globs_flattened_keys_and_freeze_horizon():
 
 def test_leaf_state_aggregator_validation_and_loss_bundle_integration():
     plan = tiny_plan()
-    b1 = _bundle(plan, axft.PrecisionConfig())
+    b1 = precision_bundle(plan, axft.PrecisionConfig())
     acc_bundle = _accumulating_bundle(plan)
     agg_ema = axft.make_leaf_state_aggregator(rules={"v": ("ema", 0.5)})
 
@@ -1261,9 +1246,13 @@ def test_frozen_group_nan_gradient_rolls_back_accumulated_model_state_without_bi
     p = plan.trainable
     for ov, inj in ((10.0, False), (20.0, True), (30.0, False), (40.0, False)):
         p, st, info = step(p, st, plan.frozen, jnp.asarray(ov), jnp.asarray(inj))
-    # Even though freeze_groups isolates the frozen NaN at the boundary, the rejected
-    # microbatch tainted the model-state window and must roll back rather than commit a biased mean.
+    # A frozen scale must not hide a failed microbatch from the optimizer
+    # while the corresponding observer window rolls back.
     assert not bool(info.all_finite)
+    assert not bool(info.update_applied)
+    assert int(st.counters.successful_update) == 0
+    assert int(st.counters.attempted_update) == 1
+    assert_tree_allclose(p, plan.trainable)
     np.testing.assert_allclose(st.model_state["running"], 0.0)
     assert bool(st.accumulation.all_finite)
     assert not bool(st.accumulation.pending_model_state_valid)

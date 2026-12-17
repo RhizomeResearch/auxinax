@@ -45,8 +45,8 @@ while organizing plan-based fine-tuning and third-party adapters into dedicated 
     `[utils.py:_AUXINAX_SKIP_FILE_PREFIXES]`.
 - Internal Leaf Storage & Split-Precision Primitives (`[_storage.py]`):
   - `_needs_bf16_stochastic_key`, `_elementwise_threefry_u32`, `_elementwise_uniform_f32`, `_stochastic_round_bf16`,
-    `_store_float_leaf`, `_widen_bf16_exact`, `_half_shifted_log_ulp`, `_exp2_int32`, `_scale_up_daz_safe`,
-    `split_bf16_int8_encode`, `split_bf16_int8_decode`, `split_bf16_int8_add_update`.
+    `_store_float_leaf`, `_widen_bf16_exact`, `_half_shifted_log_ulp`, `_exp2_int32`, `split_bf16_int8_encode`,
+    `split_bf16_int8_decode`, `split_bf16_int8_add_update`.
 - Subpackages:
   - [`finetune`](./finetune/EGM.md): Plan validation, parameter-group rules, recipes, optimizer/step compilation, paired
     adapter methods, AdaLoRA, Flora microbatch accumulation, split-master precision, state codecs, evaluation views,
@@ -97,13 +97,15 @@ while organizing plan-based fine-tuning and third-party adapters into dedicated 
   unrolled per-leaf trace bloat and XLA GPU `iota_2x32_shape` CSE / `< 12`-round `HorizontalInputFusion` HBM spikes
   while propagating explicit `out_sharding` under `AxisType.Explicit` and remaining bit-exact across 1-device and
   multi-device Auto/Explicit meshes) that preserves infinities and sets the quiet NaN bit (`0x00400000`) so payload-only
-  NaNs never truncate to infinity. Half-shifted ULP `bf16+int8` split storage uses `_widen_bf16_exact`
-  (`uint16 -> uint32 << 16`) to prevent XLA `f32 -> bf16 -> f32` elision, bit-level subnormal normalization
-  (`_scale_up_daz_safe`) during encoding, and branchless pure-integer IEEE-754 sign-magnitude bit-arithmetic
-  (`split_bf16_int8_decode`) so FP32 subnormals (down to `2^-149`) never flush to zero under XLA CPU/GPU DAZ/FTZ while
-  keeping `SplitCodec` rematerializable on GPU; preserves non-finite BF16 sentinels with zero `int8_lo`, and supports
-  deterministic round-half-away-from-zero (`stochastic=False`) or unbiased stochastic residual rounding
-  (`stochastic=True`, requiring `key`).
+  NaNs never truncate to infinity. Split storage encodes the signed FP32 bit distance to the BF16 high word. A carry
+  into a larger normal exponent doubles the spacing, except at the transition from subnormal to minimum normal.
+  `split_bf16_int8_decode` uses integer arithmetic to reconstruct the representable FP32 value even under flush-to-zero.
+  A zero update keeps both halves bit-for-bit, including at a BF16 midpoint. A nonfinite high word has a zero residual.
+  The residual uses deterministic nearest rounding with ties away from zero or unbiased stochastic rounding with an
+  explicit key. The diagnostic helpers `_half_shifted_log_ulp` and `_exp2_int32` report the corresponding spacings.
+- Decoupled weight decay (`[utils.py:_add_decayed_weights]`) supplies a strong FP32 scalar for both constant and
+  scheduled rates. Keep the product with FP16 or BF16 parameters wide before adding the update. Optax owns the mask and
+  schedule state.
 - Prefix-tree and auxiliary-leaf preservation (`[utils.py:apply_updates_prefix]`, `[utils.py:_is_aux_leaf]`,
   `[utils.py:_zeros_like_tree]`, `[utils.py:_cast_state_tree]`, `[utils.py:_tree_inexact_all_finite]`,
   `[utils.py:_select_scalar]`): `None` and `optax.MaskedNode` leaves pass through untouched; `apply_updates_prefix` maps
@@ -119,6 +121,11 @@ while organizing plan-based fine-tuning and third-party adapters into dedicated 
   `replicated_axis_names` (`ValueError`) and strips replicated axes from global norm reductions.
   `_is_single_device_sharding` distinguishes plain device placement from a one-device named mesh across supported JAX
   versions.
+- `_scaled_array_l2_norm` and `_scaled_l2_norm` return the norm in rescaled units and the power-of-two input multiplier.
+  For local shards, reduce the peak before the sum of squares. Normalize in these units before undoing the multiplier.
+  An exact zero norm has zero derivative. Apply the second-moment weight before the last multiply in
+  `_squared_magnitude_f32`. Protect an EMA with equal weights from reassociation that can overflow the unweighted sum.
+  Use `_map_with_keys` for batches of independently keyed draws. RBG uses scalar draws.
 - CUDA-graph-safe conditional skip & Optax counter typing (`[utils.py:_run_if]`, `[utils.py:_safe_increment]`):
   `_run_if` gates expensive conditional work with a 0-or-1-trip `jax.lax.while_loop` (requiring identical input/output
   PyTree structure and dtypes) instead of `jax.lax.cond`; `_safe_increment` wraps `optax.safe_increment` with

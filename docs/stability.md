@@ -42,7 +42,7 @@ require workload-specific validation.
 
 ## Supported Runtime
 
-Auxinax 3.0 requires Python 3.12+, JAX 0.11.1+ and Optax `>=0.2.8,<0.3.0`. Base `import auxinax` loads only `jax` and
+Auxinax 3.0 requires Python 3.12+, JAX 0.11.2+ and Optax `>=0.2.8,<0.3.0`. Base `import auxinax` loads only `jax` and
 `optax`—optional packages (`equinox`, `meristax`, `lignax`) and `auxinax.finetune` / `auxinax.integrations` are never
 imported eagerly. `auxinax.optim.codecs` (including `EncodedStateLeaf`) and its top-level codec re-exports
 (`StateCodec`, `PairedStateCodec`, `CompandedCodec`, `SplitCodec`, `Blockwise8Codec`) are part of the stable 3.x base

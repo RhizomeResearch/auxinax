@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import warnings
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from functools import cache
 from typing import Any, Literal, NamedTuple
 
 import jax
@@ -17,7 +19,7 @@ from auxinax.optim.codecs import (
     _is_encoded_state_leaf,
     tree_state_nbytes,
 )
-from auxinax.optim.muon import MuonState
+from auxinax.optim.psgd import KronState
 from auxinax.schedules.schedulefree import ScheduleFreeState
 from auxinax.utils import _AUXINAX_SKIP_FILE_PREFIXES
 
@@ -25,8 +27,9 @@ from ._checkpoint_tree import _strict_json_equal
 from ._protocols import FineTunePlanProtocol
 from ._state_tree import _format_tokens, _is_state_leaf, _path_leaves, _path_tokens
 from .adapter_optim import AdapterState
-from .builders import _FactorizedAdamWState, compile_optimizer
+from .builders import _SCHEDULE_CLOCK_STATES, _FactorizedAdamWState, compile_optimizer
 from .config import SCHEMA_VERSION, OptimizerBundle
+from .groups import QUANT_PARAM_TERMS
 from .transforms import FreezeGroupsState, GlobalNormClipState
 
 StatePolicy = Literal[
@@ -103,6 +106,7 @@ class OptimizerMigrationReport:
             "schedule_counter_behavior": self.schedule_counter_behavior,
             "clock_behavior": dict(self.clock_behavior),
             "reset_param_leaves": self.reset_param_leaves,
+            "mismatch_reasons": self.mismatch_reasons,
         }
 
     def to_state_transfer_report(self) -> StateTransferReport:
@@ -199,6 +203,8 @@ def reconfigure_optimizer(
     ``continue_optimizer_step_with_new_schedule`` preserves the optimizer's
     algorithm/schedule count, so the new schedule is evaluated at that continued
     optimizer step rather than at zero; wrapper-local clocks restart.
+    New quantizer moments start at age zero. If their Adam clock is shared,
+    its other moments restart as well. See the report for the affected IDs.
     """
 
     _validate_policy(state_policy, counter_policy)
@@ -351,6 +357,7 @@ class _BufferOwner(NamedTuple):
     group: str | None
     shape: tuple[int, ...]
     dtype: Any
+    quantizer_roles: frozenset[str]
 
 
 class _StateLayout:
@@ -358,10 +365,26 @@ class _StateLayout:
 
     def __init__(self, bundle, records):
         self.bundle = bundle
+        optimizer = bundle.optimizer_config
+        self.adam_betas = (
+            bundle.method_config.get("adam_b1", optimizer.b1),
+            optimizer.b2,
+        )
+        self.method = dict(bundle.method_config)
+        if optimizer.name in ("schedule_free_adam", "kron_adam"):
+            # Only separately routed AdamW groups use this setting. Adding one
+            # must not discard the shared Schedule-Free iterate or Kron factors.
+            self.method.pop("adam_b1", None)
         self.records = records
         self.physical = {r.physical_path: key for key, r in records.items()}
         self.indexed = {f"idx:{r.flat_index}": key for key, r in records.items()}
         self.groups = {g.source_label: g.optimizer for g in bundle.report.groups}
+        self.quantizer_roles = {
+            g.source_label: QUANT_PARAM_TERMS.intersection(
+                term.lower() for term in (g.role, *g.tags)
+            )
+            for g in bundle.report.groups
+        }
 
     def split_group(self, path):
         if "attr:inner_states" in path:
@@ -407,6 +430,7 @@ class _StateLayout:
                     label if exact_group else None,
                     record.shape,
                     record.dtype,
+                    self.quantizer_roles[label],
                 )
                 return owner, (token, *tail[length:])
         return None
@@ -431,7 +455,10 @@ def _source_groups(old_layout, new_layout):
     for identity in old_layout.records.keys() & new_layout.records.keys():
         source = old_layout.records[identity].label
         dest = new_layout.records[identity].label
-        if old_layout.groups[source] == new_layout.groups[dest]:
+        if (
+            old_layout.groups[source] == new_layout.groups[dest]
+            and old_layout.quantizer_roles[source] == new_layout.quantizer_roles[dest]
+        ):
             origins.setdefault(dest, set()).add(source)
     return origins
 
@@ -458,6 +485,14 @@ def _strip_freeze_groups_tree(tree: Any, *, normalize_adamw_core: bool = False) 
     return jax.tree.map(_unwrap, tree, is_leaf=_is_special)
 
 
+def _is_group_key(path, owner):
+    return (
+        owner in (KronState, ScaleByAdamState)
+        and path[-1:] == ("attr:key",)
+        and "attr:inner_states" in path
+    )
+
+
 def _walk_storage_with_canonical(
     tree: Any,
 ) -> tuple[
@@ -478,6 +513,32 @@ def _walk_storage_with_canonical(
         parent_type: type,
     ) -> None:
         if _state_leaf_has_storage(node):
+            if parent_type is ScheduleFreeState:
+                # The single Schedule-Free wrapper can move when adding EMA,
+                # accumulation or a guard. Its shared fields move together.
+                canon_tokens = ("schedule_free", raw_tokens[-1])
+            elif (
+                parent_type is KronState
+                or _is_group_key(raw_tokens, parent_type)
+                or _counter_owner(raw_tokens, node) == "optimizer_algorithm_schedule"
+            ):
+                # Wrappers can shift the chain index. Match shared state by
+                # type and retain its path inside the grouped optimizer.
+                start = (
+                    raw_tokens.index("attr:inner_states")
+                    if "attr:inner_states" in raw_tokens
+                    else -1
+                )
+                local = raw_tokens[start:]
+                if (
+                    parent_type is optax.ScaleByScheduleState
+                    and start >= 0
+                    and local[-2].startswith("idx:")
+                ):
+                    # Optional decay shifts the LR transform's chain index.
+                    # Nested partitions still need their own schedule clocks.
+                    local = (*local[:-2], local[-1])
+                canon_tokens = (f"group:{parent_type.__name__}", *local)
             raw_to_leaf[raw_tokens] = node
             raw_to_canonical[raw_tokens] = canon_tokens
             canonical_to_raw[canon_tokens] = raw_tokens
@@ -514,58 +575,60 @@ def _walk_storage_with_canonical(
 
 
 def _extract_global_step_counter(
-    old_state: Any,
+    leaves: Mapping[tuple[str, ...], Any],
+    owner_types: Mapping[tuple[str, ...], type],
+    layout: _StateLayout,
     *,
-    step_counter: str,
+    accepted_only: bool,
 ) -> int | None:
-    schedule_clocks: list[int] = []
-    optimizer_clocks: list[int] = []
-
-    def _collect(node: Any) -> None:
-        if _is_state_leaf(node):
-            return
-        if isinstance(node, optax.ScaleByScheduleState):
-            schedule_clocks.append(int(jax.device_get(node.count)))
-            return
-        if isinstance(node, _FactorizedAdamWState):
-            schedule_clocks.append(int(jax.device_get(node.count)))
-            _collect(node.inner_state)
-            return
-        if isinstance(node, ScheduleFreeState):
-            optimizer_clocks.append(int(jax.device_get(node.step_count)))
-            _collect(node.base_state)
-            return
-        if isinstance(node, (ScaleByAdamState, MuonState, AdapterState)):
-            optimizer_clocks.append(int(jax.device_get(node.count)))
-            return
-        if (
-            not isinstance(node, (GlobalNormClipState, FreezeGroupsState))
-            and hasattr(node, "_fields")
-            and "count" in node._fields
-            and _state_leaf_has_storage(node.count)
-        ):
-            optimizer_clocks.append(int(jax.device_get(node.count)))
-        entries, _ = jax.tree_util.tree_flatten_with_path(
-            node, is_leaf=lambda x: x is not node
-        )
-        if len(entries) == 1 and entries[0][0] == () and entries[0][1] is node:
-            return
-        for _, child in entries:
-            _collect(child)
-
-    _collect(old_state)
-    values = (
-        schedule_clocks
-        if step_counter == "attempt"
-        else (optimizer_clocks if optimizer_clocks else schedule_clocks)
+    """Prefer the LR clock: a new quantizer can reset the Adam age independently."""
+    freeze_count = next(
+        (
+            int(leaves[p])
+            for p, owner in owner_types.items()
+            if owner is FreezeGroupsState and p[-1:] == ("attr:freeze_count",)
+        ),
+        None,
     )
-    unique = set(values)
+    active = {
+        g.source_label
+        for g in layout.bundle.report.groups
+        if freeze_count is None
+        or g.freeze_after_steps is None
+        or freeze_count < g.freeze_after_steps
+    }
+    if not active:
+        return None if accepted_only else freeze_count
+
+    schedules = []
+    algorithms = []
+    for path, owner in owner_types.items():
+        if _counter_owner(path, leaves[path]) != "optimizer_algorithm_schedule":
+            continue
+        # A paused group no longer advances its schedule. The joint adapter
+        # clock pauses only once every native group has frozen.
+        group, _ = layout.split_group(path)
+        if group is not None and group not in active:
+            continue
+        if owner is AdapterState and not any(
+            layout.groups[k] == layout.bundle.optimizer_config.name for k in active
+        ):
+            continue
+        if owner in (*_SCHEDULE_CLOCK_STATES, AdapterState):
+            schedules.append(leaves[path])
+        elif owner is not GlobalNormClipState:
+            algorithms.append(leaves[path])
+
+    # An attempt-based LR includes rejected updates. Only algorithm
+    # clocks can supply the number of applied updates in that case.
+    values = algorithms if accepted_only else schedules or algorithms
+    unique = {int(x) for x in jax.device_get(values)}
     if len(unique) == 1:
         return next(iter(unique))
     return None
 
 
-def _shared_clock(
+def _shared_group_field(
     canon_path: tuple[str, ...],
     sources: set[str],
     old_canon_to_raw: Mapping[tuple[str, ...], tuple[str, ...]],
@@ -634,6 +697,27 @@ def _match_parameter_buffers(before, after, *, same_method, same_projection):
     return migrated, incompatible, owned, mismatch_reasons
 
 
+def _group_transfers(layout, origins, path_to_group, migrated):
+    """Find Kron fits to restart and one-to-one streams for Kron and Adam."""
+
+    # One lazy scale flag and momentum age cover a whole Kron group. Fitting
+    # new leaves alongside retained ones would scale the old factors twice.
+    fresh = {
+        group
+        for path, group in path_to_group.items()
+        if path not in migrated and layout.groups[group] == "kron_adam"
+    }
+    # A split cannot duplicate a key and a merge has no unique source key.
+    # Count only destinations retaining the source's fit.
+    sources = {
+        group: next(iter(names))
+        for group, names in origins.items()
+        if group not in fresh and len(names) == 1
+    }
+    fanout = Counter(sources.values())
+    return fresh, {group for group, src in sources.items() if fanout[src] == 1}
+
+
 def _migrate_state_tree(
     old_state: Any,
     new_state: Any,
@@ -655,7 +739,7 @@ def _migrate_state_tree(
         group_label = new_layout.records[owner.identity].label
         for path, _ in fields.values():
             path_to_group[path] = group_label
-    same_method = old_layout.bundle.method_config == new_layout.bundle.method_config
+    same_method = old_layout.method == new_layout.method
     origins = _source_groups(old_layout, new_layout)
     normalize_adamw_core = (
         old_layout.bundle.optimizer_config.name in ("adamw", "adamw8")
@@ -685,7 +769,31 @@ def _migrate_state_tree(
         same_projection=old_layout.bundle.method_config.get("projection")
         == new_layout.bundle.method_config.get("projection"),
     )
+    shared_anchors = any(
+        fields[("attr:z",)][0] in migrated
+        for fields in after.values()
+        if ("attr:z",) in fields
+    )
     seeded: dict[tuple[str, ...], Any] = {}
+    attempts_to_updates = (
+        old_layout.bundle.schedule_config.step_counter == "attempt"
+        and new_layout.bundle.schedule_config.step_counter == "optimizer"
+    )
+
+    @cache
+    def global_step():
+        return _extract_global_step_counter(
+            old, old_owner_types, old_layout, accepted_only=attempts_to_updates
+        )
+
+    def seed_schedule(path):
+        step = global_step()
+        if step is None:
+            mismatch_reasons.append(
+                f"reset {_format_tokens(path)}: source clocks do not identify a unique global step."
+            )
+        else:
+            seeded[path] = jnp.asarray(step, dtype=new[path].dtype)
 
     same_window = (
         same_layout
@@ -720,9 +828,17 @@ def _migrate_state_tree(
         ),
         None,
     )
+    fresh_kron, retained_keys = _group_transfers(
+        new_layout, origins, path_to_group, migrated
+    )
+    if fresh_kron:
+        migrated = {
+            p: src for p, src in migrated.items() if path_to_group[p] not in fresh_kron
+        }
     restart_groups: set[str] = set()
     for path in new.keys() - owned:
-        clock = _counter_owner(path)
+        clock = _counter_owner(path, new[path])
+        group_key = _is_group_key(path, new_owner_types[path])
         canon_path = new_raw_to_canon[path]
         candidate: tuple[str, ...] | None = old_canon_to_raw.get(canon_path)
         if (clock == "accumulation" or "attr:acc_grads" in path) and (
@@ -742,16 +858,14 @@ def _migrate_state_tree(
         if clock == "freeze_schedule":
             if not _preserve_counter("freeze_schedule", counter_policy):
                 continue
-            if candidate is None:
-                extracted = _extract_global_step_counter(
-                    old_state,
-                    step_counter=new_layout.bundle.schedule_config.step_counter,
-                )
-                if extracted is not None:
-                    seeded[path] = jnp.asarray(extracted, dtype=new[path].dtype)
+            if candidate is None or attempts_to_updates:
+                seed_schedule(path)
                 continue
-        elif clock is not None:
-            if not _preserve_counter(clock, counter_policy):
+        elif clock is not None or new_owner_types[path] is KronState or group_key:
+            if clock is not None and not _preserve_counter(clock, counter_policy):
+                continue
+            if attempts_to_updates and new_owner_types[path] in _SCHEDULE_CLOCK_STATES:
+                seed_schedule(path)
                 continue
             group, _ = new_layout.split_group(path)
             if group is not None:
@@ -759,6 +873,14 @@ def _migrate_state_tree(
                 if exact_group:
                     sources = sources & {group}
                 if not sources:
+                    if new_owner_types[path] is optax.ScaleByScheduleState:
+                        seed_schedule(path)
+                    continue
+                if new_owner_types[path] is KronState and group in fresh_kron:
+                    continue
+                if group_key and (
+                    group not in retained_keys or not old_has_inner_states
+                ):
                     continue
                 if not old_has_inner_states:
                     owner_cls = new_owner_types.get(path)
@@ -771,7 +893,7 @@ def _migrate_state_tree(
                     if candidate is None:
                         continue
                 else:
-                    candidate = _shared_clock(
+                    candidate = _shared_group_field(
                         canon_path, sources, old_canon_to_raw, old
                     )
                     if candidate is None:
@@ -801,6 +923,8 @@ def _migrate_state_tree(
                         all_sources.update(valid)
                         affected_new_groups.add(dest_group)
                 if not all_sources:
+                    if new_owner_types[path] is _FactorizedAdamWState:
+                        seed_schedule(path)
                     continue
                 target_cls = (
                     optax.ScaleByScheduleState
@@ -832,6 +956,18 @@ def _migrate_state_tree(
                 and old_layout.bundle.optimizer_config.name
                 != new_layout.bundle.optimizer_config.name
             ):
+                if new_owner_types[path] is _FactorizedAdamWState:
+                    seed_schedule(path)
+                continue
+        elif new_owner_types[path] is ScheduleFreeState:
+            # A retained z needs the old b1 to recover x from the current y.
+            # The Polyak norm EMA belongs to its bias-correction clock.
+            if not shared_anchors or (
+                path[-1] not in ("attr:b1", "attr:key")
+                and not _preserve_counter(
+                    "optimizer_algorithm_schedule", counter_policy
+                )
+            ):
                 continue
         elif not same_layout or "attr:corrections" in path:
             # Raw LoRA-FA corrections depend on frozen values in the new plan.
@@ -860,18 +996,61 @@ def _migrate_state_tree(
             not in restart_groups
         }
 
+    # Adam's bias correction assumes one pair of betas since initialization.
+    # Reset just the sharing Adam state, preserving independently owned clocks.
+    fresh_quantizers = {
+        path
+        for path, group in path_to_group.items()
+        if new_layout.quantizer_roles[group] and path not in migrated
+    }
+    changed_betas = old_layout.adam_betas != new_layout.adam_betas
+    if fresh_quantizers or changed_betas:
+        for count, owner_type in new_owner_types.items():
+            if owner_type is not ScaleByAdamState or count[-1] != "attr:count":
+                continue
+            prefix = count[:-1]
+            group, _ = new_layout.split_group(count)
+            family = new_layout.groups.get(
+                group, new_layout.bundle.optimizer_config.name
+            )
+            if changed_betas and family in ("adamw", "adamw8"):
+                reason = "changed AdamW betas"
+            elif any(p[: len(prefix)] == prefix for p in fresh_quantizers):
+                reason = "fresh quantizer parameters"
+            else:
+                continue
+            shared = [p for p in migrated if p[: len(prefix)] == prefix]
+            if shared:
+                for path in shared:
+                    del migrated[path]
+                mismatch_reasons.append(
+                    f"reset {_format_tokens(prefix)}: {reason} "
+                    "require a new Adam bias-correction clock."
+                )
+
     def place(value, target):
         sharding = getattr(target, "sharding", None)
         if sharding is None or getattr(value, "sharding", None) == sharding:
             return value
         return jax.device_put(value, sharding)
 
+    # Group initialization folds a sorted index into the root key. After an
+    # insertion that index may still belong to a retained (even frozen) group.
+    # Separate newly allocated streams using the destination plan fingerprint.
+    rekey = old_layout.bundle.report.fingerprint != new_layout.bundle.report.fingerprint
+
     def restore(path, target):
         tokens = _path_tokens(path)
         if tokens in seeded:
             return jax.tree.map(place, seeded[tokens], target)
         source = migrated.get(tokens)
-        return target if source is None else jax.tree.map(place, old[source], target)
+        if source is not None:
+            return jax.tree.map(place, old[source], target)
+        if rekey and _is_group_key(tokens, new_owner_types.get(tokens)):
+            return jax.random.fold_in(
+                target, int(new_layout.bundle.report.fingerprint[:8], 16)
+            )
+        return target
 
     result = jax.tree_util.tree_map_with_path(
         restore,
@@ -891,7 +1070,7 @@ def _migrate_state_tree(
     }
     clock_outcomes: dict[_CounterOwner, set[bool]] = {}
     for path in new.keys() - owned:
-        if (clock := _counter_owner(path)) is not None:
+        if (clock := _counter_owner(path, new[path])) is not None:
             clock_outcomes.setdefault(clock, set()).add(path in preserved_paths)
     return _MigratedState(
         result,
@@ -997,8 +1176,14 @@ def _compatible_leaf(old: Any, new: Any) -> bool:
     )
 
 
-def _counter_owner(tokens: tuple[str, ...]) -> _CounterOwner | None:
+def _counter_owner(tokens: tuple[str, ...], value: Any = None) -> _CounterOwner | None:
     if not tokens:
+        return None
+    # Model parameters named count can also appear inside moments or averages.
+    if value is not None and (
+        getattr(value, "shape", None) != ()
+        or not jnp.issubdtype(value.dtype, jnp.integer)
+    ):
         return None
     field_name = tokens[-1]
     if field_name in {"attr:count", "attr:step_count"}:

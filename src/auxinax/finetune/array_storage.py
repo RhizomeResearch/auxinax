@@ -15,6 +15,7 @@ import uuid
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from functools import cache
 from pathlib import Path
 from typing import Any, BinaryIO, NamedTuple, cast
 
@@ -36,6 +37,7 @@ from .serialization import (
     OptimizerStateRestoreError,
     _atomic_write,
     _sync_directory,
+    _validate_checkpoint_counters,
     _validate_checkpoint_schema,
     _validate_state_checkpoint,
     restore_state_checkpoint,
@@ -92,13 +94,12 @@ def save_array_state_checkpoint(
     )
     generation = identifier.hex()
     generation_dir = _generation_root(destination) / generation
-    error: Exception | None = None
-    local_record: dict[str, Any] | None = None
-    try:
+    with _collective_stage("write"):
         _validate_checkpoint_schema(checkpoint)
         schema, arrays = describe_tree(checkpoint_parts(checkpoint))
         if any(isinstance(array, jax.ShapeDtypeStruct) for array in arrays):
             raise TypeError("shape-only arrays cannot be saved; pass concrete arrays.")
+        _validate_checkpoint_counters(checkpoint)
         array_nodes = _schema_array_nodes(schema)
         if "state_schema" not in checkpoint.manifest:
             raise ValueError("array storage requires a checkpoint state schema.")
@@ -165,16 +166,8 @@ def save_array_state_checkpoint(
         }
         _write_json(rank_dir / "record.json", local_record, limits.max_manifest_bytes)
         _sync_directory(rank_dir)
-    except Exception as exc:  # noqa: BLE001 - every participant must reach the status exchange
-        error = exc
-    if not _all_succeeded(error is None):
-        raise OptimizerStateRestoreError(
-            f"checkpoint write failed on a participant: {error or 'another process failed'}."
-        ) from error
-    publish_error: Exception | None = None
-    if rank == 0:
-        try:
-            assert local_record is not None
+    with _collective_stage("publication"):
+        if rank == 0:
             records = [
                 _read_json(
                     generation_dir / f"rank-{process:05d}" / "record.json",
@@ -203,12 +196,6 @@ def save_array_state_checkpoint(
                 "sha256": index_sha256,
             }
             _atomic_json(destination, pointer, limits.max_manifest_bytes)
-        except Exception as exc:  # noqa: BLE001 - publish failures must reach every process
-            publish_error = exc
-    if not _all_succeeded(publish_error is None):
-        raise OptimizerStateRestoreError(
-            f"checkpoint publication failed: {publish_error or 'coordinator failed'}."
-        ) from publish_error
 
 
 def load_array_state_checkpoint(
@@ -230,9 +217,7 @@ def load_array_state_checkpoint(
     or partition. Template leaves may be ``jax.ShapeDtypeStruct`` values with a
     sharding, including typed PRNG keys, so no template state is allocated.
     """
-    error: Exception | None = None
-    prepared: _PreparedLoad | None = None
-    try:
+    with _collective_stage("read"):
         prepared = _prepare_array_load(
             Path(path),
             bundle,
@@ -242,13 +227,6 @@ def load_array_state_checkpoint(
             base_model_value_hash,
             applied_updates,
         )
-    except Exception as exc:  # noqa: BLE001 - all processes must reach the status exchange
-        error = exc
-    if not _all_succeeded(error is None):
-        raise OptimizerStateRestoreError(
-            f"checkpoint read failed on a participant: {error or 'another process failed'}."
-        ) from error
-    assert prepared is not None
     if jax.process_count() > 1:
         generations = np.asarray(
             multihost_utils.process_allgather(
@@ -259,27 +237,28 @@ def load_array_state_checkpoint(
             raise OptimizerStateRestoreError(
                 "checkpoint generation changed across participating processes."
             )
-    arrays = [
-        _assemble_array(target, placement, pieces)
-        for target, placement, pieces in zip(
-            prepared.targets, prepared.placements, prepared.pieces, strict=True
+    with _collective_stage("restore"):
+        arrays = [
+            _assemble_array(target, placement, pieces)
+            for target, placement, pieces in zip(
+                prepared.targets, prepared.placements, prepared.pieces, strict=True
+            )
+        ]
+        parts = restore_tree(checkpoint_parts(template), prepared.schema, arrays)
+        loaded = replace(
+            template,
+            manifest=prepared.index["manifest"],
+            metadata=prepared.index["metadata"],
+            **parts,
         )
-    ]
-    parts = restore_tree(checkpoint_parts(template), prepared.schema, arrays)
-    loaded = replace(
-        template,
-        manifest=prepared.index["manifest"],
-        metadata=prepared.index["metadata"],
-        **parts,
-    )
-    restore_state_checkpoint(
-        bundle,
-        loaded,
-        model_checkpoint_id=model_checkpoint_id,
-        template=template,
-        base_model_value_hash=base_model_value_hash,
-        applied_updates=applied_updates,
-    )
+        restore_state_checkpoint(
+            bundle,
+            loaded,
+            model_checkpoint_id=model_checkpoint_id,
+            template=template,
+            base_model_value_hash=base_model_value_hash,
+            applied_updates=applied_updates,
+        )
     return loaded
 
 
@@ -425,21 +404,19 @@ def _load_target_pieces(
 
     # Each distinct shard is stored once, possibly by another process.
     shards, intervals = _stored_shard_grid(records, number, target.shape)
-    loaded: dict[_Bounds, np.ndarray] = {}
 
+    @cache
     def load(bounds: _Bounds) -> np.ndarray:
-        if bounds not in loaded:
-            owner, chunk = shards[bounds]
-            shape = tuple(stop - start for start, stop in bounds)
-            loaded[bounds] = _load_piece(
-                generation_dir, owner, chunk, shape, layout, limits
-            )
-        return loaded[bounds]
+        owner, chunk = shards[bounds]
+        shape = tuple(stop - start for start, stop in bounds)
+        return _load_piece(generation_dir, owner, chunk, shape, layout, limits)
 
-    return [
-        _stitch_piece(_index_bounds(index, target.shape), intervals, load, layout)
-        for _, index in placement
-    ]
+    # Replicas of a target shard can share the same stitched host buffer.
+    @cache
+    def stitch(bounds: _Bounds) -> np.ndarray:
+        return _stitch_piece(bounds, intervals, load, layout)
+
+    return [stitch(_index_bounds(index, target.shape)) for _, index in placement]
 
 
 def _index_bounds(index: tuple[Any, ...], shape: tuple[int, ...]) -> _Bounds:
@@ -691,11 +668,22 @@ def _generation_root(path: Path) -> Path:
     return path.parent / f".{path.name}.generations"
 
 
-def _all_succeeded(success: bool) -> bool:
-    if jax.process_count() == 1:
-        return success
-    states = multihost_utils.process_allgather(np.asarray(success, dtype=np.int8))
-    return bool(np.all(np.asarray(states)))
+@contextmanager
+def _collective_stage(stage: str) -> Generator[None]:
+    """Move on together only if every participant completed the local work."""
+    error: Exception | None = None
+    try:
+        yield
+    except Exception as exc:  # noqa: BLE001 - every rank must reach the status exchange
+        error = exc
+    success = error is None
+    if jax.process_count() > 1:
+        states = multihost_utils.process_allgather(np.asarray(success, dtype=np.int8))
+        success = bool(np.all(np.asarray(states)))
+    if not success:
+        raise OptimizerStateRestoreError(
+            f"checkpoint {stage} failed on a participant: {error or 'another process failed'}"
+        ) from error
 
 
 def _validate_records(

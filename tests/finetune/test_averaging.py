@@ -1,9 +1,12 @@
 import jax
 import jax.numpy as jnp
+import numpy as np
+import optax
 import pytest
 
 import auxinax.finetune as axft
 from auxinax import apply_updates
+from auxinax.finetune.averaging import make_averaging_eval_fn, wrap_with_averaging
 
 from .helpers import ones_like_trainable, tiny_plan
 
@@ -107,6 +110,39 @@ def test_ema_view_updates_after_optimizer_step():
     assert not jnp.allclose(ema_params["head"]["w"], params["head"]["w"])
     assert not jnp.allclose(ema_params["head"]["w"], plan.trainable["head"]["w"])
     assert bundle.manifest()["ema"]["enabled"] is True
+
+
+@pytest.mark.parametrize("decay", [0.0, 0.9999, 1 - 1e-10])
+def test_debiased_ema_and_swa_preserve_complex_components(decay):
+    ema = axft.EMAConfig(enabled=True, decay=decay, debias=True)
+    swa = axft.SWAConfig(enabled=True, start_step=1)
+    tx = wrap_with_averaging(optax.set_to_zero(), ema=ema, swa=swa, total_steps=2)
+    evaluate = make_averaging_eval_fn(ema=ema, swa=swa)
+    assert evaluate is not None
+    samples = (1 + 4j, 2 - 1j)
+    state = tx.init(jnp.complex64(0))
+    update = jax.jit(tx.update)
+    for count, value in enumerate(samples, 1):
+        p = jnp.complex64(value)
+        _, state = update(jnp.zeros_like(p), state, p)
+        expected = np.average(
+            samples[:count], weights=decay ** np.arange(count - 1, -1, -1)
+        )
+        np.testing.assert_allclose(evaluate(p, state, "ema"), expected, rtol=2e-6)
+        np.testing.assert_allclose(evaluate(p, state, "swa"), np.mean(samples[:count]))
+
+
+def test_fp16_averages_compute_from_the_full_observation_before_casting():
+    ema = axft.EMAConfig(enabled=True, decay=0.5, state_dtype=jnp.float16)
+    swa = axft.SWAConfig(enabled=True, start_step=1, state_dtype=jnp.float16)
+    tx = wrap_with_averaging(optax.set_to_zero(), ema=ema, swa=swa, total_steps=2)
+    state = tx.init(jnp.float32(0))
+    update = jax.jit(tx.update)
+    _, state = update(jnp.float32(0), state, jnp.float32(60000))
+    _, state = update(jnp.float32(0), state, jnp.float32(-60001))
+    assert state.swa_params.dtype == state.ema_params.dtype == jnp.float16
+    assert float(state.swa_params) == -0.5
+    assert float(state.ema_params) == float(np.float16(-15000.5))
 
 
 def test_swa_view_starts_at_resolved_fraction():

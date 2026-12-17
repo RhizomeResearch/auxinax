@@ -295,8 +295,9 @@ updates, generic_state = generic.update(
 assert jax.tree.structure(updates) == jax.tree.structure(params)
 ```
 
-`learning_rate` may also be a function `(count, params) -> tree` returning one scalar per leaf; the PRISM and Aurora
-wrappers use that to weight matrix and fallback leaves by their own rates.
+`learning_rate` may also be a function `(count, params) -> tree` returning one scalar per averaged leaf. The PRISM and
+Aurora wrappers use that to weight matrix and fallback leaves by their own rates. A leaf may have rate `None` only if it
+is excluded from averaging.
 
 For heterogeneous parameter trees (such as QAT models whose quantizer scales should stay on plain AdamW while weights
 use Schedule-Free averaging), `ax.schedule_free` also accepts `averaging_mask=` (a boolean tree or callable marking
@@ -364,9 +365,19 @@ print(f"ScheduleFree+: {plus_start:.3f} -> {plus_final:.3f}")
 assert plus_final < plus_start
 ```
 
-`correction` is the inner product of the gradient with `z - params`. The step size depends on the scale of the loss and
-on `polyak_f_star`, so check `learning_rate` on your own objective; this example fits noise-free targets whose best loss
-is zero.
+`correction` is the inner product of the gradient with `z - params`, multiplied by the ratio of the next interpolation
+coefficient to the current one when annealing. Only participating leaves contribute. Supply a scalar loss. When the
+running gradient norm is exactly zero, Auxinax sets the Polyak multiplier to zero so AdamC decay and the averaging
+weights stay finite. For positive norms the multiplier follows the [paper](https://arxiv.org/abs/2605.19095) with a
+denominator floor. With a very small norm and a large positive loss gap, check that the resulting learning rate and its
+powers fit in FP32. The generic wrapper exposes `polyak_eps` for adjusting the floor.
+
+The
+[authors' implementation](https://github.com/facebookresearch/schedule_free/blob/70785b53e778d0e872c0bbb75ff4ee54ee10c291/schedulefree/adamc_schedulefree_plus_paper.py)
+uses a base multiplier of 1 and starts interpolation annealing at step zero. Auxinax follows its clock. For nonzero
+`polyak_beta`, Auxinax follows Algorithm 1 and carries the raw exponential moving average between steps. The linked
+implementation carries the bias-corrected value. The default `polyak_beta=0` makes these equivalent. See the
+[mixed optimizer example](finetuning/research_profiles.md#schedulefree-with-learned-quantizers) for plan defaults.
 
 ### Schedule-Free arguments
 
@@ -375,7 +386,7 @@ prebuilt optimizer differs, its default follows in parentheses.
 
 | `ax.schedule_free`            | Prebuilt name                   | Default                   | Meaning                                                                                          |
 | ----------------------------- | ------------------------------- | ------------------------- | ------------------------------------------------------------------------------------------------ |
-| `b1`                          | `sf_b1`                         | `0.9`                     | Interpolation between the average and `z`.                                                       |
+| `b1`                          | `sf_b1`                         | `0.9`                     | Interpolation in `(0, 1]`. Zero would make the average unrecoverable from the training weights.  |
 | `weighting_mode`              | `weighting_mode`                | `SCHEDULET` (`PRACTICAL`) | See [averaging weights](#averaging-weights).                                                     |
 | `state_dtype`                 | `state_dtype`                   | `None`                    | Dtype of `z`. `None` keeps each parameter's dtype; BF16 `z` is rounded stochastically.           |
 | `key`                         | `key`                           | `None`                    | PRNG key for that rounding. `None` uses a fixed seed.                                            |

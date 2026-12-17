@@ -70,6 +70,18 @@ def test_magma_complex_leaves_use_real_hermitian_alignment():
     np.testing.assert_allclose(updates["w"], score, atol=1e-7)
 
 
+@pytest.mark.parametrize("impl", ["threefry2x32", "rbg", "unsafe_rbg"])
+def test_magma_draws_each_block_mask_from_its_own_key(impl):
+    key = jax.random.key(42, impl=impl)
+    leaves = tuple(jnp.ones((2,)) for _ in range(12))
+    scores = tuple(jnp.float32(0.5) for _ in leaves)
+    updates, _ = jax.jit(apply_magma_internal)(leaves, leaves, leaves, scores, key)
+    expected = [jax.random.bernoulli(k) for k in jax.random.split(key, len(leaves))]
+    np.testing.assert_array_equal(
+        jnp.stack(updates) != 0, np.repeat(np.array(expected)[:, None], 2, axis=1)
+    )
+
+
 def test_magma_rejects_mismatched_input_trees():
     with pytest.raises(ValueError, match=r"first_moments.*raw_gradients"):
         apply_magma_internal(

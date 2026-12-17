@@ -3,6 +3,7 @@ from typing import Any, cast
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import optax
 import pytest
 from optax._src import base
@@ -23,26 +24,82 @@ from auxinax.schedules.schedulefree import (
 from tests._typing import as_array_dict
 
 
-def test_schedule_free():
-    params = {"w": jnp.ones((2, 2))}
-    grads = {"w": jnp.ones((2, 2)) * 0.1}
-    base_opt = optax.sgd(0.01)
-    tx = schedule_free(base_opt, learning_rate=0.01)
-    state = tx.init(params)
-    updates, state = tx.update(grads, state, params)
-    updates = as_array_dict(updates)
-    assert "w" in updates
+def test_schedule_free_plus_matches_explicit_iterates_with_annealing():
+    # Algorithm 1 of arXiv:2605.19095 keeps x, y and z explicitly. Use the
+    # authors' zero-based annealing clock and the paper's uncorrected EMA.
+    beta = 1 - 1e-9
+    tx = schedule_free_adam(
+        1.0,
+        total_steps=6,
+        warmup_fraction=0,
+        decay_fraction=0,
+        schedule_free_plus=True,
+        sf_b1_anneal_steps=4,
+        sf_c_warmup=1,
+        sf_r=1,
+        polyak_beta=beta,
+        weight_decay=0.05,
+    )
+    x = y = z = np.array([0.75, -1.0])
+    m = v = ema = total = 0.0
+    peak = 1e-8
+    p = jnp.asarray(y, jnp.float32)
+    state = tx.init(p)
+    update = jax.jit(tx.update)
+    for t in range(1, 7):
+        g = np.array([0.3 * (-1) ** t, 0.2 * t])
+        loss = 0.6 + 0.2 / t
+        f = min((t - 1) / 4, 1)
+        b = 1 - 0.1 ** (1 - f) * 0.035**f
+        ema = beta * ema + (1 - beta) * np.linalg.norm(g, 1) * np.sqrt(np.pi / 2)
+        lr = max(0, loss + b * g @ (z - x)) / (ema / (1 - beta**t))
+        peak = max(peak, lr)
+        if t > 1:
+            total += t * peak**2
+        c = t * peak**2 / total if t > 1 else 1.0
+        m = 0.9 * m + 0.1 * g
+        v = 0.95 * v + 0.05 * g**2
+        direction = m / (1 - 0.9**t) / (np.sqrt(v / (1 - 0.95**t)) + 1e-8)
+        z = z - lr**2 * 0.05 * y - lr * direction
+        x = (1 - c) * x + c * z
+        y = b * x + (1 - b) * z
 
-    eval_params = schedule_free_eval_params(state, params)
-    eval_params = as_array_dict(eval_params)
-    assert "w" in eval_params
+        delta, state = update(jnp.asarray(g, jnp.float32), state, p, loss=loss)
+        p = apply_updates(p, delta, stochastic=False)
+        np.testing.assert_allclose(state.scheduled_lr, lr, rtol=2e-6)
+        np.testing.assert_allclose(state.z, z, atol=2e-6)
+        np.testing.assert_allclose(p, y, atol=2e-6)
+        np.testing.assert_allclose(schedule_free_eval_params(state, p), x, atol=2e-6)
+
+
+def test_schedule_free_plus_handles_zero_signal_and_requires_scalar_loss():
+    p = jnp.array([0.0, 1.0])
+    tx = schedule_free_adam(1.0, 6, schedule_free_plus=True, weight_decay=0.1)
+    state = tx.init(p)
+    with pytest.raises(ValueError, match="scalar objective"):
+        tx.update(p, state, p, loss=p)
+    step = jax.jit(tx.update)
+    delta, state = step(jnp.zeros_like(p), state, p, loss=1.0)
+    np.testing.assert_array_equal(delta, 0.0)
+    assert state.polyak_lr == 0.0
+    assert jnp.isfinite(state.weight_sum)
+    delta, state = step(jnp.ones_like(p), state, p, loss=1.0)
+    assert jnp.all(delta < 0)
+    assert jnp.all(jnp.isfinite(state.z))
+
+
+def test_schedule_free_rejects_noninvertible_interpolation():
+    with pytest.raises(ValueError, match="b1"):
+        schedule_free(optax.sgd(0.1), 0.1, b1=0.0)
+    with pytest.raises(ValueError, match="b1_max"):
+        schedule_free(optax.sgd(0.1), 0.1, b1_anneal_steps=2, b1_max=0.0)
 
 
 @pytest.mark.parametrize("jit_update", [False, True])
 def test_schedule_free_preserves_implicit_anchor_dtypes_and_zero_updates(jit_update):
     params = {
         "bf16": jnp.asarray([1.0], dtype=jnp.bfloat16),
-        "fp32": jnp.asarray([1.001], dtype=jnp.float32),
+        "fp32": jnp.asarray([1.001, 2.1, 1000.0], dtype=jnp.float32),
         "none": None,
     }
     grads = jax.tree.map(
@@ -58,13 +115,15 @@ def test_schedule_free_preserves_implicit_anchor_dtypes_and_zero_updates(jit_upd
     assert state.z["none"] is None
 
     update_fn = jax.jit(tx.update) if jit_update else tx.update
-    updates, _ = update_fn(grads, state, params)
-
-    assert updates["bf16"].dtype == params["bf16"].dtype
-    assert updates["fp32"].dtype == params["fp32"].dtype
-    assert jnp.array_equal(updates["bf16"], jnp.zeros_like(params["bf16"]))
-    assert jnp.array_equal(updates["fp32"], jnp.zeros_like(params["fp32"]))
-    assert updates["none"] is None
+    for _ in range(8):
+        updates, state = update_fn(grads, state, params)
+        assert updates["bf16"].dtype == params["bf16"].dtype
+        assert updates["fp32"].dtype == params["fp32"].dtype
+        np.testing.assert_array_equal(updates["bf16"], 0.0)
+        np.testing.assert_array_equal(updates["fp32"], 0.0)
+        assert updates["none"] is None
+    ev = schedule_free_eval_params(state, params)
+    np.testing.assert_array_equal(ev["fp32"], params["fp32"])
 
 
 def test_schedule_free_explicit_state_dtype_applies_to_every_anchor_leaf():
@@ -220,15 +279,16 @@ def test_schedule_free_does_not_swallow_two_arg_schedule_type_errors():
         tx.update(grads, tx.init(params), params)
 
 
-def test_schedule_free_rejects_array_valued_learning_rate_leaves():
+@pytest.mark.parametrize("rate", [None, jnp.ones((2, 2), dtype=jnp.float32)])
+def test_schedule_free_requires_a_scalar_rate_for_each_averaged_leaf(rate):
     params = {"w": jnp.ones((2, 2), dtype=jnp.float32)}
     grads = {"w": jnp.ones_like(params["w"])}
 
-    def array_lr(count, params):
+    def schedule(count, params):
         del count, params
-        return {"w": jnp.ones((2, 2), dtype=jnp.float32)}
+        return {"w": rate}
 
-    tx = schedule_free(optax.sgd(0.01), learning_rate=array_lr)
+    tx = schedule_free(optax.sgd(0.01), learning_rate=schedule)
 
     with pytest.raises(ValueError, match="scalar"):
         tx.update(grads, tx.init(params), params)

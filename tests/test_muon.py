@@ -2,6 +2,7 @@ from typing import cast
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 
 from auxinax.optim.muon import (
@@ -108,8 +109,9 @@ def test_scale_by_muon_shape_callable_spec_requires_params():
     "kwargs",
     [
         {"beta1": -0.1},
-        {"beta1": 1.0},
+        {"beta1": np.float32(1.0)},
         {"eps": 0.0},
+        {"eps": np.float32(np.nan)},
         {"ns_iters": 0},
     ],
 )
@@ -355,26 +357,44 @@ def test_polar_express_preset_runs():
     assert jnp.all(jnp.isfinite(updates["w"]))
 
 
-def test_orthogonalize_schatten_mode_runs():
-    mat = jnp.arange(1, 17, dtype=jnp.float32).reshape(4, 4)
-    out = orthogonalize_via_newton_schulz(
-        mat,
-        jnp.asarray(polar_express_coeffs(num_iters=2)),
-        ns_steps=2,
-        preconditioning="schatten",
-        dimension_numbers=MuonDimensionNumbers(),
+@pytest.mark.parametrize("mode", ["frobenius", "spectral", "aol", "schatten"])
+def test_orthogonalize_matches_direct_formula_at_each_scale(mode):
+    # The middle row is orthogonal to the large one. It must survive AOL
+    # scaling even when the unscaled Gram diagonal overflows FP32.
+    rows = np.array(
+        [[3.0, -4.0, 0.0, 0.0], [0.0, 0.0, 1e-3, -2e-3], [0.0, 0.0, 0.0, 0.0]]
     )
-    assert out.shape == mat.shape
-    assert jnp.all(jnp.isfinite(out))
+    batch = np.stack([rows, rows * [2.0**92, 2.0**92, 1, 1], rows * 2.0**-15])
+    eps = 1e-4
+    coeffs = np.array([[1.5, -0.5, 0.125], [1.75, -0.75, 0.125]])
+    expected = []
+    for matrix in batch:
+        if mode in ("aol", "schatten"):
+            gram = matrix @ matrix.T
+            scale = (
+                np.abs(gram).sum(-1, keepdims=True)
+                if mode == "aol"
+                else np.linalg.norm(gram)
+            )
+            x = matrix / np.sqrt(np.maximum(scale, eps))
+        else:
+            x = matrix / (
+                np.linalg.norm(matrix, ord=2 if mode == "spectral" else "fro") + eps
+            )
+        for a, b, c in coeffs:
+            gram = x @ x.T
+            x = a * x + (b * gram + c * (gram @ gram)) @ x
+        expected.append(x)
 
+    def orthogonalize(x):
+        return orthogonalize_via_newton_schulz(
+            x,
+            jnp.asarray(coeffs, jnp.float32),
+            ns_steps=2,
+            preconditioning=mode,
+            eps=eps,
+        )
 
-def test_orthogonalize_accepts_plain_2d_matrix_without_dimension_numbers():
-    mat = jnp.eye(4, dtype=jnp.float32) * 2.0
-    out = orthogonalize_via_newton_schulz(
-        mat,
-        jnp.asarray((3.4445, -4.7750, 2.0315)),
-        ns_steps=2,
-    )
-
-    assert out.shape == mat.shape
-    assert not jnp.allclose(out, mat)
+    with jax.default_matmul_precision("highest"):
+        actual = jax.jit(jax.vmap(orthogonalize))(jnp.asarray(batch, jnp.float32))
+    np.testing.assert_allclose(actual, expected, rtol=3e-6, atol=1e-8)

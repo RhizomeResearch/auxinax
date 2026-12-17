@@ -26,6 +26,7 @@ import jax
 import jax.numpy as jnp
 import optax
 
+from auxinax.optim._matrix_runtime import _with_global_clip
 from auxinax.optim.adam import adamw
 from auxinax.optim.codecs import MomentStorage, _resolve_moment_storage
 from auxinax.optim.dimension_numbers import WeightDimNumOrFn
@@ -39,10 +40,11 @@ from auxinax.optim.orthogonalization import (
 )
 from auxinax.optim.prism import prism
 from auxinax.optim.psgd import (
+    _DEFAULT_KRON_SCHEDULE,
     GradClipMode,
     PreconditionerMode,
+    _with_kron_clip,
     kron,
-    precond_update_prob_schedule,
 )
 from auxinax.optim.rmnp import rmnp
 from auxinax.schedules.wsd import _make_wsd_schedule_pair
@@ -254,8 +256,6 @@ def soda_prism(
         bias_correction=bias_correction,
         momentum_accumulator=momentum_accumulator,
         grad_clip_max_amps=grad_clip_max_amps,
-        raw_global_grad_clip=raw_global_grad_clip,
-        permissive_spike_protection=permissive_spike_protection,
         mu_dtype=mu_dtype,
         axis_name=axis_name,
         use_magma=False,
@@ -267,10 +267,10 @@ def soda_prism(
         key=key,
         adam_nesterov=adam_nesterov,
     )
-    return soda(base_optimizer, state_dtype=state_dtype)
-
-
-_DEFAULT_SODA_KRON_SCHEDULE = precond_update_prob_schedule()
+    tx = soda(base_optimizer, state_dtype=state_dtype)
+    return _with_global_clip(
+        tx, raw_global_grad_clip, axis_name, permissive_spike_protection
+    )
 
 
 def soda_kron(
@@ -280,7 +280,7 @@ def soda_kron(
     decay_fraction: float = 0.1,
     state_dtype: jax.typing.DTypeLike | None = None,
     b1: float = 0.9,
-    preconditioner_update_probability: optax.ScalarOrSchedule = _DEFAULT_SODA_KRON_SCHEDULE,
+    preconditioner_update_probability: optax.ScalarOrSchedule = _DEFAULT_KRON_SCHEDULE,
     max_size_triangular: int = 8192,
     max_skew_triangular: float = 1.0,
     min_ndim_triangular: int = 2,
@@ -291,8 +291,8 @@ def soda_kron(
     preconditioner_init_scale: float | None = None,
     mu_dtype: MomentStorage = None,
     precond_dtype: str | jnp.dtype | None = None,
-    precond_update_precision: str | None = "tensorfloat32",
-    precond_grads_precision: str | None = None,
+    precond_update_precision: str | None = "highest",
+    precond_grads_precision: str | None = "highest",
     scanned_layers: optax.Params | None = None,
     lax_map_scanned_layers: bool = False,
     lax_map_batch_size: int = 8,
@@ -304,7 +304,6 @@ def soda_kron(
     grad_clip_mode: str | GradClipMode = GradClipMode.PER_TENSOR_RMS,
     raw_global_grad_clip: float | None = None,
     permissive_spike_protection: bool = True,
-    newton_schulz_iters: int = 5,
     axis_name: str | None = None,
     key: jax.Array | None = None,
 ) -> optax.GradientTransformationExtraArgs:
@@ -343,14 +342,19 @@ def soda_kron(
         damping=damping,
         grad_clip_max_amps=grad_clip_max_amps,
         grad_clip_mode=grad_clip_mode,
-        raw_global_grad_clip=raw_global_grad_clip,
-        permissive_spike_protection=permissive_spike_protection,
-        newton_schulz_iters=newton_schulz_iters,
         use_magma=False,
         axis_name=axis_name,
         key=key,
     )
-    return soda(base_optimizer, state_dtype=state_dtype)
+    tx = soda(base_optimizer, state_dtype=state_dtype)
+    return _with_kron_clip(
+        tx,
+        raw_global_grad_clip,
+        axis_name,
+        permissive_spike_protection,
+        preconditioner_update_probability,
+        lambda state: state.count,
+    )
 
 
 def soda_muon(

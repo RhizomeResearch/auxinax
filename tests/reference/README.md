@@ -19,6 +19,60 @@ captures used version 2.10.0 on CPU with FP32 inputs. Scalable Shampoo used JAX 
 The replay tests document SVD sign alignment and tolerances for the upstream LoRA-Pro BF16 operand.
 [Papers, implementation links and profile settings](../../docs/finetuning/research_profiles.md).
 
+## TrasMuon
+
+`trasmuon.json` records eight steps of
+[Cheng et al.'s optimizer](https://github.com/zangjiucheng/TrasMuon/blob/c5cd9f7143555387788db8c039fa72e95f961aca/trasmuon/optimizer.py)
+on PyTorch 2.11.0 CPU. Start from a zero FP32 matrix of shape `(3, 8)`. Set `use_triton=False` and
+`TORCH_COMPILE_DISABLE=1`. Set the parameter group's learning rate to each saved value, assign the corresponding
+gradient, and call `step()`. Record `E_ref_ema`, `c_last` and the final parameter. For `fp32_final`, repeat with the one
+initial cast to BF16 in `_zeropower_via_newtonschulz_var` replaced by FP32. Keep all other arithmetic unchanged. The
+secondary run isolates the effect of working precision from the learning-rate-weighted clip history.
+
+## PSGD Kron
+
+`kron.json` captures five CPU updates from
+[Li's KronWhiten](https://github.com/lixilinx/psgd_torch/blob/5060d946587d3f79893ec8db74ccca685874c91b/psgd.py#L516-L654)
+in PyTorch 2.11.0. Use a single FP32 matrix, parameter LR 0.05, momentum 0.75, damping 0.05, amplitude limits
+`(0.65, 1)` and the default lazy scale, factor LR 0.1 and Lipschitz decay 0.9. Differentiate the inner product with each
+saved gradient. Refit before applying each update except for EQ. Fit on the raw gradient except for QUAD, which fits
+momentum. Save the weights after each update, then both factors, their Lipschitz estimates and the shared momentum.
+
+The capture uses JAX 0.11.2 Threefry draws for the upstream damping noise, norm probes and balancing decision. Starting
+with seed 42, split into the step key and next state key. Take child zero of the step key and its third child from a
+three-way split for the refit. Two successive splits of that key supply the damping and factor streams, each split once
+for the single leaf. Use the resulting factor key's two children for the two axes. EQ draws directly from each child.
+The other modes split each child for the norm probe and the optional Procrustes probe. The second child of a final
+three-way split of the remaining key drives balancing. Draw one uniform variate per logical tensor, with separate
+decisions for the layers of a scanned parameter. All optimizer arithmetic runs upstream. Replay with
+`uv run pytest tests/test_research_profiles.py -k kron`.
+
+A separate CPU check extended that replay to 128 updates per mode on JAX 0.11.2 and 0.12.1. Use FP32 leaves `()`,
+`(5,)`, `(3, 1, 7)`, `(2, 3, 4)` and `(4, 3, 1, 3)`. Scan only the last leaf and give PyTorch its four layers as
+separate parameters. Generate initial weights, then gradients in leaf order with
+`numpy.random.default_rng(seed).standard_normal(shape, dtype=numpy.float32)`. Keep damping at 0.04 and split damping and
+factor keys across five JAX leaves. Draw probes and damping noise with the leading scan axis, then hand each slice to
+PyTorch separately. Supply the same eight balancing variates and the same refit decision to both optimizers.
+
+- Seed 42 used momentum 0.75, refit probability 0.73, and the same fit order and whitening inputs as the fixture. The
+  optimizer refit 94 times and rebalanced four multi-axis tensors across the run.
+- Seed 17 used zero momentum, gradient whitening, the opposite fit order and probability 1. Skip the momentum key split.
+  All 128 updates refit and seven multi-axis tensors rebalanced across the run.
+
+Compare every update. The largest absolute parameter difference was `9.54e-7`. Across parameters, factors, Lipschitz
+estimates and momentum, the largest per-array maximum error divided by `max(1, max(abs(reference)))` was below `1.64e-6`
+for the FP32 comparisons.
+
+For a complex64 control, generate real leaves as above, then a second set of FP32 leaves for their imaginary parts.
+Repeat that order for each gradient. Draw the JAX damping noise and norm probes in complex64. Use
+`sum((p.conj() * g).real.sum() for p, g in zip(params, grads, strict=True))` as the PyTorch loss so its gradient matches
+the Euclidean vector supplied to the optimizer. Compare complex factors directly, including their imaginary parts.
+Across both JAX versions and the same schedules, the maximum parameter difference was below `9.54e-7` and the largest
+scaled array error was below `1.23e-6`.
+
+These checks use matched draws and sampled Gaussian inputs. See the
+[Kron guide](../../docs/optimizers/preconditioned.md#psgd-kron) for limits near the FP32 range boundaries.
+
 ## Dion, Flora and DoRA
 
 - The Dion fixture uses the saved weights, gradients and right basis with Microsoft's `dion_update` in QR mode, one

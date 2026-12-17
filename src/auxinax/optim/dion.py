@@ -10,7 +10,10 @@ import optax
 from auxinax.utils import (
     _add_decayed_weights,
     _fresh_prng_key,
+    _max_component,
+    _norm_prescale,
     _require_trainable_tree,
+    _scaled_array_l2_norm,
 )
 
 from ._dion_polar import PolarDType, dion_polar
@@ -47,15 +50,25 @@ def _low_rank(momentum, grad, basis, mu, eps, power_iters, replica_axis):
     axis = replica_axis if compressed else None
     matrix = residual.T if rows < cols else residual
     right = basis
-    for _ in range(power_iters):
-        left = jnp.linalg.qr(_average(matrix @ right, axis), mode="reduced")[0]
+    for i in range(power_iters):
+        if i:
+            # Positive scalar rescaling preserves QR's column space and keeps
+            # repeated powers from overflowing before the next factorization.
+            peak = _max_component(right)
+            right = right / jnp.where(peak == 0, 1, peak)
+        # Factor after replica averaging so the QR scale needs no collective.
+        left = _average(matrix @ right, axis)
+        left = jnp.linalg.qr(
+            left * _norm_prescale(_max_component(left)), mode="reduced"
+        )[0]
         right = _average(matrix.T @ left, axis)
     # An empty step must retain a nonzero seed for subsequent power iterations.
     zero = jnp.all(right == 0)
     left = jnp.where(zero, 0, left)
     right = jnp.where(zero, basis, right)
     feedback = left @ right.T
-    next_basis = right / (jnp.linalg.norm(right, axis=0, keepdims=True) + eps)
+    norm, scale = _scaled_array_l2_norm(right, axis=0, keepdims=True)
+    next_basis = (right * scale) / (norm + eps * scale)
     direction = left @ next_basis.T
     if rows < cols:
         direction, feedback = direction.T, feedback.T
@@ -68,8 +81,11 @@ def _top_slices(matrix, fraction, shards):
     chunk = math.ceil(size / shards)
     k = math.ceil(chunk * fraction)
     if k == chunk:
-        return jnp.arange(size)
-    scores = jnp.sum(jnp.abs(matrix), axis=1)
+        return slice(None)
+    # A common power-of-two factor preserves L1 ordering without overflowing
+    # the reduction on very large finite BF16 gradients.
+    scale = 2.0 ** -(matrix.shape[1] - 1).bit_length()
+    scores = jnp.sum(jnp.abs(matrix) * scale, axis=1)
     scores = jnp.pad(scores, (0, shards * chunk - size), constant_values=-jnp.inf)
     scores = scores.reshape(shards, chunk)
     mesh = jax.typeof(scores).sharding.mesh

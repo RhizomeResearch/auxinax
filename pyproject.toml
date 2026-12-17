@@ -32,7 +32,7 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Mathematics",
 ]
 dependencies = [
-    "jax>=0.11.1",
+    "jax>=0.11.2",
     "optax>=0.2.8,<0.3.0",
 ]
 
@@ -40,14 +40,6 @@ dependencies = [
 equinox = [
     "equinox>=0.13.6",
 ]
-# Enable once Meristax 3.0 and a Lignax release in this range are published on PyPI; until then these extras could not
-# be resolved.
-# lignax = [
-#     "lignax>=0.1.2,<0.3.0",
-# ]
-# meristax = [
-#     "meristax>=3.0.0,<4.0.0",
-# ]
 
 [project.urls]
 Homepage = "https://github.com/RhizomeResearch/auxinax"
@@ -57,7 +49,7 @@ Changelog = "https://github.com/RhizomeResearch/auxinax/blob/main/CHANGELOG.md"
 Issues = "https://github.com/RhizomeResearch/auxinax/issues"
 
 [build-system]
-requires = ["uv_build>=0.9.7,<0.12.0"]
+requires = ["uv_build>=0.13.10,<0.14.0"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
@@ -66,7 +58,7 @@ wheel-exclude = ["EGM.md"]
 
 [dependency-groups]
 dev = [
-    "lignax>=0.1.2,<0.3.0",
+    "lignax>=0.3.0,<0.4.0",
     "meristax>=3.0.0,<4.0.0",
     "equinox>=0.13.6",
     "pre-commit>=4.5.1",

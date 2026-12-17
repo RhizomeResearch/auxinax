@@ -46,6 +46,31 @@ def test_lignax_codec_validation_and_signed_nu_warning():
     with pytest.raises(ValueError, match="Fixed"):
         LignaxQSpecCodec(fixed_spec)
 
+    filter_spec = lignax.QSpec(
+        encoding=lignax.Encoding(
+            format=lignax.formats.get("nf4"),
+            scales=(lignax.ScaleLevel(lignax.Tensor()),),
+            row_ndim=3,
+        ),
+        range=lignax.absmax,
+    )
+    with pytest.raises(ValueError, match="row_ndim=1"):
+        LignaxQSpecCodec(filter_spec, packed=True)
+
+    # Lignax grids may span zero without representing it. Starting Adam
+    # with a negative nearest level would make its first variance invalid.
+    nonzero = lignax.QSpec(
+        encoding=lignax.Encoding(
+            format=lignax.CodebookFormat("midrise", (-1.0, -0.25, 0.25, 1.0)),
+            scales=(lignax.ScaleLevel(lignax.Tensor()),),
+        ),
+        range=lignax.absmax,
+    )
+    with pytest.raises(ValueError, match="mu_spec.*exact zero"):
+        LignaxQSpecCodec(nonzero)
+    with pytest.raises(ValueError, match="nu_spec.*exact zero"):
+        LignaxQSpecCodec(lignax.presets.nf4, nonzero)
+
     # Emits stateless UserWarning when nu_spec is None and mu_spec is signed.
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
@@ -68,7 +93,11 @@ def test_lignax_codec_validation_and_signed_nu_warning():
         warnings.simplefilter("always")
         codec = LignaxQSpecCodec(lignax.presets.w8_per_channel, unsigned_nu)
     assert not caught_ok
-    assert codec.to_dict()["codec_id"] == "lignax_qspec"
+    exported = codec.to_dict()
+    assert exported["codec_id"] == "lignax_qspec"
+    for role in ("mu_spec", "nu_spec"):
+        exported[role]["encoding"].clear()
+        assert codec.to_dict()[role]["encoding"]
     # Hashable as frozen dataclass and inside StateQuantizationConfig.
     assert isinstance(hash(codec), int)
     assert isinstance(
@@ -91,16 +120,16 @@ def test_lignax_codec_presets_init_roundtrip_nonfinite_and_checkpoint(
 
     param = jnp.linspace(-0.5, 0.5, 64 * 64, dtype=jnp.float32).reshape(64, 64)
     init_mu = codec.init_leaf(param, role="mu")
-    assert isinstance(init_mu, EncodedStateLeaf)
-    # Step-0 zero decode must be identically 0.0 (notably NF4 zero_code == 7!).
-    np.testing.assert_array_equal(
-        np.asarray(codec.decode_leaf(init_mu, role="mu")),
-        np.zeros((64, 64), dtype=np.float32),
-    )
+    init_nu = codec.init_leaf(param, role="nu")
+    for role, leaf in (("mu", init_mu), ("nu", init_nu)):
+        assert isinstance(leaf, EncodedStateLeaf)
+        np.testing.assert_array_equal(
+            codec.decode_leaf(leaf, role=role), np.zeros(param.shape, dtype=np.float32)
+        )
     if preset_name == "nf4":
         assert init_mu.metadata()["zero_code"] == 7
 
-    # Physical HBM byte check for 4-bit formats: unpacked 1 B/elem vs packed 0.5 B/elem.
+    # Logical bytes use dtype.itemsize. A native 4-bit device buffer can be smaller.
     if spec.encoding.format.bits == 4:
         expected_val_bytes = (64 * 32) if packed else (64 * 64)
         assert init_mu.buffers[0].nbytes == expected_val_bytes
@@ -135,6 +164,13 @@ def test_lignax_codec_presets_init_roundtrip_nonfinite_and_checkpoint(
         == est.total_bytes
         == tree_state_nbytes(state)
     )
+    measured = axft.optimizer_state_memory_summary(bundle, state)
+    assert measured.total_bytes == est.total_bytes
+    assert measured.bytes_by_addressable_device == {
+        str(param.device): sum(
+            v.on_device_size_in_bytes() for v in jax.tree.leaves(state)
+        )
+    }
 
     grads = ones_like_trainable(plan.trainable)
     updates, state = jax.jit(bundle.update)(grads, state, plan.trainable)
@@ -188,6 +224,7 @@ def test_lignax_codec_asymmetric_zero_point_stochastic_and_odd_packed_tail():
     assert isinstance(tpl, EncodedStateLeaf)
     assert tpl.metadata()["has_zero_point"] is True
     assert len(tpl.buffers) == 3  # (values, scale, zero_point)
+    np.testing.assert_array_equal(codec.decode_leaf(tpl, role="mu"), 0.0)
 
     tx = auxinax.adamw(1e-2, mu_dtype=codec)
     s = tx.init({"w": x})
@@ -292,3 +329,121 @@ def test_lignax_codec_explicit_multidevice_halo_and_packed_sharding():
             assert u["w"].sharding == x.sharding
             health = jax.jit(axft.codec_state_health)(st2)
             assert int(health["nonfinite_scale_count"]) == 0
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(jax.local_device_count() < 4, reason="requires a 4-device mesh")
+@pytest.mark.parametrize("storage", ["fp32", "companded", "nf4"])
+def test_adapter_moments_resume_on_different_mesh(tmp_path, storage):
+    import equinox as eqx
+    import meristax.finetune as mxft
+    from jax.sharding import Mesh, NamedSharding
+    from jax.sharding import PartitionSpec as P
+
+    from ..finetune.helpers import ARRAY_LIMITS
+
+    model = eqx.nn.MLP(256, 64, 256, 0, key=jax.random.key(42))
+    target = mxft.TargetSpec(predicate=mxft.is_linear)
+    model = mxft.apply_lora(
+        model, mxft.LoRAConfig(target=target, rank=32), key=jax.random.key(0)
+    )
+    plan = mxft.prepare_finetune(
+        model, trainable=mxft.TrainableSpec(mode="peft", method_name="lora")
+    )
+    nf4 = lignax.presets.make_nf4(block_size=64)
+    codec = LignaxQSpecCodec(nf4, nf4, packed=True) if storage == "nf4" else "companded"
+    policy = axft.StateQuantizationConfig(enabled=storage != "fp32", codec=codec)
+    bundle = axft.adamw_from_plan(
+        plan, total_steps=6, schedule="constant", state_quantization=policy
+    )
+
+    def loss(model, model_state, key, factor):
+        # Both adapter factors receive deterministic gradients even at zero B.
+        layer = model.layers[0]
+        return factor * (jnp.sum(layer.lora_A) - jnp.sum(layer.lora_B)), model_state
+
+    step = eqx.filter_jit(axft.make_finetune_update_step(loss, bundle))
+
+    def place(params, count):
+        mesh = Mesh(np.array(jax.local_devices()[:count]), ("x",))
+        spec = P("x", None) if count == 2 else P(None, "x")
+        return jax.tree.map(
+            lambda x: jax.device_put(x, NamedSharding(mesh, spec)), params
+        )
+
+    params = place(plan.trainable, 2)
+    state = axft.init_finetune_step_state(bundle, params)
+    a_bytes = {
+        "fp32": 32 * 256 * 4,
+        "companded": 32 * 256 + 32 * 8 * 2,
+        "nf4": 32 * 128 + 32 * 4 * 4,
+    }
+    # B is below the codec threshold. The Adam key, five scalar counters
+    # and two guard flags are replicated separately from the moments.
+    moment_bytes = 2 * (a_bytes[storage] + 64 * 32 * 4)
+    assert tree_state_nbytes(state.optimizer_state) == moment_bytes + 8 + 5 * 4 + 2
+    assert params.layers[0].base.weight is None
+    for factor in (0.0, 0.125, -10.0, 1e-8):
+        params, state, info = step(params, state, plan.frozen, jnp.float32(factor))
+        assert info.update_applied
+
+    def checkpoint(state):
+        return axft.make_step_state_checkpoint(
+            bundle, state, model_checkpoint_id="lora"
+        )
+
+    path = tmp_path / "adapter.axarr"
+    axft.save_array_state_checkpoint(path, checkpoint(state), limits=ARRAY_LIMITS)
+    expected, expected_state, _ = step(params, state, plan.frozen, jnp.float32(0.5))
+    for count in (2, 4):
+        target = place(params, count)
+        template = checkpoint(axft.init_finetune_step_state(bundle, target))
+        loaded = axft.load_array_state_checkpoint(
+            path,
+            bundle,
+            template=template,
+            model_checkpoint_id="lora",
+            applied_updates=4,
+            limits=ARRAY_LIMITS,
+        )
+        restored = axft.step_state_from_checkpoint(loaded)
+        # A compiled update can silently repartition a misplaced moment.
+        for value, saved, expected_leaf in zip(
+            jax.tree.leaves(restored.optimizer_state),
+            jax.tree.leaves(state.optimizer_state),
+            jax.tree.leaves(template.state),
+            strict=True,
+        ):
+            assert value.sharding == expected_leaf.sharding
+            np.testing.assert_array_equal(np.asarray(value), np.asarray(saved))
+        actual, actual_state, _ = step(target, restored, plan.frozen, jnp.float32(0.5))
+        for lhs, rhs in zip(
+            jax.tree.leaves((actual, actual_state)),
+            jax.tree.leaves((expected, expected_state)),
+            strict=True,
+        ):
+            np.testing.assert_array_equal(np.asarray(lhs), np.asarray(rhs))
+
+    if storage == "nf4":
+        with pytest.raises(ValueError, match="lignax_qspec"):
+            axft.StateQuantizationConfig.from_dict(policy.to_dict())
+        mismatch = axft.adamw_from_plan(
+            plan,
+            total_steps=6,
+            schedule="constant",
+            state_quantization=axft.StateQuantizationConfig(
+                enabled=True, codec=LignaxQSpecCodec(nf4, nf4, packed=False)
+            ),
+        )
+        with pytest.raises(axft.OptimizerStateRestoreError, match="mismatch"):
+            axft.load_array_state_checkpoint(
+                path,
+                mismatch,
+                template=template,
+                model_checkpoint_id="lora",
+                limits=ARRAY_LIMITS,
+            )
+        mesh = Mesh(np.array(jax.local_devices()[:4]), ("x",))
+        invalid = lignax.quantize(jnp.ones((32, 128)), nf4).pack()
+        with pytest.raises(ValueError, match="non-divisible shard width"):
+            lignax.validate_sharding(invalid, P(None, "x"), mesh=mesh)

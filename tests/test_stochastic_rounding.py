@@ -145,6 +145,22 @@ def test_stochastic_apply_updates_keeps_small_updates_in_expectation():
     )
 
 
+@pytest.mark.parametrize("impl", ["rbg", "unsafe_rbg"])
+def test_stochastic_rounding_distinguishes_seeds_and_matches_per_leaf_keys(impl):
+    a = jnp.ones(256, jnp.bfloat16)
+    delta = jnp.full(a.shape, 2.0**-8, jnp.float32)
+    x = a.astype(jnp.float32) + delta
+    key = jax.random.key(42, impl=impl)
+    other = jax.random.key(43, impl=impl)
+    assert not jnp.array_equal(
+        _stochastic_round_bf16(x, key), _stochastic_round_bf16(x, other)
+    )
+    rounded = jax.jit(apply_updates)((a, a), (delta, delta), key)
+    assert not jnp.array_equal(*rounded)
+    for leaf, child in zip(rounded, jax.random.split(key), strict=True):
+        np.testing.assert_array_equal(leaf, _stochastic_round_bf16(x, child))
+
+
 def test_elementwise_threefry_decorrelates_low_bits_and_neighbors_on_zero_key():
     from auxinax._storage import _elementwise_threefry_u32, _elementwise_uniform_f32
 

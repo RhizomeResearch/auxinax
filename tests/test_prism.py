@@ -43,15 +43,68 @@ def test_bidirectional_prism_without_innovation_matches_polar_factor(shape, dtyp
         np.testing.assert_allclose(actual, u @ vh, atol=5e-4, rtol=5e-4)
 
 
-def test_scale_by_prism():
-    params = {"w": jnp.ones((4, 4))}
-    grads = {"w": jnp.ones((4, 4)) * 0.1}
-    tx = scale_by_prism()
-    state = tx.init(params)
-    updates, state = tx.update(grads, state, params)
-    updates = as_array_dict(updates)
-    assert "w" in updates
-    assert updates["w"].shape == (4, 4)
+@pytest.mark.parametrize("mode", ["original", "bidirectional"])
+def test_prism_shapes_nesterov_signal_using_raw_innovation(mode):
+    gradient = np.array([[1.0, -1.0, -0.5], [0.0, 1.0, 0.5], [1.0, 0.0, 1.0]])
+    prior = np.array([[1.0, 0.0, 0.5], [0.0, 1.0, 0.25], [-1.0, 0.5, 1.0]])
+    raw = 0.5 * (prior + gradient)
+    target = 0.5 * (raw + gradient)
+    noise = gradient - raw
+    tx = scale_by_prism(
+        b1=0.5,
+        gamma=2.0,
+        gamma_l=0.25,
+        mode=mode,
+        ns_iters=10,
+        ns_coeffs="polar_express",
+        inv_steps=8,
+        inv_eps=0.0,
+        eps_gram=0.0,
+        grad_clip_max_amps=None,
+    )
+    weight = jnp.eye(3)
+    state = cast(ScaleByPrismState, tx.init(weight))
+
+    def direction(scale):
+        initial = state._replace(mu=jnp.asarray(prior, jnp.float32) * scale)
+        return tx.update(jnp.asarray(gradient, jnp.float32) * scale, initial, weight)[0]
+
+    with jax.default_matmul_precision("highest"):
+        actual = jax.jit(jax.vmap(direction))(jnp.array([1.0, 2.0**127], jnp.float32))
+
+    if mode == "original":
+        u, _, vh = np.linalg.svd(np.vstack([target, 2.0 * noise]), full_matrices=False)
+        expected = (u @ vh)[:3]
+    else:
+
+        def inverse_root(matrix):
+            values, vectors = np.linalg.eigh(matrix)
+            return (vectors * values**-0.25) @ vectors.T
+
+        left = target @ target.T + 0.25**2 * (noise @ noise.T)
+        right = target.T @ target + 2.0**2 * (noise.T @ noise)
+        expected = inverse_root(left) @ target @ inverse_root(right)
+
+    np.testing.assert_allclose(
+        actual, np.broadcast_to(expected, actual.shape), atol=5e-5, rtol=5e-5
+    )
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"b1": 1.0},
+        {"gamma": -1},
+        {"ns_iters": 0},
+        {"mode": "bidirectional", "gamma_l": np.nan},
+        {"mode": "bidirectional", "inv_steps": 0},
+        {"mode": "bidirectional", "inv_scale": 0},
+        {"mode": "bidirectional", "eps_gram": -1e-5},
+    ],
+)
+def test_prism_rejects_invalid_momentum_damping_and_solver_settings(kwargs):
+    with pytest.raises(ValueError):
+        scale_by_prism(**kwargs)
 
 
 def test_prism():
@@ -67,18 +120,6 @@ def test_prism():
     assert updates["b"].shape == (4,)
 
 
-def test_scale_by_prism_accepts_polar_express_coeffs():
-    params = {"w": jnp.eye(4, dtype=jnp.float32)}
-    grads = {"w": jnp.ones((4, 4), dtype=jnp.float32) * 0.1}
-    tx = scale_by_prism(ns_coeffs="polar_express", ns_iters=3)
-    state = tx.init(params)
-    updates, _ = tx.update(grads, state, params)
-    updates = as_array_dict(updates)
-
-    assert updates["w"].shape == params["w"].shape
-    assert jnp.all(jnp.isfinite(updates["w"]))
-
-
 def test_scale_by_prism_accepts_preconditioning_selector():
     params = {"w": jnp.eye(4, dtype=jnp.float32)}
     grads = {"w": jnp.ones((4, 4), dtype=jnp.float32) * 0.1}
@@ -92,19 +133,6 @@ def test_scale_by_prism_accepts_preconditioning_selector():
 
     assert updates["w"].shape == params["w"].shape
     assert jnp.all(jnp.isfinite(updates["w"]))
-
-
-def test_scale_by_prism_rejects_nonpositive_clip_thresholds():
-    params = {"w": jnp.eye(4, dtype=jnp.float32)}
-    grads = {"w": jnp.ones_like(params["w"])}
-
-    raw_clip_tx = scale_by_prism(raw_global_grad_clip=0.0, grad_clip_max_amps=None)
-    with pytest.raises(ValueError, match="raw_global_grad_clip"):
-        raw_clip_tx.update(grads, raw_clip_tx.init(params), params)
-
-    post_clip_tx = scale_by_prism(grad_clip_max_amps=(0.0, 10.0))
-    with pytest.raises(ValueError, match="grad_clip_max_amps"):
-        post_clip_tx.update(grads, post_clip_tx.init(params), params)
 
 
 def test_scale_by_prism_heavy_ball_momentum_accumulator():

@@ -2,6 +2,8 @@ from typing import cast
 
 import jax
 import jax.numpy as jnp
+import numpy as np
+import pytest
 
 from auxinax.optim.aurora import (
     ScaleByAuroraState,
@@ -14,15 +16,29 @@ from auxinax.optim.dimension_numbers import MatrixDimensionNumbers
 from tests._typing import as_array_dict
 
 
-def test_scale_by_aurora():
-    params = {"w": jnp.ones((4, 4))}
-    grads = {"w": jnp.ones((4, 4)) * 0.1}
-    tx = scale_by_aurora()
-    state = tx.init(params)
-    updates, state = tx.update(grads, state, params)
-    updates = as_array_dict(updates)
-    assert "w" in updates
-    assert updates["w"].shape == (4, 4)
+def test_aurora_balances_only_tall_matrices_against_svd():
+    # The release applies two diagonal preconditioning passes to tall
+    # matrices and a single polar factor to square and wide matrices.
+    def polar(x):
+        left, _, right = np.linalg.svd(x, full_matrices=False)
+        return left @ right
+
+    tall = np.array([[1.0, -2.0], [0.2, 1.0], [-5.0, -4.0], [9.0, -3.0]])
+    params = {"tall": tall, "wide": tall.T, "square": tall[:2]}
+    expected = {name: polar(x) for name, x in params.items()}
+    row_unit = tall / np.linalg.norm(tall, axis=1, keepdims=True)
+    leverage = np.sum(polar(row_unit) ** 2, axis=1, keepdims=True)
+    expected["tall"] = np.sqrt(2.0) * polar(row_unit * np.sqrt(0.5 / leverage))
+    tx = scale_by_aurora(b1=0.0, nesterov=False)
+    grads = jax.tree.map(lambda x: jnp.asarray(x * 2.0**78, jnp.float32), params)
+    actual, _ = jax.jit(tx.update)(grads, tx.init(grads), grads)
+    for name, value in expected.items():
+        np.testing.assert_allclose(actual[name], value, atol=2e-6)
+
+
+def test_cans_rejects_reduced_precision_that_merges_the_first_coefficients():
+    with pytest.raises(ValueError, match="CANS-12"):
+        scale_by_aurora(polar_compute_dtype=jnp.bfloat16)
 
 
 def test_scale_by_aurora_heavy_ball_momentum_accumulator():
@@ -46,6 +62,7 @@ def test_scale_by_aurora_bf16_momentum_state():
     grads = {"w": jnp.ones_like(params["w"]) * 0.1}
     tx = scale_by_aurora(
         mu_dtype=jnp.bfloat16,
+        polar_compute_dtype=jnp.bfloat16,
         polar_ns_iters=2,
         grad_clip_max_amps=None,
     )

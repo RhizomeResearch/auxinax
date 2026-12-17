@@ -130,8 +130,9 @@ happens, or to use BF16 parameters, gradient accumulation or model state, see [t
 ## 5. Evaluate and merge
 
 `optim.eval_params` returns the parameters to evaluate. For AdamW these are the trained ones; with EMA, SWA or
-Schedule-Free they are an average, so calling it everywhere keeps evaluation code correct when you change method.
-`mxft.merge_peft` folds the adapters into plain layers for deployment:
+Schedule-Free they are an average, so calling it everywhere keeps evaluation code correct when you change method. Use
+`mxft.merge_peft` to fold the adapters into plain layers. Compare logits at full FP32 matmul precision because merging
+changes the order of the products. Then check the predicted classes on these examples at deployment precision.
 
 ```python docs-test:requires=meristax,equinox
 finetuned = plan.combine(optim.eval_params(trainable, opt_state))
@@ -139,8 +140,15 @@ print(
     f"accuracy {accuracy(lora_model, images, labels):.2f} -> {accuracy(finetuned, images, labels):.2f}"
 )
 
-deployed = mxft.merge_peft(finetuned)
-assert jnp.allclose(predict(deployed, images), predict(finetuned, images), atol=1e-4)
+with jax.default_matmul_precision("highest"):
+    deployed = mxft.merge_peft(finetuned)
+    assert jnp.allclose(
+        predict(deployed, images), predict(finetuned, images), atol=1e-4
+    )
+
+assert jnp.array_equal(
+    predict(deployed, images).argmax(-1), predict(finetuned, images).argmax(-1)
+)
 ```
 
 ## 6. Save and resume

@@ -11,6 +11,8 @@ import numpy as np
 
 from auxinax.optim.codecs import EncodedStateLeaf, _is_encoded_state_leaf
 
+from ._fingerprint import encode_path
+
 # Describe step-state dataclasses by field name so checkpoints validate field names explicitly.
 _FIELD_SCHEMA_DATACLASSES = frozenset(
     {
@@ -34,6 +36,14 @@ OPTIONAL_COMPONENTS = (
 def checkpoint_parts(checkpoint: Any) -> dict[str, Any]:
     """Return the mutable components stored by an optimizer checkpoint."""
     return {name: getattr(checkpoint, name) for name in ("state", *OPTIONAL_COMPONENTS)}
+
+
+def _registered_children(node: Any):
+    # Visit one level at a time. Recursive flattening would discard nested
+    # mapping keys and codec metadata before the schema could validate them.
+    return jax.tree_util.tree_flatten_with_path(
+        node, is_leaf=lambda path, _: bool(path), is_leaf_takes_path=True
+    )
 
 
 def describe_tree(value: Any) -> tuple[dict[str, Any], list[Any]]:
@@ -112,13 +122,16 @@ def describe_tree(value: Any) -> tuple[dict[str, Any], list[Any]]:
             not isinstance(node, type)
             and _type_name(node) not in _FIELD_SCHEMA_DATACLASSES
         ):
-            flattened, definition = jax.tree_util.tree_flatten(node)
+            children, definition = _registered_children(node)
             if definition.node_data() is not None:
-                return {
+                schema = {
                     "kind": "registered_pytree",
                     "type": _type_name(node),
-                    "children": [visit(child, depth + 1) for child in flattened],
+                    "children": [visit(child, depth + 1) for _, child in children],
                 }
+                if children:
+                    schema["keys"] = [encode_path(path) for path, _ in children]
+                return schema
         if dataclasses.is_dataclass(node) and not isinstance(node, type):
             fields = [field.name for field in dataclasses.fields(node)]
             return {
@@ -216,7 +229,7 @@ def restore_tree(template: Any, schema: dict[str, Any], arrays: list[Any]) -> An
         ]
         return type(template).tree_unflatten(auxiliary, values)
     if kind == "registered_pytree":
-        template_leaves, definition = jax.tree_util.tree_flatten(template)
+        template_children, definition = _registered_children(template)
         if definition.node_data() is None:
             raise ValueError(
                 "checkpoint node kind 'registered_pytree' does not match "
@@ -224,7 +237,7 @@ def restore_tree(template: Any, schema: dict[str, Any], arrays: list[Any]) -> An
             )
         values = [
             restore_tree(item, child, arrays)
-            for item, child in zip(template_leaves, children, strict=True)
+            for (_, item), child in zip(template_children, children, strict=True)
         ]
         return definition.unflatten(values)
     raise ValueError(f"unknown checkpoint node kind: {kind!r}.")

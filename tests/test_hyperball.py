@@ -487,11 +487,14 @@ def test_degenerate_spheres_and_fallback_setup():
         auxinax.validate_hyperball_radii(apply_hyperball(0.1).init(p))
 
 
-def test_projection_stays_on_sphere_for_large_orthogonal_step():
-    w, g = jnp.eye(2)[0:1], jnp.eye(2)[1:2]
-    tx = apply_hyperball(1e10)
+@pytest.mark.parametrize("radius,lr", [(1.0, 1e22), (2.0**80, 0.75), (2.0**-80, 0.75)])
+def test_projection_preserves_radius_for_extreme_orthogonal_steps(radius, lr):
+    w = jnp.array([[radius, 0.0]])
+    g = jnp.array([[0.0, 2.0**90]])
+    tx = apply_hyperball(lr)
     delta, _ = jax.jit(tx.update)(g, tx.init(w), w)
-    np.testing.assert_allclose(w + delta, [[0.0, -1.0]], atol=2e-7)
+    expected = np.array([[1.0, -lr]]) / np.hypot(1.0, lr)
+    np.testing.assert_allclose((w + delta) / radius, expected, atol=2e-7)
 
 
 @pytest.mark.parametrize("dtype", [jnp.float16, jnp.bfloat16])
@@ -519,23 +522,25 @@ def test_adamh_captures_raw_gradient_and_uses_auxiliary_schedule():
         0.03, caution=True, fallback_learning_rate=lambda t: 0.1 / (t + 1)
     )
     state = tx.init(p)
-    base = optax.scale_by_adam()
-    moments = base.init(p)
+    mu = nu = np.zeros((2, 2), dtype=np.float64)
     for i, g in enumerate((jnp.ones((2, 2)), jnp.array([[-0.1, 1.0], [-0.3, 1.0]]))):
         grads = {"w": g, "bias": g[0]}
         d, state = tx.update(grads, state, p)
-        v, moments = base.update(grads, moments, p)
+        grad = np.asarray(g, dtype=np.float64)
+        mu = 0.9 * mu + 0.1 * grad
+        nu = 0.999 * nu + 0.001 * grad**2
+        v = (mu / (1 - 0.9 ** (i + 1))) / (np.sqrt(nu / (1 - 0.999 ** (i + 1))) + 1e-8)
         w = p["w"]
-        u = jnp.where(jnp.signbit(v["w"]) == jnp.signbit(g), v["w"], 0.0)
+        u = np.where(np.signbit(v) == np.signbit(grad), v, 0.0)
         r = jnp.sqrt(30.0)
         c = w - 0.03 * r * u / jnp.linalg.norm(u)
         np.testing.assert_allclose(w + d["w"], c * r / jnp.linalg.norm(c), rtol=1e-6)
-        np.testing.assert_allclose(d["bias"], -0.1 / (i + 1) * v["bias"], rtol=2e-6)
+        np.testing.assert_allclose(d["bias"], -0.1 / (i + 1) * v[0], rtol=2e-6)
         p = apply_updates(p, d, stochastic=False)
 
 
 @pytest.mark.skipif(jax.local_device_count() < 2, reason="requires two devices")
-@pytest.mark.parametrize("magnitude", [1.0, 1e-13])
+@pytest.mark.parametrize("magnitude", [1e30, 1e-13])
 def test_cautious_projection_matches_dense_for_model_and_layer_shards(magnitude):
     from jax.sharding import Mesh
     from jax.sharding import PartitionSpec as P

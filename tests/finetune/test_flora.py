@@ -7,6 +7,7 @@ import pytest
 
 import auxinax as ax
 import auxinax.finetune as ft
+from auxinax.finetune import flora
 from tests.finetune.helpers import ARRAY_LIMITS, TinyGroup, TinyPlan
 
 
@@ -98,6 +99,50 @@ def test_flora_window_reconstructs_projected_sum_after_checkpoint(
         np.testing.assert_allclose(p["w"], ref["w"], rtol=3e-6, atol=2e-6)
 
 
+@pytest.mark.parametrize("impl", ["threefry2x32", "rbg", "unsafe_rbg"])
+def test_flora_projection_keys_follow_eligible_leaves(impl):
+    config = ft.AccumulationConfig(
+        steps=2, flora_rank=2, flora_min_dim=2, flora_seed=13
+    )
+    grads = (jnp.eye(4), None, jnp.ones(4), jnp.eye(4))
+    with jax.default_prng_impl(impl):
+        empty = flora.init_buffer(grads, config)
+    # A resumed window must use its recorded stream even when the process
+    # default or the previous call to the same compiled function differs.
+    seed = jax.random.key(config.flora_seed, impl=impl)
+    projected = jax.jit(flora.accumulate)(empty, grads)
+    for i, key in zip((0, 3), jax.random.split(seed), strict=True):
+        expected = jax.random.normal(key, (4, 2)) / np.sqrt(2.0)
+        np.testing.assert_allclose(projected.data[i], expected, rtol=2e-6, atol=1e-7)
+    np.testing.assert_array_equal(projected.data[2], grads[2])
+    assert projected.data[1] is None
+
+
+def test_flora_uses_the_initialized_layout_when_gradient_dtypes_differ():
+    import optax
+
+    config = ft.AccumulationConfig(steps=2, flora_rank=2, flora_min_dim=2)
+    params = (jnp.eye(4), jnp.eye(4, dtype=jnp.complex64), jnp.eye(4))
+    excluded = (False, False, True)
+    tx = flora.flora_multisteps(optax.identity(), config, exclude_mask=excluded)
+    with jax.enable_x64():
+        grads = tuple(jnp.eye(4, dtype=jnp.float64) for _ in params)
+        update = jax.jit(tx.update)
+        _, state = update(grads, tx.init(params))
+        delta, _ = update(grads, state)
+    assert tuple(x.dtype for x in delta) == (jnp.float32, jnp.complex64, jnp.float32)
+    for x in delta[1:]:
+        np.testing.assert_array_equal(x, np.eye(4))
+
+
+def test_external_flora_rejects_a_sketch_for_an_excluded_leaf():
+    config = ft.AccumulationConfig(steps=2, flora_rank=2, flora_min_dim=2)
+    grads = {"scale": jnp.eye(4)}
+    buffer = flora.init_buffer(grads, config)
+    with pytest.raises(ValueError, match="init_accumulation_state"):
+        flora.accumulate(buffer, grads, exclude_mask={"scale": True})
+
+
 @pytest.mark.parametrize("rank", [None, 1])
 def test_external_window_configuration_is_checked_on_step_and_restore(rank, tmp_path):
     from dataclasses import replace
@@ -109,10 +154,17 @@ def test_external_window_configuration_is_checked_on_step_and_restore(rank, tmp_
     four = replace(two, steps=4)
 
     def loss(p):
-        return ft.LossBundle(p["w"].sum(), jnp.asarray(1.0), {}, {}, None)
+        return ft.LossBundle(
+            p["w"].sum(),
+            jnp.asarray(1.0),
+            {"count": jnp.uint8(200)},
+            {"count": jnp.uint8(1)},
+            None,
+        )
 
     state = bundle.init(p)
-    empty = ft.init_accumulation_state(p, two)
+    template = jax.eval_shape(loss, p)
+    empty = ft.init_accumulation_state(p, two, loss_template=template)
     step = jax.jit(
         ft.make_accumulating_loss_bundle_update_step(loss, bundle, accumulation=two)
     )
@@ -132,7 +184,9 @@ def test_external_window_configuration_is_checked_on_step_and_restore(rank, tmp_
         ft.load_array_state_checkpoint(
             path,
             bundle,
-            template=checkpoint(ft.init_accumulation_state(p, four)),
+            template=checkpoint(
+                ft.init_accumulation_state(p, four, loss_template=template)
+            ),
             model_checkpoint_id="m",
             limits=ARRAY_LIMITS,
         )
@@ -145,6 +199,12 @@ def test_external_window_configuration_is_checked_on_step_and_restore(rank, tmp_
             model_checkpoint_id="m",
             limits=ARRAY_LIMITS,
         )
+
+    restored = load(empty)
+    assert int(restored.accumulation.metric_sums["count"]) == 200
+    _, _, _, info = step(p, state, restored.accumulation)
+    assert float(info.loss_bundle.metrics_sums["count"]) == 200.0
+    assert bool(info.update_applied)
 
     for window in (empty, pending):
         legacy = checkpoint(replace(window, config=None))

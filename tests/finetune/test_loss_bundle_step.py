@@ -167,7 +167,7 @@ def test_accumulation_state_initializes_complete_loss_bundle_storage():
     assert not bool(state.pending_model_state_valid)
 
 
-def test_stateful_loss_bundle_accumulation_returns_complete_weighted_bundle():
+def test_weighted_window_carries_metrics_and_model_state_through_scan():
     plan = _single_weight_plan()
     optimizer = axft.adamw_from_plan(
         plan,
@@ -186,35 +186,38 @@ def test_stateful_loss_bundle_accumulation_returns_complete_weighted_bundle():
             normalizer=weight,
             metrics_sums={"absolute_error": weight * jnp.abs(residual)},
             metric_normalizers={"absolute_error": weight},
-            new_model_state=None,
+            new_model_state={"mean": value.astype(jnp.bfloat16)},
             aux_sums={"penalty": aux_weight * params["w"] ** 2},
             aux_normalizers={"penalty": aux_weight},
         )
 
+    aggregator = axft.make_leaf_state_aggregator("mean")
     step = axft.make_accumulating_loss_bundle_update_step(
         bundled_loss,
         optimizer,
         accumulation=accumulation,
+        model_state_aggregator=aggregator,
     )
     params = plan.trainable
-    optimizer_state = optimizer.init(params)
-    state = axft.init_accumulation_state(params, accumulation)
-    inputs = (
-        (jnp.asarray(0.0), jnp.asarray(1.0), jnp.asarray(2.0)),
-        (jnp.asarray(3.0), jnp.asarray(3.0), jnp.asarray(4.0)),
+    inputs = (jnp.array([0.0, 3.0]), jnp.array([1.0, 3.0]), jnp.array([2.0, 4.0]))
+    template = jax.eval_shape(bundled_loss, params, *(x[0] for x in inputs))
+    initial = axft.init_accumulation_state(
+        params, accumulation, loss_template=template, model_state_aggregator=aggregator
     )
+    assert initial.pending_model_state["mean"].dtype == jnp.float32
+    assert not bool(initial.pending_model_state_valid)
 
-    for value, weight, aux_weight in inputs:
-        params, optimizer_state, state, info = step(
-            params,
-            optimizer_state,
-            state,
-            value,
-            weight,
-            aux_weight,
-        )
+    def advance(carry, sample):
+        p, opt_state, state, info = step(*carry, *sample)
+        return (p, opt_state, state), info
 
+    (_, _, state), history = jax.lax.scan(
+        advance, (params, optimizer.init(params), initial), inputs
+    )
+    assert not bool(history.update_applied[0])
+    info = jax.tree.map(lambda x: x[-1], history)
     assert bool(info.update_applied)
+    assert info.loss_bundle.new_model_state["mean"] == 1.5
     assert jnp.allclose(info.loss_bundle.loss_sum, 3.25)
     assert jnp.allclose(info.loss_bundle.metrics_sums["absolute_error"], 1.75)
     assert jnp.allclose(info.loss_bundle.aux_sums["penalty"], 1.0)
@@ -379,29 +382,43 @@ def test_stateful_loss_bundle_accumulation_discards_nonfinite_window():
 
 
 @pytest.mark.parametrize("use_jit", (False, True))
-@pytest.mark.parametrize(("large", "normalizer"), ((3e38, 1.0), (1e20, 1e-20)))
-def test_accumulated_overflow_reports_discard_and_recovers(use_jit, large, normalizer):
+@pytest.mark.parametrize(
+    "factor,normalizer,offset,observation,policy",
+    [
+        pytest.param(3e38, 1.0, 0.0, 0.0, "skip", id="sum"),
+        pytest.param(1e20, 1e-20, 0.0, 0.0, "skip", id="gradient"),
+        pytest.param(1e25, 1.0, 0.0, 0.0, "none", id="optimizer-moment"),
+        pytest.param(1e-8, 1e-10, 1e30, 0.0, "skip", id="normalized-loss"),
+        pytest.param(1.0, 1.0, 0.0, 2e38, "skip", id="combined-observations"),
+    ],
+)
+def test_accumulated_overflow_reports_discard_and_recovers(
+    use_jit, factor, normalizer, offset, observation, policy
+):
     plan = _single_weight_plan()
     optimizer = axft.adamw_from_plan(
         plan,
         total_steps=10,
         schedule="constant",
         weight_decay=0.0,
-        clip_global_norm=None,
+        gradient_policy=axft.GradientPolicy(clip_global_norm=None, nonfinite=policy),
     )
     accumulation = axft.AccumulationConfig(steps=2)
 
-    def loss(params, factor, n):
+    def loss(params, factor, n, offset, observation):
         return axft.LossBundle(
-            loss_sum=params["w"] * factor,
+            loss_sum=params["w"] * factor + offset,
             normalizer=n,
             metrics_sums={},
             metric_normalizers={},
-            new_model_state=None,
+            new_model_state=observation,
         )
 
     step = axft.make_accumulating_loss_bundle_update_step(
-        loss, optimizer, accumulation=accumulation
+        loss,
+        optimizer,
+        accumulation=accumulation,
+        model_state_aggregator=jnp.add,
     )
     if use_jit:
         step = jax.jit(step)
@@ -414,8 +431,10 @@ def test_accumulated_overflow_reports_discard_and_recovers(use_jit, large, norma
             params,
             state,
             accumulator,
-            jnp.asarray(large, dtype=jnp.float32),
-            jnp.asarray(normalizer),
+            *(
+                jnp.asarray(x, jnp.float32)
+                for x in (factor, normalizer, offset, observation)
+            ),
         )
     assert not bool(info.update_applied)
     assert not bool(info.all_finite)
@@ -425,7 +444,13 @@ def test_accumulated_overflow_reports_discard_and_recovers(use_jit, large, norma
 
     for _ in range(2):
         params, state, accumulator, info = step(
-            params, state, accumulator, jnp.asarray(1.0), jnp.asarray(1.0)
+            params,
+            state,
+            accumulator,
+            jnp.float32(1.0),
+            jnp.float32(1.0),
+            jnp.float32(0.0),
+            jnp.float32(0.0),
         )
     assert bool(info.update_applied)
     assert bool(info.all_finite)
@@ -556,7 +581,7 @@ def test_jitted_accumulation_executes_optimizer_only_at_finite_boundaries():
     assert run_window((jnp.inf, 1.0, 1.0)) == [0, 0, 0]
 
 
-def test_stateful_loss_bundle_accumulation_rejects_pre_wrapped_optimizer():
+def test_loss_bundle_rejects_averaging_per_call_means_in_the_optimizer():
     plan = _single_weight_plan()
     bundle = axft.adamw_from_plan(
         plan,
@@ -576,6 +601,10 @@ def test_stateful_loss_bundle_accumulation_rejects_pre_wrapped_optimizer():
             new_model_state=None,
         )
 
+    with pytest.raises(ValueError, match="accumulation steps=1"):
+        axft.make_loss_bundle_update_step(bundled_loss, bundle)
+    with pytest.raises(ValueError, match="accumulation steps=1"):
+        axft.make_plan_loss_bundle_update_step(plan, bundled_loss, bundle)
     with pytest.raises(ValueError, match="accumulation steps=1"):
         axft.make_accumulating_loss_bundle_update_step(
             bundled_loss,
@@ -599,9 +628,9 @@ def test_loss_bundle_microbatch_sums_accumulate_bf16_terms_in_float32():
     def bundled_loss(params, value):
         return axft.LossBundle(
             loss_sum=params["w"] * value,
-            normalizer=jnp.asarray(1.0, dtype=jnp.float32),
-            metrics_sums={},
-            metric_normalizers={},
+            normalizer=jnp.uint8(1),
+            metrics_sums={"hits": jnp.bool_(True)},
+            metric_normalizers={"hits": jnp.uint8(2)},
             new_model_state=None,
         )
 
@@ -616,3 +645,11 @@ def test_loss_bundle_microbatch_sums_accumulate_bf16_terms_in_float32():
     )
 
     assert float(normalized.loss_sum) == 1.0
+    assert float(normalized.metrics_sums["hits"]) == 0.5
+
+    with pytest.raises(ValueError, match="microbatch_count must be positive"):
+        step(
+            plan.trainable,
+            bundle.init(plan.trainable),
+            jnp.empty((0,), dtype=jnp.bfloat16),
+        )

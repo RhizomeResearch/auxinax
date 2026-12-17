@@ -15,7 +15,6 @@ from typing import Any, Literal, NamedTuple
 import jax
 import jax.numpy as jnp
 import optax
-from optax._src import numerics
 
 from auxinax.optim._tensor_factors import auto_partition_matrix_update, factor_sharding
 from auxinax.optim.adam import adamw
@@ -44,12 +43,17 @@ from auxinax.optim.orthogonalization import (
 )
 from auxinax.utils import (
     MomentumAccumulator,
+    _add_decayed_weights,
     _fresh_prng_key,
     _has_nonzero_or_scheduled,
     _init_first_moment_tree,
     _is_aux_leaf,
+    _max_component,
+    _momentum_grad_scale,
+    _norm_prescale,
     _prepare_first_moment_runtime,
     _require_trainable_tree,
+    _sqrt_norm,
     _unzip_leaf_tuple_tree,
     _validate_beta_static_scalar,
     _validate_positive_static_scalar,
@@ -82,7 +86,7 @@ def _zeros_for_nu(
         return param
     reshape_fn, _ = _compute_matrix_reshape(param, dim_nums)
     matrix = reshape_fn(param)
-    axis, _ = _normalize_axis_for_nor(matrix, normalization_axis)
+    axis = _normalize_axis_for_nor(matrix, normalization_axis)
     if isinstance(dim_nums, ConvLayout) and dim_nums.mode == "fourier":
         axis = -1
     if axis == -1:
@@ -121,8 +125,10 @@ def _operator_normalize_power_iter(
     power_iters: int,
 ) -> jax.Array:
     x = x.astype(jnp.float32)
-    eps32 = jnp.asarray(eps, dtype=jnp.float32)
-    col_norms = jnp.sum(numerics.abs_sq(x), axis=-2)
+    scale = _norm_prescale(_max_component(x, axis=(-2, -1), keepdims=True))
+    x = x * scale
+    eps32 = jnp.asarray(eps, dtype=jnp.float32) * scale
+    col_norms = jnp.sum(jnp.square(x), axis=-2)
     col_idx = jnp.argmax(col_norms, axis=-1)
     v = jax.nn.one_hot(col_idx, x.shape[-1], dtype=x.dtype)[..., None]
 
@@ -142,19 +148,19 @@ def _operator_normalize_power_iter(
 def _normalize_axis_for_nor(
     update: jax.Array,
     normalization_axis: NorMuonNormalizationAxis,
-) -> tuple[int, bool]:
+) -> int:
     if normalization_axis in ("row", "reduction"):
-        return -1, True
+        return -1
     if normalization_axis in ("column", "output"):
-        return -2, True
+        return -2
     if normalization_axis != "auto":
         raise ValueError(
             "normalization_axis must be one of 'row', 'reduction', 'column', "
             f"'output', or 'auto', got {normalization_axis!r}."
         )
     if update.shape[-2] >= update.shape[-1]:
-        return -1, True
-    return -2, True
+        return -1
+    return -2
 
 
 def _normuon_leaf_update(
@@ -182,6 +188,11 @@ def _normuon_leaf_update(
             f"Muon-variant optimized parameters must have rank >= 2, got {direction.ndim=}."
         )
 
+    def update_variance(values, axis, beta):
+        weight = _momentum_grad_scale(beta, "ema")
+        mean_square = jnp.mean(jnp.square(values), axis=axis, keepdims=True)
+        return jnp.float32(beta) * nu.astype(jnp.float32) + weight * mean_square
+
     reshape_fn, inverse_fn = _compute_matrix_reshape(direction, dim_nums)
     eps32 = jnp.asarray(eps, dtype=jnp.float32)
     if isinstance(dim_nums, ConvLayout) and dim_nums.mode == "fourier":
@@ -199,10 +210,8 @@ def _normuon_leaf_update(
         if beta2 is None:
             return calibrate_kernel(ortho, dim_nums.target_rms, eps32), nu
         rows = reshape_fn(ortho)
-        nu_new = beta2 * nu + (1 - beta2) * jnp.mean(
-            jnp.square(rows), axis=-1, keepdims=True
-        )
-        adapted = inverse_fn(rows / jnp.sqrt(nu_new + eps32))
+        nu_new = update_variance(rows, -1, beta2)
+        adapted = inverse_fn(rows / (_sqrt_norm(nu_new) + eps32))
         return calibrate_kernel(adapted, dim_nums.target_rms, eps32), nu_new
 
     matrix = reshape_fn(direction).astype(jnp.float32)
@@ -232,20 +241,18 @@ def _normuon_leaf_update(
     if beta2 is None:
         return inverse_fn(muon_update).astype(direction.dtype), nu
 
-    axis, keepdims = _normalize_axis_for_nor(muon_update, normalization_axis)
-    nu_new = jnp.asarray(beta2, dtype=jnp.float32) * nu.astype(jnp.float32) + (
-        1.0 - jnp.asarray(beta2, dtype=jnp.float32)
-    ) * jnp.mean(numerics.abs_sq(muon_update), axis=axis, keepdims=keepdims)
+    axis = _normalize_axis_for_nor(muon_update, normalization_axis)
+    nu_new = update_variance(muon_update, axis, beta2)
     if track3:
         adapted = muon_update * jax.lax.rsqrt(jnp.maximum(nu_new, eps32))
         return inverse_fn(adapted).astype(direction.dtype), nu_new
-    adapted = muon_update / jnp.sqrt(nu_new + eps32)
+    adapted = muon_update / (_sqrt_norm(nu_new) + eps32)
     if normalization_rescale == "preserve_update_norm":
         pre_norm = jnp.linalg.norm(muon_update, axis=(-2, -1), keepdims=True)
         post_norm = jnp.linalg.norm(adapted, axis=(-2, -1), keepdims=True)
         adapted = adapted * (pre_norm / (post_norm + eps32))
     elif normalization_rescale == "fixed_rms":
-        rms = jnp.sqrt(jnp.mean(numerics.abs_sq(adapted), axis=(-2, -1), keepdims=True))
+        rms = jnp.sqrt(jnp.mean(jnp.square(adapted), axis=(-2, -1), keepdims=True))
         adapted = adapted * (
             jnp.asarray(normalization_rms, dtype=jnp.float32) / (rms + eps32)
         )
@@ -285,7 +292,8 @@ def scale_by_normuon(
     ``MatrixDimensionNumbers`` into ``(..., reduction, output)``. The default
     ``"row"`` matches the reference NorMuon implementation by averaging across
     output columns. ``normalization_rescale="preserve_update_norm"`` preserves
-    the pre-normalization Muon update norm; ``"fixed_rms"`` scales to
+    the pre-normalization Muon update norm. NorMuon adds ``eps`` to the RMS after
+    taking the square root. ``"fixed_rms"`` scales to
     ``normalization_rms`` RMS. The Track 3 rule uses a 1e-7 polar norm offset,
     scales by sqrt(max(1, rows/cols)) before updating the variance, and clamps
     the variance to ``eps`` before taking its inverse square root.
@@ -298,15 +306,8 @@ def scale_by_normuon(
     if beta2 is not None:
         _validate_beta_static_scalar("beta2", beta2)
     _validate_positive_static_scalar("eps", eps)
-    if (
-        normalization_rescale == "fixed_rms"
-        and isinstance(normalization_rms, Real)
-        and not isinstance(normalization_rms, bool)
-        and normalization_rms <= 0
-    ):
-        raise ValueError(
-            f"normalization_rms must be positive, got {normalization_rms!r}"
-        )
+    if normalization_rescale == "fixed_rms":
+        _validate_positive_static_scalar("normalization_rms", normalization_rms)
 
     resolved_mu_storage = _resolve_moment_storage(
         mu_dtype,
@@ -490,9 +491,7 @@ def _partitioned_muon_variant(
         ),
     ]
     if _has_nonzero_or_scheduled(weight_decay):
-        matrix_components.append(
-            optax.add_decayed_weights(weight_decay, weight_decay_mask)
-        )
+        matrix_components.append(_add_decayed_weights(weight_decay, weight_decay_mask))
     matrix_components.append(optax.scale_by_learning_rate(learning_rate))
 
     return optax.partition(

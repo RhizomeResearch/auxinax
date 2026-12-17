@@ -87,13 +87,18 @@ warn when the bundle's precision policy asks for either; use the [composite step
 training. With `accumulation_steps=k`, each call is one microbatch and the returned parameters change on every `k`-th
 call ([accumulation](configuration.md#gradient-accumulation)).
 
+For a real loss on [complex parameters](../optimizers/index.md#complex-parameters), the step conjugates JAX's cotangents
+once before optimization. A custom differentiation hook should return the same cotangents as `jax.value_and_grad`.
+Auxiliary values, observations and model state pass through unchanged.
+
 ## Writing your own loop
 
-A bundle is an Optax transformation with a report attached, so a hand-written step is three lines. Apply updates with
-`optim.apply_updates` (which resolves default stochastic rounding from `precision_config` and runs `project_params_fn`
-when configured) or `ax.apply_updates(..., stochastic=False)` for plain round-to-nearest
-([low precision](../low-precision.md)). Use `optim.update_with_status` instead of `optim.update` when the loop needs to
-know what happened:
+A bundle is an Optax transformation with a report attached. Apply updates with `optim.apply_updates` (which resolves
+default stochastic rounding from `precision_config` and runs `project_params_fn` when configured) or
+`ax.apply_updates(..., stochastic=False)` for plain round-to-nearest ([low precision](../low-precision.md)). Use
+`optim.update_with_status` instead of `optim.update` when the loop needs to distinguish an open window, an applied
+update and a rejection. Commit the candidate parameters only when `status.update_applied` is true. Projection or
+stochastic rounding can change a weight even with a zero delta.
 
 ```python docs-test:requires=meristax,equinox
 accumulating = axft.adamw_from_plan(
@@ -109,12 +114,13 @@ def micro_step(trainable, opt_state, images, labels):
     updates, opt_state, status = accumulating.update_with_status(
         grads, opt_state, trainable
     )
-    return (
-        ax.apply_updates(trainable, updates, stochastic=False),
-        opt_state,
-        loss,
-        status,
+    trainable = jax.lax.cond(
+        status.update_applied,
+        lambda p: accumulating.apply_updates(p, updates, stochastic=False),
+        lambda p: p,
+        trainable,
     )
+    return trainable, opt_state, loss, status
 
 
 trainable, opt_state = plan.trainable, accumulating.init(plan.trainable)
@@ -228,23 +234,24 @@ same state.
 ### Step state
 
 `axft.init_finetune_step_state(bundle, trainable, *, model_state=None, master_params=None, rng_seed=0, state_policy=None, ...)`
-builds the state. Every field can also be passed in, which is how a restored run resumes
-([composite step state](state_and_checkpoints.md#composite-step-state)). When `accumulation.steps > 1` and
-`model_state is not None`, leaving `state_policy=None` (or passing `"optimizer_step_aggregate"`) allocates a distinct
-zeroed `pending_model_state` template inside `step_state.accumulation` so `donate_argnums` and window-atomic aggregation
-work out of the box; pass `state_policy="frozen"` (or `"microbatch_sequential"` / `"external"`) to keep
-`pending_model_state=None` when your frozen `model_state` is large.
+builds the state. For [exact resume](state_and_checkpoints.md#composite-step-state) restore all fields together. If you
+supply a partially accumulated `optimizer_state`, pass its matching `accumulation` record too. When
+`accumulation.steps > 1` and `model_state is not None`, leaving `state_policy=None` (or passing
+`"optimizer_step_aggregate"`) allocates a distinct zeroed `pending_model_state` template inside
+`step_state.accumulation` so `donate_argnums` and window-atomic aggregation work out of the box; pass
+`state_policy="frozen"` (or `"microbatch_sequential"` / `"external"`) to keep `pending_model_state=None` when your
+frozen `model_state` is large.
 
-| `FineTuneStepState` field | Content                                                                                               | Default from `init_finetune_step_state`                           |
-| ------------------------- | ----------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
-| `optimizer_state`         | The bundle's Optax state                                                                              | `bundle.init` on the masters when they exist, else on `trainable` |
-| `model_state`             | Mutable model state such as BatchNorm statistics                                                      | `None`                                                            |
-| `master_params`           | Float32 masters (`"auto"` / `"always"`), `int8` residuals (`"split"`), or `None` (`"never"`)          | `axft.make_master_params(trainable, bundle.precision_config)`     |
-| `accumulation`            | An `axft.AccumulationState` that tracks the window position only; the optimizer state holds gradients | Empty window                                                      |
-| `loss_scale`              | `axft.LossScaleState(loss_scale, growth_tracker)`, or `None` without loss scaling                     | `axft.init_loss_scale_state(bundle.precision_config)`             |
-| `counters`                | `axft.StepCounters`                                                                                   | `axft.init_step_counters()`, all zero                             |
-| `rng`                     | `axft.RNGStreams`                                                                                     | `axft.init_rng_streams(rng_seed)`                                 |
-| `adalora_state`           | The AdaLoRA controller's rank state, carried unchanged by the step                                    | `None`                                                            |
+| `FineTuneStepState` field | Content                                                                                      | Default from `init_finetune_step_state`                           |
+| ------------------------- | -------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
+| `optimizer_state`         | The bundle's Optax state                                                                     | `bundle.init` on the masters when they exist, else on `trainable` |
+| `model_state`             | Mutable model state such as BatchNorm statistics                                             | `None`                                                            |
+| `master_params`           | Float32 masters (`"auto"` / `"always"`), `int8` residuals (`"split"`), or `None` (`"never"`) | `axft.make_master_params(trainable, bundle.precision_config)`     |
+| `accumulation`            | Window position, validity and any pending model state. The optimizer state holds gradients   | Empty window                                                      |
+| `loss_scale`              | `axft.LossScaleState(loss_scale, growth_tracker)`, or `None` without loss scaling            | `axft.init_loss_scale_state(bundle.precision_config)`             |
+| `counters`                | `axft.StepCounters`                                                                          | `axft.init_step_counters()`, all zero                             |
+| `rng`                     | `axft.RNGStreams`                                                                            | `axft.init_rng_streams(rng_seed)`                                 |
+| `adalora_state`           | The AdaLoRA controller's rank state, carried unchanged by the step                           | `None`                                                            |
 
 When the policy keeps masters, pass `master_params` built from the original float32 weights; otherwise the masters are
 upcast from the already rounded `trainable`. Supplied masters are rejected when the policy keeps none.
@@ -273,7 +280,7 @@ folds an axis.
 | `all_finite`             | The gradients, committed model state, and candidate update were finite and the call was committed      |
 | `forward_key`            | The key the loss received                                                                              |
 | `grads_finite`           | The loss and its gradients were finite; false for a nonfinite batch or gradient overflow               |
-| `update_applied`         | Parameters changed; false while a window is open and when an update is rejected                        |
+| `update_applied`         | The optimizer applied an update, even if its delta was zero                                            |
 | `quantization_key`       | The per-microbatch quantization key passed to `loss_fn` when `pass_quantization_key=True`, else `None` |
 
 ### Model state
@@ -290,7 +297,9 @@ of the current state, so a forward that consumes its state container cannot dama
 | `"external"`                 | Unchanged; you commit `info.proposed_model_state` yourself                                                    |
 
 Composite steps reserve FP32 pending buffers for BF16 and FP16 observers across accumulation windows. The committed
-state retains its original dtype. Build restore templates with the same initialization policy.
+state retains its original dtype. Build restore templates with the same initialization policy. When aggregating a
+stateful model over multiple microbatches, return a model state on every call. Returning `None` at a boundary would
+leave observations from one window in the next. Stateless losses can still return `None`.
 
 For heterogeneous model state (for example running averages alongside peak `amax` observers), build a two-stage per-leaf
 aggregator with `axft.make_leaf_state_aggregator(default="latest", *, rules=())`. Rules match dotted PyTree paths using
@@ -491,18 +500,24 @@ False False False
 11 10
 ```
 
-A rejected attempt leaves parameters, masters, optimizer moments, model state and the forward and rounding streams
-unchanged. Only `counters.microstep` and `counters.attempted_update` advance, and the schedule slot is consumed only
-under the [attempt clock](configuration.md#schedule-clocks-and-skipped-attempts). Under dynamic loss scaling, gradient
-overflow lowers the scale; a rejected update from finite gradients does not.
+In this single-microbatch step the rejected attempt leaves parameters, masters, optimizer moments, model state and the
+forward and rounding streams unchanged. The microstep and attempted-update counters advance. The schedule consumes a
+slot only under the [attempt clock](configuration.md#schedule-clocks-and-skipped-attempts). A nonfinite primary loss or
+unscaled gradient lowers a dynamic loss scale. If only a proposed observer value is invalid, the optimizer can still
+apply the update while the observer keeps its previous value. Check both `info.all_finite` and `info.update_applied`.
 
-| Where you look                               | What a rejection looks like                                                                                      |
-| -------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| `make_plan_update_step`, `make_update_step`  | The returned parameters equal the inputs; these steps return no flag                                             |
-| `optim.update_with_status`                   | `status.window_discarded` is true and the updates are zeros                                                      |
-| `make_finetune_update_step`                  | `info.update_applied` and `info.all_finite` are false; `info.grads_finite` says whether the gradients overflowed |
-| Loss-bundle accumulation                     | `info.update_applied` is false at the window boundary                                                            |
-| The guard state (`AlwaysSkipNonFiniteState`) | `last_finite`, `consecutive_nonfinite`, `total_nonfinite`, `threshold_reached`                                   |
+| Where you look                               | What a rejection looks like                                                                                       |
+| -------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `make_plan_update_step`, `make_update_step`  | The returned parameters equal the inputs; these steps return no flag                                              |
+| `optim.update_with_status`                   | `status.window_discarded` is true and the updates are zeros                                                       |
+| `make_finetune_update_step`                  | `info.update_applied` and `info.all_finite` are false; `info.grads_finite` covers the loss and unscaled gradients |
+| Loss-bundle accumulation                     | `info.update_applied` is false at the window boundary                                                             |
+| The guard state (`AlwaysSkipNonFiniteState`) | Counts rejections by the optimizer's guard. A joint rollback restores the previous guard counters.                |
+
+For example, a single-microbatch composite step with a nonfinite loss restores the previous guard state. A nonfinite
+accumulated gradient discarded by the guard at the window boundary increments `total_nonfinite`. For composite steps,
+inspect `info.update_applied` together with the change in `counters.attempted_update` to distinguish a rejected attempt
+from a microbatch still accumulating.
 
 With `nonfinite="none"` the optimizer has no guard: `optim.update` and the standard steps apply every update, a
 nonfinite one included, and stopping on a nonfinite loss is up to your loop
@@ -521,12 +536,14 @@ clock). It requires `accumulation_steps=1`.
 
 A mean loss hides its denominator. When examples are masked, or when losses and metrics are normalized by different
 counts (examples, tokens, pixels), return sums and normalizers instead and let the step divide. `axft.LossBundle` is
-that contract:
+that contract. We use `"highest"` matmul precision in this example because the comparison below uses two batch shapes.
+On GPUs, reduced-precision products can perturb small gradients enough to change the first AdamW update.
 
 ```python docs-test:requires=meristax,equinox
 valid = (jnp.arange(16) < 13).astype(jnp.float32)  # the last three examples are padding
 
 
+@jax.default_matmul_precision("highest")
 def bundle_loss(model, images, labels, valid):
     logits = jax.vmap(lambda image: model(image, inference=True))(images)
     per_example = optax.softmax_cross_entropy_with_integer_labels(logits, labels)
@@ -574,11 +591,17 @@ Both return `step(trainable, opt_state, *args, **kwargs) -> (trainable, opt_stat
 normalized: `loss_sum` and every metric and auxiliary sum are divided by their own normalizers, and the normalizers are
 set to 1. The steps apply updates directly with round-to-nearest, like the standard step.
 
+Compile the optimizer with `accumulation_steps=1` for every loss-bundle step. Averaging already-normalized microbatches
+would give a short batch the same weight as a full one. For one update over several calls, use the
+[weighted window](#accumulating-across-calls).
+
 With `microbatch_axis=0`, the step evaluates the loss once per slice along that axis inside one compiled call, sums the
 bundles and gradient numerators in the bundle's accumulation dtype, and applies one update. That bounds activation
 memory without an accumulation window. Every array argument whose size along the axis equals the microbatch count is
 sliced; other arguments are passed whole. Pass `microbatch_count` when the count cannot be inferred because the sizes
-disagree.
+disagree. Use a nonnegative axis and a positive count. The step promotes small integer counts to at least 32 bits and
+floating totals to at least the accumulation dtype before addition. Choose a sufficiently wide dtype in the loss itself
+for reductions within a slice.
 
 To include an auxiliary loss, add its weighted term to `loss_sum` in your loss and report it through `aux_sums`.
 
@@ -586,7 +609,8 @@ To include an auxiliary loss, add its weighted term to `loss_sum` in your loss a
 
 `axft.make_accumulating_loss_bundle_update_step(loss_fn, optimizer, *, accumulation, model_state_aggregator=None)` keeps
 the window between calls. It sums gradient numerators and normalizers over `accumulation.steps` calls and divides once,
-so microbatches with different valid counts give the same update as the full batch:
+so each valid example has the same weight as in the full batch. Floating-point reduction order can still change the last
+digits of an update.
 
 ```python docs-test:requires=meristax,equinox
 window = axft.AccumulationConfig(steps=4)
@@ -602,7 +626,10 @@ window_step = eqx.filter_jit(
     )
 )
 trainable, opt_state = plan.trainable, optim.init(plan.trainable)
-window_state = axft.init_accumulation_state(trainable, window)
+template = eqx.filter_eval_shape(
+    trainable_bundle_loss, trainable, images[:4], labels[:4], valid[:4]
+)
+window_state = axft.init_accumulation_state(trainable, window, loss_template=template)
 for index in range(4):  # valid counts per microbatch: 4, 4, 4, 1
     batch = slice(4 * index, 4 * index + 4)
     trainable, opt_state, window_state, info = window_step(
@@ -629,12 +656,14 @@ The loss receives the trainable tree; call `plan.combine` yourself. The optimize
 optimizer. `accumulation` may enable [Flora](configuration.md#flora-compressed-accumulation). The step is
 `step(trainable, opt_state, accumulation_state, *args, **kwargs) -> (trainable, opt_state, accumulation_state, info)`.
 
-- `axft.init_accumulation_state(trainable, accumulation, *, pending_model_state=None, bundle=None, exclude_mask=None)`
-  returns an empty `axft.AccumulationState`. Pass `bundle=optim` (or an explicit `exclude_mask`) when using Flora so
-  `"quant.scale"` / `"quant.zero_point"` leaves accumulate densely in FP32. Its fields are the window's
-  `grad_numerator`, `loss_sum`, `normalizer`, `metric_sums`, `metric_normalizers`, `aux_sums`, `aux_normalizers`,
-  `microsteps_in_window`, `all_finite`, `pending_model_state`, `pending_model_state_valid`, and the static `config`. The
-  step checks that `config` matches its own.
+- `axft.init_accumulation_state` returns an empty `axft.AccumulationState`. Supply `loss_template` before `lax.scan` or
+  checkpoint restore so metric, auxiliary and observer buffers exist before the first call. The initializer uses only
+  keys, shapes and dtypes. Pass the step's `model_state_aggregator` here too when averaging low-precision observers.
+  With plain JAX trees, use `jax.eval_shape`. Without a template the first call may change the state structure.
+- Pass `bundle=optim` (or an explicit `exclude_mask`) when using Flora so `"quant.scale"` / `"quant.zero_point"` leaves
+  accumulate densely in FP32. Its fields are the window's `grad_numerator`, `loss_sum`, `normalizer`, `metric_sums`,
+  `metric_normalizers`, `aux_sums`, `aux_normalizers`, `microsteps_in_window`, `all_finite`, `pending_model_state`,
+  `pending_model_state_valid`, and the static `config`. The step checks that `config` matches its own.
 - `info` is an `axft.AccumulatingLossBundleInfo`: `loss_bundle` is the normalized bundle of the window so far,
   `update_applied` is true on the call that applied an update, and `all_finite` says whether every microbatch (including
   `new_model_state`) and the projected boundary update were finite.

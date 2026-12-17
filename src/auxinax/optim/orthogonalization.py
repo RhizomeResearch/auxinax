@@ -20,7 +20,12 @@ from auxinax.optim.dimension_numbers import (
     MatrixDimensionNumbers,
     _compute_matrix_reshape,
 )
-from auxinax.utils import _is_aux_leaf
+from auxinax.utils import (
+    _is_aux_leaf,
+    _max_component,
+    _norm_prescale,
+    _scaled_array_l2_norm,
+)
 
 # Keep runtime typing objects for callers that inspect the public aliases.
 MuonPreconditioning = Literal["frobenius", "spectral", "aol", "schatten"]
@@ -136,7 +141,7 @@ def resolve_ns_coeffs(
         coeffs = ns_coeffs
 
     coeffs_array = jnp.asarray(coeffs)
-    if coeffs_array.ndim > 2 or coeffs_array.shape[-1] != 3:
+    if coeffs_array.ndim not in (1, 2) or coeffs_array.shape[-1] != 3:
         raise ValueError(
             f"ns_coeffs must have shape (3,) or (n, 3), got {coeffs_array.shape}"
         )
@@ -147,35 +152,36 @@ def resolve_ns_coeffs(
     return coeffs_array
 
 
-def _aol_first_newton_schulz_iteration(
-    x: jax.Array,
-    coeffs: jax.Array,
-    eps: jax.typing.ArrayLike = 1e-8,
+def _gram_normalize(
+    x: jax.Array, mode: MuonPreconditioning, eps: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    """Normalize once and reuse the Gram product in the first iteration."""
+    # Keep each dot input below 256. AOL needs a separate scale per row so
+    # a large row cannot erase small orthogonal rows in the same matrix.
+    axes = -1 if mode == "aol" else (-2, -1)
+    scale = jnp.maximum(_max_component(x, axis=axes, keepdims=True) / 256, 1)
+    scaled = x / scale
+    gram = scaled @ scaled.mT.conj()
+    if mode == "aol":
+        # For row i of the scaled matrix the divisor squared is
+        # sum_j |gram_ij| scale_j / scale_i. Center the weights in the
+        # FP32 exponent range before reducing, even for BF16 extremes.
+        weights = scale * 2.0**-60
+        row_sum = jnp.sum(jnp.abs(gram) * weights.mT, axis=-1, keepdims=True)
+        floor = eps * 2.0**-60 / scale
+        gain = jnp.sqrt(weights) * jax.lax.rsqrt(jnp.maximum(row_sum, floor))
+    else:
+        norm = jnp.linalg.norm(gram, ord="fro", axis=(-2, -1), keepdims=True)
+        gain = jax.lax.rsqrt(jnp.maximum(norm, eps / scale / scale))
+    return scaled * gain, gram * gain * gain.mT
+
+
+def _quintic_iteration(
+    x: jax.Array, coeffs: jax.Array, gram: jax.Array | None = None
 ) -> jax.Array:
-    a = x @ jnp.swapaxes(x, -1, -2).conj()
-    rescaling = jnp.clip(jnp.abs(a).sum(axis=-1), min=eps)
-    s = jnp.expand_dims(jax.lax.rsqrt(rescaling), -1)
-    x, a = x * s, a * s * jnp.swapaxes(s, -1, -2)
-    b = coeffs[1] * a + coeffs[2] * a @ a
-    return coeffs[0] * x + b @ x
-
-
-def _schatten_first_newton_schulz_iteration(
-    x: jax.Array,
-    coeffs: jax.Array,
-    eps: jax.typing.ArrayLike = 1e-8,
-) -> jax.Array:
-    a = x @ jnp.swapaxes(x, -1, -2).conj()
-    rescaling = jnp.clip(jnp.linalg.norm(a, ord="fro", axis=(-2, -1)), min=eps)
-    s = jnp.expand_dims(jax.lax.rsqrt(rescaling), (-2, -1))
-    x, a = x * s, a * s**2
-    b = coeffs[1] * a + coeffs[2] * a @ a
-    return coeffs[0] * x + b @ x
-
-
-def _base_newton_schulz_iteration(x: jax.Array, coeffs: jax.Array) -> jax.Array:
-    a = x @ jnp.swapaxes(x, -1, -2).conj()
-    b = coeffs[1] * a + coeffs[2] * a @ a
+    if gram is None:
+        gram = x @ x.mT.conj()
+    b = coeffs[1] * gram + coeffs[2] * gram @ gram
     return coeffs[0] * x + b @ x
 
 
@@ -197,7 +203,7 @@ def quintic_newton_schulz(
             axes=axes,
             out_sharding=jax.typeof(x).sharding.spec,
         )(x, ns_coeffs, eps)
-    if ns_coeffs.ndim > 2 or ns_coeffs.shape[-1] != 3:
+    if ns_coeffs.ndim not in (1, 2) or ns_coeffs.shape[-1] != 3:
         raise ValueError(
             "Newton-Schulz coefficients must have shape (3,) or "
             f"(n, 3), got {ns_coeffs.shape}."
@@ -211,50 +217,48 @@ def quintic_newton_schulz(
         matrix = jnp.swapaxes(matrix, -1, -2)
         transposed = True
 
-    # AOL and Schatten rescale inside the first iteration. Running that
-    # iteration before the loop keeps a per-iteration lax.cond out of the
-    # update, which can stall CUDA graphs on H100 GPUs (driver 595).
-    first_iterations = {
-        "frobenius": _base_newton_schulz_iteration,
-        "spectral": _base_newton_schulz_iteration,
-        "aol": _aol_first_newton_schulz_iteration,
-        "schatten": _schatten_first_newton_schulz_iteration,
-    }
     if preconditioning not in _PRECONDITIONINGS:
         raise ValueError(f"Unknown preconditioning {preconditioning!r}.")
-    first_iteration = first_iterations[preconditioning]
-
+    epsilon = jnp.asarray(eps, jnp.float32)
+    gram = None
     if preconditioning == "frobenius":
-        matrix = matrix / (
-            jnp.linalg.norm(matrix, ord="fro", axis=(-2, -1), keepdims=True) + eps
-        )
+        norm, scale = _scaled_array_l2_norm(matrix, axis=(-2, -1), keepdims=True)
+        matrix = (matrix * scale) / (norm + epsilon * scale)
     elif preconditioning == "spectral":
-        matrix = matrix / (
-            jnp.linalg.norm(matrix, ord=2, axis=(-2, -1), keepdims=True) + eps
-        )
+        scale = _norm_prescale(_max_component(matrix, axis=(-2, -1), keepdims=True))
+        matrix = matrix * scale
+        norm = jnp.linalg.norm(matrix, ord=2, axis=(-2, -1), keepdims=True)
+        matrix = matrix / (norm + epsilon * scale)
+    else:
+        matrix, gram = _gram_normalize(matrix, preconditioning, epsilon)
 
+    # Keep the first Gram product out of the loop. A conditional inside
+    # the loop can stall captured CUDA graphs on H100 (driver 595).
     coeffs = ns_coeffs.astype(jnp.float32)
     if coeffs.ndim == 1:
         # The unrolled loop already requires a concrete step count.
         steps = int(cast(int, ns_steps))
         if steps > 0:
-            matrix = first_iteration(matrix, coeffs)
+            matrix = _quintic_iteration(matrix, coeffs, gram)
             matrix = jax.lax.fori_loop(
                 1,
                 steps,
-                lambda _, matrix_: _base_newton_schulz_iteration(matrix_, coeffs),
+                lambda _, matrix_: _quintic_iteration(matrix_, coeffs),
                 matrix,
                 unroll=True,
             )
     elif coeffs.shape[0] > 0:
-        matrix = first_iteration(matrix, coeffs[0])
+        matrix = _quintic_iteration(matrix, coeffs[0], gram)
         matrix, _ = jax.lax.scan(
             lambda matrix_, coeffs_step: (
-                _base_newton_schulz_iteration(matrix_, coeffs_step),
+                _quintic_iteration(matrix_, coeffs_step),
                 None,
             ),
             matrix,
             coeffs[1:],
+            # Avoid a loop buffer for the five-step Dion schedule, but
+            # bound executable size for longer research schedules.
+            unroll=coeffs.shape[0] <= len(DION_NS_COEFFS),
         )
 
     if transposed:

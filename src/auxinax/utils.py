@@ -2,13 +2,13 @@ import math
 import os
 import sys
 from collections.abc import Callable
+from numbers import Real
 from typing import Any, Literal, NamedTuple, cast
 
 import jax
 import jax.core
 import jax.numpy as jnp
 import optax
-from optax._src import numerics
 
 from auxinax._storage import (
     _key_to_words,
@@ -280,6 +280,9 @@ def _apply_validated_projection(
                 f"{caller}: project_params_fn returned non-array leaf at "
                 f"{jax.tree_util.keystr(path)} ({type(proj_leaf).__name__})."
             )
+        if proj_leaf is raw_leaf:
+            merged_leaves.append(raw_leaf)
+            continue
         raw_arr = jnp.asarray(raw_leaf)
         proj_arr = jnp.asarray(proj_leaf)
         if proj_arr.shape != raw_arr.shape:
@@ -353,6 +356,28 @@ def _init_magma_state(params: optax.Params) -> optax.Params:
     )
 
 
+def _is_rbg_key(key: jax.Array) -> bool:
+    return str(jax.random.key_impl(key)) in ("rbg", "unsafe_rbg")
+
+
+def _map_with_keys(fn: Callable[..., Any], keys: jax.Array, *args: Any) -> Any:
+    """Map independent streams, including RBG whose vmap samples from only the first key."""
+    if _is_rbg_key(keys):
+        return jax.lax.map(lambda inputs: fn(*inputs), (keys, *args))
+    return jax.vmap(fn)(keys, *args)
+
+
+def _shared_prng_key(key: jax.Array, axis_name: str | None) -> jax.Array:
+    """Use one full key for a random choice shared across a mapped axis."""
+    if axis_name is None:
+        return key
+    bits = jax.random.key_data(key)
+    bits = jax.lax.psum(
+        jnp.where(jax.lax.axis_index(axis_name) == 0, bits, 0), axis_name
+    )
+    return jax.random.wrap_key_data(bits, impl=jax.random.key_impl(key))
+
+
 def _fresh_prng_key(key: jax.Array | None, seed: int = 42) -> jax.Array:
     """Return a fresh PRNG key buffer for optimizer state initialization."""
     source = jax.random.PRNGKey(seed) if key is None else key
@@ -386,11 +411,10 @@ def _resolve_scalar(
 
 
 def _has_nonzero_or_scheduled(value: optax.ScalarOrSchedule) -> bool:
-    """Return True when a scalar-or-schedule value may affect updates."""
-    if isinstance(value, (int, float)):
-        if value < 0.0:
-            raise ValueError("Scalar optimizer coefficients must be nonnegative.")
-        return value != 0.0
+    """Return True when weight decay can affect updates."""
+    if isinstance(value, Real):
+        _validate_nonnegative_static_scalar("weight_decay", float(value))
+        return bool(value != 0.0)
     return True
 
 
@@ -398,8 +422,8 @@ def _validate_positive_static_scalar(
     name: str,
     value: jax.typing.ArrayLike | None,
 ) -> None:
-    """Validate static Python scalar knobs that must be positive."""
-    if isinstance(value, (int, float)) and value <= 0.0:
+    """Validate static scalars that must be positive."""
+    if isinstance(value, Real) and not 0.0 < float(value) < math.inf:
         raise ValueError(f"{name} must be positive, got {value!r}.")
 
 
@@ -407,8 +431,8 @@ def _validate_nonnegative_static_scalar(
     name: str,
     value: jax.typing.ArrayLike | None,
 ) -> None:
-    """Validate static Python scalar knobs that must be nonnegative."""
-    if isinstance(value, (int, float)) and value < 0.0:
+    """Validate static scalars that must be nonnegative."""
+    if isinstance(value, Real) and not 0.0 <= float(value) < math.inf:
         raise ValueError(f"{name} must be nonnegative, got {value!r}.")
 
 
@@ -416,8 +440,8 @@ def _validate_beta_static_scalar(
     name: str,
     value: jax.typing.ArrayLike | None,
 ) -> None:
-    """Validate static Python scalar knobs that must be in [0, 1)."""
-    if isinstance(value, (int, float)) and not 0.0 <= value < 1.0:
+    """Validate static scalars that must be in [0, 1)."""
+    if isinstance(value, Real) and not 0.0 <= float(value) < 1.0:
         raise ValueError(f"{name} must be in [0, 1), got {value!r}.")
 
 
@@ -474,21 +498,22 @@ def _apply_weight_decay_tree(
         lambda u, p, m: _apply_weight_decay_leaf(u, p, weight_decay_step, m),
         updates,
         params,
-        weight_decay_mask,
+        jax.tree.broadcast(weight_decay_mask, updates, is_leaf=is_leaf),
         is_leaf=is_leaf,
     )
 
 
-def _add_decayed_weights(rate: float) -> optax.GradientTransformation:
-    """Apply a fixed decay in the update dtype even when weights are FP16."""
+def _add_decayed_weights(
+    rate: optax.ScalarOrSchedule, mask: MaskOrFn = None
+) -> optax.GradientTransformation:
+    """Keep the decay product wide while Optax handles masking and scheduling."""
+    # A weak scalar multiplies the FP16 parameter before adding the FP32 update.
+    if callable(rate):
+        return optax.add_decayed_weights(
+            lambda count: jnp.asarray(rate(count), dtype=jnp.float32), mask
+        )
     _validate_nonnegative_static_scalar("weight_decay", rate)
-
-    def decay(updates, params):
-        if params is None:
-            raise ValueError("Weight decay requires params.")
-        return _apply_weight_decay_tree(updates, params, rate)
-
-    return optax.stateless(decay)
+    return optax.add_decayed_weights(jnp.asarray(rate, dtype=jnp.float32), mask)
 
 
 def _run_if(pred: jax.Array, fn: Callable[[Any], Any], operand: Any) -> Any:
@@ -642,6 +667,18 @@ def _axis_name_or_none(axis_names: tuple[str, ...]) -> AxisName | None:
     return axis_names
 
 
+def _bias_correction(
+    beta: jax.typing.ArrayLike, step: jax.typing.ArrayLike
+) -> jax.Array:
+    """Compute 1 - beta**step without cancellation for beta close to one."""
+    if isinstance(beta, Real):
+        value = float(beta)
+        log_beta = math.log(value) if value > 0 else -math.inf
+    else:
+        log_beta = jnp.log(jnp.asarray(beta, jnp.float32))
+    return -jnp.expm1(step * jnp.asarray(log_beta, jnp.float32))
+
+
 def _safe_bias_correction(tree, factor):
     """Safely bypasses MaskedNodes to prevent division TypeErrors in partitioned graphs."""
     return jax.tree.map(
@@ -655,9 +692,12 @@ def _momentum_grad_scale(
     decay: jax.typing.ArrayLike,
     momentum_accumulator: MomentumAccumulator,
 ) -> jax.Array:
-    decay32 = jnp.asarray(decay, dtype=jnp.float32)
     if momentum_accumulator == "ema":
-        return 1.0 - decay32
+        if isinstance(decay, Real) and decay != 0.5:
+            return jnp.float32(1.0 - decay)
+        # With equal weights XLA can factor the sum into (g + m) / 2,
+        # overflowing a representable average. Only fence the scalar.
+        return jax.lax.optimization_barrier(1.0 - jnp.asarray(decay, jnp.float32))
     if momentum_accumulator == "heavy_ball":
         return jnp.array(1.0, dtype=jnp.float32)
     raise ValueError(
@@ -666,15 +706,127 @@ def _momentum_grad_scale(
     )
 
 
-def _squared_magnitude_f32(x: jax.Array) -> jax.Array:
-    """Return ``|x| ** 2`` in float32, promoting before squaring.
+def _squared_magnitude_f32(
+    x: jax.Array,
+    *,
+    weight: jax.typing.ArrayLike = 1.0,
+) -> jax.Array:
+    """Return weight * |x|², promoting and applying the weight before squaring."""
 
-    Squaring in BF16 discards precision and in FP16 overflows above 256, so the
-    promotion must precede the square rather than follow it.
-    """
+    def square(component):
+        value = component.astype(jnp.float32)
+        return (weight * value) * value
+
     if jnp.issubdtype(x.dtype, jnp.complexfloating):
-        return numerics.abs_sq(x.astype(jnp.complex64)).astype(jnp.float32)
-    return jnp.square(x.astype(jnp.float32))
+        return square(x.real) + square(x.imag)
+    return square(x)
+
+
+@jax.jit(static_argnames=("axis", "keepdims"))
+def _max_component(
+    x: jax.Array, axis: int | tuple[int, ...] | None = None, *, keepdims: bool = False
+) -> jax.Array:
+    x = jax.lax.stop_gradient(x)
+    magnitude = jnp.abs(x.real)
+    if jnp.issubdtype(x.dtype, jnp.complexfloating):
+        magnitude = jnp.maximum(magnitude, jnp.abs(x.imag))
+    return jnp.max(magnitude, axis=axis, keepdims=keepdims, initial=0).astype(
+        jnp.float32
+    )
+
+
+@jax.jit(static_argnames=("axis", "keepdims"))
+def _scaled_sum_squares(
+    x: jax.Array,
+    scale: jax.Array,
+    axis: int | tuple[int, ...] | None = None,
+    *,
+    keepdims: bool = False,
+) -> jax.Array:
+    return jnp.sum(_squared_magnitude_f32(x * scale), axis=axis, keepdims=keepdims)
+
+
+def _norm_prescale(peak: jax.Array) -> jax.Array:
+    """Bound FP32 squares and the reciprocal norm used in reverse mode."""
+    # The upper two bands avoid a jump from 2**40 to 2**-56. With the
+    # latter, the cotangent of sqrt would overflow after undoing 2**-96.
+    return jnp.where(
+        peak > 2.0**80,
+        2.0**-96,
+        jnp.where(peak > 2.0**40, 2.0**-56, jnp.where(peak < 2.0**-40, 2.0**80, 1.0)),
+    ).astype(jnp.float32)
+
+
+def _sqrt_norm(total: jax.Array) -> jax.Array:
+    # Define a zero derivative at the origin, including for a masked SAM step.
+    return jnp.where(total == 0, 0, jnp.sqrt(jnp.where(total == 0, 1, total)))
+
+
+@jax.jit(static_argnames=("axis", "keepdims", "axis_name"))
+def _scaled_array_l2_norm(
+    x: jax.Array,
+    axis: int | tuple[int, ...] | None = None,
+    *,
+    keepdims: bool = False,
+    axis_name: AxisName | None = None,
+) -> tuple[jax.Array, jax.Array]:
+    """Return (norm(scale * x), scale) in FP32, reducing the same axes in both.
+
+    Real and complex inputs share a power-of-two scale per reduction slice.
+    Only pass a named partition axis when the caller supplies local shards.
+    """
+    peak = _max_component(x, axis, keepdims=axis is not None or keepdims)
+    scale = _norm_prescale(dist_reduce(peak, axis_name, "max"))
+    total = _scaled_sum_squares(x, scale, axis, keepdims=keepdims)
+    norm = _sqrt_norm(dist_reduce(total, axis_name, "sum"))
+    return norm, scale.reshape(norm.shape)
+
+
+def _scaled_l2_norm(
+    tree: Any, axis_name: AxisName | None
+) -> tuple[jax.Array, jax.Array]:
+    """Return (norm(scale * tree), scale) without squaring extreme gradients."""
+    leaves = [x for x in jax.tree.leaves(tree) if hasattr(x, "dtype")]
+    if not leaves:
+        return jnp.float32(0.0), jnp.float32(1.0)
+    if len(leaves) == 1:
+        return _scaled_array_l2_norm(leaves[0], axis_name=axis_name)
+    peak = jnp.max(jnp.stack([_max_component(x) for x in leaves]))
+    peak = dist_reduce(peak, axis_name, "max")
+    scale = _norm_prescale(peak)
+    sums = jnp.stack([_scaled_sum_squares(x, scale) for x in leaves])
+    total = dist_reduce(jnp.sum(sums), axis_name, "sum")
+    return _sqrt_norm(total), scale
+
+
+def _global_clip(
+    tree: Any,
+    max_norm: float | jax.Array,
+    axis_name: AxisName | None,
+    *,
+    rms: bool = False,
+    input_scale: float | jax.Array = 1.0,
+) -> tuple[Any, jax.Array, jax.Array]:
+    """Return scaled updates, a clipping flag and the input norm's finiteness."""
+    norm, scale = _scaled_l2_norm(tree, axis_name)
+    if rms:
+        count = sum(x.size for x in jax.tree.leaves(tree))
+        size = dist_reduce(jnp.float32(count), axis_name, "sum")
+        norm = norm * jax.lax.rsqrt(jnp.maximum(size, 1))
+    finite = jnp.isfinite(norm)
+    clipped = finite & (norm > max_norm * scale * input_scale)
+    # A positive input scale cancels when clipping. Restore units only for
+    # smaller directions, without ever constructing an overflowing norm.
+    prescale = jnp.where(clipped, scale, 1)
+    factor = jnp.where(clipped, max_norm / jnp.where(clipped, norm, 1), 1 / input_scale)
+
+    def apply(x):
+        # Raw gradient dtype determines both noise and epsilon in KronWhiten.
+        # Post-projection RMS clipping keeps its FP32 working precision.
+        value = x * prescale * factor
+        return value if rms else value.astype(x.dtype)
+
+    return _map_non_aux(apply, tree), clipped, finite
 
 
 def _tree_stochastic_cast(
@@ -762,7 +914,7 @@ def _tree_update_moment_f32(
     This enforces strict FP32 calculation regardless of the state's storage precision.
     """
     decay32 = jnp.asarray(decay, dtype=jnp.float32)
-    grad_scale = _momentum_grad_scale(decay32, momentum_accumulator)
+    grad_scale = _momentum_grad_scale(decay, momentum_accumulator)
 
     def _update_moment_f32(g, t):
         if _is_aux_leaf(g) or _is_aux_leaf(t):
@@ -783,32 +935,6 @@ def _tree_update_moment_f32(
     )
 
 
-def _tree_update_moment_sq_f32(
-    updates: optax.Updates, moments: optax.Updates, decay: jax.typing.ArrayLike
-) -> optax.Updates:
-    """
-    Prevents sub-normal variance from vanishing. Squaring an unscaled bf16 gradient
-    instantly underflows if magnitude < 2^-64. Upcasting BEFORE squaring mitigates this.
-    """
-
-    def _update_moment_sq_f32(g, t):
-        if _is_aux_leaf(g) or _is_aux_leaf(t):
-            return g
-        if jnp.issubdtype(g.dtype, jnp.complexfloating):
-            sq_norm = numerics.abs_sq(g.astype(jnp.complex64))
-        else:
-            sq_norm = jnp.square(g.astype(jnp.float32))
-        t_real = jnp.real(t).astype(jnp.float32)
-        return (1.0 - decay) * sq_norm + decay * t_real
-
-    return jax.tree.map(
-        _update_moment_sq_f32,
-        updates,
-        moments,
-        is_leaf=_is_aux_leaf,
-    )
-
-
 def _tree_bias_correction_momentum(
     tree: optax.Updates,
     decay: jax.typing.ArrayLike,
@@ -818,32 +944,8 @@ def _tree_bias_correction_momentum(
 ) -> optax.Updates:
     if momentum_accumulator == "heavy_ball":
         return _cast_state_tree(tree, jnp.float32)
-    correction = 1.0 - jnp.power(jnp.asarray(decay, dtype=jnp.float32), count)
+    correction = _bias_correction(decay, count)
     return _safe_bias_correction(tree, correction)
-
-
-def _tree_momentum_lookahead(
-    moments: optax.Updates,
-    updates: optax.Updates,
-    decay: jax.typing.ArrayLike,
-    *,
-    momentum_accumulator: MomentumAccumulator,
-) -> optax.Updates:
-    decay32 = jnp.asarray(decay, dtype=jnp.float32)
-    grad_scale = _momentum_grad_scale(decay32, momentum_accumulator)
-
-    def _lookahead_leaf(m, g):
-        if _is_aux_leaf(m) or _is_aux_leaf(g):
-            return m
-        compute_dtype = (
-            jnp.complex64
-            if jnp.issubdtype(m.dtype, jnp.complexfloating)
-            or jnp.issubdtype(g.dtype, jnp.complexfloating)
-            else jnp.float32
-        )
-        return decay32 * m.astype(compute_dtype) + grad_scale * g.astype(compute_dtype)
-
-    return jax.tree.map(_lookahead_leaf, moments, updates, is_leaf=_is_aux_leaf)
 
 
 class FirstMomentRuntime(NamedTuple):
@@ -932,14 +1034,14 @@ def _prepare_first_moment_runtime(
 
     if isinstance(mu_dtype, StateCodec):
         decay32 = jnp.asarray(decay, dtype=jnp.float32)
-        grad_scale = _momentum_grad_scale(decay32, momentum_accumulator)
+        grad_scale = _momentum_grad_scale(decay, momentum_accumulator)
         if bias_correction and momentum_accumulator != "heavy_ball":
             moment_count = count_inc
             if nesterov:
                 for _ in range(nesterov_moment_count_offset):
                     moment_count = _safe_increment(moment_count)
-            mu_corr = jnp.float32(1.0) - jnp.power(decay32, moment_count)
-            g_corr = jnp.float32(1.0) - jnp.power(decay32, count_inc)
+            mu_corr = _bias_correction(decay, moment_count)
+            g_corr = _bias_correction(decay, count_inc)
         else:
             mu_corr = None
             g_corr = None
@@ -1046,9 +1148,9 @@ def _prepare_first_moment_runtime(
         updates_target = updates
 
     if nesterov:
-        direction = _tree_momentum_lookahead(
-            mu_target,
+        direction = _tree_update_moment_f32(
             updates_target,
+            mu_target,
             decay,
             momentum_accumulator=momentum_accumulator,
         )

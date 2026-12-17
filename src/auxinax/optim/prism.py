@@ -7,6 +7,7 @@ inverse-root coefficients.
 """
 
 from collections.abc import Callable
+from functools import partial
 from typing import Any, NamedTuple
 
 import jax
@@ -14,15 +15,20 @@ import jax.numpy as jnp
 import optax
 
 from auxinax.optim._matrix_runtime import (
+    _matrix_moment_storage,
+    _with_global_clip,
     apply_matrix_post_shape_lookahead,
     finish_matrix_runtime_step,
     init_matrix_magma_state,
     init_matrix_momentum_state,
     prepare_matrix_runtime_step,
 )
-from auxinax.optim._tensor_factors import auto_partition_matrix_update
+from auxinax.optim._tensor_factors import (
+    auto_partition_matrix_update,
+    validate_dimension,
+)
 from auxinax.optim.adam import adamw
-from auxinax.optim.codecs import MomentStorage, StateCodec, _resolve_moment_storage
+from auxinax.optim.codecs import MomentStorage
 from auxinax.optim.convolution import ConvLayout, calibrate_kernel, fourier_direction
 from auxinax.optim.dimension_numbers import (
     DimNumsTree,
@@ -46,12 +52,17 @@ from auxinax.optim.orthogonalization import (
 )
 from auxinax.utils import (
     MomentumAccumulator,
+    _add_decayed_weights,
     _fresh_prng_key,
     _has_nonzero_or_scheduled,
+    _norm_prescale,
     _require_trainable_tree,
+    _validate_beta_static_scalar,
+    _validate_grad_clip_max_amps,
+    _validate_nonnegative_static_scalar,
+    _validate_positive_static_scalar,
 )
 
-_DEFAULT_NS_COEFFS = MUON_NS_COEFFS
 _INV_FOURTH_ROOT_COEFFS = (
     (3.85003, -10.8539, 8.61893),
     (1.80992, -0.587778, 0.0647852),
@@ -85,37 +96,11 @@ def get_equinox_prism_spec(
     return _make_equinox_matrix_spec(model, skip_depthwise_conv=skip_depthwise_conv)
 
 
-def _quintic_newton_schulz(
-    x: jax.Array,
-    iters: int = 5,
-    eps: float = 1e-8,
-    preconditioning: MuonPreconditioning = "frobenius",
-    ns_coeffs: jax.Array | None = None,
-) -> jax.Array:
-    """Applies quintic Newton-Schulz orthogonalization to approximate the polar factor.
-
-    This function orthogonalizes the input matrix `x` such that the result approximates
-    `UV^T` (where `USV^T` is the SVD of `x`). It uses a specific set of coefficients
-    tuned for the Muon/PRISM optimizer.
-
-    Args:
-        x: The input matrix of shape (..., Rows, Cols).
-        iters: Number of iterations to run.
-        eps: Epsilon for numerical stability during normalization.
-        ns_coeffs: Coefficients for the quintic polynomial.
-
-    Returns:
-        The orthogonalized matrix.
-    """
-    if ns_coeffs is None:
-        ns_coeffs = resolve_ns_coeffs(_DEFAULT_NS_COEFFS, iters)
-    return quintic_newton_schulz(
-        x,
-        ns_coeffs,
-        ns_steps=iters,
-        preconditioning=preconditioning,
-        eps=eps,
-    )
+def _prism_components(g, m_raw, target, gamma):
+    # A common factor leaves the polar direction unchanged. Apply it before
+    # subtracting opposite large gradients or damping the innovation.
+    scale = 0.25 / jnp.maximum(1.0, gamma)
+    return target * scale, (g * scale - m_raw * scale) * gamma, scale
 
 
 def _apply_prism_math(
@@ -127,127 +112,60 @@ def _apply_prism_math(
     ns_coeffs,
     preconditioning: MuonPreconditioning,
 ):
-    """Core PRISM mathematical operation: Innovation -> Augmentation -> Orthogonalization.
-
-    1. Computes Innovation: `D_t = G_t - M_raw`
-    2. Augments Matrix: Concatenates `M_target` and `gamma * D_t`.
-    3. Orthogonalizes: Applies Newton-Schulz to the augmented matrix.
-    4. Slices: Returns the top block corresponding to the updated direction.
-
-    Args:
-        g: Current gradient.
-        m_raw: Raw First Moment (without Nesterov).
-        m_target: Target Momentum (Raw or Nesterov) to be shaped.
-        gamma: Innovation damping coefficient.
-        ns_iters: Number of Newton-Schulz iterations.
-
-    Returns:
-        The spectrally shaped update.
-    """
-    # Strict Innovation: D_t = G_t - M_t (raw)
-    D_t = g - m_raw
-
-    # Augment: [M_target; gamma * D_t]
-    augmented_M = jnp.concatenate([m_target, gamma * D_t], axis=-2)
-
-    # Orthogonalize
-    augmented_O = _quintic_newton_schulz(
-        augmented_M,
-        iters=ns_iters,
+    """Use the top block of the polar factor of [M_target; γ (G - M_raw)]."""
+    target, innovation, scale = _prism_components(g, m_raw, m_target, gamma)
+    # AOL and Schatten regularize the Gram matrix, not the input.
+    floor = scale**2 if preconditioning in ("aol", "schatten") else scale
+    shaped = quintic_newton_schulz(
+        jnp.concatenate((target, innovation), axis=-2),
+        ns_coeffs,
+        ns_steps=ns_iters,
         preconditioning=preconditioning,
-        ns_coeffs=ns_coeffs,
+        eps=1e-8 * floor,
     )
-
-    # Slice top block (split along the row dimension, which is -2)
-    return augmented_O[..., : m_raw.shape[-2], :]
+    return shaped[..., : m_raw.shape[-2], :]
 
 
-def _inv_fourth_root_coeffs(steps: int | None = None, scale: float = 1.0):
-    """Yield scaled inverse-fourth-root coefficients, repeating the final entry."""
-    w = _INV_FOURTH_ROOT_COEFFS
-    steps = steps or len(w)
-    entries = list(w[:steps]) + [w[-1]] * max(steps - len(w), 0)
-    for a, b, c in entries:
-        yield a / scale, b / scale**5, c / scale**9
-
-
-def _sym(M: jax.Array) -> jax.Array:
-    """Symmetrize to counteract FP drift in SPD gram iterations."""
-    return 0.5 * (M + M.mT)
-
-
-def _safe_mm(
-    A: jax.Array,
-    B: jax.Array,
-    precision: jax.lax.PrecisionLike = jax.lax.Precision.HIGHEST,
-) -> jax.Array:
-    """Computes matrix multiplication with specified precision.
-
-    Bypasses XLA's default aggressive downcasting to BF16/TF32
-    on modern hardware when HIGHEST is specified. For eigenvalue-sensitive
-    polynomial iterations, maintaining a 23-bit mantissa is strictly required
-    to preserve the Symmetric Positive Definite (SPD) property and remain
-    within the convergence radius.
-    """
-    return jnp.matmul(A, B, precision=precision)
+def _sym(matrix: jax.Array) -> jax.Array:
+    """Suppress asymmetric rounding drift in Gram iterations."""
+    return 0.5 * (matrix + matrix.mT)
 
 
 def _double_sided_inv_fourth_root(
-    Q: jax.Array,
-    G: jax.Array,
-    P: jax.Array,
-    steps: int | None = None,
-    eps: float = 1e-5,
-    scale: float = 1.001,
-    precision: jax.lax.PrecisionLike = jax.lax.Precision.HIGHEST,
+    left: jax.Array,
+    target: jax.Array,
+    right: jax.Array,
+    steps: int,
+    eps: float,
+    scale: float,
+    precision: jax.lax.PrecisionLike,
 ) -> jax.Array:
-    r"""Compute $Q^{-1/4} \, G \, P^{-1/4}$ via iterative polynomial approximation.
+    """Approximate left^(-1/4) @ target @ right^(-1/4) with scaled polynomials."""
+    mm = partial(jnp.matmul, precision=precision)
 
-    Time:  O(steps * (m^3 + n^3 + m^2 n + m n^2))
-    Space: O(m^2 + n^2) working memory beyond inputs.
+    def normalize(gram):
+        identity = jnp.eye(gram.shape[-1], dtype=gram.dtype)
+        # Each Gram comes from unit-Frobenius inputs plus a diagonal ridge.
+        norm = jnp.maximum(jnp.linalg.norm(gram), 1e-30) * 1.05
+        return gram / norm + eps * identity, identity, norm
 
-    Safety features for numerical precision (especially in BF16/FP16):
-    - Pre-normalizes inputs (`q_max`, `p_max`) to enforce absolute scale invariance
-      and prevent overflow/underflow before computing the Frobenius norm.
-    - Applies a 5% safety margin (`* 1.05`) to the Frobenius norm trace to strictly
-      bound the eigenvalues of the scaled gram matrices strictly below 1.0, keeping
-      the Newton-Schulz iterations well within their convergence radius.
-    - Uses exact matmuls (`precision=jax.lax.Precision.HIGHEST` by default) during
-      polynomial approximation to avoid asymmetric floating point drift that can break
-      the Symmetric Positive Definite (SPD) property.
-    """
-    m, n = G.shape[-2], G.shape[-1]
-    I_m = jnp.eye(m, dtype=Q.dtype)
-    I_n = jnp.eye(n, dtype=P.dtype)
+    def advance(gram, identity, coeffs):
+        a, b, c = coeffs
+        factor = _sym(a * identity + b * gram + c * _sym(mm(gram, gram)))
+        square = _sym(mm(factor, factor))
+        fourth = _sym(mm(square, square))
+        return _sym(mm(gram, fourth)), factor
 
-    q_max = jnp.maximum(jnp.max(jnp.abs(Q)), 1e-30)
-    tQ = q_max * jnp.sqrt(jnp.sum(jnp.square(Q / q_max)))
-    tQ_safe = jnp.maximum(tQ, 1e-30) * 1.05
+    left, eye_l, norm_l = normalize(left)
+    right, eye_r, norm_r = normalize(right)
+    for i in range(steps):
+        a, b, c = _INV_FOURTH_ROOT_COEFFS[min(i, len(_INV_FOURTH_ROOT_COEFFS) - 1)]
+        coeffs = a / scale, b / scale**5, c / scale**9
+        left, factor_l = advance(left, eye_l, coeffs)
+        right, factor_r = advance(right, eye_r, coeffs)
+        target = mm(mm(factor_l, target), factor_r)
 
-    p_max = jnp.maximum(jnp.max(jnp.abs(P)), 1e-30)
-    tP = p_max * jnp.sqrt(jnp.sum(jnp.square(P / p_max)))
-    tP_safe = jnp.maximum(tP, 1e-30) * 1.05
-
-    Q = Q / tQ_safe + eps * I_m
-    P = P / tP_safe + eps * I_n
-
-    for a, b, c in _inv_fourth_root_coeffs(steps, scale=scale):
-        WQ = _sym(a * I_m + b * Q + c * _sym(_safe_mm(Q, Q, precision)))
-        WP = _sym(a * I_n + b * P + c * _sym(_safe_mm(P, P, precision)))
-        WQ2_sq, WP2_sq = (
-            _sym(_safe_mm(WQ, WQ, precision)),
-            _sym(_safe_mm(WP, WP, precision)),
-        )
-        WQ2, WP2 = (
-            _sym(_safe_mm(WQ2_sq, WQ2_sq, precision)),
-            _sym(_safe_mm(WP2_sq, WP2_sq, precision)),
-        )
-
-        Q = _sym(_safe_mm(Q, WQ2, precision))
-        G = _safe_mm(_safe_mm(WQ, G, precision), WP, precision)
-        P = _sym(_safe_mm(P, WP2, precision))
-
-    return G * tQ_safe ** (-1 / 4) * tP_safe ** (-1 / 4)
+    return target * norm_l**-0.25 * norm_r**-0.25
 
 
 def _shampoo_prism_math(
@@ -262,52 +180,33 @@ def _shampoo_prism_math(
     eps_gram: float,
     precision: jax.lax.PrecisionLike = jax.lax.Precision.HIGHEST,
 ) -> jax.Array:
-    r"""Bidirectional-PRISM: $\tilde{L}^{-1/4} \, M \, \tilde{R}^{-1/4}$.
-
-    Shapes both output-feature (left) and input-feature (right) directions.
-    The shaping coefficient $\rho_k^{bi} = \sqrt{\rho_k^{left} \cdot \rho_k^{right}}$
-    is the geometric mean of one-sided PRISM coefficients, and lies in [0, 1],
-    guaranteeing the spectral-norm trust-region constraint is satisfied.
-
-    Safety features for numerical precision (especially in BF16/FP16):
-    - Pre-normalizes inputs (`max_m`, `max_d`) to enforce absolute scale invariance
-      and prevent overflow/underflow when computing the gram matrices.
-    """
-    m_target = m_target.astype(jnp.float32)
-    m_raw = m_raw.astype(jnp.float32)
-    g = g.astype(jnp.float32)
-
-    D = g - m_raw
-    m, n = m_target.shape[-2], m_target.shape[-1]
-
-    gamma_max = max(gamma_l, gamma_r)
-    max_m = jnp.max(jnp.abs(m_target), axis=(-2, -1), keepdims=True)
-    max_d = jnp.max(jnp.abs(D), axis=(-2, -1), keepdims=True)
-    max_val = jnp.maximum(jnp.maximum(max_m, gamma_max * max_d), 1e-30)
-
-    norm = max_val * jnp.sqrt(
-        jnp.sum(jnp.square(m_target / max_val), axis=(-2, -1), keepdims=True)
-        + gamma_max**2 * jnp.sum(jnp.square(D / max_val), axis=(-2, -1), keepdims=True)
+    """Shape the momentum on both sides using Grams of signal and innovation."""
+    gamma = jnp.maximum(gamma_l, gamma_r)
+    signal, noise, _ = _prism_components(
+        g.astype(jnp.float32),
+        m_raw.astype(jnp.float32),
+        m_target.astype(jnp.float32),
+        gamma,
     )
-    scale = jnp.maximum(norm, 1e-30)
+    # Stay in scaled units. The joint norm itself can exceed FP32 even
+    # when the normalized direction and every entry are representable.
+    peak = jnp.maximum(jnp.max(jnp.abs(signal)), jnp.max(jnp.abs(noise)))
+    scale = _norm_prescale(peak)
+    signal, noise = signal * scale, noise * scale
+    energy = jnp.sum(signal**2) + jnp.sum(noise**2)
+    gain = jax.lax.rsqrt(jnp.where(energy == 0, 1, energy))
+    signal, noise = signal * gain, noise * gain
+    denom = jnp.where(gamma == 0, 1, gamma)
 
-    m_target_norm = m_target / scale
-    D_norm = D / scale
-
-    H_L = _sym(
-        _safe_mm(m_target_norm, m_target_norm.mT, precision)
-        + gamma_l**2 * _safe_mm(D_norm, D_norm.mT, precision)
-    ) + eps_gram * jnp.eye(m, dtype=jnp.float32)
-
-    H_R = _sym(
-        _safe_mm(m_target_norm.mT, m_target_norm, precision)
-        + gamma_r**2 * _safe_mm(D_norm.mT, D_norm, precision)
-    ) + eps_gram * jnp.eye(n, dtype=jnp.float32)
+    def gram(x, d, damping):
+        mm = partial(jnp.matmul, precision=precision)
+        matrix = mm(x, x.mT) + (damping / denom) ** 2 * mm(d, d.mT)
+        return _sym(matrix) + eps_gram * jnp.eye(x.shape[-2], dtype=x.dtype)
 
     return _double_sided_inv_fourth_root(
-        H_L,
-        m_target_norm,
-        H_R,
+        gram(signal, noise, gamma_l),
+        signal,
+        gram(signal.mT, noise.mT, gamma_r),
         steps=inv_steps,
         eps=inv_eps,
         scale=inv_scale,
@@ -320,7 +219,7 @@ def _prism_ortho_step(
     mu_raw: jax.Array,
     gamma: float,
     ns_iters: int,
-    ns_coeffs: jax.Array,
+    ns_coeffs: jax.Array | None,
     mu_nest: jax.Array | None = None,
     dim_nums: PrismDimensionNumbers | ConvLayout | None = None,
     mode: str = "original",
@@ -347,77 +246,44 @@ def _prism_ortho_step(
 
     m_target_eff = mu_nest if mu_nest is not None else mu_raw
     if isinstance(dim_nums, ConvLayout) and dim_nums.mode == "fourier":
-        if mode != "original":
+        if mode != "original" or ns_coeffs is None:
             raise ValueError(
                 "Bidirectional PRISM requires a flatten convolution layout."
             )
         direction = fourier_direction(
             dim_nums,
             m_target_eff,
-            lambda block, coeffs: _quintic_newton_schulz(
-                block, ns_iters, preconditioning=preconditioning, ns_coeffs=coeffs
+            lambda block, coeffs: quintic_newton_schulz(
+                block, coeffs, ns_steps=ns_iters, preconditioning=preconditioning
             ),
             gamma * (updates - mu_raw),
             polar_args=(ns_coeffs,),
         )
         return calibrate_kernel(direction, dim_nums.target_rms, 1e-8)
-    is_fast_2d = updates.ndim == 2 and _is_standard_2d_spec(dim_nums)
-
-    # Original Newton-Schulz on augmented matrix
     if mode == "original":
-        if is_fast_2d:
-            return _apply_prism_math(
-                updates,
-                mu_raw,
-                m_target_eff,
-                gamma,
-                ns_iters,
-                ns_coeffs,
-                preconditioning,
-            )
-        reshape_fn, inverse_fn = _compute_prism_reshape(updates, dim_nums)
-        O_flat = jax.vmap(
-            lambda g, m, t: _apply_prism_math(
-                g,
-                m,
-                t,
-                gamma,
-                ns_iters,
-                ns_coeffs,
-                preconditioning,
-            )
-        )(reshape_fn(updates), reshape_fn(mu_raw), reshape_fn(m_target_eff))
-        return inverse_fn(O_flat)
-
-    # Bidirectional: Shampoo-style double-sided matmul-invroot
-    if mode == "bidirectional":
-        # Fall back to `gamma` when per-side gammas are not specified
-        gl = gamma_l if gamma_l is not None else gamma
-        gr = gamma_r if gamma_r is not None else gamma
-        _fn = lambda g, m, t: _shampoo_prism_math(
+        assert ns_coeffs is not None
+        shape = lambda g, m, t: _apply_prism_math(
+            g, m, t, gamma, ns_iters, ns_coeffs, preconditioning
+        )
+    else:
+        shape = lambda g, m, t: _shampoo_prism_math(
             t,
             m,
             g,
-            gl,
-            gr,
+            gamma if gamma_l is None else gamma_l,
+            gamma if gamma_r is None else gamma_r,
             inv_steps,
             inv_eps,
             inv_scale,
             eps_gram,
             precision,
         )
-        if is_fast_2d:
-            return _fn(updates, mu_raw, m_target_eff)
-        reshape_fn, inverse_fn = _compute_prism_reshape(updates, dim_nums)
-        O_flat = jax.vmap(_fn)(
-            reshape_fn(updates),
-            reshape_fn(mu_raw),
-            reshape_fn(m_target_eff),
-        )
-        return inverse_fn(O_flat)
 
-    raise ValueError(
-        f"Unknown PRISM mode: {mode!r}. Expected 'original' or 'bidirectional'."
+    if updates.ndim == 2 and _is_standard_2d_spec(dim_nums):
+        return shape(updates, mu_raw, m_target_eff)
+    reshape, restore = _compute_prism_reshape(updates, dim_nums)
+    return restore(
+        jax.vmap(shape)(reshape(updates), reshape(mu_raw), reshape(m_target_eff))
     )
 
 
@@ -524,20 +390,31 @@ def scale_by_prism(
         via Anisotropic Spectral Shaping.
         URL: https://leloykun.github.io/ponder/shampoo-prism/
     """
+    _validate_beta_static_scalar("b1", b1)
+    _validate_nonnegative_static_scalar("gamma", gamma)
+    if mode == "original":
+        validate_dimension("ns_iters", ns_iters)
+    elif mode == "bidirectional":
+        validate_dimension("inv_steps", inv_steps)
+        _validate_positive_static_scalar("inv_scale", inv_scale)
+        _validate_nonnegative_static_scalar("inv_eps", inv_eps)
+        _validate_nonnegative_static_scalar("eps_gram", eps_gram)
+        _validate_nonnegative_static_scalar("gamma_l", gamma_l)
+        _validate_nonnegative_static_scalar("gamma_r", gamma_r)
+    else:
+        raise ValueError(
+            f"Unknown PRISM mode: {mode!r}. Expected 'original' or 'bidirectional'."
+        )
     if use_magma:
         validate_magma_args(magma_p, magma_tau)
 
-    resolved_mu_storage = _resolve_moment_storage(
+    _validate_grad_clip_max_amps(grad_clip_max_amps)
+    resolved_mu_storage = _matrix_moment_storage(
         mu_dtype,
-        allow_ema_codec=(momentum_accumulator == "ema"),
-        allow_split_codec=True,
+        momentum_accumulator=momentum_accumulator,
+        use_magma=use_magma,
         caller="scale_by_prism",
     )
-    if isinstance(resolved_mu_storage, StateCodec) and use_magma:
-        raise ValueError(
-            "scale_by_prism does not support use_magma=True with StateCodec "
-            f"{type(resolved_mu_storage).__name__}."
-        )
 
     def init_fn(params):
         _require_trainable_tree(params, caller="scale_by_prism")
@@ -575,14 +452,13 @@ def scale_by_prism(
             bias_correction=bias_correction,
             momentum_accumulator=momentum_accumulator,
             mu_dtype=resolved_mu_storage,
-            raw_global_grad_clip=raw_global_grad_clip,
-            permissive_spike_protection=permissive_spike_protection,
             use_magma=use_magma,
-            axis_name=axis_name,
             keep_mu_f32=True,
         )
 
-        resolved_ns_coeffs = resolve_ns_coeffs(ns_coeffs, ns_iters)
+        resolved_ns_coeffs = (
+            resolve_ns_coeffs(ns_coeffs, ns_iters) if mode == "original" else None
+        )
         prism_out = jax.tree.map(
             lambda g, m, target, dims: _prism_ortho_step(
                 g,
@@ -602,7 +478,7 @@ def scale_by_prism(
                 gamma_r=gamma_r,
                 precision=precision,
             ),
-            runtime.effective_updates,
+            runtime.gradients,
             runtime.mu_f32,
             runtime.target_for_shape,
             resolved_dim_nums,
@@ -637,7 +513,10 @@ def scale_by_prism(
             key=runtime.next_key,
         )
 
-    return optax.GradientTransformation(init_fn, update_fn)
+    tx = optax.GradientTransformation(init_fn, update_fn)
+    return _with_global_clip(
+        tx, raw_global_grad_clip, axis_name, permissive_spike_protection
+    )
 
 
 def _build_unscaled_prism_branch(
@@ -660,8 +539,6 @@ def _build_unscaled_prism_branch(
     bias_correction: bool,
     momentum_accumulator: MomentumAccumulator,
     mu_dtype: MomentStorage,
-    raw_global_grad_clip: float | None,
-    permissive_spike_protection: bool,
     grad_clip_max_amps: float | tuple[float, float] | None,
     weight_dimension_numbers: WeightDimNumOrFn | None,
     use_magma: bool,
@@ -693,8 +570,6 @@ def _build_unscaled_prism_branch(
             bias_correction=bias_correction,
             momentum_accumulator=momentum_accumulator,
             mu_dtype=mu_dtype,
-            raw_global_grad_clip=raw_global_grad_clip,
-            permissive_spike_protection=permissive_spike_protection,
             grad_clip_max_amps=grad_clip_max_amps,
             weight_dimension_numbers=weight_dimension_numbers,
             use_magma=use_magma,
@@ -708,7 +583,7 @@ def _build_unscaled_prism_branch(
     ]
 
     if _has_nonzero_or_scheduled(weight_decay) and not use_magma:
-        components.append(optax.add_decayed_weights(weight_decay, weight_decay_mask))
+        components.append(_add_decayed_weights(weight_decay, weight_decay_mask))
 
     return optax.chain(*components)
 
@@ -846,8 +721,6 @@ def prism(
         bias_correction=bias_correction,
         momentum_accumulator=momentum_accumulator,
         mu_dtype=mu_dtype,
-        raw_global_grad_clip=raw_global_grad_clip,
-        permissive_spike_protection=permissive_spike_protection,
         grad_clip_max_amps=grad_clip_max_amps,
         weight_dimension_numbers=partition.masked_specs,
         use_magma=use_magma,
@@ -859,7 +732,7 @@ def prism(
         key=key_prism,
     )
 
-    return optax.partition(
+    tx = optax.partition(
         transforms={
             "prism": optax.chain(
                 prism_branch,
@@ -882,4 +755,7 @@ def prism(
             ),
         },
         param_labels=partition.labels,
+    )
+    return _with_global_clip(
+        tx, raw_global_grad_clip, axis_name, permissive_spike_protection
     )

@@ -5,6 +5,7 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 
 import auxinax.finetune as axft
 from auxinax.finetune.transforms import clip_by_global_norm
@@ -83,9 +84,12 @@ def test_global_norm_clip_uses_complex_magnitude_and_preserves_phase():
     assert jnp.imag(updates["w"][0]) != 0.0
 
 
-def test_float16_global_norms_do_not_overflow():
-    # 300**2 exceeds the float16 maximum of 65504.
-    grads = {"w": jnp.asarray([300.0], dtype=jnp.float16)}
+@pytest.mark.parametrize(
+    ("dtype", "value"),
+    [(jnp.float16, 300.0), (jnp.bfloat16, 3.0e38), (jnp.float32, 1.0e22)],
+)
+def test_low_precision_global_norms_do_not_overflow(dtype, value):
+    grads = {"w": jnp.asarray([value], dtype=dtype)}
     tx = clip_by_global_norm(1.0)
 
     def clip(grads):
@@ -93,12 +97,31 @@ def test_float16_global_norms_do_not_overflow():
 
     for fn in (clip, jax.jit(clip)):
         clipped = fn(grads)
-        assert clipped["w"].dtype == jnp.float16
+        assert clipped["w"].dtype == dtype
         np.testing.assert_allclose(clipped["w"].astype(jnp.float32), 1.0, rtol=1e-3)
-    np.testing.assert_allclose(global_l2_norm(grads), 300.0, rtol=1e-6)
-    perturbation, norm = sam_perturbation(grads, rho=0.5)
+    np.testing.assert_allclose(global_l2_norm(grads), float(grads["w"][0]), rtol=1e-6)
+    perturbation, norm = jax.jit(lambda g: sam_perturbation(g, rho=0.5))(grads)
     np.testing.assert_allclose(perturbation["w"].astype(jnp.float32), 0.5, rtol=1e-3)
     np.testing.assert_allclose(norm, 0.5, rtol=1e-3)
+
+
+def test_global_norm_gradient_is_scale_invariant_away_from_zero():
+    x = jnp.exp2(jnp.arange(-120, 124, 4)[:, None]) * jnp.array([3.0, -4.0])
+    grad = jax.jit(jax.vmap(jax.grad(global_l2_norm)))(x)
+    np.testing.assert_allclose(grad, np.broadcast_to([0.6, -0.8], x.shape), rtol=2e-6)
+
+
+def test_clipping_preserves_small_norms_and_their_derivatives():
+    tx = clip_by_global_norm(1e-27)
+
+    def clip(grad):
+        return tx.update(grad, tx.init(None))[0]
+
+    x = jnp.array([3e-28, 4e-28])
+    np.testing.assert_allclose(global_l2_norm(x), 5e-28, rtol=1e-6)
+    np.testing.assert_array_equal(jax.jit(clip)(x), x)
+    np.testing.assert_allclose(jax.jit(clip)(4 * x), 2 * x, rtol=1e-6)
+    np.testing.assert_array_equal(jax.jacfwd(clip)(jnp.zeros(2)), jnp.eye(2))
 
 
 def test_sam_perturbation_uses_partition_axes():

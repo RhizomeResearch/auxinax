@@ -344,6 +344,33 @@ def test_safe_reader_rejects_wrong_identity_or_update_position(
         )
 
 
+def test_array_checkpoint_rejects_counters_that_disagree_with_manifest(tmp_path):
+    plan, bundle = _bundle()
+    saved, template = _checkpoints(plan, bundle)
+    path = tmp_path / "optimizer.axarr"
+    with pytest.raises(axft.OptimizerStateRestoreError, match="counters mismatch"):
+        axft.save_array_state_checkpoint(
+            path, replace(saved, counters=template.counters), limits=ARRAY_LIMITS
+        )
+    assert not path.exists()
+
+    axft.save_array_state_checkpoint(path, saved, limits=ARRAY_LIMITS)
+    _, index = _read_index(path)
+    schema = index["records"][0]["schema"]
+    counters = schema["children"][schema["keys"].index("counters")]
+    counters["children"][counters["keys"].index("successful_update")]["value"] = 0
+    _publish_index(path, index)
+    with pytest.raises(axft.OptimizerStateRestoreError, match="counters mismatch"):
+        axft.load_array_state_checkpoint(
+            path,
+            bundle,
+            template=template,
+            model_checkpoint_id="training-model-1",
+            applied_updates=1,
+            limits=ARRAY_LIMITS,
+        )
+
+
 @pytest.mark.parametrize(
     ("field", "value"),
     [
@@ -539,7 +566,15 @@ def test_safe_round_trip_preserves_accumulation_and_precision_parts(tmp_path):
     master = axft.make_master_params(plan.trainable, precision)
     loss_scale = axft.init_loss_scale_state(precision)
     accumulation = axft.init_accumulation_state(
-        plan.trainable, axft.AccumulationConfig(steps=2)
+        plan.trainable,
+        axft.AccumulationConfig(steps=2),
+        loss_template=axft.LossBundle(
+            loss_sum=jnp.float32(0),
+            normalizer=jnp.float32(0),
+            metrics_sums={"correct": jnp.float32(0)},
+            metric_normalizers={"correct": jnp.float32(0)},
+            new_model_state=None,
+        ),
     )
     checkpoint = axft.make_state_checkpoint(
         bundle,
@@ -547,7 +582,12 @@ def test_safe_round_trip_preserves_accumulation_and_precision_parts(tmp_path):
         model_checkpoint_id="training-model-0",
         master_params=master,
         loss_scale=loss_scale,
-        accumulation=replace(accumulation, microsteps_in_window=jnp.asarray(1)),
+        accumulation=replace(
+            accumulation,
+            microsteps_in_window=jnp.asarray(1),
+            metric_sums={"correct": jnp.float32(3)},
+            metric_normalizers={"correct": jnp.float32(5)},
+        ),
         counters={"successful_update": 0},
     )
     template = axft.make_state_checkpoint(
@@ -571,11 +611,26 @@ def test_safe_round_trip_preserves_accumulation_and_precision_parts(tmp_path):
     )
 
     assert int(loaded.accumulation.microsteps_in_window) == 1
+    assert float(loaded.accumulation.metric_sums["correct"]) == 3
     assert loaded.loss_scale == loss_scale
     for actual, expected in zip(
         jax.tree.leaves(loaded.master_params), jax.tree.leaves(master), strict=True
     ):
         np.testing.assert_array_equal(actual, expected)
+
+    renamed = replace(
+        accumulation,
+        metric_sums={"loss": jnp.float32(0)},
+        metric_normalizers={"loss": jnp.float32(0)},
+    )
+    with pytest.raises(axft.OptimizerStateRestoreError, match="schema mismatch"):
+        axft.load_array_state_checkpoint(
+            path,
+            bundle,
+            template=replace(template, accumulation=renamed),
+            model_checkpoint_id="training-model-0",
+            limits=ARRAY_LIMITS,
+        )
 
 
 def test_strict_restore_rejects_missing_declared_component():
@@ -761,7 +816,7 @@ def test_replicated_and_single_device_placements_are_interchangeable(tmp_path):
 
 
 @requires_four_devices
-def test_sharded_state_restores_onto_a_different_partition(tmp_path):
+def test_sharded_state_restores_onto_a_different_partition(tmp_path, monkeypatch):
     devices = np.asarray(jax.devices()[:4])
     rows = Mesh(devices, ("data",))
     grid = Mesh(devices.reshape(2, 2), ("data", "model"))
@@ -774,10 +829,22 @@ def test_sharded_state_restores_onto_a_different_partition(tmp_path):
         path, _placement_checkpoint(bundle, state, 1), limits=ARRAY_LIMITS
     )
 
+    assemble = array_storage._assemble_array
+
+    def check_replicas(target, placement, pieces):
+        if target.shape == weight.shape:
+            assert len({id(piece) for piece in pieces}) == len(
+                {index for _, index in placement}
+            )
+        return assemble(target, placement, pieces)
+
+    monkeypatch.setattr(array_storage, "_assemble_array", check_replicas)
     # Each target piece overlaps several stored row shards or a part of one.
     for sharding in (
         NamedSharding(rows, P(None, "data")),
         NamedSharding(grid, P("data", "model")),
+        NamedSharding(grid, P(None, "model")),
+        NamedSharding(rows, P()),
         jax.device_put(0, jax.devices()[3]).sharding,
     ):
         template = jax.tree.map(
@@ -1042,7 +1109,7 @@ def test_static_callable_checkpoint_survives_restart(tmp_path):
         (axft.Dion2Config(), "flatten"),
         (axft.Dion3Config(), "flatten"),
         (axft.GaLoreConfig(rank=2, min_matrix_size=1), "flatten"),
-        (axft.APOLLOConfig(rank=2), "flatten"),
+        (axft.APOLLOConfig(rank=2, projection_refresh_interval=1), "flatten"),
     ],
 )
 def test_convolution_plan_records_routes_and_restores_next_update(
@@ -1061,12 +1128,17 @@ def test_convolution_plan_records_routes_and_restores_next_update(
             for n, decay in [("weights", True), ("biases", False)]
         },
     )
-    bundle = axft.compile_optimizer(
-        plan,
-        method=method,
-        convolution_spec={"kernel": ConvLayout(groups=2, mode=mode), "bias": None},
-        total_steps=5,
-    )
+
+    def build(key):
+        return axft.compile_optimizer(
+            plan,
+            method=method,
+            convolution_spec={"kernel": ConvLayout(groups=2, mode=mode), "bias": None},
+            total_steps=5,
+            key=key,
+        )
+
+    bundle = build(jax.random.key(42))
     routes = bundle.manifest()["method_config"]["convolution_routes"]
     assert routes["kernel"]["mode"] == mode
     assert routes["bias"]["mode"] == "delegate"
@@ -1078,18 +1150,23 @@ def test_convolution_plan_records_routes_and_restores_next_update(
     )
     path = tmp_path / "conv.axarr"
     axft.save_array_state_checkpoint(path, saved, limits=ARRAY_LIMITS)
+    target = bundle
+    if isinstance(method, axft.APOLLOConfig):
+        # The next step redraws projections. The checkpoint must supply each
+        # group's original random stream, even under a different factory key.
+        target = build(jax.random.key(1))
+        template = replace(template, state=target.init(plan.trainable))
     loaded = axft.load_array_state_checkpoint(
         path,
-        bundle,
+        target,
         template=template,
         model_checkpoint_id="training-model-1",
         base_model_value_hash="model-digest",
         applied_updates=1,
         limits=ARRAY_LIMITS,
     )
-    update = jax.jit(bundle.update)
-    expected = update(plan.trainable, saved.state, plan.trainable)
-    actual = update(plan.trainable, loaded.state, plan.trainable)
+    expected = jax.jit(bundle.update)(plan.trainable, saved.state, plan.trainable)
+    actual = jax.jit(target.update)(plan.trainable, loaded.state, plan.trainable)
     for a, b in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
         if jax.dtypes.issubdtype(a.dtype, jax.dtypes.prng_key):
             a, b = jax.random.key_data(a), jax.random.key_data(b)

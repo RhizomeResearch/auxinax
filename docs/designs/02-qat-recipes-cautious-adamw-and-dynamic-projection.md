@@ -22,9 +22,9 @@ layer on top of Spec `01`. It replaces the earlier placeholder title `02-lignax-
 Spec `02` serves two audiences:
 
 - **Tier 1 (Engineers using Meristax with `auxinax.finetune`):** Paper-based QAT and `E2E-QP` presets, declarative
-  `GroupRule.forbidden` compile-time guards, `adamw`-scoped Cautious AdamW (`C-AdamW`) preserving single-tree factorized
-  AdamW state, dynamic `frozen`-threaded feasibility projection without XLA constant embedding, checkpoint support for
-  0-child registered PyTrees, and quantized-backbone closure warnings on plan-closing step helpers.
+  `GroupRule.forbidden` compile-time guards, Cautious AdamW (`C-AdamW`) preserving single-tree factorized AdamW state,
+  dynamic `frozen`-threaded feasibility projection without XLA constant embedding, checkpoint support for 0-child
+  registered PyTrees, and quantized-backbone closure warnings on plan-closing step helpers.
 - **Tier 2 (Researchers using pure JAX or Equinox with Lignax and `auxinax.optim` / `auxinax.schedules`):** Standalone
   workflows pairing `lignax` primitives directly with `auxinax.adamw`, masked `cautious_preconditioner`,
   `optax.multi_transform`, and `auxinax.apply_updates`, qualified through executable documentation tests without
@@ -38,7 +38,7 @@ Spec `02` serves two audiences:
 | `FakeQuantized`                                                                                                                               | `lignax`             | QAT weight wrapper holding trainable `weight` (role `"latent_weight"`, Meristax tag `"quant.latent"`) and a quantizer node.                                                                                                                   |
 | `LearnedQuantizer`                                                                                                                            | `lignax`             | Trainable LSQ/LSQ+ quantizer (`base_scale` frozen, `raw_scale` role `"quant.scale"`, optional `raw_zero_point` role `"quant.zero_point"`).                                                                                                    |
 | `StaticQuantizer` / `DynamicQuantizer`                                                                                                        | `lignax`             | Frozen calibrated quantizer / stateless dynamic quantizer (0 array children, holding a `QSpec` with callable `estimator`).                                                                                                                    |
-| `clip_latent` / `quantizer_health` / `quantized_codes` / `grid_flip_fraction` / `partition` / `combine` / `decay_mask(..., decay_latent=...)` | `lignax` (`>=0.1.2`) | Pure-JAX quantization arithmetic: partitioned latent/scale clamping, SPMD-safe health metrics, pre-/post-step quantization-bin flip fraction, trainable partitioning, and latent-decay masking.                                               |
+| `clip_latent` / `quantizer_health` / `quantized_codes` / `grid_flip_fraction` / `partition` / `combine` / `decay_mask(..., decay_latent=...)` | `lignax` (`>=0.3.0`) | Pure-JAX quantization arithmetic: partitioned latent/scale clamping, SPMD-safe health metrics, pre-/post-step quantization-bin flip fraction, trainable partitioning, and latent-decay masking.                                               |
 | `FineTunePlan` / `quant_scales_trainable_spec`                                                                                                | `meristax`           | Partitioned `(trainable, frozen)` fine-tuning plan emitting `"quant.latent"`, `"quant.scale"`, `"quant.zero_point"`, and `"quant.frozen"`.                                                                                                    |
 | `prepare_fixed_codes` / `_FixedCodes`                                                                                                         | `meristax`           | Wraps `QArray` with trainable FP32 `scale` and optional straight-through-rounded `zero_point` for EfficientQAT `E2E-QP`.                                                                                                                      |
 | `ParetoQ` / `LSQ` / `LSQ+` / `E2E-QP`                                                                                                         | Literature           | Zero latent weight decay (`arXiv:2502.02631`); learned step size (`arXiv:1902.08153`, `arXiv:2004.09576`); fixed-code scale-only tuning (`arXiv:2407.11062`).                                                                                 |
@@ -46,7 +46,8 @@ Spec `02` serves two audiences:
 
 ## The Problem
 
-Five concrete gaps remain when running QAT, QLoRA, and `E2E-QP` workloads on Auxinax after Spec `01`:
+The following five failure modes describe the original QAT, QLoRA and `E2E-QP` design before the safeguards in this
+specification. The [implementation contracts](#implementation-contracts) describe the current behavior.
 
 1. **Unary `project_params_fn` closures embed gigabytes of frozen blockwise scales as XLA constants and fail under
    `shard_map`:** In partitioned QAT plans, `LearnedQuantizer.base_scale` and
@@ -69,30 +70,27 @@ Five concrete gaps remain when running QAT, QLoRA, and `E2E-QP` workloads on Aux
      (with structural roles like `"attention.qkv"`) and standalone plans use `"latent_weight"` or `role="quant.scale"`
      with empty `tags`. Emitting separate named rules for aliases or optional `"quant.zero_point"` groups triggers
      unnecessary `unmatched_rule_warnings` on symmetric QAT and risks squaring `lr_multiplier`.
-   - `OptimizerConfig.eps` defaults to `1e-6`. Under `LearnedQuantizer(grad_scale="lsq")` on a `(4096, 4096)` INT4
-     layer, LSQ divides `raw_scale` gradients by $\sqrt{N \cdot Q_P} \approx 10^4$, pushing $\sqrt{\hat{v}_t}$ into the
-     $\lesssim 10^{-6}$ regime (damping scale updates by 2x–10x when unscaled scale gradients are
-     $\sim 10^{-2}$–$10^{-3}$).
+   - `OptimizerConfig.eps` defaults to `1e-6`. Lignax's `learned(grad_scale="lsq")` divides scale gradients by
+     $\sqrt{N \cdot Q_P}$, where $N$ counts values sharing one scale. For a signed INT4 grid with $Q_P = 7$ on a
+     `(4096, 4096)` weight, the divisor is about 10,837 per tensor, 169 per output channel or 15 per block of 32. With
+     one scale per tensor, a gradient of `1e-2` becomes about `9.2e-7`. In this example the default epsilon roughly
+     halves the first Adam step. The QAT recipes use `eps=1e-8`.
    - For `E2E-QP`, `GroupRule(..., required=True)` verifies that a `"quant.scale"` group exists, but `GroupRule` has no
      dual `forbidden=True` guard to reject an accidentally trainable `"quant.latent"` / `"latent_weight"` group (+56 GB
      of FP32 AdamW moments on 7B) during `compile_optimizer`.
 
-1. **No standalone or plan-compiled `C-AdamW`, with four integration failure modes if wired directly:** Auxinax already
-   ships `cautious_preconditioner` and `SOAPConfig(caution=True)`, but Liang et al.'s primary optimizer (`C-AdamW`) is
-   missing from `auxinax.adamw` and `auxinax.finetune`. Wiring it directly triggers four failure modes:
+1. **Cautious AdamW integration.** Adding cautious masking to every AdamW direction creates four risks.
 
-   - **Quantizer-scale distortion under factorized AdamW:** Auxinax's factorized AdamW path (`_FactorizedAdamWState`,
-     running one shared tree-wide `scale_by_adam` across homogeneous FP32-moment AdamW groups instead of per-group
-     `optax.multi_transform`) applies one unmasked preconditioner over every leaf. Applying cautious masking to
-     `"quant.scale"` and `"quant.zero_point"` leaves turns 1-element per-tensor scales into an all-or-nothing `0/1`
-     step-drop gate on sign disagreement and couples independent per-channel/blockwise scales through a shared
-     per-tensor `size / max(accepted, 1)` amplification factor.
+   - **Quantizer-scale distortion under factorized AdamW.** The factorized path runs one `scale_by_adam` across groups
+     with different moment storage. Applying cautious masking to `"quant.scale"` and `"quant.zero_point"` leaves turns
+     1-element per-tensor scales into an all-or-nothing `0/1` step-drop gate on sign disagreement and couples
+     independent per-channel/blockwise scales through a shared per-tensor `size / max(accepted, 1)` amplification
+     factor.
    - **Strict manifest mismatch detection:** Adding `caution` to `OptimizerConfig.to_dict()` requires strict
      compatibility validation so checkpoints saved with `caution=True` vs. `False` cannot be silently mixed on restore.
-   - **Wrapper signature and `axis_name` mismatches:** Adding `caution` and `partition_axis_names` to `adamw` breaks
-     `tests/compat/test_optimizer_signatures.py` (which enforces wrapper-to-base signature parity) on `adamw_hyperball`,
-     `soda_adam`, and `schedule_free_adam`, while `_adamw_for_group` currently forwards `gradient_policy.axis_name`
-     (which serves Magma only and is ignored when `use_magma=False`) unconditionally into `adamw`.
+   - **Wrapper signature and `axis_name` mismatches.** Check wrapper signature parity in
+     `tests/compat/test_optimizer_signatures.py`. Forward `axis_name` only for Magma. Cautious masking uses
+     `partition_axis_names` to count accepted coordinates across parameter shards.
    - **Unsupported optimizer families:** Wiring `caution` into matrix-orthogonalized or low-rank families breaks
      orthogonality/error-feedback invariants, and wiring `partition_axis_names` into GSPMD-only `soap` raises
      `NameError: unbound axis name` under `auto_axes`.
@@ -113,7 +111,7 @@ Five concrete gaps remain when running QAT, QLoRA, and `E2E-QP` workloads on Aux
 
 - **Zero base-import and wheel-dependency regression:** `import auxinax` and published wheel metadata
   (`[project.dependencies]` and `[project.optional-dependencies]`) remain dependent on `jax` and `optax` only.
-  Fresh-process import tests with `[dependency-groups].dev` (`lignax>=0.1.2,<0.3.0`) installed must verify that
+  Fresh-process import tests with `[dependency-groups].dev` (`lignax>=0.3.0,<0.4.0`) installed must verify that
   `"lignax"`, `"equinox"`, `"meristax"`, `"auxinax.finetune"`, and `"auxinax.integrations"` stay absent from
   `sys.modules` after `import auxinax`.
 - **Zero-constant, fail-closed dynamic `frozen` projection:** Preserve unary `(Trainable) -> Trainable` projection while
@@ -126,11 +124,9 @@ Five concrete gaps remain when running QAT, QLoRA, and `E2E-QP` workloads on Aux
   (`GroupRule.terms_any` with all-quantizer specificity protection, `GroupRule.forbidden`) plus `qat_group_rules`,
   `qat_adamw` (`eps=1e-8`), `qat_scale_only_adamw` (`eps=1e-8`, requiring `"quant.scale"` and forbidding trainable
   latent weights at compile time), and optional `eps: float = 1e-6` on `lora_adamw` in `auxinax.finetune`.
-- **`adamw`-scoped, checkpoint-safe `C-AdamW`:** Add optional per-leaf masking to `cautious_preconditioner` so
-  FP32-moment QAT `C-AdamW` retains single-tree factorized AdamW state while excluding quantizer parameters; expose
-  `caution` and `partition_axis_names` on `auxinax.adamw` (leaving `scale_by_adam` and `optim/soap.py` unchanged) and
-  `OptimizerConfig.caution` restricted to `adamw`; maintain strict `SCHEMA_VERSION = 1` checkpoint validation and
-  wrapper signature parity.
+- **Checkpoint-safe `C-AdamW`.** Support `caution` and `partition_axis_names` on `auxinax.adamw` and `auxinax.adamw8`.
+  Allow `OptimizerConfig.caution` for these two optimizers. Exempt quantizer parameters with a per-leaf mask so QAT can
+  use the factorized state. Maintain strict `SCHEMA_VERSION = 1` checkpoint validation and wrapper signature parity.
 - **Quantized-plan warnings, 0-child PyTree checkpointing, and synchronized docs/specs:** Emit a zero-import
   `lignax`-container `UserWarning` on all plan-closing step builders when `plan.frozen` holds quantized arrays, support
   0-child registered PyTrees (`lignax.DynamicQuantizer`, `eqx.nn.Identity`, static-only `eqx.Module` leaves) in array
@@ -149,14 +145,14 @@ Five concrete gaps remain when running QAT, QLoRA, and `E2E-QP` workloads on Aux
   `make_scale_floor_projector` (scale positivity belongs in the model wrapper or a caller-supplied projector), and
   post-update `cautious_acceptance_metrics(grads, updates)` are excluded.
 - **Unpublished QAT heuristics and broad multi-family cautious wiring:** `decoupled_drift_tx`, `qat_proximal_dampening`,
-  unscaled cautious QAT masking, `OptimizerConfig.caution` on non-`adamw` families, and `partition_axis_names` on
+  unscaled cautious QAT masking, `OptimizerConfig.caution` outside the AdamW family, and `partition_axis_names` on
   GSPMD-only `soap` are excluded.
 - **Cross-library internal coupling and future stages:** Auxinax stays unaware of Meristax `_FixedCodes`; Tier-2
   standalone JAX/Equinox workflows target `auxinax.optim` / `auxinax.schedules` (not hand-synthesizing
   `FineTunePlanProtocol`); and stateful Nagel et al. iterative weight freezing, direct latent-free grid parameter
   updates, and delayed FP8 scaling remain out of scope.
 - **Upstream `lignax` and `meristax` internals:** Spec `02` specifies only the external interface contracts Auxinax
-  relies on from upstream `lignax (>=0.1.2)` and `meristax`; internal implementation of those upstream changes belongs
+  relies on from upstream `lignax (>=0.3.0)` and `meristax`; internal implementation of those upstream changes belongs
   in their respective repositories.
 
 ## Open Questions
@@ -236,25 +232,26 @@ and [Alternatives Considered](#alternatives-considered).
     `compile_optimizer` raises `ValueError` via `GroupRule(terms_any=("quant.latent", "latent_weight"), forbidden=True)`
     naming the offending group labels before allocating any optimizer state.
 
-### CUJ 4: `adamw`-Scoped `C-AdamW` With Factorized QAT State, `shard_map` Parity, and Strict Checkpoint Validation
+### CUJ 4: `C-AdamW` With Factorized QAT State, `shard_map` Parity, and Strict Checkpoint Validation
 
 - **Given**: A standalone researcher calling `auxinax.adamw(1e-4, caution=True, partition_axis_names="tp")` (or
   `cautious_preconditioner(scale_by_adam(...), mask=...)`) inside `shard_map`, and a Tier-1 engineer compiling a QAT
-  `FineTunePlan` with `qat_adamw(total_steps=1000, caution=True)` or `adamw_from_plan(plan, caution=True)` under
-  `GradientPolicy(axis_name="tp")` and data-parallel `GradientPolicy(axis_name="dp", replicated_axis_names="dp")`,
-  alongside a `3.0.0` grouped AdamW checkpoint.
+  `FineTunePlan` with `qat_adamw(total_steps=1000, caution=True)`, `adamw_from_plan(plan, caution=True)` or
+  `adamw8_from_plan(plan, caution=True)` under `GradientPolicy(axis_name="tp")` and data-parallel
+  `GradientPolicy(axis_name="dp", replicated_axis_names="dp")`, alongside a `3.0.0` grouped AdamW checkpoint.
 - **When**: Both run updates on 1-device and 4-device CPU meshes, attempt invalid configurations (standalone
   `adamw(caution=True, axis_name="tp")`, `caution=True` with `use_magma=True`, complex parameters or complex
-  `moment_dtype`, `adamw8`, or non-`adamw` methods), and restore matching vs. mismatched `caution` checkpoints strictly.
+  `moment_dtype`, or methods outside the AdamW family), and restore matching vs. mismatched `caution` checkpoints
+  strictly.
 - **Then**:
   - Standalone `adamw(..., caution=True)` wraps `scale_by_adam` in `cautious_preconditioner` prior to decoupled weight
     decay, matches dense and 4-device `shard_map` updates within `tests/test_multidevice_cpu.py` tolerances (with
-    identical integer acceptance counts) via `partition_axis_names`, leaves `scale_by_adam` and `optim/soap.py`
-    untouched, and satisfies wrapper signature parity (without double-masking `adamw_hyperball`).
-  - Default FP32-moment QAT `C-AdamW` plans retain single-tree factorized AdamW state while leaving `"quant.scale"` and
-    `"quant.zero_point"` updates uncautious; multi-group QAT `C-AdamW` plans (e.g., BF16 moments or
-    `freeze_after_steps`) match single-device reference updates and factorized QAT `C-AdamW` updates under both
-    `GradientPolicy(axis_name="tp")` and `GradientPolicy(axis_name="dp", replicated_axis_names="dp")`.
+    matching FP32 acceptance counts) via `partition_axis_names`, leaves `scale_by_adam` and `optim/soap.py` untouched,
+    and satisfies wrapper signature parity (without double-masking `adamw_hyperball`).
+  - Factorized QAT `C-AdamW` plans can mix FP32, BF16 and encoded moments. Both the factorized path and the partitioned
+    path used with `freeze_after_steps` exempt `"quant.scale"` and `"quant.zero_point"` from caution. Compare updates
+    against a single-device reference using the same moment storage under both `GradientPolicy(axis_name="tp")` and
+    `GradientPolicy(axis_name="dp", replicated_axis_names="dp")`.
   - Invalid configurations fail fast with `ValueError` at construction/compile time (pointing SOAP users to
     `SOAPConfig(caution=True)`). Strict restore accepts matching `caution` values and rejects `caution=True` vs. `False`
     mismatches (with Spec `03` removing pre-PyPI `2.x` manifest backfill shims under the clean `SCHEMA_VERSION = 1`
@@ -310,7 +307,7 @@ free of `lignax`, `meristax`, and `equinox` (the diagram below depicts the prima
 across areas 1–3; areas 4 and 5 cover step-closure warnings and array-checkpoint schema encoding):
 
 ```text
-                       lignax >= 0.1.2 (external contract)
+                       lignax >= 0.3.0 (external contract)
                        [clip_latent(model, frozen=None), quantizer_health,
                         quantized_codes, grid_flip_fraction, partition/combine,
                         decay_mask(..., decay_latent=...)]
@@ -392,16 +389,34 @@ adds an explicit, opt-in 2-argument projection mode governed by `project_params_
   guards omitted projection). After strict checks pass, `reconfigure_optimizer` and `transfer_optimizer_state` emit a
   caller-attributed `UserWarning` when projection is dropped or switches unary/dynamic mode without changing report
   schemas.
+- **Enabling quantization after warmup.** Finish the accumulation window, recalibrate the current model, prepare it and
+  rebuild the plan. Match optimizer slots by logical identity, role, shape and representation. Use the same
+  [paired adapter contract](01-quantization-routing-and-steps.md#13-per-group-freeze-horizon-schema-outer-freeze_groups-and-state-migration)
+  when a group moves within a chain. A new quantizer group starts at zero moments and age zero even when its learning
+  rate joins a schedule already in progress. Reset all moments sharing a bias-correction counter that must restart.
+  Compare both effective AdamW betas before reusing moments. A changed fallback momentum in a Schedule-Free or Kron plan
+  invalidates the affected AdamW moments and correction counter. Preserve independent compatible iterates and factors.
+  An independently retained AdamW group also keeps its stochastic rounding stream. Switching decay on or off must not
+  reset its moments or shift its learning-rate clock. Ignore the schedule transform's final chain index while keeping
+  any nested matrix and AdamW partitions distinct. Kron groups share one first-fit flag and momentum clock. Keep the
+  flag with the factors on relabeling. Restart the group if it mixes fresh and inherited factors or changes update rule.
+  Preserve the key for a one-to-one transfer. Use separate destination keys on splits and merges. Fold the new plan
+  fingerprint into fresh group keys to avoid replaying a retained group's stream when a new label sorts before it. Test
+  the next update, including groups that have yet to advance, in `tests/finetune/test_state_migration.py`. Under
+  `continue_global_step`, use agreeing active schedule clocks. When switching from attempts to applied steps use
+  agreeing algorithm counts instead. Inspect `report.clock_behavior` and `report.mismatch_reasons` for fallback resets.
+  Check the first active update against fresh AdamW at that step's learning rate, and compare a resumed run with
+  uninterrupted training. See Meristax's `examples/finetuning/quantized_recovery.py` for an executable transition.
 
-### 2. `adamw`-Scoped Cautious AdamW (`C-AdamW`) and Strict Checkpoint Validation
+### 2. Cautious AdamW (`C-AdamW`) and Strict Checkpoint Validation
 
 See [src/auxinax/optim/EGM.md](../../src/auxinax/optim/EGM.md) and
 [src/auxinax/finetune/EGM.md](../../src/auxinax/finetune/EGM.md) for transform signatures, masking rules, and
 serialization contracts.
 
-Spec `02` wires Liang et al.'s (`arXiv:2411.16085`) `C-AdamW` across standalone `auxinax.adamw` and `auxinax.finetune`
-plain AdamW plans while preserving HeavyBall `signbit` parity (`tests/reference/cautious.json`) and leaving
-`scale_by_adam` and GSPMD-only `optim/soap.py` untouched:
+Standalone and plan-based `adamw` and `adamw8` implement Liang et al.'s `C-AdamW` (`arXiv:2411.16085`) with HeavyBall
+`signbit` parity (`tests/reference/cautious.json`). The 8-bit variant uses the same masking rule with blockwise moment
+storage.
 
 - **Masked `cautious_preconditioner` & standalone `adamw`:** `cautious_preconditioner` gains optional `mask: MaskOrFn`
   (static `False`/`None`/`MaskedNode` skips masking with zero collectives; traced 0-D `jnp.bool_` selects via
@@ -411,12 +426,11 @@ plain AdamW plans while preserving HeavyBall `signbit` parity (`tests/reference/
   `mu_dtype` when `caution=True`, and rejecting `partition_axis_names` when `caution=False`. Wrapper signature parity
   excludes `partition_axis_names` on `adamw_hyperball` and `{caution, partition_axis_names}` on `soda_adam` and
   `schedule_free_adam`.
-- **Plan-compiled `C-AdamW` & factorized QAT state:** `OptimizerConfig.caution=True` (exposed on `adamw_from_plan` and
-  `qat_adamw`) is restricted to plain `"adamw"` with real trainable leaves and real `precision.moment_dtype`, mutually
-  exclusive with `use_magma=True` (pointing SOAP callers to `SOAPConfig(caution=True)`). All `QUANT_PARAM_TERMS`
-  (`"quant.scale"`, `"quant.zero_point"`) groups are unconditionally excluded from cautious masking—preserving
-  single-tree `_FactorizedAdamWState` (via masked `cautious_preconditioner`) on FP32-moment QAT plans and matching the
-  `multi_transform` path across single-device and 4-device `shard_map` meshes.
+- **Plan-compiled `C-AdamW` and factorized QAT state.** `OptimizerConfig.caution=True` is exposed on `adamw_from_plan`,
+  `adamw8_from_plan` and `qat_adamw`. It requires real trainable leaves, real `precision.moment_dtype` and
+  `use_magma=False`. SOAP uses `SOAPConfig(caution=True)`. The factorized path masks `cautious_preconditioner` per leaf.
+  The partitioned path enables it per group. Both exclude `QUANT_PARAM_TERMS` (`"quant.scale"`, `"quant.zero_point"`)
+  regardless of [moment storage](03-low-precision-storage-and-codecs.md).
 - **Strict checkpoint validation:** `"caution"` is persisted in `OptimizerConfig.to_dict()` and validated strictly by
   `_compatibility_view` under `SCHEMA_VERSION = 1` (rejecting `caution=True` vs. `False` mismatches; the pre-PyPI `2.x`
   missing-key backfill shim was subsequently removed in Spec `03`).
@@ -433,10 +447,13 @@ recipe signatures.
   non-`bool` `lr_multiplier` validation.
 - **Zero-optional-dependency recipes:**
   - `lora_adamw` gains optional `eps: float = 1e-6` (allowing `eps=1e-8` for QLoRA + learned scales).
-  - `qat_group_rules(...)` emits a `priority=1` ParetoQ latent-decay rule
-    (`terms_any=("quant.latent", "latent_weight")`, omitted when `latent_weight_decay=None`) plus a joint
-    `terms_any=("quant.scale", "quant.zero_point")` rule (or distinct rules when `zero_point_lr_multiplier` differs) for
-    scale LR scaling and cooldown freeze horizons with zero unmatched-rule warnings on symmetric QAT.
+  - `qat_group_rules()` emits only the `priority=1` ParetoQ latent-decay rule
+    (`terms_any=("quant.latent", "latent_weight")`, omitted when `latent_weight_decay=None`). A non-unit learning-rate
+    multiplier or a freeze horizon adds a rule for the affected parameters. Equal multipliers share one
+    `terms_any=("quant.scale", "quant.zero_point")` rule, so symmetric QAT with a learned scale needs no zero point.
+    Different multipliers produce separate rules, omitting any unit multiplier without a freeze horizon. A separate
+    zero-point rule warns if the plan contains no such group. See the
+    [recipe tests](../../tests/finetune/test_recipes.py).
   - `qat_adamw(...)` pairs `OptimizerConfig(base_lr=1e-4, weight_decay=0.05, eps=1e-8, caution=caution)` with
     `warmup_cosine` and `qat_group_rules(...)`.
   - `qat_scale_only_adamw(...)` configures FP32-moment, zero-decay, non-cautious AdamW (`base_lr=5e-5, eps=1e-8`) with
@@ -466,6 +483,21 @@ fields like `QSpec.estimator`, and `restore_tree` reconstructs via `definition.u
 local template. (The pre-PyPI `2.x` zero-array `"dataclass"` schema shim originally added here was subsequently removed
 under Spec `03`'s clean `3.0.0` `SCHEMA_VERSION = 1` baseline.)
 
+### 5.1 A float-to-QAT boundary
+
+Finish a committed accumulation window before rebuilding the model and plan. Refit learned quantizers on the current
+weights. Transfer compatible buffer identities, shapes and quantizer roles. A new quantizer starts with zeros in both
+Adam moments and a bias-correction count of zero. If another leaf shares this counter, reset its Adam moments as well.
+Report affected IDs and warnings. Separate groups can retain compatible history. The accepted-update schedule and freeze
+horizon can still continue with `counter_policy="continue_global_step"`.
+
+For a first nonzero scalar gradient at age `t`, divide the Adam step by its fresh magnitude. Ignoring epsilon and decay
+the ratio is `(1-β₁)/(1-β₁ᵗ) × sqrt((1-β₂ᵗ)/(1-β₂))`. With β₁ = 0.9 and β₂ = 0.999 it is 0.9804 at `t = 101` and
+approaches 3.1623. In the same units the fresh Nesterov step is `1 + β₁/(1 + β₁)`, or 1.4737, and the long-delay limit
+is 6.0083. The [integration test](../../tests/integrations/test_meristax_plan.py) checks both fresh corrections with
+nonzero epsilon, a tiny zero-point gradient, zero decay, an overflow before freezing and a resumed hard conversion. See
+[Adam](https://arxiv.org/abs/1412.6980) and the [implemented Nesterov correction](../../src/auxinax/optim/adam.py).
+
 ### 6. Public API and Checkpoint Schema Summary
 
 | Surface                                                                           | Change in Spec `02`                                                                                                                                                                   | `SCHEMA_VERSION` / `3.0.0` Baseline                                                                                                                                                                |
@@ -477,7 +509,7 @@ under Spec `03`'s clean `3.0.0` `SCHEMA_VERSION = 1` baseline.)
 | `finetune/config.py`, `finetune/groups.py`, `finetune/serialization.py`           | Add `EvalFn` protocols, `OptimizerConfig.caution`, `GroupRule.terms_any` / `forbidden`, `OptimizerBundle.project_params_takes_frozen` + `frozen` gating                               | `SCHEMA_VERSION = 1`; strict `_compatibility_view` (pre-PyPI `2.x` backfill shims removed in Spec `03`); informational `"project_params_takes_frozen"`                                             |
 | `finetune/averaging.py`, `finetune/builders.py`, `finetune/evaluation.py`         | Thread dynamic `frozen` across averaging / `Schedule-Free` / `bind_evaluation_view`; add `adamw_from_plan(..., caution=...)`; preserve factorized QAT `C-AdamW` via masked caution    | Backward-compatible with custom 3-argument `EvalFn` implementations when `project_params_takes_frozen=False`                                                                                       |
 | `finetune/step.py`, `finetune/state_migration.py`, `finetune/_checkpoint_tree.py` | Dynamic `frozen` composite steps, build-time guard on 12 non-composite builders, zero-import `lignax` & reconfiguration warnings, unified 0-child `"registered_pytree"` checkpointing | Byte-identical `>=1`-child PyTree & plain-dataclass schemas; unified `"registered_pytree"` restore (pre-PyPI `2.x` zero-array `"dataclass"` shim removed in Spec `03`); migration report unchanged |
-| `pyproject.toml`                                                                  | Pin `"lignax>=0.1.2,<0.3.0"` in PEP 735 `[dependency-groups].dev` only                                                                                                                | `[project.dependencies]` and `[project.optional-dependencies]` unchanged (`jax` + `optax` base only)                                                                                               |
+| `pyproject.toml`                                                                  | Pin `"lignax>=0.3.0,<0.4.0"` in PEP 735 `[dependency-groups].dev` only                                                                                                                | `[project.dependencies]` and `[project.optional-dependencies]` unchanged (`jax` + `optax` base only)                                                                                               |
 
 ## Alternatives Considered
 
@@ -543,7 +575,7 @@ under Spec `03`'s clean `3.0.0` `SCHEMA_VERSION = 1` baseline.)
   Megatron Tensor Parallelism `shard_map` and loses per-leaf denominator weighting; and capturing concrete blockwise
   frozen scales in a closure embeds up to 17.5 GB of XLA constants (Problem #1) while breaking `shard_map`.
 - **Reason for Rejection**: Quantization arithmetic (`clip_latent`, `quantizer_health`, `quantized_codes`,
-  `grid_flip_fraction`, `partition`/`combine`) belongs once in upstream `lignax (>=0.1.2)`, while Auxinax threads
+  `grid_flip_fraction`, `partition`/`combine`) belongs once in upstream `lignax (>=0.3.0)`, while Auxinax threads
   dynamic `frozen` through `project_params_fn` with zero XLA constant embedding.
 
 ### Alternative F: Adding `make_meristax_finetune_step` and `make_meristax_sam_step` Wrappers in `auxinax.integrations.meristax`
@@ -573,7 +605,7 @@ under Spec `03`'s clean `3.0.0` `SCHEMA_VERSION = 1` baseline.)
   `02` before Spec `03`.
 - **Cons**: `LignaxQSpecCodec` depends on `StateCodec` / `EncodedStateLeaf` (the low-precision state-codec interfaces
   deferred to Spec `03`), and once partitioned `clip_latent` / `quantizer_health` / `grid_flip_fraction` live in
-  `lignax >= 0.1.2`, `auxinax.integrations.lignax` has no remaining runtime code in Spec `02`.
+  `lignax >= 0.3.0`, `auxinax.integrations.lignax` has no remaining runtime code in Spec `02`.
 - **Reason for Rejection**: Deferring `LignaxQSpecCodec`, lazy PEP 562 `auxinax.integrations`, and
   `[project.optional-dependencies].lignax` to Spec `03` removes cross-spec dependency churn and keeps Spec `02` wheel
   metadata dependent on `jax` and `optax` only.
@@ -660,12 +692,9 @@ under Spec `03`'s clean `3.0.0` `SCHEMA_VERSION = 1` baseline.)
   avoids copying into a `while_loop` carry and preserves buffer donation and unsplit single-step graphs. On 70B
   `Block(16)` FP32-scale QAT (`17.5 GB` frozen scales), this adds `k - 1` elementwise scale passes per optimizer step;
   when HBM-bound, operators should reduce `k` or use 1-byte E8M0 / coarser block scales.
-- **Cross-repo `lignax 0.3.0` and `meristax` release sequencing:** Pinning `"lignax>=0.1.2,<0.3.0"` in
-  `[dependency-groups].dev` requires a published `lignax` because CI resolves gitignored `uv.lock` fresh against PyPI.
-  The next planned release is `0.3.0`, so the cap widens to `<0.4.0` once it is on PyPI. Also, `E2E-QP` scale positivity
-  relies on the companion `meristax` `_FixedCodes` positivity-floor update. Core zero-optional-dependency Auxinax code
-  does not import either package at runtime, so Auxinax unit suites can be developed independently prior to updating the
-  dev pin.
+- **Cross-repo testing** uses the development dependency `lignax>=0.3.0,<0.4.0` and a compatible Meristax. Before wheel
+  publication, use the [editable checkout setup](../getting-started.md). Base imports stay independent of these
+  packages.
 - **Donation safety for `grid_flip_fraction`:** Calling `grid_flip_fraction` on full `(before, after)` parameter trees
   across a `donate_argnums=(0, 1)` step triggers `RuntimeError: Array has been deleted`; operators must snapshot compact
   `lignax.quantized_codes(trainable, frozen=plan.frozen)` pre-step on periodic logging steps.
@@ -679,7 +708,7 @@ ______________________________________________________________________
 
 - **Zero Base-Import & Wheel-Dependency Regression:** `import auxinax` must load `jax` and `optax` only, to be verified
   both by `uv run --no-project --isolated --with-editable . python -c "import auxinax"` and in a fresh subprocess with
-  `[dependency-groups].dev` (`lignax>=0.1.2,<0.3.0`, `meristax`, `equinox`) installed asserting none of `lignax`,
+  `[dependency-groups].dev` (`lignax>=0.3.0,<0.4.0`, `meristax`, `equinox`) installed asserting none of `lignax`,
   `meristax`, `equinox`, `auxinax.finetune`, or `auxinax.integrations` enter `sys.modules`.
 - **CUDA-Graph, Tracer-Carry, & Memory Isolation:** Zero top-level `jax.lax.cond` primitives may be introduced in traced
   update or projection paths (to be verified by `tests/test_optimizer_performance.py`). `make_finetune_update_step` and
@@ -701,7 +730,7 @@ ______________________________________________________________________
   pre-PyPI `2.x` backfill shims) must restore cleanly under strict compatibility checks;
   `tests/compat/test_optimizer_signatures.py` and `tests/compat/test_public_imports.py` (checking
   `tests/compat/public_api_v3.json`) must pass; and all code must pass `ty check`, `ruff`, `mdformat`,
-  `tests/test_docs_snippets.py`, and CI's `test-minimum` (`jax==0.11.1`, `optax==0.2.8`).
+  `tests/test_docs_snippets.py`, and CI's `test-minimum` (`jax==0.11.2`, `optax==0.2.8`).
 
 ## Additional Resources
 
@@ -710,6 +739,9 @@ ______________________________________________________________________
   [Fine-Tuning Compatibility and Migration](../finetuning/compatibility.md)
 - [Adam and Cautious Optimizers Guide](../optimizers/adam.md) and
   [Pinned HeavyBall Cautious Trace](../../tests/reference/cautious.json)
+- [Optimizer references and implementation differences](../optimizers/references.md),
+  [preconditioned optimizers](../optimizers/preconditioned.md) and
+  [reference trace generation](../../tests/reference/README.md) cover the non-Adam families, including PSGD.
 - Grounding literature:
   - Esser et al., *Learned Step Size Quantization (LSQ)* (ICLR 2020,
     [arXiv:1902.08153](https://arxiv.org/abs/1902.08153))
@@ -730,8 +762,12 @@ ______________________________________________________________________
   Consolidated leaf storage (`src/auxinax/_storage.py`), public immutable `StateCodec` / `EncodedStateLeaf`,
   logical-axis `CompandedCodec` 8-bit EMA moments, `SplitCodec`, zero-gather `Blockwise8Codec`, non-QAT BF16 `Split`
   (`bf16+int8`) master residuals, PEP 562 lazy `auxinax.integrations`, and `LignaxQSpecCodec(spec)`.
-- **Direct latent-free grid parameter updates:** Plug `lignax.grids(model)` + `lignax.round_to` into a per-leaf
-  grid-projector hook in `src/auxinax/_storage.py` / `_MasterStoragePolicy` once upstream `lignax` ships `grids()`.
+- **Direct discrete updates.** [Direct quantized training](https://arxiv.org/abs/2412.04787) and
+  [the authors' code](https://github.com/KYuuto1006/DQT) use stochastic rounding to train on low-bit grids. A projection
+  of a floating QAT parameter still has a latent value. Reconsider storing only codes once there is a stable contract
+  for scale changes, saturation and restart. For sub-step updates measure transition probabilities against the
+  neighboring grid distances. Compare learning curves, restart on a changed mesh and peak bytes with BF16 stochastic
+  updates and FP32 latent QAT at matched compute.
 - **Conditional `update_applied` gating for multi-microstep projection:** If profiling on large-`k` blockwise-FP32 QAT
   workloads shows significant HBM overhead from unconditional per-microstep projection, explore gating
   `project_params_fn` on `update_applied` without copying donated `trainable` buffers.

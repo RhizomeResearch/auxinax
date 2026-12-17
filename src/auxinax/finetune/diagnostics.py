@@ -20,7 +20,9 @@ from auxinax.optim.codecs import (
     EncodedStateLeaf,
     _is_encoded_state_leaf,
     _reshard_for_grouping,
+    _scale_bounds,
 )
+from auxinax.optim.psgd import _preconditioner_dtype
 from auxinax.utils import AxisName, dist_reduce
 
 from ._precision import master_leaf_dtype, uses_master_params
@@ -28,6 +30,7 @@ from ._state_tree import _format_tokens, _is_masked_node, _path_leaves, _path_to
 from .builders import _uses_traced_state_estimate
 from .config import (
     SCHEMA_VERSION,
+    CompiledGroup,
     OptimizerBundle,
 )
 from .state_estimation import (
@@ -36,19 +39,46 @@ from .state_estimation import (
 )
 from .validation import validate_plan
 
-_MOMENT_PATH_MARKERS = frozenset(
-    {
-        "attr:mu",
-        "attr:ema",
-        "attr:momentum",
-        "attr:graft_momentum",
-        "attr:nu",
-        "attr:variance",
-        "attr:v_row",
-        "attr:v_col",
-        "attr:v",
-    }
-)
+_TREE_FIELDS = {
+    "attr:mu": "first_moment",
+    "attr:ema": "first_moment",
+    "attr:nu": "second_moment",
+    "attr:v_row": "second_moment",
+    "attr:v_col": "second_moment",
+    "attr:v": "second_moment",
+    "attr:Qs_preconditioners": "preconditioner",
+    "attr:Ls_lipschitz": "preconditioner_aux",
+    "attr:acc_grads": "accumulation",
+    "attr:ema_params": "other",
+    "attr:swa_params": "other",
+    "attr:z": "other",
+}
+
+_FIELD_CATEGORIES = {
+    **_TREE_FIELDS,
+    "attr:momentum": "first_moment",
+    "attr:graft_momentum": "first_moment",
+    "attr:variance": "second_moment",
+    "attr:diagonal": "second_moment",
+    "attr:statistics": "preconditioner",
+    "attr:roots": "preconditioner",
+    "attr:bases": "preconditioner",
+    "attr:basis": "preconditioner",
+    "attr:basis_left": "preconditioner",
+    "attr:basis_right": "preconditioner",
+    "attr:projection": "preconditioner",
+    "attr:corrections": "preconditioner",
+    "attr:needs_scale_init": "preconditioner_aux",
+    "attr:count": "counter",
+    "attr:freeze_count": "counter",
+    "attr:notfinite_count": "counter",
+    "attr:total_notfinite": "counter",
+    "attr:consecutive_nonfinite": "counter",
+    "attr:total_nonfinite": "counter",
+    "attr:key": "rng",
+    "attr:last_finite": "finite_guard",
+    "attr:threshold_reached": "finite_guard",
+}
 
 
 @dataclass(frozen=True)
@@ -211,12 +241,12 @@ def _state_memory_totals(
 
 
 def _bytes_by_addressable_device(tree: Any) -> dict[str, int]:
-    """Logical resident shard bytes, including replicas, without transferring array values."""
+    """Count device buffers per local shard, including replicas and native sub-byte layouts."""
     sizes: dict[str, int] = {}
     for value in jax.tree.leaves(tree):
         for shard in getattr(value, "addressable_shards", ()):
             key = str(shard.device)
-            sizes[key] = sizes.get(key, 0) + shard.data.size * value.dtype.itemsize
+            sizes[key] = sizes.get(key, 0) + shard.data.on_device_size_in_bytes()
     return sizes
 
 
@@ -248,18 +278,21 @@ def optimizer_state_memory_summary(
 ) -> OptimizerStateMemorySummary:
     """Measure optimizer-state storage from an initialized state PyTree.
 
+    Totals count logical array bytes. ``bytes_by_addressable_device`` uses
+    each shard's device buffer size, which can differ for sub-byte dtypes.
     Pass ``master_params`` to include master-parameter storage under the
     ``"master_params"`` category.
     """
 
     plans = bundle.codec_leaf_plans
+    groups = {g.source_label: g for g in bundle.report.groups}
     state_leaves: list[StateLeafSummary] = []
     rep_bytes = 0
     sharded_bytes = 0
     unsharded_bytes = 0
 
     for path, leaf in _path_leaves(state):
-        summary = _summarize_leaf(path, leaf, codec_leaf_plans=plans)
+        summary = _summarize_leaf(path, leaf, groups, codec_leaf_plans=plans)
         if summary is not None:
             state_leaves.append(summary)
             r, s, u = _child_placement_bytes(leaf)
@@ -268,7 +301,7 @@ def optimizer_state_memory_summary(
             unsharded_bytes += u
 
     for path, leaf in _path_leaves(master_params):
-        summary = _summarize_leaf(path, leaf)
+        summary = _summarize_leaf(path, leaf, groups)
         if summary is not None:
             state_leaves.append(
                 replace(
@@ -316,9 +349,9 @@ def estimate_optimizer_state_memory(
 ) -> OptimizerStateMemoryEstimate:
     """Estimate optimizer-state storage from the plan before ``bundle.init``.
 
-    ``preconditioner_dtype`` should match the value passed to
-    ``hybrid_kron_adam_from_plan``. ``None`` matches PSGD/Kron's default fp32
-    factor initialization for non-scalar factors. With
+    By default the bundle determines factor storage. For plain single-step
+    Kron bundles, set ``preconditioner_dtype`` to estimate real factors in BF16
+    or FP32. Complex factors remain complex64. With
     ``include_master_params``, the estimate adds the master parameters (or split
     ``int8`` residuals) the precision policy keeps, under ``"master_params"``.
     """
@@ -330,23 +363,20 @@ def estimate_optimizer_state_memory(
             "state-memory estimates require the same plan used to build the bundle."
         )
 
-    plan_leaves = _plan_trainable_leaves(
-        normalized.trainable,
-        normalized.labels,
-    )
     include_masters = include_master_params and uses_master_params(
         normalized.trainable, bundle.precision_config
     )
     is_split_masters = bundle.precision_config.master_params == "split"
     leaves: list[StateLeafSummary] = []
     has_convolution_spec = "convolution_routes" in bundle.method_config
-    conflicting_kron_precond = (
+    kron_factor_dtype = None
+    if (
         bundle.optimizer_config.name == "kron_adam"
         and preconditioner_dtype is not None
         and jnp.dtype(preconditioner_dtype)
         != jnp.dtype(bundle.precision_config.preconditioner_dtype)
-    )
-    if conflicting_kron_precond:
+    ):
+        kron_factor_dtype = _preconditioner_dtype(preconditioner_dtype)
         is_plain_kron = (
             bundle.accumulation_config.steps == 1
             and bundle.accumulation_config.flora_rank is None
@@ -361,40 +391,37 @@ def estimate_optimizer_state_memory(
                 "plain single-step unmixed kron_adam bundles without freeze rules, "
                 "Flora, state quantization, or convolution_spec."
             )
-        traced = False
-    else:
-        traced = _uses_traced_state_estimate(
-            optimizer=bundle.optimizer_config,
-            groups=bundle.report.groups,
-            precision=bundle.precision_config,
-            accumulation=bundle.accumulation_config,
-            has_convolution_spec=has_convolution_spec,
-            state_quantization=bundle.quantization_config,
-        )
+
+    traced = _uses_traced_state_estimate(
+        optimizer=bundle.optimizer_config,
+        groups=bundle.report.groups,
+        precision=bundle.precision_config,
+        accumulation=bundle.accumulation_config,
+        has_convolution_spec=has_convolution_spec,
+        state_quantization=bundle.quantization_config,
+    )
+    groups = {g.source_label: g for g in bundle.report.groups}
     if traced:
         abstract_state = jax.eval_shape(bundle.init, normalized.trainable)
-        leaves.extend(
-            summary
-            for path, leaf in _path_leaves(abstract_state)
-            if (
-                summary := _summarize_leaf(
-                    path, leaf, codec_leaf_plans=bundle.codec_leaf_plans
-                )
+        for path, leaf in _path_leaves(abstract_state):
+            summary = _summarize_leaf(
+                path,
+                leaf,
+                groups,
+                codec_leaf_plans=bundle.codec_leaf_plans,
+                kron_factor_dtype=kron_factor_dtype,
             )
-            is not None
-        )
+            if summary is not None:
+                leaves.append(summary)
+
+    plan_leaves = (
+        _plan_trainable_leaves(normalized.trainable, normalized.labels)
+        if not traced or include_masters
+        else ()
+    )
     for path, leaf, label in plan_leaves:
         if not traced:
-            leaves.extend(_estimate_moment_leaves(path, leaf, label, bundle))
-        if not traced and bundle.optimizer_config.name == "kron_adam":
-            leaves.extend(
-                _estimate_kron_leaves(
-                    path,
-                    leaf,
-                    label,
-                    preconditioner_dtype=preconditioner_dtype,
-                )
-            )
+            leaves.extend(_estimate_moment_leaves(path, leaf, groups[label], bundle))
         if include_masters:
             if is_split_masters:
                 if jnp.dtype(leaf.dtype) == jnp.dtype(jnp.bfloat16):
@@ -574,7 +601,10 @@ def low_precision_update_metrics(
     }
 
 
-def _scale_floor_f32(dtype: Any) -> jax.Array:
+def _scale_floor_f32(codec_id: str, dtype: Any) -> jax.Array:
+    if codec_id in ("companded", "blockwise8"):
+        floor, _ = _scale_bounds(dtype, squared=False)
+        return jnp.float32(floor)
     try:
         floor = float(jnp.finfo(dtype).smallest_normal)
     except (ValueError, TypeError):
@@ -619,7 +649,7 @@ def codec_state_health(
         zero_scale_num = zero_scale_num + jnp.sum(
             finite_scales & (scales_f32 == jnp.float32(0.0)), dtype=jnp.float32
         )
-        s_floor = _scale_floor_f32(scales.dtype)
+        s_floor = _scale_floor_f32(leaf.codec_id, scales.dtype)
         floor_clamped_num = floor_clamped_num + jnp.sum(
             finite_scales & (scales_f32 <= s_floor), dtype=jnp.float32
         )
@@ -790,7 +820,7 @@ def _lookup_codec_plan(
         return None
     role = "mu" if category == "first_moment" else "nu"
     for idx, tok in enumerate(tokens):
-        if tok in _MOMENT_PATH_MARKERS:
+        if _FIELD_CATEGORIES.get(tok) == category:
             param_key = _format_tokens(tokens[idx + 1 :])
             entry = codec_leaf_plans.get(param_key)
             if entry is not None:
@@ -808,16 +838,19 @@ def _encoded_leaf_placement(leaf: EncodedStateLeaf) -> str:
 def _summarize_leaf(
     path: tuple[Any, ...],
     leaf: Any,
+    groups: Mapping[str, CompiledGroup],
     *,
     codec_leaf_plans: Mapping[str, Any] | None = None,
+    kron_factor_dtype: jnp.dtype | None = None,
 ) -> StateLeafSummary | None:
     if leaf is None or _is_masked_node(leaf):
         return None
     tokens = _path_tokens(path)
     path_text = _format_tokens(tokens)
-    group = _group_from_tokens(tokens)
-    category = _category_from_tokens(tokens)
-    storage = _storage_from_tokens(tokens, leaf)
+    group = _group_from_tokens(tokens, groups)
+    field = _state_field(tokens)
+    category = _FIELD_CATEGORIES.get(field, "other")
+    storage = _storage_from_field(field, leaf)
     if isinstance(leaf, EncodedStateLeaf):
         meta = leaf.metadata()
         raw_axis = meta.get("group_axis")
@@ -838,14 +871,21 @@ def _summarize_leaf(
         )
     if not hasattr(leaf, "shape") or not hasattr(leaf, "dtype"):
         return None
+    dtype = leaf.dtype
+    if (
+        kron_factor_dtype is not None
+        and field == "attr:Qs_preconditioners"
+        and jnp.issubdtype(dtype, jnp.floating)
+    ):
+        dtype = kron_factor_dtype
     plan_entry = _lookup_codec_plan(tokens, category, codec_leaf_plans)
     fallback_reason = None if plan_entry is None else plan_entry.get("fallback_reason")
     return StateLeafSummary(
         path=path_text,
         category=category,
         shape=tuple(int(dim) for dim in leaf.shape),
-        dtype=leaf.dtype.name,
-        bytes=int(leaf.size * leaf.dtype.itemsize),
+        dtype=dtype.name,
+        bytes=int(leaf.size * dtype.itemsize),
         group=group,
         storage=storage,
         placement=_placement_from_array(leaf),
@@ -902,35 +942,16 @@ def _plan_trainable_leaves(
 def _estimate_moment_leaves(
     path: tuple[Any, ...],
     leaf: Any,
-    label: str,
+    group: CompiledGroup,
     bundle: OptimizerBundle,
 ) -> tuple[StateLeafSummary, ...]:
-    groups_by_label = {group.source_label: group for group in bundle.report.groups}
-    group = groups_by_label.get(label)
     dtype = (
         jnp.dtype(jnp.float32)
-        if group is not None and group_forces_fp32_moments(group)
+        if group_forces_fp32_moments(group)
         else jnp.dtype(bundle.precision_config.moment_dtype)
     )
     path_text = _format_tokens(_path_tokens(path))
     shape = tuple(int(dim) for dim in leaf.shape)
-    leaf_bytes = int(leaf.size * dtype.itemsize)
-    optimizer = bundle.optimizer_config.name
-
-    if optimizer == "kron_adam":
-        if bundle.optimizer_config.b1 <= 0:
-            return ()
-        return (
-            StateLeafSummary(
-                path=f"{path_text}/moment:mu",
-                category="first_moment",
-                shape=shape,
-                dtype=dtype.name,
-                bytes=leaf_bytes,
-                group=label,
-            ),
-        )
-
     mu, nu = adam_moment_dtypes(leaf.dtype, dtype)
     return tuple(
         StateLeafSummary(
@@ -939,7 +960,7 @@ def _estimate_moment_leaves(
             shape=shape,
             dtype=storage.name,
             bytes=int(leaf.size * storage.itemsize),
-            group=label,
+            group=group.source_label,
         )
         for suffix, category, storage in (
             ("mu", "first_moment", mu),
@@ -948,185 +969,49 @@ def _estimate_moment_leaves(
     )
 
 
-def _estimate_kron_leaves(
-    path: tuple[Any, ...],
-    leaf: Any,
-    label: str,
-    *,
-    preconditioner_dtype: Any | None,
-) -> tuple[StateLeafSummary, ...]:
-    path_text = _format_tokens(_path_tokens(path))
-    factor_dtype = _kron_factor_dtype(leaf, preconditioner_dtype)
-    leaves: list[StateLeafSummary] = []
-    for index, shape in enumerate(_kron_factor_shapes(leaf.shape)):
-        storage = "matrix_factor" if len(shape) == 2 else "diagonal_factor"
-        size = _shape_size(shape)
-        leaves.append(
-            StateLeafSummary(
-                path=f"{path_text}/preconditioner:{index}",
-                category="preconditioner",
-                shape=shape,
-                dtype=factor_dtype.name,
-                bytes=int(size * factor_dtype.itemsize),
-                group=label,
-                storage=storage,
-            )
-        )
-        leaves.append(
-            StateLeafSummary(
-                path=f"{path_text}/preconditioner_lipschitz:{index}",
-                category="preconditioner_aux",
-                shape=(),
-                dtype=jnp.dtype(jnp.float32).name,
-                bytes=jnp.dtype(jnp.float32).itemsize,
-                group=label,
-                storage="scalar_lipschitz",
-            )
-        )
-    leaves.append(
-        StateLeafSummary(
-            path=f"{path_text}/needs_scale_init",
-            category="preconditioner_aux",
-            shape=(),
-            dtype=jnp.dtype(jnp.bool_).name,
-            bytes=jnp.dtype(jnp.bool_).itemsize,
-            group=label,
-            storage="array",
-        )
-    )
-    return tuple(leaves)
+def _state_field(tokens: tuple[str, ...]) -> str:
+    """Find the optimizer field on either side of the parameter path."""
+    for index, token in enumerate(tokens):
+        # Per-leaf state stores slots after the model path, e.g.
+        # leaves.projection.mu. Dense state uses mu.projection instead.
+        if token == "attr:leaves":
+            break
+        # Dion puts each matrix slot directly under the parameter path.
+        if token == "key:matrix" and tokens[-1] in {
+            "attr:momentum",
+            "attr:variance",
+            "attr:basis",
+        }:
+            break
+        if token == "attr:acc_grads" and tokens[index + 1 :] == ("attr:key",):
+            return "attr:key"
+        if token in _TREE_FIELDS:
+            return token
+    return next((tok for tok in reversed(tokens) if tok.startswith("attr:")), "")
 
 
-def _kron_factor_shapes(
-    shape: tuple[int, ...],
-    *,
-    max_size_triangular: int = 8192,
-    max_skew_triangular: float = 1.0,
-    min_ndim_triangular: int = 2,
-    memory_save_mode: str | None = None,
-) -> tuple[tuple[int, ...], ...]:
-    if len(shape) == 0:
-        return ((),)
-    if len(shape) > 13:
-        raise ValueError(
-            f"Got tensor with dim {len(shape)}; Einstein runs out of letters."
-        )
-    if memory_save_mode is None:
-        dim_diag = [False for _ in shape]
-    elif memory_save_mode == "one_diag":
-        largest = max(range(len(shape)), key=lambda index: shape[index])
-        dim_diag = [index == largest for index in range(len(shape))]
-    elif memory_save_mode == "all_diag":
-        dim_diag = [True for _ in shape]
-    else:
-        raise ValueError(
-            "memory_save_mode must be one of None, 'one_diag', or 'all_diag'."
-        )
-
-    total_numel = _shape_size(shape)
-    factors = []
-    for size, force_diag in zip(shape, dim_diag, strict=True):
-        is_diagonal = (
-            size <= 1
-            or size > max_size_triangular
-            or size**2 > max_skew_triangular * total_numel
-            or len(shape) < min_ndim_triangular
-            or force_diag
-        )
-        factors.append((int(size),) if is_diagonal else (int(size), int(size)))
-    return tuple(factors)
-
-
-def _kron_factor_dtype(leaf: Any, preconditioner_dtype: Any | None) -> jnp.dtype:
-    if preconditioner_dtype is not None:
-        return jnp.dtype(preconditioner_dtype)
-    if len(leaf.shape) == 0:
-        return jnp.dtype(leaf.dtype)
-    return jnp.dtype(jnp.float32)
-
-
-def _shape_size(shape: tuple[int, ...]) -> int:
-    size = 1
-    for dim in shape:
-        size *= int(dim)
-    return size
-
-
-def _category_from_tokens(tokens: tuple[str, ...]) -> str:
-    factor_fields = {
-        "attr:Qs_preconditioners",
-        "attr:statistics",
-        "attr:roots",
-        "attr:bases",
-        "attr:basis",
-        "attr:basis_left",
-        "attr:basis_right",
-        "attr:projection",
-        "attr:corrections",
-    }
-    if factor_fields.intersection(tokens):
-        return "preconditioner"
-    if "attr:Ls_lipschitz" in tokens:
-        return "preconditioner_aux"
-    if {"attr:mu", "attr:ema", "attr:momentum", "attr:graft_momentum"}.intersection(
-        tokens
-    ):
-        return "first_moment"
-    if {
-        "attr:nu",
-        "attr:variance",
-        "attr:diagonal",
-        "attr:v_row",
-        "attr:v_col",
-        "attr:v",
-    }.intersection(tokens):
-        return "second_moment"
-    if "attr:acc_grads" in tokens and "attr:key" not in tokens:
-        return "accumulation"
-    if _is_counter_path(tokens):
-        return "counter"
-    if tokens and tokens[-1] == "attr:key":
-        return "rng"
-    if tokens and tokens[-1] == "attr:last_finite":
-        return "finite_guard"
-    if tokens and tokens[-1] == "attr:needs_scale_init":
-        return "preconditioner_aux"
-    return "other"
-
-
-def _storage_from_tokens(tokens: tuple[str, ...], leaf: Any) -> str:
+def _storage_from_field(field: str, leaf: Any) -> str:
     if _is_encoded_state_leaf(leaf):
         return "encoded"
-    if "attr:Qs_preconditioners" in tokens:
+    if field == "attr:Qs_preconditioners":
         if len(leaf.shape) == 1:
             return "diagonal_factor"
         if len(leaf.shape) == 2:
             return "matrix_factor"
-    if "attr:Ls_lipschitz" in tokens:
+    if field == "attr:Ls_lipschitz":
         return "scalar_lipschitz"
     return "array"
 
 
-def _group_from_tokens(tokens: tuple[str, ...]) -> str | None:
+def _group_from_tokens(
+    tokens: tuple[str, ...], groups: Mapping[str, CompiledGroup]
+) -> str | None:
     for token in tokens:
         if token.startswith("key:"):
             group = token.removeprefix("key:")
-            if group.endswith(("_decay", "_no_decay")) or group in {
-                "adam",
-                "aurora",
-                "prism",
-            }:
+            if group in groups:
                 return group
     return None
-
-
-def _is_counter_path(tokens: tuple[str, ...]) -> bool:
-    return bool(tokens) and tokens[-1] in {
-        "attr:count",
-        "attr:freeze_count",
-        "attr:notfinite_count",
-        "attr:total_notfinite",
-    }
 
 
 __all__ = (

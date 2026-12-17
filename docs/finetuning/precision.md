@@ -129,17 +129,26 @@ and dynamic [loss scaling](#loss-scaling).
 
 ## BF16 parameters with 24-bit split masters and companded moments
 
-When 4 B/param float32 masters are too large, but pure 2 B/param BF16 stochastic rounding needs extra precision or
-deterministic replay, use `axft.bf16_split_master_precision()` (`master_params="split"`). Each BF16 weight keeps only a
-1 B `int8` half-shifted ULP error-compensation residual in `FineTuneStepState.master_params` (3 B/param total for 24-bit
-effective precision, while `>= float32` leaves like norms/biases keep `None` residuals). Pair it with
-`axft.StateQuantizationConfig(enabled=True, codec="companded")` (~1.0625 B/elem per moment) to drop AdamW
-parameter+master+state storage from **14 B/param** down to **~5.125 B/param**:
+Use `axft.bf16_split_master_precision()` to keep updates smaller than one BF16 spacing while storing three bytes per
+parameter. During training, the forward pass reads BF16. The optimizer reconstructs each weight in FP32 using a one-byte
+signed residual from `FineTuneStepState.master_params`. FP32 and wider leaves have no residual. The 24 bits describe
+storage. The residual is quantized, so an arbitrary FP32 weight can change on an encode/decode round trip.
+
+At ordinary magnitudes, one residual code spans about `1/254` of a BF16 spacing. Nearest rounding loses updates below
+half a code. For a long low-learning-rate tail, consider `stochastic_rounding=True` and checkpoint the RNG state. Use
+full masters when you need the exact FP32 value between steps. A zero update preserves both halves, including during a
+group freeze. A projection supplied to the optimizer still applies to every accepted candidate and may change an
+otherwise frozen coordinate.
+
+With `axft.StateQuantizationConfig(enabled=True, codec="companded")`, each eligible AdamW moment costs roughly 1.0625
+bytes per element. A fully eligible BF16 parameter and its two moments then occupy **5.125 bytes** versus 14 with
+separate FP32 masters and FP32 moments. Budget separately for ineligible leaves, scales on partial blocks, counters,
+averages and transient buffers.
 
 ```python docs-test:requires=meristax,equinox
 import auxinax as ax
 
-# Convert original float32 weights into (visible BF16, int8 residual) without losing step-0 precision.
+# Preserve the information in the initial FP32 weights up to residual rounding.
 split_visible, split_residuals = axft.split_bf16_params(
     fp32_plan.trainable, template=plan.trainable
 )
@@ -355,26 +364,29 @@ filled in on that call, which changes the argument structure, retraces a jitted 
 template built before training. `init_finetune_step_state` creates every component up front, so the composite steps keep
 one structure from the start.
 
-A rejected update leaves parameters, masters, optimizer state, and model state unchanged, and does not advance the
-forward or stochastic-rounding RNG streams. `StatefulStepInfo.grads_finite` covers the primary objective and gradients
-separately from `update_applied`, so a finite gradient whose update leaves the model dtype's range shows as a rejected
-update.
+A rejected parameter update preserves the parameters, masters and optimizer moments. A failed optimizer attempt can
+still advance an attempt-based schedule. A finite microbatch may advance the forward stream before its window closes.
+Only an applied update advances the rounding stream. `StatefulStepInfo.grads_finite` covers the primary objective and
+gradients separately from `update_applied`, so a finite gradient whose update leaves the model dtype's range shows as a
+rejected update.
 
 ## Loss scaling
 
 FP16 gradients need loss scaling to stay above the FP16 subnormal range. `loss_scale="static"` multiplies the loss by
-`static_loss_scale`. `loss_scale="dynamic"` starts there, multiplies the scale by `backoff_factor` after a gradient
-overflow, and by `growth_factor` after `growth_interval` consecutive successful steps; with accumulation, each
-microbatch call is a step. The scale stays within `[min_loss_scale, max_loss_scale]`. Only gradient overflow lowers the
-scale: a rejected update from finite gradients is not a scaling problem, so it leaves the scale unchanged.
+`static_loss_scale`. `loss_scale="dynamic"` starts there, multiplies the scale by `backoff_factor` after a nonfinite
+primary loss or unscaled gradient, and by `growth_factor` after `growth_interval` consecutive successful steps; with
+accumulation, each microbatch call is a step. The scale stays within `[min_loss_scale, max_loss_scale]`. A candidate
+update that overflows while the loss and gradients are finite leaves the scale unchanged. An observer-only failure
+allows the optimizer to commit, so the scale can still grow on schedule.
 
 ## Gradient accumulation
 
 With `accumulation_steps > 1`, call `make_finetune_update_step` once per microbatch. The optimizer state owns the
-window, so `FineTuneStepState.accumulation` tracks only its position. A nonfinite microbatch discards its whole window
-at the boundary; this relies on the bundle's finite guard, so accumulation requires `GradientPolicy(nonfinite="skip")`,
-the default. `counters.successful_update`, `counters.schedule_step`, and `info.update_applied` count applied updates;
-`counters.microstep` counts calls.
+gradients. `FineTuneStepState.accumulation` tracks the position and any pending observer state. A nonfinite loss or
+gradient discards its whole window at the boundary; this relies on the bundle's finite guard, so accumulation requires
+`GradientPolicy(nonfinite="skip")`, the default. Use `info.update_applied` to identify a successful update and
+`counters.successful_update` to count them. `counters.schedule_step` follows the selected clock and `counters.microstep`
+counts calls.
 
 The finite guard checks the primary objective as well as its gradients. After a discarded FP16 window, replay all of its
 microbatches at the backed-off loss scale to recover that training data. Preserve the inputs, randomness, and any model
@@ -394,9 +406,11 @@ The finite-update guard agrees over the same parameter partitions as global-norm
 disabled. A nonfinite shard rejects the update for its whole parameter partition group. Independent replicas can make
 separate decisions when their local gradients have not been synchronized.
 
-Stochastic rounding folds the parameter partition index into the RNG key. Parameter shards draw independent noise, and
-replicas share the draw so replicated parameters stay identical. [Multi-device training](../distributed.md) covers axis
-names and sharding policies.
+For both master-free BF16 parameters and split-master residuals, stochastic rounding uses the
+[same partition axes](../distributed.md#partitioned-parameters) as the finite-update guard. With
+`axis_name=("data", "model")` and `replicated_axis_names="data"`, it folds only the model index into the rounding key.
+Explicit `partition_axis_names="model"` gives the same draws. Start replicas from the same RNG state and synchronize
+their gradients to keep their parameters identical.
 
 ## Checkpoints
 
@@ -415,7 +429,7 @@ policy keeps masters but the checkpoint omits them, and requires the RNG streams
 | `master_params`                | `"auto"`, `"always"`, `"never"`, or `"split"` (`int8` residuals on BF16 leaves, `None` on `>= float32`).                                  |
 | `master_param_dtype`           | At least float32 when masters are kept (must be `float32` under `"split"`).                                                               |
 | `moment_dtype`                 | Moment storage (overridden to FP32 on `"quant.scale"` / `"quant.zero_point"` groups; inherited by codecs whose `fallback_dtype is None`). |
-| `preconditioner_dtype`         | Kron preconditioner storage; other optimizers reject a non-float32 value.                                                                 |
+| `preconditioner_dtype`         | Kron real factors support FP32 or BF16. Complex factors use complex64. Other optimizers require the default FP32 setting.                 |
 | `update_compute_dtype`         | Float32 only; Auxinax optimizers compute updates in float32.                                                                              |
 | `cast_back`                    | `"nearest"` (`report.precision.cast_back` reports `"split_bf16_int8"` under `master_params="split"`).                                     |
 | `parameter_rounding`           | `"nearest"` or `"stochastic"`; `"stochastic"` requires `master_params in {"never", "split"}` and BF16 parameters.                         |

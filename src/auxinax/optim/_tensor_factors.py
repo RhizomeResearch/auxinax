@@ -1,5 +1,6 @@
 """Axis-wise linear algebra for tensor preconditioners."""
 
+import math
 from functools import partial, wraps
 from numbers import Integral
 
@@ -7,7 +8,7 @@ import jax
 import jax.numpy as jnp
 from jax.sharding import NamedSharding, PartitionSpec
 
-from auxinax.utils import _is_aux_leaf, _is_single_device_sharding
+from auxinax.utils import _is_aux_leaf, _is_rbg_key, _is_single_device_sharding
 
 
 def validate_dimension(name, value, minimum=1):
@@ -21,16 +22,32 @@ def normal_sketches(key, shapes):
 
 
 def normal_sketches_from_keys(keys, shapes):
-    """Group equal-size projections into a single batched draw."""
+    return normal_draws(keys, [(shape, jnp.float32) for shape in shapes])
+
+
+def normal_draws(keys, requests):
+    """Batch Threefry by shape and dtype, reserving keys for excluded leaves.
+
+    RBG vmap consumes only the first key. A mapped loop would materialize
+    every full gradient's noise at once, so draw those leaves independently.
+    """
     groups = {}
-    for i, shape in enumerate(shapes):
-        groups.setdefault(shape, []).append(i)
-    sketches = {}
-    for shape, indices in groups.items():
-        draw = partial(jax.random.normal, shape=shape, dtype=jnp.float32)
-        batch = jax.vmap(draw)(keys[jnp.asarray(indices)])
-        sketches.update(zip(indices, batch, strict=True))
-    return [sketches[i] for i in range(len(shapes))]
+    for i, request in enumerate(requests):
+        if request is not None:
+            groups.setdefault(request, []).append(i)
+    draws = [None] * len(keys)
+    for (shape, dtype), indices in groups.items():
+        draw = partial(jax.random.normal, shape=shape, dtype=dtype)
+        if len(indices) == 1 or _is_rbg_key(keys):
+            for i in indices:
+                draws[i] = draw(keys[i])
+        else:
+            batch = jax.vmap(draw)(
+                keys if len(indices) == len(keys) else keys[jnp.asarray(indices)]
+            )
+            for i, sample in zip(indices, batch, strict=True):
+                draws[i] = sample
+    return draws
 
 
 def merged_shape(shape, limit):
@@ -57,19 +74,41 @@ def axis_gram(tensor, axis):
     return jnp.matmul(rows, rows.T, precision="highest")
 
 
+def gram_inputs(tensor, decay):
+    """Return one scaled FP32 tensor, its scale, and the remaining Gram weight."""
+    weight = 1.0 - decay if decay < 1.0 else 1.0
+    data = tensor.astype(jnp.float32)
+    if weight == 1.0 or tensor.dtype == jnp.float16:
+        return data, 1.0, weight
+    # A raw Gram can overflow before multiplying by its EMA weight.
+    # Round the input scale down to a power of two to keep the dot
+    # symmetric and avoid an extra rounding of ordinary gradients.
+    scale = 2.0 ** ((math.frexp(weight)[1] - 1) // 2)
+    return data * scale, scale, weight / scale**2
+
+
+def update_grams(data, statistics, decay, weight):
+    """Accumulate the weighted Gram of each eligible tensor unfolding."""
+    return tuple(
+        None if gram is None else decay * gram + weight * axis_gram(data, axis)
+        for axis, gram in enumerate(statistics)
+    )
+
+
 def flatten_parameters(tree):
     return jax.tree.flatten(tree, is_leaf=_is_aux_leaf)
 
 
 def _parameter_sharding(param):
     sharding = getattr(param, "sharding", None)
-    if sharding is not None:
-        return sharding
-    # Tracers expose explicit partition axes in their type. Allocation inside
-    # jit also needs an active mesh to supply the devices for constant factors.
-    if jax.sharding.get_abstract_mesh().explicit_axes:
-        return jax.typeof(param).sharding
-    return None
+    if sharding is None and jax.sharding.get_abstract_mesh().explicit_axes:
+        # Tracers carry explicit partition axes in their type.
+        sharding = jax.typeof(param).sharding
+    # A parameter created before entering the mesh can trace with an empty
+    # abstract mesh. JAX rejects that as a placement constraint.
+    if isinstance(sharding, NamedSharding) and sharding.mesh.empty:
+        return None
+    return sharding
 
 
 def auto_partition_matrix_update(update):

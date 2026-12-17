@@ -56,6 +56,24 @@ def test_dynamic_v1_codebook_values_are_checkpoint_stable(signed, digest):
     assert hashlib.sha256(values.tobytes()).hexdigest() == digest
 
 
+def test_stochastic_int8_preserves_signed_means_and_exact_codes():
+    # The endpoints set the scale to one. Each interior value is a quarter
+    # step away from its nearest integer, on opposite sides of the grid.
+    block = jnp.array([-127.0, -2.25, 2.25, 127.0], dtype=jnp.float32)
+    values = jnp.tile(block, (16384, 1))
+    _, decoded = _encode_decode(
+        values,
+        block_size=4,
+        stochastic_rounding=True,
+        quantizer="symmetric_int8",
+        key=jax.random.key(42),
+    )
+    actual = np.asarray(decoded)
+    np.testing.assert_array_equal(actual[:, ::3], np.asarray(values)[:, ::3])
+    standard_error = np.sqrt(0.25 * 0.75 / len(values))
+    np.testing.assert_allclose(actual.mean(axis=0), block, atol=6 * standard_error)
+
+
 def test_symmetric_int8_quantize_dequantize_error_is_bounded_by_half_scale():
     x = jnp.linspace(-3.0, 2.0, 513, dtype=jnp.float32)
     encoded, restored = _encode_decode(
@@ -139,7 +157,7 @@ def test_scales_encode_extreme_finite_blocks_and_preserve_zeros(
         8 * float(jnp.finfo(jnp.float32).tiny),
     )
     big = min(largest * peak * 2, float(jnp.finfo(jnp.float32).max))
-    values = jnp.array([0, big, largest / 2, 0, small * 4, small])
+    values = jnp.array([0, big, largest / 2, 0, small * 4, small, 0, 0.12345, 0.06172])
     codec = Blockwise8Codec(
         block_size=3,
         min_size=0,
@@ -152,14 +170,17 @@ def test_scales_encode_extreme_finite_blocks_and_preserve_zeros(
     def roundtrip(x):
         encoded = codec.encode_leaf(x, tpl, role=role)  # type: ignore[arg-type]
         assert isinstance(encoded, EncodedStateLeaf)
-        return codec.decode_leaf(encoded, role=role), encoded.buffers[1]  # type: ignore[arg-type]
+        return codec.decode_leaf(encoded, role=role), encoded  # type: ignore[arg-type]
 
-    restored, scales = roundtrip(values)
+    restored, encoded = roundtrip(values)
+    scales = encoded.buffers[1]
+    # Fusing encode and decode must include the rounding of the persisted scale.
+    np.testing.assert_array_equal(restored, codec.decode_leaf(encoded, role=role))
     assert scales.dtype == scale_dtype
     assert jnp.all(jnp.isfinite(scales)) and jnp.all(scales > 0)
-    np.testing.assert_array_equal(restored[::3], [0, 0])
+    np.testing.assert_array_equal(restored[::3], [0, 0, 0])
     np.testing.assert_allclose(restored[1], min(big, largest * peak), rtol=0.005)
-    np.testing.assert_allclose(restored[4:] / small, [4.0, 1.0], rtol=0.02)
+    np.testing.assert_allclose(restored[4:6] / small, [4.0, 1.0], rtol=0.02)
 
 
 def test_adam8_fp16_scale_overflow_keeps_next_update_finite():

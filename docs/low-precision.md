@@ -298,6 +298,15 @@ assert paired_loss < nearest_loss
 | `ax.pion`                                                             | `m_in` and `m_out`, and `v_in` and `v_out` when `b2` is set. | `SplitCodec` (deterministic or stochastic).  |                                               |
 | `ax.optim.galore.galore_adamw`, `ax.optim.apollo.apollo_adamw`        | Projected subspace moments.                                  | Deterministic `SplitCodec` only.             | Projection bases stay float32.                |
 
+When a low-precision variance rounds to zero, Adam, GaLore, APOLLO and Pion with positive `b2` drop any finite momentum
+left at that coordinate before processing the new gradient. The
+[spike replay](designs/03-low-precision-storage-and-codecs.md#vanishing-second-moments) compares accuracy and memory.
+Use a floating dtype that can store zero and negative values for direct or fallback moments. E8M0 is a scale format.
+
+Pion returns FP32 updates even for BF16 parameters. Independent rounding can perturb paired entries of a matrix moment.
+Pion restores skew-symmetry in the first moments and symmetry in the second moments after reading BF16 or encoded state.
+Its [quadratic rotation](optimizers/spectral.md#pion) still incurs truncation error.
+
 Matrix optimizers also apply `mu_dtype` to both moments of their AdamW fallback for non-matrix leaves. The Hyperball,
 SODA and Schedule-Free variants forward `mu_dtype` to their base optimizer (`state_dtype` on SODA and Schedule-Free
 remains float-only). `ax.schedule_free_kron` has no `mu_dtype`; use `precond_dtype` and `state_dtype`. `ax.adamw8` is a
@@ -307,7 +316,9 @@ thin wrapper around `ax.adamw(..., mu_dtype=ax.Blockwise8Codec(...))` that also 
 ### Custom `lignax` `QSpec` state codecs
 
 For FP8, MXFP8, NVFP4, or bit-packed NF4 optimizer-state experiments, `auxinax.integrations.lignax.LignaxQSpecCodec`
-wraps any dynamic-range `lignax.QSpec` lazily without adding `lignax` to `import auxinax`:
+loads Lignax only when you build the codec. Use a dynamic range and `encoding.row_ndim=1` for both moments. A codebook
+must contain zero exactly, so the first optimizer step starts with zero moments. NF4 uses index 7. Other custom formats
+must encode and decode zero with code 0.
 
 ```python docs-test:requires=lignax
 import warnings
@@ -330,6 +341,12 @@ for codec in (mxfp8_codec, nf4_packed_codec):
     assert isinstance(st[0].mu["w"], ax.optim.codecs.EncodedStateLeaf)
     assert jnp.all(jnp.isfinite(upd["w"]))
 ```
+
+Keep `row_ndim=1` for both moment specs. Use the same live codec on restore. If your device count changes, check that
+each shard still contains complete quantization groups. Include fallback leaves, scales, counters and temporary decode
+buffers when comparing a packed representation to the built-in companded codec. Smaller stored moments can increase peak
+training memory. The [codec design](designs/03-low-precision-storage-and-codecs.md) includes measured hardware
+tradeoffs.
 
 ## When to use a precision policy instead
 
@@ -396,7 +413,7 @@ tier2_decay = lignax.decay_mask(tier2_trainable, decay_latent=False)
 tier2_caution_mask = lignax.decay_mask(tier2_trainable, min_ndim=0, decay_latent=True)
 tier2_tx = optax.chain(
     ax.cautious_preconditioner(ax.scale_by_adam(eps=1e-8), mask=tier2_caution_mask),
-    optax.add_decayed_weights(0.05, mask=tier2_decay),
+    optax.add_decayed_weights(jnp.float32(0.05), mask=tier2_decay),
     optax.scale_by_learning_rate(1e-2),
 )
 tier2_state = tier2_tx.init(tier2_trainable)
@@ -432,9 +449,16 @@ assert float(health["nonfinite_scale_count"]) == 0.0
 
 On Meristax models, compile with `axft.qat_adamw` (ParetoQ zero latent decay, `eps=1e-8`, optional `caution=True`), bind
 `project_params_fn=lignax.clip_latent` with `project_params_takes_frozen=True`, and run `axft.make_finetune_update_step`
-so `plan.frozen` passes dynamically without embedding frozen blockwise scales as XLA constants. For QLoRA with learned
-scales, pair `axft.lora_adamw(..., eps=1e-8)` with `axft.qat_group_rules(latent_weight_decay=None)`. When moving from
-Stage-1 QAT to Stage-2 EfficientQAT `E2E-QP` (`meristax.quantize.prepare_fixed_codes` +
+so `plan.frozen` passes dynamically without embedding frozen blockwise scales as XLA constants. The QAT example below
+uses [LSQ](https://arxiv.org/abs/1902.08153) gradient scaling on an asymmetric weight grid. Its rounded zero points
+differ from the real activation offsets in [LSQ+](https://arxiv.org/abs/2004.09576).
+
+Use `axft.lora_adamw(..., eps=1e-8)` for the frozen NF4 model below. To train adapters and learned grid parameters
+together, attach LoRA to the prepared model before conversion. Set `train_quant_scales=True` and `train_head=False` on
+the PEFT spec. [Group rules](finetuning/optimizers.md#qat-cautious-adamw-and-e2e-qp-recipes) can then adjust the grid's
+rate or freeze it. They do not select trainable parameters.
+
+When moving from Stage-1 QAT to Stage-2 EfficientQAT `E2E-QP` (`meristax.quantize.prepare_fixed_codes` +
 `meristax.finetune.quant_scales_trainable_spec`), compile with `axft.qat_scale_only_adamw` and initialize fresh
 optimizer moments via `bundle.init`:
 
@@ -466,8 +490,8 @@ vit = _make_demo_vit()
 batch_x = jr.normal(jr.key(21), (4, 3, 32, 32))
 batch_y = jnp.array([0, 1, 2, 3])
 
-# Stage 1: ParetoQ / LSQ+ QAT with C-AdamW and dynamic frozen lignax.clip_latent.
-lsq_plus = lignax.QSpec(
+# Keep latent weights free of decay and scale the grid gradients with the LSQ rule.
+asymmetric_w4 = lignax.QSpec(
     encoding=lignax.Encoding(
         format=lignax.IntFormat(bits=4, signed=True),
         scales=(
@@ -481,7 +505,7 @@ lsq_plus = lignax.QSpec(
     range=lignax.Learned(init="minmax", grad_scale="lsq"),
     rounding="stochastic",
 )
-qat_vit = lignax.prepare(vit, mxq.weight_plan(vit, lsq_plus, min_in_features=16))
+qat_vit = lignax.prepare(vit, mxq.weight_plan(vit, asymmetric_w4, min_in_features=16))
 qat_plan = mxft.prepare_finetune(qat_vit, trainable=mxft.TrainableSpec(mode="full"))
 qat_bundle = axft.compile_optimizer(
     qat_plan,
@@ -542,7 +566,7 @@ _, _, e2e_info = e2e_step(
 )
 assert bool(e2e_info.update_applied) and jnp.isfinite(e2e_info.value)
 
-# QLoRA: NF4 frozen backbone + LoRA adapters with eps=1e-8 and latent_weight_decay=None.
+# Freeze the converted NF4 backbone and the head. Only adapters receive optimizer state.
 nf4 = lignax.presets.make_nf4(block_size=16)
 qlora_base = _make_demo_vit()
 qlora_vit = mxft.apply_lora(
@@ -553,19 +577,28 @@ qlora_vit = mxft.apply_lora(
     key=jr.key(22),
 )
 qlora_plan = mxft.prepare_finetune(
-    qlora_vit, trainable=mxft.TrainableSpec(mode="peft", method_name="lora")
+    qlora_vit,
+    trainable=mxft.TrainableSpec(mode="peft", method_name="lora", train_head=False),
 )
 qlora_recipe = axft.lora_adamw(total_steps=4, base_lr=1e-3, eps=1e-8)
-qlora_bundle = axft.compile_optimizer(
-    qlora_plan,
-    recipe=qlora_recipe,
-    group_rules=(
-        *qlora_recipe.group_rules,
-        *axft.qat_group_rules(latent_weight_decay=None),
-    ),
-)
+qlora_bundle = axft.compile_optimizer(qlora_plan, recipe=qlora_recipe)
 assert qlora_bundle.optimizer_config.eps == 1e-8
 ```
+
+### Switching from float training to QAT
+
+Finish the current accumulation window. Prepare learned ranges on the current weights and rebuild the plan. Use
+`axft.transfer_optimizer_state(..., counter_policy="continue_global_step")` between compatible plans. Check
+`report.preserved_ids`, `report.reset_ids`, `report.new_ids` and `report.warnings` before resuming. New quantizer
+moments need a fresh Adam bias correction even when the schedule continues. A shared counter can require resetting other
+leaves in the same group. Keep `state.counters` and the RNG streams when initializing the new step state. See the
+[migration and freeze test](../tests/integrations/test_meristax_plan.py) for an executable example.
+
+The [observed step experiment](../benchmarks/finetuning/observed.py) is for researchers testing delayed scaling. It
+requires a transformation that observes actual backward operands. A forward-only state reducer cannot supply those
+observations. Its
+[acceptance rules](designs/01-quantization-routing-and-steps.md#53-observing-both-sides-of-differentiation) distinguish
+a finite range rejection from an overflow that should reduce the loss scale.
 
 ## Related pages
 

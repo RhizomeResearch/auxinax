@@ -135,8 +135,8 @@ raises `ValueError`. [LoRA+ paper](https://arxiv.org/abs/2402.12354).
 
 ## Switch to LoRA-Pro or LoRA-FA
 
-Both methods replace AdamW with an optimizer that reads the two factors of each adapter together, so they need to know
-which leaves form a pair. `adapter_method_from_plan` reads that from a Meristax plan and returns the `method=` object:
+Both methods read the two factors of each adapter together. `adapter_method_from_plan` identifies the pairs in a
+Meristax plan and returns the `method=` object.
 
 ```python docs-test:requires=meristax,equinox
 from auxinax.integrations.meristax import adapter_method_from_plan
@@ -168,23 +168,33 @@ print(
 
 ```text
 AdapterPair(a='blocks.0.blocks.0.attn.qkv.frozen_A', b='blocks.0.blocks.0.attn.qkv.lora_fa_B', scale=2.0) corrected
-{'lora': 13344, 'lora_pro': 66596, 'lora_fa': 9252}
+{'lora': 13344, 'lora_pro': 66610, 'lora_fa': 9266}
 ```
 
 - **LoRA-Pro** trains `A` and `B`. It runs Adam on the dense-equivalent gradient of each adapted weight and maps the
   result back to the factors through a rank-space Sylvester equation, so it keeps two dense FP32 moments per adapted
-  weight, shaped output by input. A fresh optimizer can start from trained adapters: a zero `B` uses the initialization
-  formula, anything else the coupled adjustment.
-- **LoRA-FA** freezes `A` and trains only `B`, so the model must be wrapped with `mxft.apply_lora_fa`, not
-  `mxft.apply_lora` (on a plain LoRA plan `adapter_method_from_plan(plan, "lora_fa")` raises `ValueError`). With
-  `gradient_input="raw"` the optimizer applies the inverse-Gram correction of the frozen `A` and the forward-scale
-  adjustment once; with `"corrected"` the model already did, which is what Meristax's default LoRA-FA wrapper reports.
+  weight, shaped output by input. A fresh optimizer uses the initialization formula for zero `B` and the coupled
+  adjustment for an already trained `B`. The two factors may have different labels and learning rates. Both must stay on
+  LoRA-Pro and share a freeze horizon.
+- **LoRA-FA** freezes `A` and trains only `B`. Use `mxft.apply_lora_fa` and keep `B` on LoRA-FA. With
+  `gradient_input="raw"` the optimizer corrects the gradient using the Gram matrix of `A` and the forward scale.
+  Meristax's default custom gradient applies that correction in the model and reports `"corrected"` to avoid applying it
+  twice.
 
 The two sit at opposite ends of the memory range. For one rank-8 adapter on a 512 by 768 weight, the CPU benchmark in
 [research profiles](research_profiles.md) measured 49,422 bytes for LoRA-FA, 122,910 bytes for LoRA with AdamW and
-3,186,702 bytes for LoRA-Pro (optimizer state, finite guard and FP32 masters of the BF16 factors); 3,145,728 of the
-LoRA-Pro bytes are its two dense moments. That page also holds the reference traces and upstream revisions.
-[LoRA-Pro paper](https://arxiv.org/abs/2407.18242), [LoRA-FA paper](https://arxiv.org/abs/2308.03303).
+3,186,702 bytes for LoRA-Pro (optimizer state, finite guard and FP32 masters of the BF16 factors). The two dense
+LoRA-Pro moments account for 3,145,728 bytes.
+
+The [LoRA-Pro paper](https://arxiv.org/abs/2407.18242) and
+[authors' update](https://github.com/mrflogs/LoRA-Pro/blob/fe2602725b21f6b1c689462d73553f3e50b3d565/DeepSpeed-0.15.1/deepspeed/runtime/zero/stage_1_and_2.py#L1828-L1895)
+describe the coupled adjustment. The [LoRA-FA paper](https://arxiv.org/abs/2308.03303) and
+[PEFT implementation](https://github.com/huggingface/peft/blob/173dca9bd48a9252f56030a3e0e8763608b93b86/src/peft/optimizers/lorafa.py#L159-L222)
+describe the frozen-factor update. For both methods, Auxinax uses the
+[JAX](https://docs.jax.dev/en/latest/_autosummary/jax.numpy.linalg.pinv.html) FP32 pseudoinverse convention for
+rank-by-rank Gram matrices, as does Meristax for LoRA-FA. The relative cutoff is `10 * rank * eps32`.
+[PyTorch](https://docs.pytorch.org/docs/stable/generated/torch.linalg.pinv.html) defaults to `rank * eps32`. Near
+singularity, the JAX cutoff can discard a direction that PyTorch retains.
 
 | Object                                            | Fields (defaults)                                                                                                                                              |
 | ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -193,12 +203,40 @@ LoRA-Pro bytes are its two dense moments. That page also holds the reference tra
 | `axft.LoRAFAConfig(pairs, gradient_input, ridge)` | `gradient_input="raw"` or `"corrected"`; `ridge=1e-8`. Here `a` names the frozen factor                                                                        |
 
 For a plan that does not come from Meristax, build the pairs by hand from the plan's logical IDs
-([fine-tuning plans](plans.md)). Both methods are checked when the bundle is compiled. Moments must be FP32: a BF16
-`moment_dtype` raises `ValueError`. Every group must use the method: a `GroupRule(optimizer=...)` override raises
-`ValueError`, and leaves outside the pairs, such as the head, get an Adam update from the same transform.
-`ScheduleConfig(step_counter="attempt")`, Magma, Nesterov and `eps_root` are rejected. Without a recipe
-(`compile_optimizer(plan, method=..., total_steps=N)`) the schedule is constant, global clipping is off, weight decay is
-zero, and the learning rate is `5e-4` for LoRA-Pro and `1e-3` for LoRA-FA.
+([fine-tuning plans](plans.md)). Both methods require FP32 moments and an optimizer-step schedule. Compilation rejects
+Magma, Nesterov and nonzero `eps_root`. Without a recipe (`compile_optimizer(plan, method=..., total_steps=N)`) the
+schedule is constant, global clipping is off, weight decay is zero, and the learning rate is `5e-4` for LoRA-Pro and
+`1e-3` for LoRA-FA.
+
+### Use AdamW for a head or learned quantizers
+
+By default, an unpaired leaf such as a head shares the adapter update count and uses the PEFT Adam convention. It adds
+epsilon to the uncorrected root of the second moment and applies weight decay after the adaptive step. Select
+`optimizer="adamw"` for standard AdamW with its own bias correction, epsilon on the corrected root and decay on the
+original parameter.
+
+```python docs-test:requires=meristax,equinox
+mixed = axft.compile_optimizer(
+    plan,
+    recipe=recipe,
+    method=adapter_method_from_plan(plan, "lora_pro"),
+    group_rules=(*recipe.group_rules, axft.GroupRule(role="head", optimizer="adamw")),
+)
+rows = mixed.report.group_table()
+assert {row["optimizer"] for row in rows if row["role"] == "head"} == {"adamw"}
+```
+
+Trainable `quant.scale` and `quant.zero_point` groups default to AdamW with FP32 moments and zero decay. Prepare
+quantized weights before attaching adapters. For learned quantizers, wrap the result of `lignax.prepare`. For fixed
+integer codes, wrap the result of `lignax.convert`, then call `meristax.quantize.prepare_fixed_codes`. In either case,
+set `train_quant_scales=True` in the PEFT `TrainableSpec`. Use the
+[QAT group rules](optimizers.md#qat-cautious-adamw-and-e2e-qp-recipes) to tune their rates or freeze them independently.
+
+When [changing stages](state_and_checkpoints.md#changing-training-stages), `counter_policy="continue_global_step"` keeps
+compatible adapter moments and counts. A new quantizer group starts with zero moments and its first Adam bias
+correction. Its learning-rate schedule and any new freeze horizon start at the continued step. If active source clocks
+disagree and no unique step can be inferred, the affected new clocks restart at zero. Inspect `report.mismatch_reasons`
+from `reconfigure_optimizer` or `report.warnings` from `transfer_optimizer_state`.
 
 ## AdaLoRA
 

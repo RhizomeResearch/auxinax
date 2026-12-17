@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from functools import partial
+from math import isfinite
 from numbers import Integral
 from typing import Any, Literal, NamedTuple
 
@@ -14,19 +15,18 @@ import optax
 from auxinax.schedules.schedulefree import ScheduleFreeState
 from auxinax.utils import (
     AxisName,
+    _global_clip,
     _is_aux_leaf,
     _run_if,
     _safe_increment,
     _select_scalar,
-    _squared_magnitude_f32,
     _tree_inexact_all_finite,
     astype_preserving_sharding,
-    dist_reduce,
     resolve_partition_norm_axis_name,
     zeros_like_preserving_sharding,
 )
 
-from ._precision import gradient_leaf_dtype
+from ._precision import _online_mean, gradient_leaf_dtype
 from .adapter_optim import AdapterState
 from .update_status import _last_finite
 
@@ -95,7 +95,23 @@ def always_skip_nonfinite(
         )
 
     def update_fn(updates, state, params=None, **extra_args):
-        finite = _tree_inexact_all_finite(updates, check_python_scalars=True)
+        # Composite steps check the complete candidate after projection. They
+        # already validate unscaled gradients except at an accumulation boundary.
+        commit = extra_args.pop("_joint_commit", None)
+        if commit == "step":
+            delta, next_state = inner.update(
+                updates, state.inner_state, params, **extra_args
+            )
+            return delta, state._replace(
+                inner_state=next_state,
+                consecutive_nonfinite=jnp.zeros_like(state.consecutive_nonfinite),
+                last_finite=jnp.asarray(True),
+                threshold_reached=jnp.asarray(False),
+            )
+
+        finite = extra_args.pop("_window_finite", None)
+        if finite is None:
+            finite = _tree_inexact_all_finite(updates, check_python_scalars=True)
         finite = _all_partitions_finite(finite, partition_axis_names)
 
         # Select per leaf instead of branching. A lax.cond that XLA captures
@@ -108,6 +124,15 @@ def always_skip_nonfinite(
             params,
             **extra_args,
         )
+        # A finite gradient may overflow a stored moment even when the
+        # resulting update (for example division by infinite variance) is zero.
+        if commit != "window":
+            candidate_finite = _tree_inexact_all_finite(
+                (new_updates, new_inner_state), check_python_scalars=True
+            )
+            finite = jnp.logical_and(
+                finite, _all_partitions_finite(candidate_finite, partition_axis_names)
+            )
         guarded_updates = _zero_unless(finite, new_updates)
         inner_state = jax.tree.map(
             lambda old, new: _select_scalar(
@@ -318,6 +343,7 @@ def _preserve_frozen_state(
     if isinstance(old_state, AdapterState) and isinstance(new_state, AdapterState):
         preserved_mu = []
         preserved_nu = []
+        adapter_labels = set()
         for o_mu, n_mu, o_nu, n_nu, lbl in zip(
             old_state.mu,
             new_state.mu,
@@ -326,6 +352,10 @@ def _preserve_frozen_state(
             flat_labels,
             strict=True,
         ):
+            # LoRA-Pro stores both factors' moments under B. Their freeze
+            # horizons agree. Independent AdamW groups own no adapter slots.
+            if o_mu is not None:
+                adapter_labels.add(str(lbl))
             active = None if _is_aux_leaf(lbl) else active_by_label.get(str(lbl))
             if active is None:
                 preserved_mu.append(n_mu)
@@ -334,7 +364,7 @@ def _preserve_frozen_state(
                 preserved_mu.append(_select_state_tree(active, n_mu, o_mu))
                 preserved_nu.append(_select_state_tree(active, n_nu, o_nu))
         preserved_count = jnp.where(
-            any_group_active,
+            _any_label_active(adapter_labels, active_by_label),
             new_state.count,
             _preserved_state_leaf(old_state.count, new_state.count),
         )
@@ -387,6 +417,12 @@ def freeze_groups(
         }
         any_group_active = _any_label_active(all_active_labels, active_by_label)
 
+        if extra_args.get("_joint_commit") == "window":
+            # Composite steps vote on every raw gradient. Freezing a group
+            # must not hide a prior failed microbatch from the window guard.
+            extra_args["_window_finite"] = _tree_inexact_all_finite(
+                updates, check_python_scalars=True
+            )
         filtered_updates = _zero_frozen_groups(updates, labels, active_by_label)
         inner_updates, next_inner_state = inner_tx.update(
             filtered_updates,
@@ -466,10 +502,9 @@ def accumulate_gradients(inner, config, *, has_collectives):
         boundary = count == config.steps
 
         def accumulate(acc, grad):
-            grad = grad.astype(jnp.result_type(acc, grad, jnp.float32))
             if config.normalization == "none":
-                return acc + grad
-            return acc + (grad - acc) / count
+                return acc + grad.astype(jnp.result_type(acc, grad, jnp.float32))
+            return _online_mean(acc, grad, count)
 
         accumulated = jax.tree.map(accumulate, state.acc_grads, updates)
         shapes = jax.eval_shape(propose, accumulated, state.inner_opt_state)[0]
@@ -520,7 +555,7 @@ def clip_by_global_norm(
 ) -> optax.GradientTransformation:
     """Clip by global norm over local leaves and parameter-partition axes."""
 
-    if max_norm <= 0.0:
+    if not isfinite(max_norm) or max_norm <= 0.0:
         raise ValueError("max_norm must be positive.")
 
     def init_fn(params):
@@ -529,52 +564,15 @@ def clip_by_global_norm(
 
     def update_fn(updates, state, params=None):
         del params
-        norm = _global_norm(
-            updates,
+        axes = resolve_partition_norm_axis_name(
             axis_name=axis_name,
             partition_axis_names=partition_axis_names,
             replicated_axis_names=replicated_axis_names,
         )
-        scale = jnp.minimum(
-            1.0, jnp.asarray(max_norm, dtype=jnp.float32) / (norm + 1e-6)
-        )
-        clipped = jax.tree.map(
-            lambda leaf: _scale_leaf(leaf, scale),
-            updates,
-            is_leaf=lambda x: x is None,
-        )
+        clipped, _, _ = _global_clip(updates, max_norm, axes)
         return clipped, GlobalNormClipState(count=state.count + 1)
 
     return optax.GradientTransformation(init_fn, update_fn)
-
-
-def _global_norm(
-    tree,
-    *,
-    axis_name: AxisName | None,
-    partition_axis_names: AxisName | None,
-    replicated_axis_names: AxisName | None,
-) -> jax.Array:
-    total = jnp.asarray(0.0, dtype=jnp.float32)
-    for leaf in jax.tree.leaves(tree, is_leaf=lambda x: x is None):
-        if leaf is None or not hasattr(leaf, "dtype"):
-            continue
-        total = total + jnp.sum(_squared_magnitude_f32(leaf))
-    norm_axis_name = resolve_partition_norm_axis_name(
-        axis_name=axis_name,
-        partition_axis_names=partition_axis_names,
-        replicated_axis_names=replicated_axis_names,
-    )
-    total = dist_reduce(total, norm_axis_name, "sum")
-    return jnp.sqrt(total)
-
-
-def _scale_leaf(leaf, scale):
-    if leaf is None or not hasattr(leaf, "dtype"):
-        return leaf
-    # A low-precision scale can underflow or round away; scale in float32.
-    working = leaf.astype(jnp.promote_types(leaf.dtype, jnp.float32))
-    return (working * scale).astype(leaf.dtype)
 
 
 __all__ = (

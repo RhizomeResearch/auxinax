@@ -1,4 +1,5 @@
 import inspect
+import math
 from collections.abc import Callable
 from enum import Enum
 from typing import Any, NamedTuple, cast
@@ -8,8 +9,10 @@ import jax.numpy as jnp
 import optax
 
 from auxinax._storage import _store_float_leaf
+from auxinax.optim._matrix_runtime import _with_global_clip
 from auxinax.optim.adam import adamw
 from auxinax.optim.aurora import (
+    AuroraPolarSteps,
     AuroraWeightDimNumOrFn,
     scale_by_aurora,
     scale_by_riemannian_aurora,
@@ -28,23 +31,28 @@ from auxinax.optim.prism import (
     scale_by_prism,
 )
 from auxinax.optim.psgd import (
+    _DEFAULT_KRON_SCHEDULE,
     GradClipMode,
     PreconditionerMode,
-    precond_update_prob_schedule,
+    _with_kron_clip,
     scale_by_kron,
 )
 from auxinax.schedules.wsd import _make_wsd_schedule_pair, wsd_schedule
 from auxinax.utils import (
     _UNSET,
     ProjectParamsFn,
+    _add_decayed_weights,
     _apply_validated_projection,
+    _bias_correction,
     _fresh_prng_key,
+    _has_nonzero_or_scheduled,
     _is_aux_leaf,
     _is_mask_callable,
     _reject_complex_tree,
     _require_trainable_tree,
     _safe_increment,
     _validate_nonnegative_static_scalar,
+    _validate_positive_static_scalar,
     _validate_projection_mode,
     astype_preserving_sharding,
     with_reference_sharding,
@@ -169,12 +177,8 @@ def _append_decayed_weights_and_lr(
     weight_decay_mask: Any | Callable[[optax.Params], Any] | None,
     learning_rate: optax.ScalarOrSchedule,
 ) -> list[Any]:
-    _validate_nonnegative_static_scalar("weight_decay", weight_decay)
-    _wd_is_nonzero = (
-        weight_decay > 0.0 if isinstance(weight_decay, (int, float)) else True
-    )
-    if _wd_is_nonzero:
-        components.append(optax.add_decayed_weights(weight_decay, weight_decay_mask))
+    if _has_nonzero_or_scheduled(weight_decay):
+        components.append(_add_decayed_weights(weight_decay, weight_decay_mask))
     components.append(optax.scale_by_learning_rate(learning_rate))
     return components
 
@@ -218,6 +222,8 @@ def schedule_free(
     computes the Schedule-Free averaging weights from the effective learning
     rate, and can be paired with ``adamc_weight_decay`` to apply the AdamC
     fully-decoupled weight decay update ``-lr_t**2 * weight_decay * y``.
+    When the gradient-norm average is zero, the Polyak multiplier is zero.
+    The implicit evaluation average requires ``0 < b1 <= 1``.
     """
     if isinstance(weighting_mode, str):
         weighting_mode = WeightingMode(weighting_mode)
@@ -230,10 +236,15 @@ def schedule_free(
         raise ValueError("c_warmup must be non-negative.")
     if b1_anneal_steps < 0:
         raise ValueError("b1_anneal_steps must be non-negative.")
+    tiny = jnp.finfo(jnp.float32).tiny
+    if not tiny <= b1 <= 1.0 or (b1_anneal_steps and not tiny <= b1_max <= 1.0):
+        raise ValueError(
+            "Schedule-Free requires b1 and any annealed b1_max in (0, 1] in FP32."
+        )
     if not 0.0 <= polyak_beta < 1.0:
         raise ValueError("polyak_beta must satisfy 0 <= polyak_beta < 1.")
-    if polyak and b1 <= 0.0:
-        raise ValueError("polyak=True requires b1 > 0 to reconstruct the x sequence.")
+    _validate_positive_static_scalar("polyak_eps", polyak_eps)
+    _validate_nonnegative_static_scalar("adamc_weight_decay", adamc_weight_decay)
     _validate_projection_mode(
         project_params_fn,
         project_params_takes_frozen,
@@ -379,16 +390,13 @@ def schedule_free(
         return beta_ratio * total
 
     def _annealed_b1(count):
-        if b1_anneal_steps > 0:
+        if b1_anneal_steps > 0 and b1 != b1_max:
             progress = jnp.minimum(
                 count.astype(jnp.float32) / float(b1_anneal_steps), 1.0
             )
-            one_minus_start = jnp.maximum(1.0 - float(b1), 1e-12)
-            one_minus_end = jnp.maximum(1.0 - float(b1_max), 1e-12)
-            return 1.0 - jnp.exp(
-                (1.0 - progress) * jnp.log(one_minus_start)
-                + progress * jnp.log(one_minus_end)
-            )
+            start = math.log1p(-min(float(b1), 1.0 - 1e-12))
+            end = math.log1p(-min(float(b1_max), 1.0 - 1e-12))
+            return -jnp.expm1((1.0 - progress) * start + progress * end)
         return jnp.asarray(b1, dtype=jnp.float32)
 
     def _weight_decay_mask_tree(params):
@@ -454,12 +462,14 @@ def schedule_free(
 
         next_state_key, sr_key = jax.random.split(state.key, 2)
         lr_tree = _resolve_learning_rate(state.step_count, params)
-        lr_leaves = jax.tree.leaves(lr_tree, is_leaf=_is_aux_leaf)
-        if any(not _is_aux_leaf(x) and x.shape != () for x in lr_leaves):
+        leaves, treedef = jax.tree.flatten(state.z, is_leaf=_is_aux_leaf)
+        if any(
+            not _is_aux_leaf(z) if _is_aux_leaf(lr) else lr.shape != ()
+            for z, lr in zip(leaves, treedef.flatten_up_to(lr_tree), strict=True)
+        ):
             raise ValueError(
-                "schedule_free learning-rate leaves must be scalar values. "
-                "Return one scalar or a PyTree of scalar leaves from callable "
-                "learning-rate schedules."
+                "schedule_free requires a scalar learning rate for each averaged "
+                "leaf. Use averaging_mask to exclude leaves."
             )
 
         function_value = extra_args.get("function_value", None)
@@ -485,9 +495,8 @@ def schedule_free(
                 updates, state.base_state, params
             )
 
-        b1_prev_safe = jnp.maximum(state.b1, 1e-8)
         b1_next = _annealed_b1(state.step_count)
-        beta_ratio = b1_next / b1_prev_safe
+        beta_ratio = b1_next / state.b1
 
         state_grad_l1_ema = (
             state.grad_l1_ema
@@ -501,24 +510,33 @@ def schedule_free(
         )
 
         if polyak:
+            f_value = jnp.asarray(function_value, dtype=jnp.float32)
+            if f_value.ndim != 0:
+                raise ValueError(
+                    "Schedule-Free Polyak updates require a scalar objective."
+                )
             grad_l1 = _sum_abs_tree(updates, state.z)
             ip_term = _inner_product_correction(updates, params, state.z, beta_ratio)
-            f_value = jnp.asarray(function_value, dtype=jnp.float32)
             if polyak_axis_name is not None:
                 grad_l1 = jax.lax.psum(grad_l1, axis_name=polyak_axis_name)
                 ip_term = jax.lax.psum(ip_term, axis_name=polyak_axis_name)
                 f_value = jax.lax.pmean(f_value, axis_name=polyak_axis_name)
 
-            grad_l1_ema = float(polyak_beta) * state_grad_l1_ema + (
-                1.0 - float(polyak_beta)
-            ) * grad_l1 * jnp.sqrt(jnp.asarray(jnp.pi / 2.0, dtype=jnp.float32))
-            bias_correction = 1.0 - jnp.asarray(polyak_beta, dtype=jnp.float32) ** (
-                state.step_count.astype(jnp.float32) + 1.0
+            grad_l1_ema = (
+                float(polyak_beta) * state_grad_l1_ema
+                + ((1.0 - float(polyak_beta)) * math.sqrt(math.pi / 2.0)) * grad_l1
             )
-            grad_l1_ema_corr = grad_l1_ema / jnp.maximum(bias_correction, 1e-30)
+            grad_l1_ema_corr = grad_l1_ema / _bias_correction(
+                polyak_beta, _safe_increment(state.step_count)
+            )
             polyak_value = f_value - float(polyak_f_star) + ip_term
-            polyak_lr = jnp.maximum(0.0, polyak_value) / jnp.maximum(
-                grad_l1_ema_corr, float(polyak_eps)
+            # With no gradient signal, loss / epsilon can overflow both the
+            # squared averaging weight and AdamC decay even for a zero update.
+            polyak_lr = jnp.where(
+                grad_l1_ema_corr == 0,
+                0.0,
+                jnp.maximum(0.0, polyak_value)
+                / jnp.maximum(grad_l1_ema_corr, float(polyak_eps)),
             )
         else:
             grad_l1_ema = state_grad_l1_ema
@@ -601,7 +619,7 @@ def schedule_free(
                 jnp.where(
                     in_c_warmup,
                     1.0,
-                    jnp.where(sum_w > 0.0, w / jnp.maximum(sum_w, 1e-30), 0.0),
+                    w / jnp.where(sum_w == 0.0, 1.0, sum_w),
                 )
                 if (not _is_aux_leaf(w) and not _is_aux_leaf(sum_w))
                 else None
@@ -667,9 +685,10 @@ def schedule_free(
             is_leaf=_is_aux_leaf,
         )
 
-        leaves, treedef = jax.tree.flatten(state.z, is_leaf=_is_aux_leaf)
-        subkeys = jax.random.split(sr_key, len(leaves))
-        keys_tree = jax.tree.unflatten(treedef, list(subkeys))
+        if any(getattr(z, "dtype", None) == jnp.bfloat16 for z in leaves):
+            keys_tree = treedef.unflatten(jax.random.split(sr_key, len(leaves)))
+        else:
+            keys_tree = treedef.unflatten([None] * len(leaves))
 
         def _safe_z_update(z_old, u, k):
             if _is_aux_leaf(z_old) or _is_aux_leaf(u):
@@ -726,78 +745,38 @@ def schedule_free(
                 is_leaf=_is_aux_leaf,
             )
         else:
-            projected_tree = None
+            projected_tree = params
 
-        def _sf_interpolate_y(y, z_old, z_new, ck):
-            if _is_aux_leaf(y) or _is_aux_leaf(z_old) or _is_aux_leaf(z_new):
-                return None
-            y_f32 = y.astype(jnp.float32)
-            z_old_f32 = z_old.astype(jnp.float32)
-            z_new_f32 = z_new.astype(jnp.float32)
-            if _is_aux_leaf(ck):
-                return y_f32
+        def _final_update_leaf(y, z_old, z_new, ck, base_u, projected):
+            if _is_aux_leaf(y):
+                return y
+            if _is_aux_leaf(z_old):
+                if project_params_fn is None or _is_aux_leaf(base_u):
+                    return base_u
+                out_dtype = jnp.result_type(base_u, jnp.float32)
+                return (projected.astype(jnp.float32) - y.astype(jnp.float32)).astype(
+                    out_dtype
+                )
+            # Eliminate x from x' = (1-c)x + c z' and y' = b' x' + (1-b') z'.
+            # Taking differences first keeps y == z == z' exactly stationary.
+            z = z_old.astype(jnp.float32)
+            towards_z = (1.0 - beta_ratio) + beta_ratio * ck
+            towards_step = (1.0 - b1_next) + b1_next * ck
+            delta = towards_z * (z - y.astype(jnp.float32)) + towards_step * (
+                z_new.astype(jnp.float32) - z
+            )
+            return delta.astype(y.dtype)
 
-            # y_t = b_prev*x_t + (1-b_prev)*z_t, but y_{t+1} may use an
-            # annealed b_next.  beta_ratio = b_next / b_prev reduces the
-            # update to the original formula when the two beta values match.
-            term1 = beta_ratio * (1.0 - ck) * y_f32
-            term2 = beta_ratio * (1.0 - ck) * (1.0 - b1_prev_safe) * z_old_f32
-            term3 = (b1_next * ck + 1.0 - b1_next) * z_new_f32
-            return term1 - term2 + term3
-
-        y_next = jax.tree.map(
-            _sf_interpolate_y,
+        final_updates = jax.tree.map(
+            _final_update_leaf,
             params,
             state.z,
             z_next,
             ck_tree,
+            base_updates,
+            projected_tree,
             is_leaf=_is_aux_leaf,
         )
-
-        if projected_tree is None:
-
-            def _final_update_leaf(y_n, p, base_u, z_new):
-                if _is_aux_leaf(p):
-                    return p
-                if not _is_aux_leaf(z_new):
-                    if _is_aux_leaf(y_n) or not hasattr(p, "astype"):
-                        return None
-                    return (y_n - p.astype(jnp.float32)).astype(p.dtype)
-                return base_u
-
-            final_updates = jax.tree.map(
-                _final_update_leaf,
-                y_next,
-                params,
-                base_updates,
-                z_next,
-                is_leaf=_is_aux_leaf,
-            )
-        else:
-
-            def _final_projected_leaf(y_n, p, base_u, proj, z_new):
-                if _is_aux_leaf(p):
-                    return p
-                if not _is_aux_leaf(z_new):
-                    if _is_aux_leaf(y_n) or not hasattr(p, "astype"):
-                        return None
-                    return (y_n - p.astype(jnp.float32)).astype(p.dtype)
-                if _is_aux_leaf(base_u):
-                    return base_u
-                out_dtype = jnp.result_type(base_u, jnp.float32)
-                return (proj.astype(jnp.float32) - p.astype(jnp.float32)).astype(
-                    out_dtype
-                )
-
-            final_updates = jax.tree.map(
-                _final_projected_leaf,
-                y_next,
-                params,
-                base_updates,
-                projected_tree,
-                z_next,
-                is_leaf=_is_aux_leaf,
-            )
 
         new_state = ScheduleFreeState(
             b1=b1_next,
@@ -920,8 +899,6 @@ def schedule_free_prism(
             nesterov=False,
             shape_nesterov=shape_nesterov,
             mu_dtype=mu_dtype,
-            raw_global_grad_clip=raw_global_grad_clip,
-            permissive_spike_protection=permissive_spike_protection,
             grad_clip_max_amps=grad_clip_max_amps,
             axis_name=axis_name,
             weight_dimension_numbers=partition.masked_specs,
@@ -958,7 +935,7 @@ def schedule_free_prism(
         param_labels=partition.labels,
     )
 
-    return schedule_free(
+    tx = schedule_free(
         base_optimizer=base_opt,
         learning_rate=_make_dual_schedule_fn(
             partition,
@@ -983,9 +960,9 @@ def schedule_free_prism(
         adamc_weight_decay=weight_decay if use_adamc_enabled else 0.0,
         adamc_weight_decay_mask=weight_decay_mask,
     )
-
-
-_DEFAULT_SCHEDULE_FREE_KRON_SCHEDULE = precond_update_prob_schedule()
+    return _with_global_clip(
+        tx, raw_global_grad_clip, axis_name, permissive_spike_protection
+    )
 
 
 def schedule_free_kron(
@@ -1002,7 +979,7 @@ def schedule_free_kron(
     weight_decay: float = 0.0,
     weight_decay_mask: Any | Callable[[optax.Params], Any] | None = None,
     # PSGD Kron parameters
-    preconditioner_update_probability: optax.ScalarOrSchedule = _DEFAULT_SCHEDULE_FREE_KRON_SCHEDULE,
+    preconditioner_update_probability: optax.ScalarOrSchedule = _DEFAULT_KRON_SCHEDULE,
     max_size_triangular: int = 8192,
     max_skew_triangular: float = 1.0,
     min_ndim_triangular: int = 2,
@@ -1011,8 +988,8 @@ def schedule_free_kron(
     preconditioner_lr: float = 0.1,
     preconditioner_init_scale: float | None = None,
     precond_dtype: str | jnp.dtype | None = None,
-    precond_update_precision: str | None = "tensorfloat32",
-    precond_grads_precision: str | None = None,
+    precond_update_precision: str | None = "highest",
+    precond_grads_precision: str | None = "highest",
     scanned_layers: optax.Params | None = None,
     lax_map_scanned_layers: bool = False,
     lax_map_batch_size: int = 8,
@@ -1024,7 +1001,6 @@ def schedule_free_kron(
     grad_clip_mode: str | GradClipMode = GradClipMode.PER_TENSOR_RMS,
     raw_global_grad_clip: float | None = None,
     permissive_spike_protection: bool = True,
-    newton_schulz_iters: int = 5,
     axis_name: str | None = None,
     key: jax.Array | None = None,
     *,
@@ -1082,7 +1058,6 @@ def schedule_free_kron(
         grad_clip_mode: Strategy for clipping ('per_tensor_rms' or 'global_rms').
         raw_global_grad_clip: Threshold for global gradient norm clipping (spike protection).
         permissive_spike_protection: If True, allows updates during spikes if prob=1.0.
-        newton_schulz_iters: Iterations for NS mode (default 5).
         axis_name: Axis name for distributed (SPMD) reduction.
         key: PRNG key for stochastic elements.
 
@@ -1137,9 +1112,6 @@ def schedule_free_kron(
             damping=damping,
             grad_clip_max_amps=grad_clip_max_amps,
             grad_clip_mode=grad_clip_mode,
-            raw_global_grad_clip=raw_global_grad_clip,
-            permissive_spike_protection=permissive_spike_protection,
-            newton_schulz_iters=newton_schulz_iters,
             use_magma=False,
             weight_decay=0.0,
             weight_decay_mask=None,
@@ -1156,7 +1128,7 @@ def schedule_free_kron(
     )
     base_optimizer = optax.chain(*base_opt_components)
 
-    return schedule_free(
+    tx = schedule_free(
         base_optimizer=base_optimizer,
         learning_rate=lr_schedule,
         b1=sf_b1,
@@ -1175,6 +1147,14 @@ def schedule_free_kron(
         polyak_axis_name=polyak_axis_name,
         adamc_weight_decay=weight_decay if use_adamc_enabled else 0.0,
         adamc_weight_decay_mask=weight_decay_mask,
+    )
+    return _with_kron_clip(
+        tx,
+        raw_global_grad_clip,
+        axis_name,
+        permissive_spike_protection,
+        preconditioner_update_probability,
+        lambda state: state.step_count,
     )
 
 
@@ -1296,10 +1276,10 @@ def schedule_free_aurora(
     cg_steps: int = 20,
     riemannian_eta: float = 0.1,
     retraction_steps: int = 2,
-    polar_ns_iters: int = 12,
-    polar_compute_dtype: jax.typing.DTypeLike = jnp.bfloat16,
+    polar_ns_iters: AuroraPolarSteps = "cans12",
+    polar_compute_dtype: jax.typing.DTypeLike = jnp.float32,
     polar_output_dtype: jax.typing.DTypeLike = jnp.float32,
-    precision: jax.lax.PrecisionLike = jax.lax.Precision.DEFAULT,
+    precision: jax.lax.PrecisionLike = jax.lax.Precision.HIGHEST,
     eps: float = 1e-7,
     shape_nesterov: bool = True,
     weight_decay: float = 0.0,
@@ -1373,8 +1353,6 @@ def schedule_free_aurora(
             nesterov=False,
             shape_nesterov=shape_nesterov,
             mu_dtype=mu_dtype,
-            raw_global_grad_clip=raw_global_grad_clip,
-            permissive_spike_protection=permissive_spike_protection,
             grad_clip_max_amps=grad_clip_max_amps,
             weight_dimension_numbers=partition.masked_specs,
             use_magma=False,
@@ -1397,8 +1375,6 @@ def schedule_free_aurora(
             nesterov=False,
             shape_nesterov=shape_nesterov,
             mu_dtype=mu_dtype,
-            raw_global_grad_clip=raw_global_grad_clip,
-            permissive_spike_protection=permissive_spike_protection,
             grad_clip_max_amps=grad_clip_max_amps,
             weight_dimension_numbers=partition.masked_specs,
             use_magma=False,
@@ -1436,7 +1412,7 @@ def schedule_free_aurora(
         param_labels=partition.labels,
     )
 
-    return schedule_free(
+    tx = schedule_free(
         base_optimizer=base_opt,
         learning_rate=_make_dual_schedule_fn(
             partition,
@@ -1460,6 +1436,9 @@ def schedule_free_aurora(
         polyak_axis_name=polyak_axis_name,
         adamc_weight_decay=weight_decay if use_adamc_enabled else 0.0,
         adamc_weight_decay_mask=weight_decay_mask,
+    )
+    return _with_global_clip(
+        tx, raw_global_grad_clip, axis_name, permissive_spike_protection
     )
 
 
@@ -1508,14 +1487,13 @@ def schedule_free_eval_params(
     sf_state = cast(Any, state)
     b1 = sf_state.b1
     z = sf_state.z
-    b1_safe = jnp.maximum(b1, 1e-8)
+    ratio = (1.0 - b1) / b1
 
     def _eval_leaf(yi, zi):
         if _is_aux_leaf(yi) or _is_aux_leaf(zi):
             return yi
-        x_f32 = (
-            yi.astype(jnp.float32) - (1.0 - b1_safe) * zi.astype(jnp.float32)
-        ) / b1_safe
+        y = yi.astype(jnp.float32)
+        x_f32 = y + ratio * (y - zi.astype(jnp.float32))
         return astype_preserving_sharding(x_f32, yi.dtype, yi)
 
     eval_tree = jax.tree.map(_eval_leaf, params, z, is_leaf=_is_aux_leaf)

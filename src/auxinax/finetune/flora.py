@@ -6,7 +6,7 @@ import jax
 import jax.numpy as jnp
 import optax
 
-from auxinax.optim._tensor_factors import factor_sharding, normal_sketches
+from auxinax.optim._tensor_factors import factor_sharding, normal_sketches, place_factor
 from auxinax.utils import _safe_increment
 
 from .transforms import at_window_boundary
@@ -35,10 +35,8 @@ def init_buffer(params, config, *, exclude_mask: Any | None = None):
     def zeros(p, excluded):
         if p is None:
             return None
-        if excluded:
+        if excluded or not _eligible(p, config):
             return jnp.zeros_like(p, dtype=jnp.result_type(p, jnp.float32))
-        if not _eligible(p, config):
-            return jnp.zeros_like(p, dtype=jnp.result_type(p, config.accumulate_dtype))
         m, n = p.shape
         shape, axes = (
             ((m, config.flora_rank), (0, None))
@@ -56,46 +54,52 @@ def init_buffer(params, config, *, exclude_mask: Any | None = None):
             exclude_mask,
             is_leaf=_none_leaf,
         )
-    return FloraBuffer(data, jax.random.PRNGKey(config.flora_seed))
+    # The implementation is part of a typed key's JIT signature. Legacy RBG
+    # and unsafe RBG keys otherwise share the same uint32[4] representation.
+    return FloraBuffer(data, jax.random.key(config.flora_seed))
 
 
-def _map_project(
-    values, templates, key, config, *, restore, exclude_mask: Any | None = None
-):
+def _map_project(buffer, templates, *, restore, exclude_mask=None):
     leaves, tree = jax.tree.flatten(templates, is_leaf=_none_leaf)
-    result = tree.flatten_up_to(values)
-    excluded_flags = (
-        [False] * len(leaves)
-        if exclude_mask is None
-        else [
-            bool(m) if m is not None else False
-            for m in tree.flatten_up_to(exclude_mask)
-        ]
-    )
-    eligible = [
-        i
-        for i, (p, excluded) in enumerate(zip(leaves, excluded_flags, strict=True))
-        if p is not None and not excluded and _eligible(p, config)
-    ]
-    shapes = []
-    for i in eligible:
-        m, n = leaves[i].shape
-        shapes.append((n, config.flora_rank) if m >= n else (config.flora_rank, m))
-    for i, projection in zip(eligible, normal_sketches(key, shapes), strict=True):
-        projection = projection * config.flora_rank**-0.5
+    slots = tree.flatten_up_to(buffer.data)
+    mask = tree.flatten_up_to(exclude_mask) if exclude_mask is not None else None
+    # Rank is strictly smaller than both dimensions. The buffer layout thus
+    # records eligibility, even when gradient and parameter dtypes differ.
+    shapes = {}
+    for i, (p, slot) in enumerate(zip(leaves, slots, strict=True)):
+        if p is None or slot is None or p.shape == slot.shape:
+            continue
+        if mask is not None and mask[i]:
+            raise ValueError(
+                "Flora requires dense buffers for excluded leaves. Pass bundle= "
+                "to init_accumulation_state to use this optimizer's exclusions."
+            )
+        m, n = p.shape
+        shapes[i] = (n, slot.shape[1]) if m >= n else (slot.shape[0], m)
+    result = slots if restore else leaves
+    draws = normal_sketches(buffer.key, list(shapes.values()))
+    for i, projection in zip(shapes, draws, strict=True):
+        p = leaves[i]
+        tall = p.shape[0] >= p.shape[1]
+        # The projection carries the short axis back into the dense update.
+        axes = (1, None) if tall else (None, 0)
+        projection = place_factor(projection, p, *axes) * min(shapes[i]) ** -0.5
         if restore:
             projection = projection.T
         x = result[i].astype(jnp.float32)
-        m, n = leaves[i].shape
-        left, right = (x, projection) if m >= n else (projection, x)
-        result[i] = jnp.matmul(left, right, precision="highest")
+        left, right = (x, projection) if tall else (projection, x)
+        layout = jax.typeof(p if restore else slots[i]).sharding
+        result[i] = jnp.matmul(
+            left,
+            right,
+            precision="highest",
+            out_sharding=layout.spec if layout.mesh.explicit_axes else None,
+        )
     return tree.unflatten(result)
 
 
-def accumulate(buffer, grads, config, *, exclude_mask: Any | None = None):
-    projected = _map_project(
-        grads, grads, buffer.key, config, restore=False, exclude_mask=exclude_mask
-    )
+def accumulate(buffer, grads, *, exclude_mask: Any | None = None):
+    projected = _map_project(buffer, grads, restore=False, exclude_mask=exclude_mask)
     return FloraBuffer(
         jax.tree.map(
             lambda acc, g: (
@@ -109,15 +113,8 @@ def accumulate(buffer, grads, config, *, exclude_mask: Any | None = None):
     )
 
 
-def reconstruct(buffer, templates, config, *, exclude_mask: Any | None = None):
-    return _map_project(
-        buffer.data,
-        templates,
-        buffer.key,
-        config,
-        restore=True,
-        exclude_mask=exclude_mask,
-    )
+def reconstruct(buffer, templates):
+    return _map_project(buffer, templates, restore=True)
 
 
 def next_window(buffer):
@@ -153,12 +150,12 @@ def flora_multisteps(
 
     def update(updates, state, params=None, **extra_args):
         grads = updates
-        buffer = accumulate(state.acc_grads, grads, config, exclude_mask=exclude_mask)
+        buffer = accumulate(state.acc_grads, grads)
         boundary = state.mini_step + 1 == config.steps
 
         def apply(operand):
             _, inner_state, accumulated = operand
-            dense = reconstruct(accumulated, grads, config, exclude_mask=exclude_mask)
+            dense = reconstruct(accumulated, grads)
             if config.normalization != "none":
                 dense = jax.tree.map(
                     lambda x: None if x is None else x / config.steps,
@@ -168,28 +165,15 @@ def flora_multisteps(
             delta, inner_state = inner.update(dense, inner_state, params, **extra_args)
             return delta, inner_state, next_window(accumulated)
 
-        def _aval_leaf(g, excluded):
-            if g is None:
-                return None
-            acc_dtype = (
-                jnp.result_type(g, jnp.float32)
-                if excluded or _eligible(g, config)
-                else jnp.result_type(g, config.accumulate_dtype)
-            )
-            return jax.ShapeDtypeStruct(g.shape, acc_dtype)
-
-        # Infer output dtypes without evaluating or materializing a dense update.
-        if exclude_mask is None:
-            avals = jax.tree.map(
-                lambda g: _aval_leaf(g, False), grads, is_leaf=_none_leaf
-            )
-        else:
-            avals = jax.tree.map(
-                lambda g, m: _aval_leaf(g, bool(m) if m is not None else False),
-                grads,
-                exclude_mask,
-                is_leaf=_none_leaf,
-            )
+        # Reconstructed gradients have the full shape and the buffer's dtype.
+        # Trace the inner optimizer without materializing dense arrays.
+        avals = jax.tree.map(
+            lambda g, slot: jax.ShapeDtypeStruct(
+                g.shape, slot.dtype, sharding=jax.typeof(g).sharding
+            ),
+            grads,
+            buffer.data,
+        )
         shapes = jax.eval_shape(
             lambda g: inner.update(g, state.inner_opt_state, params, **extra_args),
             avals,

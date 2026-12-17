@@ -87,7 +87,10 @@ Muon minus a multiple of the momentum divided by its largest singular value.
 
 Muon with global RMS calibration and trust-region damping.
 
-- *TrasMuon: Trust-Region Adaptive Scaling for Orthogonalized Momentum Optimizers* (Cheng et al., 2026).
+- [Cheng et al., 2026](https://arxiv.org/abs/2602.13498), Algorithm 1 and equations 9–16.
+- [The authors' optimizer](https://github.com/zangjiucheng/TrasMuon/blob/c5cd9f7143555387788db8c039fa72e95f961aca/trasmuon/optimizer.py).
+  Follow the reference defaults for calibration, gating and learning-rate-weighted averaging.
+  [Numerical comparison and precision choices](../finetuning/research_profiles.md#other-optimizer-families).
 
 ### RMNP
 
@@ -137,7 +140,7 @@ Anisotropic spectral shaping of matrix updates, in its original and bidirectiona
 Leverage-aware polar updates for rectangular matrices.
 
 - Reference implementation:
-  [Aurora](https://github.com/tilde-research/aurora-release/tree/12e30810e1a2226fba77dcb7d6e23f3c4c79726b).
+  [Aurora](https://github.com/tilde-research/aurora-release/tree/7496187484bc41ef89d4e78dbda859e616bf876a).
 
 ```bibtex
 @article{dewulf2026aurora,
@@ -273,6 +276,8 @@ analysis and ScheduleFree+.
 - [Paper](https://arxiv.org/abs/2405.15682).
 - Reference implementation:
   [authors' code](https://github.com/facebookresearch/schedule_free/tree/70785b53e778d0e872c0bbb75ff4ee54ee10c291).
+- [ScheduleFree+ paper](https://arxiv.org/abs/2605.19095) and
+  [AdamC implementation](https://github.com/facebookresearch/schedule_free/blob/70785b53e778d0e872c0bbb75ff4ee54ee10c291/schedulefree/adamc_schedulefree_plus_paper.py).
 
 ```bibtex
 @misc{defazio2024road,

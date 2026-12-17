@@ -15,15 +15,17 @@ from auxinax.utils import (
     _resolve_scalar,
     _run_if,
     _safe_increment,
+    _scaled_array_l2_norm,
 )
 
 from ._tensor_factors import (
     auto_partition_matrix_update,
-    axis_gram,
     axis_product,
     block_sharding,
     flatten_parameters,
+    gram_inputs,
     merged_shape,
+    update_grams,
     validate_dimension,
 )
 
@@ -203,7 +205,7 @@ def shampoo(
 
     def compute_roots(statistics, prior):
         def inverse_root(matrix, exponent):
-            eig, basis = jnp.linalg.eigh(matrix)
+            eig, basis = jnp.linalg.eigh(matrix, symmetrize_input=False)
             ridge = (
                 matrix_epsilon * jnp.maximum(eig[..., -1:], 1e-6) if scalable else 0.0
             )
@@ -237,20 +239,19 @@ def shampoo(
                 stats.append(None)
                 old_roots.append(None)
                 continue
-            tensor = g.astype(jnp.float32).reshape(shape(g))
-            blocks = []
-            for region, factors in zip(regions(g), s.statistics, strict=True):
-                x = region.split(tensor)
-                blocks.append(
-                    tuple(
-                        stat_decay * m
-                        + (1.0 - stat_decay if stat_decay < 1 else 1.0)
-                        * jax.vmap(axis_gram, in_axes=(0, None))(x, i)
-                        for i, m in enumerate(factors)
-                    )
-                )
-            stats.append(tuple(blocks))
             old_roots.append(s.roots)
+            if not s.statistics:
+                stats.append(())
+                continue
+            tensor, _, weight = gram_inputs(g.reshape(shape(g)), stat_decay)
+            stats.append(
+                tuple(
+                    jax.vmap(update_grams, in_axes=(0, 0, None, None))(
+                        region.split(tensor), factors, stat_decay, weight
+                    )
+                    for region, factors in zip(regions(g), s.statistics, strict=True)
+                )
+            )
 
         def refresh(_):
             prior = (
@@ -290,9 +291,10 @@ def shampoo(
                     result = result.at[region.slices].set(region.join(x))
                 direction = result.reshape(g.shape)
                 if graft != "none":
+                    graft_norm, graft_scale = _scaled_array_l2_norm(graft_update)
+                    norm, scale = _scaled_array_l2_norm(direction)
                     direction = direction * (
-                        jnp.linalg.norm(graft_update)
-                        / (jnp.linalg.norm(direction) + 1e-25)
+                        (graft_norm / graft_scale) / (norm / scale + 1e-25)
                     )
             if weight_decay:
                 assert p is not None

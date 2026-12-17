@@ -8,12 +8,11 @@ from abc import ABC, abstractmethod
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from functools import lru_cache, partial
-from typing import Any, ClassVar, Literal, cast
+from typing import Any, ClassVar, Literal
 
 import jax
 import jax.numpy as jnp
 from jax.sharding import NamedSharding, PartitionSpec
-from optax._src import utils as optax_utils
 
 from auxinax._storage import (
     _key_to_words,
@@ -27,7 +26,6 @@ from auxinax.optim._tensor_factors import _parameter_sharding
 from auxinax.utils import (
     _is_aux_leaf,
     _is_single_device_sharding,
-    with_reference_sharding,
     zeros_like_preserving_sharding,
 )
 
@@ -153,7 +151,7 @@ class EncodedStateLeaf:
 
     @property
     def nbytes(self) -> int:
-        """Return physical resident bytes across all flat buffers."""
+        """Return logical bytes across buffers, counting each element by dtype itemsize."""
         return sum(int(buf.size * buf.dtype.itemsize) for buf in self.buffers)
 
 
@@ -213,7 +211,7 @@ def _is_state_or_aux_leaf(x: Any) -> bool:
 
 
 def tree_state_nbytes(tree: Any) -> int:
-    """Measure array storage bytes in an optimizer-state PyTree."""
+    """Count logical array bytes in an optimizer-state PyTree."""
     total = 0
     for leaf in jax.tree.leaves(tree, is_leaf=_is_state_or_aux_leaf):
         if isinstance(leaf, EncodedStateLeaf):
@@ -258,24 +256,19 @@ def _scale_sharding_like(
 
 
 def _constrain_buffer_sharding(value: jax.Array, sharding: Any) -> jax.Array:
-    if sharding is None:
+    if sharding is None or getattr(value, "sharding", None) == sharding:
         return value
-    if isinstance(sharding, NamedSharding) and isinstance(
-        sharding.mesh, jax.sharding.AbstractMesh
-    ):
-        return jax.sharding.reshard(value, sharding.spec)
-    if getattr(value, "sharding", None) == sharding:
-        return value
+    if isinstance(sharding, NamedSharding) and sharding.mesh.explicit_axes:
+        # A constraint only asserts explicit placement. Eager buffers also
+        # need the parameter's actual devices, which a spec alone cannot name.
+        if isinstance(sharding.mesh, jax.sharding.AbstractMesh):
+            return jax.sharding.reshard(value, sharding.spec)
+        return jax.device_put(value, sharding)
     return jax.lax.with_sharding_constraint(value, sharding)
 
 
 def _constrain_like_param(value: jax.Array, param: Any) -> jax.Array:
-    sharding = _parameter_sharding(param)
-    if isinstance(sharding, NamedSharding) and isinstance(
-        sharding.mesh, jax.sharding.AbstractMesh
-    ):
-        return jax.sharding.reshard(value, sharding.spec)
-    return with_reference_sharding(value, param)
+    return _constrain_buffer_sharding(value, _parameter_sharding(param))
 
 
 def _reshard_for_grouping(x: jax.Array, ax: int, scales_template: Any) -> jax.Array:
@@ -338,6 +331,16 @@ class CodecLeafPlan:
     group_axis: int | None = None
 
 
+def _moment_dtype(value: jax.typing.DTypeLike, name: str) -> jnp.dtype:
+    dtype = jnp.dtype(jax.dtypes.canonicalize_dtype(value))
+    if not jnp.issubdtype(dtype, jnp.inexact) or dtype == jnp.float8_e8m0fnu:
+        raise ValueError(
+            f"{name} must be a floating dtype that represents negative values "
+            f"and zero, got {dtype.name!r}. Use a StateCodec for quantized moments."
+        )
+    return dtype
+
+
 @dataclass(frozen=True)
 class StateCodec(ABC):
     """Base interface for immutable optimizer-state codecs."""
@@ -356,7 +359,7 @@ class StateCodec(ABC):
         self, default: jax.typing.DTypeLike = jnp.float32
     ) -> jnp.dtype:
         fb = self.fallback_dtype
-        return jnp.dtype(default if fb is None else fb)
+        return _moment_dtype(default if fb is None else fb, "fallback_dtype")
 
     @abstractmethod
     def needs_prng_key(self, role: CodecRole) -> bool:
@@ -610,17 +613,35 @@ def _metadata_get(leaf: EncodedStateLeaf, key: str) -> Any:
 
 
 @lru_cache(maxsize=8)
-def _companded_scale_bounds(scale_dtype: jnp.dtype) -> tuple[float, float]:
-    info = jnp.finfo(scale_dtype)
-    s_floor = max(float(info.smallest_normal), float(jnp.finfo(jnp.float32).tiny))
-    return s_floor, float(info.max)
-
-
-@lru_cache(maxsize=8)
-def _blockwise8_scale_bounds(scale_dtype: jnp.dtype) -> tuple[float, float]:
+def _scale_bounds(scale_dtype: jnp.dtype, squared: bool) -> tuple[float, float]:
     limits = jnp.finfo(scale_dtype)
     floor = max(float(limits.smallest_subnormal), float(jnp.finfo(jnp.float32).tiny))
-    return floor, float(limits.max)
+    upper = float(limits.max)
+    if squared:
+        # A scale rounded up to 2**64 would overflow when decoding variance.
+        upper = min(upper, math.ldexp(2.0 - 2.0**-limits.nmant, 63))
+    return floor, upper
+
+
+def _store_scales(
+    peak: jax.Array, scale_dtype: jnp.dtype, *, levels: int = 1, squared: bool = False
+) -> jax.Array:
+    floor, upper = _scale_bounds(scale_dtype, squared)
+    scales = jnp.clip(peak / levels, floor, upper)
+    scales = jnp.where(peak > 0, scales, jnp.float32(1))
+    return jnp.where(jnp.isfinite(peak), scales, peak).astype(scale_dtype)
+
+
+def _normalize_groups(
+    groups: jax.Array, scales: jax.Array, axis: int, *, large_scales: bool = True
+) -> jax.Array:
+    """Divide by the stored scale without flushing a large scale's reciprocal."""
+    s = _widen_scale_f32(scales)
+    if large_scales and scales.dtype != jnp.float16:
+        factor = jnp.where(s > 2.0**125, jnp.float32(0.125), jnp.float32(1.0))
+        groups = groups * jnp.expand_dims(factor, axis=axis)
+        s = s * factor
+    return groups / jnp.expand_dims(s, axis=axis)
 
 
 @partial(jax.jit, static_argnums=(1, 2, 3, 4))
@@ -635,44 +656,26 @@ def _companded_encode_kernel(
     n_groups = shape[ax] // group_size
     grouped_shape = (*shape[:ax], n_groups, group_size, *shape[ax + 1 :])
     group_dim = ax + 1
-    s_floor, s_max = _companded_scale_bounds(scale_dtype)
-
+    grouped = x.reshape(grouped_shape)
     if role == "mu":
-        grouped = x.reshape(grouped_shape)
-        s_raw = jnp.max(jnp.abs(grouped), axis=group_dim)
-        s_safe = jnp.clip(
-            jnp.where(s_raw > 0.0, s_raw, jnp.float32(1.0)), s_floor, s_max
+        peak = jnp.max(jnp.abs(grouped), axis=group_dim)
+        scales = _store_scales(peak, scale_dtype)
+        u = jnp.clip(_normalize_groups(grouped, scales, group_dim), -1.0, 1.0)
+        y = (2 * u) / (1 + jnp.abs(u))
+        levels, dtype = 127, jnp.int8
+    elif role == "nu":
+        positive = jnp.where(
+            jnp.isfinite(grouped), jnp.maximum(grouped, 0), jnp.abs(grouped)
         )
-        scales = jnp.where(jnp.isfinite(s_raw), s_safe, s_raw).astype(scale_dtype)
-        s_bcast = jnp.expand_dims(_widen_scale_f32(scales), axis=group_dim)
-        u = jnp.clip(grouped / s_bcast, -1.0, 1.0)
-        y = (jnp.float32(2.0) * u) / (jnp.float32(1.0) + jnp.abs(u))
-        q_f32 = jnp.where(
-            jnp.isfinite(y),
-            jnp.floor(jnp.float32(127.0) * y + jnp.float32(0.5)),
-            jnp.float32(0.0),
-        )
-        values = jnp.clip(q_f32, -127.0, 127.0).astype(jnp.int8).reshape(shape)
-        return values, scales
-    if role == "nu":
-        v_pos = jnp.where(jnp.isfinite(x), jnp.maximum(x, jnp.float32(0.0)), jnp.abs(x))
-        v_sqrt = jnp.sqrt(v_pos)
-        grouped = v_sqrt.reshape(grouped_shape)
-        s_raw = jnp.max(grouped, axis=group_dim)
-        s_safe = jnp.clip(
-            jnp.where(s_raw > 0.0, s_raw, jnp.float32(1.0)), s_floor, s_max
-        )
-        scales = jnp.where(jnp.isfinite(s_raw), s_safe, s_raw).astype(scale_dtype)
-        s_bcast = jnp.expand_dims(_widen_scale_f32(scales), axis=group_dim)
-        u = jnp.clip(grouped / s_bcast, 0.0, 1.0)
-        q_f32 = jnp.where(
-            jnp.isfinite(u),
-            jnp.floor(jnp.float32(255.0) * u + jnp.float32(0.5)),
-            jnp.float32(0.0),
-        )
-        values = jnp.clip(q_f32, 0.0, 255.0).astype(jnp.uint8).reshape(shape)
-        return values, scales
-    raise ValueError(f"role must be 'mu' or 'nu', got {role!r}.")
+        peak = jnp.sqrt(jnp.max(positive, axis=group_dim))
+        scales = _store_scales(peak, scale_dtype, squared=True)
+        u = _normalize_groups(jnp.sqrt(positive), scales, group_dim, large_scales=False)
+        y = jnp.clip(u, 0.0, 1.0)
+        levels, dtype = 255, jnp.uint8
+    else:
+        raise ValueError(f"role must be 'mu' or 'nu', got {role!r}.")
+    rounded = jnp.where(jnp.isfinite(y), jnp.floor(levels * y + 0.5), 0.0)
+    return rounded.astype(dtype).reshape(shape), scales
 
 
 @partial(jax.jit, static_argnums=(2, 3, 4))
@@ -686,7 +689,7 @@ def _companded_decode_kernel(
     shape = values_g.shape
     n_groups = shape[ax] // group_size
     grouped_shape = (*shape[:ax], n_groups, group_size, *shape[ax + 1 :])
-    s_bcast = jnp.expand_dims(scales.astype(jnp.float32), axis=ax + 1)
+    s_bcast = jnp.expand_dims(_widen_scale_f32(scales), axis=ax + 1)
 
     if role == "mu":
         y = values_g.reshape(grouped_shape).astype(jnp.float32) / jnp.float32(127.0)
@@ -722,17 +725,21 @@ def _validate_non_bool_int(name: str, value: Any, *, minimum: int) -> int:
     return int(value)
 
 
+def _scale_dtype(dtype: jax.typing.DTypeLike) -> jnp.dtype:
+    dtype = jnp.dtype(jax.dtypes.canonicalize_dtype(dtype))
+    if dtype not in (jnp.bfloat16, jnp.float16, jnp.float32):
+        raise ValueError(
+            f"scale_dtype must be bfloat16, float16, or float32, got {dtype.name!r}."
+        )
+    return dtype
+
+
 def _canonicalize_optional_fallback(
     fallback_dtype: jax.typing.DTypeLike | None,
 ) -> jnp.dtype | None:
     if fallback_dtype is None:
         return None
-    dtype = jnp.dtype(optax_utils.canonicalize_dtype(fallback_dtype))
-    if not jnp.issubdtype(dtype, jnp.inexact):
-        raise ValueError(
-            f"fallback_dtype must be a floating dtype, got {dtype.name!r}."
-        )
-    return dtype
+    return _moment_dtype(fallback_dtype, "fallback_dtype")
 
 
 @dataclass(frozen=True)
@@ -763,16 +770,7 @@ class CompandedCodec(StateCodec):
         forbidden_axes: tuple[int, ...] = (),
     ) -> None:
         gs = _validate_non_bool_int("group_size", group_size, minimum=2)
-        sd = jnp.dtype(optax_utils.canonicalize_dtype(scale_dtype))
-        if sd not in (
-            jnp.dtype(jnp.bfloat16),
-            jnp.dtype(jnp.float16),
-            jnp.dtype(jnp.float32),
-        ):
-            raise ValueError(
-                "CompandedCodec.scale_dtype must be bfloat16, float16, or float32; "
-                f"got {sd.name!r}."
-            )
+        sd = _scale_dtype(scale_dtype)
         ms = _validate_non_bool_int("min_size", min_size, minimum=0)
         fb = _canonicalize_optional_fallback(fallback_dtype)
         if not isinstance(forbidden_axes, (tuple, list)):
@@ -1102,7 +1100,11 @@ def _dynamic_codebook_values(*, signed: bool) -> tuple[float, ...]:
 
 
 def _dynamic_codebook(*, signed: bool) -> jax.Array:
-    return jnp.asarray(_dynamic_codebook_values(signed=signed), dtype=jnp.float32)
+    # A lookup with sharded indices needs the constant on the same mesh.
+    layout = PartitionSpec() if jax.sharding.get_abstract_mesh().explicit_axes else None
+    return jnp.asarray(
+        _dynamic_codebook_values(signed=signed), dtype=jnp.float32, out_sharding=layout
+    )
 
 
 @lru_cache(maxsize=2)
@@ -1278,7 +1280,31 @@ def _round_scaled(
     return lower + (u < probability).astype(scaled.dtype)
 
 
-def _blockwise8_encode_impl(
+def _blockwise_partition(param: jax.Array, blocks: int, width: int) -> PartitionSpec:
+    """Preserve partitions that survive the flat block reshape on an explicit mesh."""
+    if param.ndim >= 2 and param.shape[-1] == width:
+        spec = jax.typeof(param).sharding.spec
+        return PartitionSpec(spec[0], spec[-1])
+    # A leading shard of whole blocks stays contiguous through both reshapes.
+    # A tail or a block split across devices requires a different layout.
+    if param.size == blocks * width and param.ndim:
+        sharding = _scale_sharding_like(param, (blocks,))
+        if isinstance(sharding, NamedSharding):
+            return sharding.spec
+    return PartitionSpec()
+
+
+def _unblocked_partition(layout: PartitionSpec, ndim: int) -> PartitionSpec:
+    if ndim < 2:
+        return PartitionSpec(*layout[:ndim])
+    return PartitionSpec(layout[0], *((None,) * (ndim - 2)), layout[1])
+
+
+@partial(
+    jax.jit,
+    static_argnames=("block_size", "role_quantizer", "scale_dtype", "out_sharding"),
+)
+def _blockwise8_encode_kernel(
     x: jax.Array,
     block_size: int,
     role_quantizer: str,
@@ -1289,38 +1315,17 @@ def _blockwise8_encode_impl(
 ) -> tuple[jax.Array, jax.Array]:
     size = math.prod(x.shape)
     blocks_count = max(1, math.ceil(size / block_size))
-    padded_size = blocks_count * block_size
-    flat = jnp.reshape(x, (-1,))
-    padded = jnp.pad(flat, (0, padded_size - size))
-    blocks = jnp.reshape(padded, (blocks_count, block_size))
+    padding = blocks_count * block_size - size
+    if padding:
+        x = jnp.pad(x.reshape(-1), (0, padding))
+    blocks = jnp.reshape(x, (blocks_count, block_size), out_sharding=out_sharding)
     max_abs = jnp.max(jnp.abs(blocks), axis=1)
-    peak = jnp.float32(127.0 if role_quantizer == "symmetric_int8" else 1.0)
-    scales = max_abs / peak
-    if role_quantizer == "symmetric_int8":
-        scales = jnp.where(
-            jnp.isfinite(scales),
-            jnp.maximum(scales, jnp.finfo(jnp.float32).tiny),
-            scales,
-        )
-    scales = jnp.where(
-        jnp.isfinite(max_abs),
-        jnp.where(max_abs > 0.0, scales, jnp.float32(1.0)),
-        max_abs,
-    )
-    if scale_dtype in (jnp.dtype(jnp.float16), jnp.dtype(jnp.bfloat16)):
-        floor, limit_max = _blockwise8_scale_bounds(scale_dtype)
-        stored_scales = jnp.where(
-            jnp.isfinite(scales),
-            jnp.clip(scales, floor, limit_max),
-            scales,
-        ).astype(scale_dtype)
-        scales = _widen_scale_f32(stored_scales)
-    else:
-        stored_scales = scales.astype(scale_dtype)
-
+    symmetric = role_quantizer == "symmetric_int8"
+    stored_scales = _store_scales(max_abs, scale_dtype, levels=127 if symmetric else 1)
+    normalized = _normalize_groups(blocks, stored_scales, 1, large_scales=not symmetric)
     stochastic = key_words is not None
-    if role_quantizer == "symmetric_int8":
-        scaled = jnp.clip(blocks / scales[:, None], -127.0, 127.0)
+    if symmetric:
+        scaled = jnp.clip(normalized, -127.0, 127.0)
         rounded = _round_scaled(
             scaled,
             stochastic_rounding=stochastic,
@@ -1335,13 +1340,8 @@ def _blockwise8_encode_impl(
     else:
         signed = role_quantizer == "dynamic_signed"
         cb_min, cb_max = _dynamic_codebook_bounds(signed=signed)
-        denominator = scales
-        if scale_dtype != jnp.dtype(jnp.float16):
-            factor = jnp.where(scales > 2.0**125, jnp.float32(0.125), jnp.float32(1.0))
-            blocks = blocks * factor[:, None]
-            denominator = scales * factor
         normalized = jnp.clip(
-            blocks / denominator[:, None],
+            normalized,
             jnp.float32(cb_min),
             jnp.float32(cb_max),
         )
@@ -1355,37 +1355,6 @@ def _blockwise8_encode_impl(
     return values, stored_scales
 
 
-@partial(jax.jit, static_argnums=(1, 2, 3))
-def _blockwise8_encode_nearest_kernel(
-    x: jax.Array,
-    block_size: int,
-    role_quantizer: str,
-    scale_dtype: jnp.dtype,
-) -> tuple[jax.Array, jax.Array]:
-    return _blockwise8_encode_impl(
-        x, block_size, role_quantizer, scale_dtype, key_words=None
-    )
-
-
-@partial(jax.jit, static_argnums=(2, 3, 4, 5))
-def _blockwise8_encode_sr_kernel(
-    x: jax.Array,
-    key_words: jax.Array,
-    block_size: int,
-    role_quantizer: str,
-    scale_dtype: jnp.dtype,
-    out_sharding: Any = None,
-) -> tuple[jax.Array, jax.Array]:
-    return _blockwise8_encode_impl(
-        x,
-        block_size,
-        role_quantizer,
-        scale_dtype,
-        key_words=key_words,
-        out_sharding=out_sharding,
-    )
-
-
 @partial(jax.jit, static_argnums=(2, 3))
 def _blockwise8_decode_kernel(
     values: jax.Array,
@@ -1394,17 +1363,24 @@ def _blockwise8_decode_kernel(
     shape: tuple[int, ...],
 ) -> jax.Array:
     size = math.prod(shape)
+    layout = (
+        jax.typeof(values).sharding.spec
+        if jax.sharding.get_abstract_mesh().explicit_axes
+        else None
+    )
     if codebook_id == SYMMETRIC_INT8_CODEBOOK_ID:
         decoded_vals = values.astype(jnp.float32)
-    elif codebook_id == DYNAMIC_SIGNED_CODEBOOK_ID:
-        decoded_vals = _dynamic_codebook(signed=True)[values.astype(jnp.int32)]
-    elif codebook_id == DYNAMIC_UNSIGNED_CODEBOOK_ID:
-        decoded_vals = _dynamic_codebook(signed=False)[values.astype(jnp.int32)]
+    elif codebook_id in (DYNAMIC_SIGNED_CODEBOOK_ID, DYNAMIC_UNSIGNED_CODEBOOK_ID):
+        book = _dynamic_codebook(signed=codebook_id == DYNAMIC_SIGNED_CODEBOOK_ID)
+        decoded_vals = book.at[values.astype(jnp.int32)].get(out_sharding=layout)
     else:
         raise ValueError(f"Unknown codebook_id: {codebook_id!r}.")
-    scales_f32 = scales.astype(jnp.float32)
-    flat = jnp.reshape(decoded_vals * scales_f32[:, None], (-1,))[:size]
-    return jnp.reshape(flat, shape)
+    scales_f32 = _widen_scale_f32(scales)
+    decoded = decoded_vals * scales_f32[:, None]
+    if decoded.size != size:
+        decoded = decoded.reshape(-1)[:size]
+    target = _unblocked_partition(layout, len(shape)) if layout is not None else None
+    return jnp.reshape(decoded, shape, out_sharding=target)
 
 
 @dataclass(frozen=True)
@@ -1432,11 +1408,7 @@ class Blockwise8Codec(StateCodec):
     ) -> None:
         bs = _validate_non_bool_int("block_size", block_size, minimum=1)
         ms = _validate_non_bool_int("min_size", min_size, minimum=0)
-        sd = jnp.dtype(optax_utils.canonicalize_dtype(scale_dtype))
-        if not jnp.issubdtype(sd, jnp.floating):
-            raise ValueError(
-                f"Blockwise8Codec.scale_dtype must be a real floating dtype, got {sd.name!r}."
-            )
+        sd = _scale_dtype(scale_dtype)
         fb = _canonicalize_optional_fallback(fallback_dtype)
         if type(stochastic_rounding) is not bool:
             raise TypeError(
@@ -1486,7 +1458,7 @@ class Blockwise8Codec(StateCodec):
         forbidden_axes: tuple[int, ...] = (),
         resolved_fallback: jax.typing.DTypeLike = jnp.float32,
     ) -> CodecLeafPlan:
-        del role, forbidden_axes, resolved_fallback
+        del role, resolved_fallback
         if not jnp.issubdtype(jnp.dtype(param.dtype), jnp.floating):
             return CodecLeafPlan(
                 encoded=False, codec_id=None, fallback_reason="non_real_dtype"
@@ -1495,6 +1467,16 @@ class Blockwise8Codec(StateCodec):
             return CodecLeafPlan(
                 encoded=False, codec_id=None, fallback_reason="below_min_size"
             )
+        # A flat block must never share a scale between independent scanned layers.
+        for axis in forbidden_axes:
+            if -param.ndim <= axis < param.ndim:
+                stride = math.prod(param.shape[axis % param.ndim + 1 :])
+                if param.shape[axis] > 1 and stride % self.block_size:
+                    return CodecLeafPlan(
+                        encoded=False,
+                        codec_id=None,
+                        fallback_reason="incompatible_shape",
+                    )
         return CodecLeafPlan(
             encoded=True,
             codec_id=self.codec_id,
@@ -1528,21 +1510,29 @@ class Blockwise8Codec(StateCodec):
         blocks_count = max(1, math.ceil(size / self.block_size))
 
         if jax.sharding.get_abstract_mesh().explicit_axes:
+            spec = _blockwise_partition(param, blocks_count, self.block_size)
             values = jnp.full(
-                (blocks_count, self.block_size), zero_code, dtype=val_dtype
+                (blocks_count, self.block_size),
+                zero_code,
+                dtype=val_dtype,
+                out_sharding=spec,
             )
-            scales = jnp.ones((blocks_count,), dtype=self.scale_dtype)
+            scales = jnp.ones(
+                (blocks_count,),
+                dtype=self.scale_dtype,
+                out_sharding=PartitionSpec(*spec[:1]),
+            )
         else:
             # Mirror quantize reshape/padding so GSPMD derives consistent shardings.
             codes = zeros_like_preserving_sharding(param, val_dtype) + jnp.asarray(
                 zero_code, dtype=val_dtype
             )
-            padded = jnp.pad(
-                codes.reshape(-1),
-                (0, blocks_count * self.block_size - size),
-                constant_values=zero_code,
-            )
-            values = padded.reshape(blocks_count, self.block_size)
+            padding = blocks_count * self.block_size - size
+            if padding:
+                codes = jnp.pad(
+                    codes.reshape(-1), (0, padding), constant_values=zero_code
+                )
+            values = codes.reshape(blocks_count, self.block_size)
             scales = jnp.ones_like(values[:, 0], dtype=self.scale_dtype)
         return EncodedStateLeaf(
             buffers=(values, scales),
@@ -1573,27 +1563,23 @@ class Blockwise8Codec(StateCodec):
         role_quantizer = str(_metadata_get(template_leaf, "quantizer"))
 
         x = jnp.asarray(x_f32, dtype=jnp.float32)
-        explicit_mesh = jax.sharding.get_abstract_mesh()
-        out_sharding: Any = None
-        if explicit_mesh.explicit_axes:
-            x = jax.sharding.reshard(x, PartitionSpec())
-            out_sharding = NamedSharding(explicit_mesh, PartitionSpec())
+        out_sharding = None
+        if jax.sharding.get_abstract_mesh().explicit_axes:
+            out_sharding = jax.typeof(template_leaf.buffers[0]).sharding
+            x = jax.sharding.reshard(x, _unblocked_partition(out_sharding.spec, x.ndim))
+        words = None
         if self.stochastic_rounding:
             if key is None:
                 raise ValueError("stochastic rounding requires a PRNG key.")
-            values, stored_scales = _blockwise8_encode_sr_kernel(
-                x,
-                _key_to_words(key),
-                block_size,
-                role_quantizer,
-                self.scale_dtype,
-                out_sharding,
-            )
-        else:
-            values, stored_scales = _blockwise8_encode_nearest_kernel(
-                x, block_size, role_quantizer, self.scale_dtype
-            )
-
+            words = _key_to_words(key)
+        values, stored_scales = _blockwise8_encode_kernel(
+            x,
+            block_size,
+            role_quantizer,
+            self.scale_dtype,
+            key_words=words,
+            out_sharding=out_sharding,
+        )
         return EncodedStateLeaf(
             buffers=(values, stored_scales),
             codec_id=template_leaf.codec_id,
@@ -1660,7 +1646,7 @@ def _resolve_moment_storage(
                 f"{mu_dtype.codec_id!r} ({type(mu_dtype).__name__})."
             )
         return mu_dtype
-    return jnp.dtype(cast(Any, optax_utils.canonicalize_dtype(mu_dtype)))
+    return _moment_dtype(mu_dtype, f"{caller} direct moment storage")
 
 
 __all__ = (

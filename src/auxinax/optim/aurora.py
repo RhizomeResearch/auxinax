@@ -8,21 +8,23 @@ The core transforms return positive, unscaled gradient-like updates. The public
 rate scaling in the same style as `auxinax.optim.adam.adamw` and
 `auxinax.optim.prism.prism`.
 
-Aurora intentionally does not use Muon/PRISM ``ns_coeffs``. Its polar update
-keeps the fixed simple-quintic reference path from the Aurora release.
+Aurora uses the release's FP32 CANS-12 schedule by default. Passing a positive
+integer for ``polar_ns_iters`` selects that many simple quintic steps.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any, NamedTuple, cast
+from typing import Any, Literal, NamedTuple
 
 import jax
 import jax.numpy as jnp
 import optax
-from optax._src import utils
 
 from auxinax.optim._matrix_runtime import (
+    _matrix_moment_storage,
+    _normalize_rows,
+    _with_global_clip,
     apply_matrix_post_shape_lookahead,
     finish_matrix_runtime_step,
     init_matrix_magma_state,
@@ -31,7 +33,7 @@ from auxinax.optim._matrix_runtime import (
 )
 from auxinax.optim._tensor_factors import auto_partition_matrix_update
 from auxinax.optim.adam import adamw
-from auxinax.optim.codecs import MomentStorage, StateCodec, _resolve_moment_storage
+from auxinax.optim.codecs import MomentStorage
 from auxinax.optim.dimension_numbers import (
     MatrixDimensionNumbers,
     WeightDimNumOrFn,
@@ -46,16 +48,38 @@ from auxinax.optim.dimension_numbers import (
 from auxinax.optim.magma import validate_magma_args
 from auxinax.utils import (
     MomentumAccumulator,
+    _add_decayed_weights,
     _fresh_prng_key,
     _has_nonzero_or_scheduled,
     _is_aux_leaf,
+    _max_component,
     _require_trainable_tree,
+    _scaled_array_l2_norm,
+    _validate_grad_clip_max_amps,
+    _validate_positive_static_scalar,
 )
 
 AuroraDimensionNumbers = MatrixDimensionNumbers
 AuroraWeightDimNumOrFn = WeightDimNumOrFn
 
-_SIMPLE_QUINTIC_COEFFS = (2.0, -1.5, 0.5)
+AuroraPolarSteps = int | Literal["cans12"]
+
+# The release's Chebyshev-optimized cubic schedule, followed by three
+# ordinary Newton–Schulz steps (tilde-research/aurora-release, src/polar.py).
+_CANS12 = (
+    (5.182503604966906, -5.178098480082684),
+    (2.586120737395915, -0.6479542005271643),
+    (2.567364126726186, -0.6454968804392178),
+    (2.520560084348265, -0.6393528082067044),
+    (2.410759275435182, -0.6248683598710716),
+    (2.1883348130094173, -0.5952022073798908),
+    (1.8595760874873613, -0.5504490972723968),
+    (1.589020160467417, -0.5126569802066718),
+    (1.5051653981684994, -0.5007377068751799),
+    (1.5, -0.5),
+    (1.5, -0.5),
+    (1.5, -0.5),
+)
 
 
 def get_equinox_aurora_spec(
@@ -94,53 +118,46 @@ class ScaleByAuroraState(NamedTuple):
     key: jax.Array | None
 
 
-def _is_dim_leaf(x: Any) -> bool:
-    return _is_dimension_numbers_leaf(x)
-
-
 def _guard_nonfinite_leaf(u: jax.Array) -> jax.Array:
     return jnp.where(jnp.all(jnp.isfinite(u)), u, jnp.zeros_like(u))
 
 
-def _simple_quintic_polar(
+def _polar(
     G: jax.Array,
     *,
-    iters: int = 12,
-    eps: float = 1e-7,
-    compute_dtype: jax.typing.DTypeLike = jnp.bfloat16,
-    output_dtype: jax.typing.DTypeLike = jnp.float32,
-    precision: jax.lax.PrecisionLike = jax.lax.Precision.DEFAULT,
-    unroll: bool = True,
+    iters: AuroraPolarSteps,
+    eps: float,
+    compute_dtype: jax.typing.DTypeLike,
+    output_dtype: jax.typing.DTypeLike,
+    precision: jax.lax.PrecisionLike,
 ) -> jax.Array:
-    """Reference simple-quintic Newton-Schulz polar factor.
+    """Approximate the polar factor with CANS-12 or fixed quintic steps."""
+    transposed = G.shape[-2] > G.shape[-1]
+    matrix = G.mT if transposed else G
+    # Normalize before casting. A finite FP32 momentum can exceed FP16 range.
+    norm, scale = _scaled_array_l2_norm(matrix, axis=(-2, -1), keepdims=True)
+    x = (matrix * scale / (norm + eps * scale)).astype(compute_dtype)
 
-    This matches the reference Aurora `polar.py` algorithm: cast to bf16 by
-    default, transpose tall matrices to make the small Gram matrix, normalize by
-    Frobenius norm, and run 12 iterations of p(s)=2s-1.5s^3+0.5s^5.
-    """
-    if G.ndim < 2:
-        raise ValueError(f"polar expects rank >= 2, got {G.ndim=}")
+    def product(a, b):
+        return jnp.matmul(a, b, precision=precision)
 
-    X = G.astype(compute_dtype)
-    transposed = X.shape[-2] > X.shape[-1]
-    if transposed:
-        X = jnp.swapaxes(X, -1, -2)
+    if iters == "cans12":
 
-    norm = jnp.linalg.norm(X.astype(jnp.float32), axis=(-2, -1), keepdims=True)
-    X = X / (norm.astype(X.dtype) + jnp.asarray(eps, dtype=X.dtype))
+        def step(value, coeffs):
+            a, b = coeffs
+            gram = product(value, value.mT)
+            return a * value + product(b * gram, value), None
 
-    a, b, c = (jnp.asarray(v, dtype=X.dtype) for v in _SIMPLE_QUINTIC_COEFFS)
+        x, _ = jax.lax.scan(step, x, jnp.asarray(_CANS12, jnp.float32))
+    else:
 
-    def body_fn(_, x):
-        A = jnp.matmul(x, jnp.swapaxes(x, -1, -2), precision=precision)
-        B = b * A + c * jnp.matmul(A, A, precision=precision)
-        return a * x + jnp.matmul(B, x, precision=precision)
+        def quintic(_, value):
+            gram = product(value, value.mT)
+            b = -1.5 * gram + 0.5 * product(gram, gram)
+            return 2.0 * value + product(b, value)
 
-    X = jax.lax.fori_loop(0, iters, body_fn, X, unroll=unroll)
-
-    if transposed:
-        X = jnp.swapaxes(X, -1, -2)
-    return X.astype(output_dtype)
+        x = jax.lax.fori_loop(0, iters, quintic, x)
+    return (x.mT if transposed else x).astype(output_dtype)
 
 
 def _aspect_scale_for_matrix(x: jax.Array) -> jax.Array:
@@ -154,10 +171,10 @@ def _aurora_balanced_polar_matrix(
     pp_iterations: int = 2,
     pp_beta: float = 0.5,
     eps: float = 1e-7,
-    polar_ns_iters: int = 12,
-    polar_compute_dtype: jax.typing.DTypeLike = jnp.bfloat16,
+    polar_ns_iters: AuroraPolarSteps = "cans12",
+    polar_compute_dtype: jax.typing.DTypeLike = jnp.float32,
     polar_output_dtype: jax.typing.DTypeLike = jnp.float32,
-    precision: jax.lax.PrecisionLike = jax.lax.Precision.DEFAULT,
+    precision: jax.lax.PrecisionLike = jax.lax.Precision.HIGHEST,
 ) -> jax.Array:
     """Aurora's practical diagonal-preconditioned polar update for one matrix."""
     if update.ndim != 2:
@@ -165,31 +182,21 @@ def _aurora_balanced_polar_matrix(
             f"Aurora matrix update expects rank-2 leaves, got {update.ndim=}"
         )
 
-    rows, cols = update.shape
-    if rows == cols:
-        U = _simple_quintic_polar(
+    m, n = update.shape
+    if m <= n:
+        return _polar(
             update,
             iters=polar_ns_iters,
             eps=eps,
             compute_dtype=polar_compute_dtype,
             output_dtype=polar_output_dtype,
             precision=precision,
-        )
-        return U.astype(jnp.float32) * _aspect_scale_for_matrix(update)
-
-    transposed = rows < cols
-    G = jnp.swapaxes(update, -1, -2) if transposed else update
-    G32 = G.astype(jnp.float32)
-    m, n = G32.shape
-    target_row_sq = jnp.asarray(n / m, dtype=jnp.float32)
-
-    row_norm = jnp.maximum(jnp.linalg.norm(G32, axis=-1, keepdims=True), eps)
-    D = 1.0 / row_norm
-    U = jnp.zeros_like(G32, dtype=jnp.float32)
-
+        ).astype(jnp.float32)
+    target_row_sq = jnp.float32(n / m)
+    balanced = _normalize_rows(update.astype(jnp.float32), eps)
     for k in range(pp_iterations):
-        U = _simple_quintic_polar(
-            D * G32,
+        U = _polar(
+            balanced,
             iters=polar_ns_iters,
             eps=eps,
             compute_dtype=polar_compute_dtype,
@@ -200,11 +207,9 @@ def _aurora_balanced_polar_matrix(
             row_sq = jnp.maximum(
                 jnp.sum(jnp.square(U), axis=-1, keepdims=True), eps * eps
             )
-            D = D * jnp.power(target_row_sq / row_sq, pp_beta)
+            balanced = balanced * jnp.power(target_row_sq / row_sq, pp_beta)
 
-    if transposed:
-        U = jnp.swapaxes(U, -1, -2)
-    return U.astype(jnp.float32) * _aspect_scale_for_matrix(update)
+    return U * _aspect_scale_for_matrix(update)
 
 
 def _solve_row_norm_multipliers(
@@ -213,15 +218,13 @@ def _solve_row_norm_multipliers(
     b: jax.Array,
     *,
     max_iter: int = 20,
-    eps: float = 1e-7,
+    precision: jax.lax.PrecisionLike = jax.lax.Precision.HIGHEST,
 ) -> jax.Array:
     """Approximate solve of (r I - (P ∘ P)) λ = b, P=UU^T.
 
     The matvec avoids materializing P. This mirrors the reference CG solver but
     uses a fixed-length JAX loop with a carried convergence flag.
     """
-    del eps  # Kept for API parity with the reference implementation.
-
     U = U.astype(jnp.float32)
     b = b.astype(jnp.float32)
     h_sq = jnp.square(jnp.sum(jnp.square(U), axis=-1))
@@ -229,8 +232,8 @@ def _solve_row_norm_multipliers(
     r_eff = r + reg
 
     def matvec(v):
-        T = jnp.matmul(jnp.swapaxes(U, -1, -2), v[:, None] * U)
-        return r_eff * v - jnp.sum(jnp.matmul(U, T) * U, axis=-1)
+        T = jnp.matmul(U.mT, v[:, None] * U, precision=precision)
+        return r_eff * v - jnp.sum(jnp.matmul(U, T, precision=precision) * U, axis=-1)
 
     x0 = jnp.zeros_like(b)
     res0 = b
@@ -279,10 +282,10 @@ def _riemannian_balanced_polar_matrix(
     riemannian_eta: float = 0.1,
     retraction_steps: int = 2,
     eps: float = 1e-7,
-    polar_ns_iters: int = 12,
-    polar_compute_dtype: jax.typing.DTypeLike = jnp.bfloat16,
+    polar_ns_iters: AuroraPolarSteps = "cans12",
+    polar_compute_dtype: jax.typing.DTypeLike = jnp.float32,
     polar_output_dtype: jax.typing.DTypeLike = jnp.float32,
-    precision: jax.lax.PrecisionLike = jax.lax.Precision.DEFAULT,
+    precision: jax.lax.PrecisionLike = jax.lax.Precision.HIGHEST,
 ) -> jax.Array:
     """Riemannian-Aurora balanced Stiefel update for one matrix."""
     # Loops stay rolled: unrolling the nested retraction and CG iterations made one
@@ -292,44 +295,35 @@ def _riemannian_balanced_polar_matrix(
             f"Riemannian-Aurora matrix update expects rank-2 leaves, got {G.ndim=}"
         )
 
-    rows, cols = G.shape
-    if rows == cols:
-        U = _simple_quintic_polar(
-            G,
-            iters=polar_ns_iters,
-            unroll=False,
-            eps=eps,
-            compute_dtype=polar_compute_dtype,
-            output_dtype=polar_output_dtype,
-            precision=precision,
-        )
-        return U.astype(jnp.float32) * _aspect_scale_for_matrix(G)
-
-    transposed = rows < cols
-    Gt = jnp.swapaxes(G, -1, -2) if transposed else G
-    G32 = Gt.astype(jnp.float32)
-    m, n = G32.shape
+    G32 = G.astype(jnp.float32)
+    m, n = G.shape
     r = jnp.asarray(n / m, dtype=jnp.float32)
     target_row_norm = jnp.sqrt(r)
 
-    U0 = _simple_quintic_polar(
+    U0 = _polar(
         G32,
         iters=polar_ns_iters,
-        unroll=False,
         eps=eps,
         compute_dtype=polar_compute_dtype,
         output_dtype=polar_output_dtype,
         precision=precision,
     ).astype(jnp.float32)
 
+    if m <= n:
+        return U0
+
+    # The tangent solve is linear in G. Scale both terms of the trial
+    # point together so its first row projection has the same direction.
+    divisor = jnp.maximum(1, _max_component(G32) / 2.0**28)
+    G32 = G32 / divisor
+
     def retract(Y):
-        for _ in range(retraction_steps):
-            row_norm = jnp.maximum(jnp.linalg.norm(Y, axis=-1, keepdims=True), eps)
-            Y = Y * (target_row_norm / row_norm)
-            Y = _simple_quintic_polar(
+        for i in range(retraction_steps):
+            floor = eps / divisor if i == 0 else eps
+            Y = _normalize_rows(Y, floor) * target_row_norm
+            Y = _polar(
                 Y,
                 iters=polar_ns_iters,
-                unroll=False,
                 eps=eps,
                 compute_dtype=polar_compute_dtype,
                 output_dtype=polar_output_dtype,
@@ -338,32 +332,32 @@ def _riemannian_balanced_polar_matrix(
         return Y
 
     def outer_body(_, U):
-        UtG = jnp.matmul(jnp.swapaxes(U, -1, -2), G32)
+        UtG = jnp.matmul(U.mT, G32, precision=precision)
         B = 0.5 * (UtG + jnp.swapaxes(UtG, -1, -2))
-        q = jnp.sum(G32 * U, axis=-1) - jnp.sum(jnp.matmul(U, B) * U, axis=-1)
+        q = jnp.sum(G32 * U, axis=-1) - jnp.sum(
+            jnp.matmul(U, B, precision=precision) * U, axis=-1
+        )
         q = q - jnp.mean(q)
 
-        lam = _solve_row_norm_multipliers(U, r, q, max_iter=cg_steps, eps=eps)
+        lam = _solve_row_norm_multipliers(
+            U, r, q, max_iter=cg_steps, precision=precision
+        )
         lam = lam - jnp.mean(lam)
 
-        S = B - jnp.matmul(jnp.swapaxes(U, -1, -2), lam[:, None] * U)
-        Z = G32 - jnp.matmul(U, S) - lam[:, None] * U
+        S = B - jnp.matmul(U.mT, lam[:, None] * U, precision=precision)
+        Z = G32 - jnp.matmul(U, S, precision=precision) - lam[:, None] * U
         finite = jnp.all(jnp.isfinite(Z))
-        Y = retract(U + riemannian_eta * Z)
+        Y = retract(U / divisor + riemannian_eta * Z)
         return jnp.where(finite, Y, U)
 
     U = jax.lax.fori_loop(0, outer_steps, outer_body, U0, unroll=False)
-    if transposed:
-        U = jnp.swapaxes(U, -1, -2)
-    return U.astype(jnp.float32) * _aspect_scale_for_matrix(G)
+    return U * _aspect_scale_for_matrix(G)
 
 
 def _apply_matrix_rule(
-    updates: jax.Array,
-    mu_raw: jax.Array,
+    target: jax.Array,
     *,
-    mu_nest: jax.Array | None,
-    dim_nums: MatrixDimensionNumbers | None,
+    dim_nums: MatrixDimensionNumbers,
     riemannian: bool,
     pp_iterations: int,
     pp_beta: float,
@@ -372,17 +366,14 @@ def _apply_matrix_rule(
     riemannian_eta: float,
     retraction_steps: int,
     eps: float,
-    polar_ns_iters: int,
+    polar_ns_iters: AuroraPolarSteps,
     polar_compute_dtype: jax.typing.DTypeLike,
     polar_output_dtype: jax.typing.DTypeLike,
     precision: jax.lax.PrecisionLike,
 ) -> jax.Array:
     """Apply Aurora/Riemannian-Aurora to a leaf with optional reshape spec."""
-    if dim_nums is None or _is_aux_leaf(dim_nums):
-        return mu_nest if mu_nest is not None else mu_raw
-    _validate_matrix_operand(updates, dim_nums, "scale_by_aurora")
-
-    target = mu_nest if mu_nest is not None else mu_raw
+    if _is_aux_leaf(target):
+        return target
 
     def matrix_fn(x):
         if riemannian:
@@ -409,10 +400,10 @@ def _apply_matrix_rule(
             precision=precision,
         )
 
-    if updates.ndim == 2 and _is_standard_2d_spec(dim_nums):
+    if target.ndim == 2 and _is_standard_2d_spec(dim_nums):
         return matrix_fn(target)
 
-    reshape_fn, inverse_fn = _compute_matrix_reshape(updates, dim_nums)
+    reshape_fn, inverse_fn = _compute_matrix_reshape(target, dim_nums)
     target_flat = reshape_fn(target)
     out_flat = jax.vmap(matrix_fn)(target_flat)
     return inverse_fn(out_flat)
@@ -428,10 +419,10 @@ def _scale_by_aurora_impl(
     cg_steps: int = 20,
     riemannian_eta: float = 0.1,
     retraction_steps: int = 2,
-    polar_ns_iters: int = 12,
-    polar_compute_dtype: jax.typing.DTypeLike = jnp.bfloat16,
+    polar_ns_iters: AuroraPolarSteps = "cans12",
+    polar_compute_dtype: jax.typing.DTypeLike = jnp.float32,
     polar_output_dtype: jax.typing.DTypeLike = jnp.float32,
-    precision: jax.lax.PrecisionLike = jax.lax.Precision.DEFAULT,
+    precision: jax.lax.PrecisionLike = jax.lax.Precision.HIGHEST,
     eps: float = 1e-7,
     nesterov: bool = True,
     shape_nesterov: bool = True,
@@ -455,40 +446,44 @@ def _scale_by_aurora_impl(
         raise ValueError(f"b1 must be in [0, 1), got {b1}")
     if pp_iterations < 1:
         raise ValueError(f"pp_iterations must be >= 1, got {pp_iterations}")
-    if pp_beta <= 0.0:
-        raise ValueError(f"pp_beta must be positive, got {pp_beta}")
+    _validate_positive_static_scalar("pp_beta", pp_beta)
+    _validate_positive_static_scalar("riemannian_eta", riemannian_eta)
     if outer_steps < 1:
         raise ValueError(f"outer_steps must be >= 1, got {outer_steps}")
     if cg_steps < 1:
         raise ValueError(f"cg_steps must be >= 1, got {cg_steps}")
     if retraction_steps < 1:
         raise ValueError(f"retraction_steps must be >= 1, got {retraction_steps}")
-    if polar_ns_iters < 1:
-        raise ValueError(f"polar_ns_iters must be >= 1, got {polar_ns_iters}")
-    if eps <= 0.0:
-        raise ValueError(f"eps must be positive, got {eps}")
+    if polar_ns_iters != "cans12" and (
+        not isinstance(polar_ns_iters, int)
+        or isinstance(polar_ns_iters, bool)
+        or polar_ns_iters < 1
+    ):
+        raise ValueError("polar_ns_iters must be 'cans12' or a positive integer.")
+    _validate_positive_static_scalar("eps", eps)
 
     if use_magma:
         validate_magma_args(magma_p, magma_tau)
 
     caller_name = "scale_by_riemannian_aurora" if riemannian else "scale_by_aurora"
-    resolved_mu_storage = _resolve_moment_storage(
+    _validate_grad_clip_max_amps(grad_clip_max_amps)
+    resolved_mu_storage = _matrix_moment_storage(
         mu_dtype,
-        allow_ema_codec=(momentum_accumulator == "ema"),
-        allow_split_codec=True,
+        momentum_accumulator=momentum_accumulator,
+        use_magma=use_magma,
         caller=caller_name,
     )
-    if isinstance(resolved_mu_storage, StateCodec) and use_magma:
+    polar_compute_dtype = jax.dtypes.canonicalize_dtype(polar_compute_dtype)
+    polar_output_dtype = jax.dtypes.canonicalize_dtype(polar_output_dtype)
+    if polar_ns_iters == "cans12" and polar_compute_dtype != jnp.float32:
         raise ValueError(
-            f"{caller_name} does not support use_magma=True with StateCodec "
-            f"{type(resolved_mu_storage).__name__}."
+            "CANS-12 requires FP32 coefficients. Choose an integer polar_ns_iters for reduced precision."
         )
-    polar_compute_dtype = cast(
-        jax.typing.DTypeLike, utils.canonicalize_dtype(polar_compute_dtype)
-    )
-    polar_output_dtype = cast(
-        jax.typing.DTypeLike, utils.canonicalize_dtype(polar_output_dtype)
-    )
+    for dtype in (polar_compute_dtype, polar_output_dtype):
+        if dtype not in (jnp.float32, jnp.bfloat16, jnp.float16):
+            raise ValueError(
+                "Aurora polar dtypes must be float32, bfloat16 or float16."
+            )
 
     def init_fn(params):
         _require_trainable_tree(params, caller="scale_by_aurora")
@@ -512,7 +507,7 @@ def _scale_by_aurora_impl(
             lambda u, d: _validate_matrix_operand(u, d, "scale_by_aurora"),
             updates,
             resolved_dim_nums,
-            is_leaf=_is_dim_leaf,
+            is_leaf=_is_dimension_numbers_leaf,
         )
 
         runtime = prepare_matrix_runtime_step(
@@ -526,18 +521,13 @@ def _scale_by_aurora_impl(
             bias_correction=bias_correction,
             momentum_accumulator=momentum_accumulator,
             mu_dtype=resolved_mu_storage,
-            raw_global_grad_clip=raw_global_grad_clip,
-            permissive_spike_protection=permissive_spike_protection,
             use_magma=use_magma,
-            axis_name=axis_name,
-            keep_mu_f32=(not shape_nesterov or use_magma),
+            keep_mu_f32=use_magma,
         )
 
         aurora_out = jax.tree.map(
-            lambda g, m, target, dims: _apply_matrix_rule(
-                g,
-                m,
-                mu_nest=target,
+            lambda target, dims: _apply_matrix_rule(
+                target,
                 dim_nums=dims,
                 riemannian=riemannian,
                 pp_iterations=pp_iterations,
@@ -552,11 +542,9 @@ def _scale_by_aurora_impl(
                 polar_output_dtype=polar_output_dtype,
                 precision=precision,
             ),
-            runtime.effective_updates,
-            runtime.mu_f32,
             runtime.target_for_shape,
             resolved_dim_nums,
-            is_leaf=_is_dim_leaf,
+            is_leaf=_is_dimension_numbers_leaf,
         )
         aurora_out = apply_matrix_post_shape_lookahead(
             aurora_out,
@@ -588,17 +576,20 @@ def _scale_by_aurora_impl(
             key=runtime.next_key,
         )
 
-    return optax.GradientTransformation(init_fn, update_fn)
+    tx = optax.GradientTransformation(init_fn, update_fn)
+    return _with_global_clip(
+        tx, raw_global_grad_clip, axis_name, permissive_spike_protection
+    )
 
 
 def scale_by_aurora(
     b1: float = 0.95,
     pp_iterations: int = 2,
     pp_beta: float = 0.5,
-    polar_ns_iters: int = 12,
-    polar_compute_dtype: jax.typing.DTypeLike = jnp.bfloat16,
+    polar_ns_iters: AuroraPolarSteps = "cans12",
+    polar_compute_dtype: jax.typing.DTypeLike = jnp.float32,
     polar_output_dtype: jax.typing.DTypeLike = jnp.float32,
-    precision: jax.lax.PrecisionLike = jax.lax.Precision.DEFAULT,
+    precision: jax.lax.PrecisionLike = jax.lax.Precision.HIGHEST,
     eps: float = 1e-7,
     nesterov: bool = True,
     shape_nesterov: bool = True,
@@ -659,10 +650,10 @@ def scale_by_riemannian_aurora(
     cg_steps: int = 20,
     riemannian_eta: float = 0.1,
     retraction_steps: int = 2,
-    polar_ns_iters: int = 12,
-    polar_compute_dtype: jax.typing.DTypeLike = jnp.bfloat16,
+    polar_ns_iters: AuroraPolarSteps = "cans12",
+    polar_compute_dtype: jax.typing.DTypeLike = jnp.float32,
     polar_output_dtype: jax.typing.DTypeLike = jnp.float32,
-    precision: jax.lax.PrecisionLike = jax.lax.Precision.DEFAULT,
+    precision: jax.lax.PrecisionLike = jax.lax.Precision.HIGHEST,
     eps: float = 1e-7,
     nesterov: bool = True,
     shape_nesterov: bool = True,
@@ -731,7 +722,7 @@ def _build_unscaled_aurora_branch(
     cg_steps: int,
     riemannian_eta: float,
     retraction_steps: int,
-    polar_ns_iters: int,
+    polar_ns_iters: AuroraPolarSteps,
     polar_compute_dtype: jax.typing.DTypeLike,
     polar_output_dtype: jax.typing.DTypeLike,
     precision: jax.lax.PrecisionLike,
@@ -741,8 +732,6 @@ def _build_unscaled_aurora_branch(
     bias_correction: bool,
     momentum_accumulator: MomentumAccumulator,
     grad_clip_max_amps: float | tuple[float, float] | None,
-    raw_global_grad_clip: float | None,
-    permissive_spike_protection: bool,
     mu_dtype: MomentStorage,
     axis_name: str | None,
     use_magma: bool,
@@ -770,8 +759,6 @@ def _build_unscaled_aurora_branch(
             bias_correction=bias_correction,
             momentum_accumulator=momentum_accumulator,
             mu_dtype=mu_dtype,
-            raw_global_grad_clip=raw_global_grad_clip,
-            permissive_spike_protection=permissive_spike_protection,
             grad_clip_max_amps=grad_clip_max_amps,
             weight_dimension_numbers=weight_dimension_numbers,
             use_magma=use_magma,
@@ -798,8 +785,6 @@ def _build_unscaled_aurora_branch(
             bias_correction=bias_correction,
             momentum_accumulator=momentum_accumulator,
             mu_dtype=mu_dtype,
-            raw_global_grad_clip=raw_global_grad_clip,
-            permissive_spike_protection=permissive_spike_protection,
             grad_clip_max_amps=grad_clip_max_amps,
             weight_dimension_numbers=weight_dimension_numbers,
             use_magma=use_magma,
@@ -814,7 +799,7 @@ def _build_unscaled_aurora_branch(
 
     components = [aurora_scale]
     if _has_nonzero_or_scheduled(weight_decay) and not use_magma:
-        components.append(optax.add_decayed_weights(weight_decay, weight_decay_mask))
+        components.append(_add_decayed_weights(weight_decay, weight_decay_mask))
 
     return optax.chain(*components)
 
@@ -832,7 +817,7 @@ def _partitioned_aurora(
     cg_steps: int,
     riemannian_eta: float,
     retraction_steps: int,
-    polar_ns_iters: int,
+    polar_ns_iters: AuroraPolarSteps,
     polar_compute_dtype: jax.typing.DTypeLike,
     polar_output_dtype: jax.typing.DTypeLike,
     precision: jax.lax.PrecisionLike,
@@ -888,8 +873,6 @@ def _partitioned_aurora(
         bias_correction=bias_correction,
         momentum_accumulator=momentum_accumulator,
         grad_clip_max_amps=grad_clip_max_amps,
-        raw_global_grad_clip=raw_global_grad_clip,
-        permissive_spike_protection=permissive_spike_protection,
         mu_dtype=mu_dtype,
         axis_name=axis_name,
         use_magma=use_magma,
@@ -900,7 +883,7 @@ def _partitioned_aurora(
         weight_dimension_numbers=partition.masked_specs,
     )
 
-    return optax.partition(
+    tx = optax.partition(
         transforms={
             "aurora": optax.chain(
                 aurora_branch,
@@ -924,6 +907,9 @@ def _partitioned_aurora(
         },
         param_labels=partition.labels,
     )
+    return _with_global_clip(
+        tx, raw_global_grad_clip, axis_name, permissive_spike_protection
+    )
 
 
 def aurora(
@@ -933,10 +919,10 @@ def aurora(
     weight_decay_mask: Any | Callable[[optax.Params], Any] | None = None,
     pp_iterations: int = 2,
     pp_beta: float = 0.5,
-    polar_ns_iters: int = 12,
-    polar_compute_dtype: jax.typing.DTypeLike = jnp.bfloat16,
+    polar_ns_iters: AuroraPolarSteps = "cans12",
+    polar_compute_dtype: jax.typing.DTypeLike = jnp.float32,
     polar_output_dtype: jax.typing.DTypeLike = jnp.float32,
-    precision: jax.lax.PrecisionLike = jax.lax.Precision.DEFAULT,
+    precision: jax.lax.PrecisionLike = jax.lax.Precision.HIGHEST,
     eps: float = 1e-7,
     nesterov: bool = True,
     shape_nesterov: bool = True,
@@ -963,7 +949,9 @@ def aurora(
     Matrix leaves are optimized by Aurora. Non-matrix leaves are optimized by
     AdamW. By default, all 2D leaves are Aurora leaves; pass
     `aurora_weight_dimension_numbers` to opt in convolution kernels or to change
-    which axes form the Aurora matrix.
+    which axes form the Aurora matrix. Only tall matrices need row balancing.
+    The default ``polar_ns_iters="cans12"`` uses the release's FP32 polar
+    schedule. Pass a positive integer for fixed quintic steps.
     """
     return _partitioned_aurora(
         riemannian=False,
@@ -1013,10 +1001,10 @@ def riemannian_aurora(
     cg_steps: int = 20,
     riemannian_eta: float = 0.1,
     retraction_steps: int = 2,
-    polar_ns_iters: int = 12,
-    polar_compute_dtype: jax.typing.DTypeLike = jnp.bfloat16,
+    polar_ns_iters: AuroraPolarSteps = "cans12",
+    polar_compute_dtype: jax.typing.DTypeLike = jnp.float32,
     polar_output_dtype: jax.typing.DTypeLike = jnp.float32,
-    precision: jax.lax.PrecisionLike = jax.lax.Precision.DEFAULT,
+    precision: jax.lax.PrecisionLike = jax.lax.Precision.HIGHEST,
     eps: float = 1e-7,
     nesterov: bool = True,
     shape_nesterov: bool = True,

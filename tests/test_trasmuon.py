@@ -2,6 +2,7 @@ from typing import cast
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 
 from auxinax import apply_updates
@@ -16,63 +17,73 @@ def test_scale_by_trasmuon_calibrates_matrix_update_norm():
         beta1=0.0,
         beta2=0.0,
         clip_beta=0.0,
-        trigger=1e6,
+        rms_constant=1.0,
         ns_iters=2,
     )
     state = tx.init(params)
     updates, state = tx.update(grads, state, params)
     updates = cast(dict[str, jax.Array], updates)
 
-    assert updates["w"].shape == params["w"].shape
-    assert jnp.all(jnp.isfinite(updates["w"]))
-    assert jnp.allclose(jnp.linalg.norm(updates["w"]), 4.0, rtol=1e-5, atol=1e-5)
+    assert isinstance(state, ScaleByTrasMuonState)
+    # Small matrices skip column damping and allocate only the row statistics.
+    assert state.clip_ema["w"] is None and state.energy_rms["w"] is None
+    np.testing.assert_allclose(jnp.linalg.norm(updates["w"]), 4.0, rtol=1e-5)
 
 
-def test_scale_by_trasmuon_damps_high_energy_columns():
-    params = {"w": jnp.ones((4, 4), dtype=jnp.float32)}
-    grads = {
-        "w": jnp.array(
-            [
-                [100.0, 1.0, 1.0, 1.0],
-                [100.0, 1.0, 1.0, 1.0],
-                [100.0, 1.0, 1.0, 1.0],
-                [100.0, 1.0, 1.0, 1.0],
-            ],
-            dtype=jnp.float32,
-        )
-    }
+@pytest.mark.parametrize("magnitude", [1.0, 2.0**100])
+def test_trasmuon_uses_unscaled_energy_ratio_only_after_warmup(magnitude):
+    # With one extreme outlier the lower median of squared column norms
+    # stays at four, including when the largest energy exceeds FP32.
+    g = jnp.ones((4, 8), jnp.float32).at[:, 0].set(4).at[:, 1].set(magnitude)
     tx = scale_by_trasmuon(
         beta1=0.0,
         beta2=0.0,
-        clip_alpha=10.0,
         clip_beta=0.0,
-        clip_min=0.05,
-        trigger=1.0,
-        ns_iters=2,
+        clip_alpha=0.2,
+        clip_min=0.0,
+        trigger=3.0,
+        warmup_steps=1,
+        update_period=3,
+        mix=0.0,
     )
-    state = tx.init(params)
-    updates, state = tx.update(grads, state, params)
-    state = cast(ScaleByTrasMuonState, state)
-    updates = cast(dict[str, jax.Array], updates)
+    state = tx.init(g)
+    update = jax.jit(tx.update)
+    for count in (1, 2, 3):
+        delta, state = update(g, state)
+        assert jnp.all(jnp.isfinite(delta))
+        expected = np.ones(8)
+        if count == 3:
+            expected[0] = 1 / (1 + 0.2 * np.log1p(16.0))
+            if magnitude > 1:
+                expected[1] = 1 / (1 + 0.2 * np.log1p(magnitude**2))
+        np.testing.assert_allclose(state.clip_ema.ravel(), expected, rtol=2e-6)
+        np.testing.assert_allclose(state.energy_rms, 1.0, rtol=2e-6)
+        assert state.clip_average is None
 
-    clip_last = cast(dict[str, jax.Array], state.clip_last)
-    assert clip_last["w"][0, 0, 0] < clip_last["w"][0, 0, 1]
 
-
-def test_scale_by_trasmuon_accepts_preconditioning_selector():
-    params = {"w": jnp.ones((4, 4), dtype=jnp.float32)}
-    grads = {"w": jnp.arange(16, dtype=jnp.float32).reshape(4, 4) + 1.0}
+def test_trasmuon_gate_history_uses_the_reference_denominator_at_tiny_rates():
+    rates = [0.0, 1e-6, 1e-6, 2e-6, 1e-7]
     tx = scale_by_trasmuon(
         beta1=0.0,
         beta2=0.0,
         ns_iters=2,
         preconditioning="spectral",
+        averaging_lr=jnp.asarray(rates).__getitem__,
     )
-    updates, _ = tx.update(grads, tx.init(params), params)
-    updates = cast(dict[str, jax.Array], updates)
-
-    assert updates["w"].shape == params["w"].shape
-    assert jnp.all(jnp.isfinite(updates["w"]))
+    grad = jnp.ones((4, 8), jnp.float32)
+    state = tx.init(grad)
+    update = jax.jit(tx.update)
+    # With equal column energies no column is an outlier. Only averaging
+    # changes the applied gate. Accumulate C_lr2 and S_lr2 as in TrasMuon.
+    previous, numerator, denominator = 1.0, 0.0, 0.0
+    for lr in rates:
+        delta, state = update(grad, state)
+        numerator += lr**2 * previous
+        denominator += lr**2
+        expected = numerator / (denominator + 1e-12) if denominator else 1.0
+        previous = 0.7 + 0.3 * expected
+        np.testing.assert_allclose(state.clip_average, expected, rtol=2e-6)
+        np.testing.assert_allclose(delta, 0.2 * previous, rtol=2e-6)
 
 
 def test_scale_by_trasmuon_heavy_ball_momentum_accumulator():
@@ -121,6 +132,9 @@ def test_scale_by_trasmuon_rejects_direct_fallback_leaves():
         {"update_period": 0},
         {"warmup_steps": -1},
         {"mix": 1.1},
+        {"rms_constant": 0.0},
+        {"update_period": 1.5},
+        {"min_columns": 0},
     ],
 )
 def test_scale_by_trasmuon_rejects_invalid_clip_parameters(kwargs):

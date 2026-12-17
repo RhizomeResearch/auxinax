@@ -9,7 +9,7 @@ import pytest
 
 import auxinax.finetune as axft
 
-from .helpers import assert_rng_equal, tiny_plan
+from .helpers import assert_tree_allclose, tiny_plan
 
 
 def _bundle(plan, *, accumulation_steps: int = 1):
@@ -43,12 +43,6 @@ def _aggregate_updates(old_state, proposed_state):
     return {"updates": old_state["updates"] + proposed_state["updates"]}
 
 
-def _assert_tree_allclose(left, right):
-    for lhs, rhs in zip(jax.tree.leaves(left), jax.tree.leaves(right), strict=True):
-        if hasattr(lhs, "dtype"):
-            np.testing.assert_allclose(lhs, rhs)
-
-
 def test_stateful_sam_replays_same_key_and_commits_first_pass_state_only():
     plan = tiny_plan()
     bundle = _bundle(plan)
@@ -76,7 +70,7 @@ def test_stateful_sam_replays_same_key_and_commits_first_pass_state_only():
     assert info.perturbed_model_state["updates"] == 1
     np.testing.assert_allclose(info.aux["sample"], info.perturbed_aux["sample"])
     assert not jnp.array_equal(rng_after.sam, rng.sam)
-    np.testing.assert_allclose(rng_after.forward, rng.forward)
+    np.testing.assert_array_equal(rng_after.forward, rng.forward)
     assert not jnp.allclose(params["head"]["w"], plan.trainable["head"]["w"])
     assert opt_state is not None
 
@@ -112,9 +106,9 @@ def test_stateful_sam_skips_transaction_when_second_pass_is_nonfinite():
     assert not bool(info.all_finite)
     assert int(info.failed_pass) == 2
     assert model_state["updates"] == 0
-    _assert_tree_allclose(params, plan.trainable)
-    _assert_tree_allclose(opt_state, old_opt_state)
-    assert_rng_equal(rng_after, rng)
+    assert_tree_allclose(params, plan.trainable)
+    assert_tree_allclose(opt_state, old_opt_state)
+    assert_tree_allclose(rng_after, rng)
 
 
 def test_stateful_sam_reuses_equinox_state_across_both_passes():

@@ -263,6 +263,71 @@ def test_complete_window_validation_accepts_both_accumulation_routes():
         axft.validate_accumulation_complete(jnp.array(0), config)
 
 
+@pytest.mark.parametrize("rank", [None, 1], ids=["dense", "flora"])
+def test_composite_resume_requires_matching_gradient_and_observer_windows(rank):
+    plan = replace(_plan(), trainable={"w": jnp.ones((2, 2))})
+    bundle = axft.adamw_from_plan(
+        plan,
+        total_steps=4,
+        ema=axft.EMAConfig(enabled=True),
+        accumulation=axft.AccumulationConfig(steps=2, flora_rank=rank, flora_min_dim=2),
+    )
+    initial = axft.init_finetune_step_state(
+        bundle, plan.trainable, model_state=jnp.float32(0)
+    )
+    step = axft.make_finetune_update_step(
+        lambda p, _state, _key, peak: (p["w"].sum(), peak),
+        bundle,
+        state_policy="optimizer_step_aggregate",
+        model_state_aggregator=axft.make_leaf_state_aggregator("window_max"),
+    )
+    params, partial, _ = step(plan.trainable, initial, plan.frozen, jnp.float32(8))
+
+    def resume(opt_state, accumulation=None, *, policy="optimizer_step_aggregate"):
+        return axft.init_finetune_step_state(
+            bundle,
+            params,
+            optimizer_state=opt_state,
+            accumulation=accumulation,
+            rng=partial.rng,
+            counters=partial.counters,
+            model_state=partial.model_state,
+            state_policy=policy,
+        )
+
+    with pytest.raises(ValueError, match="matching accumulation record"):
+        resume(partial.optimizer_state)
+    with pytest.raises(ValueError, match="matching accumulation record"):
+        resume(initial.optimizer_state, partial.accumulation)
+    with pytest.raises(ValueError, match="on every microbatch"):
+        step(params, partial, plan.frozen, None)
+
+    empty = replace(initial.accumulation, microsteps_in_window=jnp.int32(1))
+    with pytest.raises(ValueError, match="requires pending model state"):
+        resume(partial.optimizer_state, empty)
+    resume(partial.optimizer_state, empty, policy="frozen")
+    resume(partial.optimizer_state, replace(empty, all_finite=jnp.bool_(False)))
+
+    saved = axft.make_step_state_checkpoint(bundle, partial, model_checkpoint_id="m")
+    with pytest.raises(axft.OptimizerStateRestoreError, match="microsteps_in_window"):
+        axft.restore_state_checkpoint(
+            bundle,
+            replace(saved, accumulation=initial.accumulation),
+            model_checkpoint_id="m",
+        )
+    stale = replace(partial.accumulation, microsteps_in_window=jnp.int32(0))
+    with pytest.raises(axft.OptimizerStateRestoreError, match="open observer window"):
+        axft.restore_state_checkpoint(
+            bundle,
+            replace(saved, state=initial.optimizer_state, accumulation=stale),
+            model_checkpoint_id="m",
+        )
+    jax.eval_shape(resume, saved.state, saved.accumulation)
+    resumed = resume(saved.state, saved.accumulation)
+    _, completed, info = step(params, resumed, plan.frozen, jnp.float32(1))
+    assert info.update_applied and completed.model_state == 8
+
+
 @pytest.mark.parametrize("first_bad", (False, True))
 def test_safe_checkpoint_replays_partial_window(tmp_path, first_bad):
     plan = _plan()

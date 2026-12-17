@@ -1,4 +1,9 @@
-"""Small functional update helpers for plan-aware optimizers."""
+"""Functional update helpers for plan-aware optimizers.
+
+Loss functions return real objectives. For complex parameters these steps
+conjugate JAX cotangents to obtain Euclidean gradients. Pass Euclidean
+gradients directly when calling ``OptimizerBundle.update`` yourself.
+"""
 
 from __future__ import annotations
 
@@ -28,13 +33,15 @@ from auxinax.utils import (
 
 from . import flora
 from ._precision import (
+    _ema_value,
     _MasterStoragePolicy,
+    _online_mean,
     _validate_split_optimizer_state,
     gradient_leaf_dtype,
     uses_master_params,
 )
 from ._protocols import CombinableFineTunePlanProtocol, FineTunePlanProtocol
-from .averaging import _reseed_averaging_state
+from .averaging import AveragingState, _reseed_averaging_state
 from .builders import _advance_schedule_clocks
 from .config import (
     AccumulationConfig,
@@ -51,8 +58,18 @@ from .config import (
     StepCounters,
 )
 from .groups import QUANT_PARAM_TERMS
-from .transforms import _all_partitions_finite, zeros_like_accumulator
-from .update_status import UpdateStatus, _pending_microsteps, _update_status
+from .transforms import (
+    AlwaysSkipNonFiniteState,
+    _all_partitions_finite,
+    _zero_unless,
+    zeros_like_accumulator,
+)
+from .update_status import (
+    UpdateStatus,
+    _pending_microsteps,
+    _validate_window_position,
+    _wrapped_states,
+)
 from .validation import _path_to_string
 
 
@@ -71,7 +88,7 @@ class StatefulStepInfo(NamedTuple):
     """Diagnostics returned by a model-state-aware update.
 
     ``all_finite`` is true when the gradients and the candidate update were
-    finite and committed. ``grads_finite`` reports gradient overflow alone.
+    finite and committed. ``grads_finite`` includes the primary loss and the unscaled gradients.
     ``update_applied`` reports whether parameters changed: it is false while an
     accumulation window is incomplete and when an update is rejected.
     """
@@ -301,12 +318,10 @@ class _LeafStateAggregator:
             if window_reduce == "mean":
                 _require_inexact_state_leaf(path, pend_leaf, "mean")
                 _require_inexact_state_leaf(path, prop_leaf, "mean")
-                compute_dtype = jnp.result_type(pend_leaf.dtype, jnp.float32)
-                pend_hi = pend_leaf.astype(compute_dtype)
-                prop_hi = prop_leaf.astype(compute_dtype)
                 denom = jnp.maximum(jnp.asarray(window_count, dtype=jnp.float32), 1.0)
-                mean_hi = pend_hi + (prop_hi - pend_hi) / denom
-                return with_reference_sharding(mean_hi, pend_leaf)
+                return with_reference_sharding(
+                    _online_mean(pend_leaf, prop_leaf, denom), pend_leaf
+                )
             raise ValueError(f"Unsupported window state reduction: {window_reduce!r}.")
 
         return jax.tree_util.tree_map_with_path(
@@ -335,13 +350,7 @@ class _LeafStateAggregator:
             if isinstance(step_update, tuple) and step_update[0] == "ema":
                 _require_inexact_state_leaf(path, old_leaf, "ema")
                 _require_inexact_state_leaf(path, win_leaf, "ema")
-                decay = step_update[1]
-                compute_dtype = jnp.result_type(old_leaf.dtype, jnp.float32)
-                decay_f32 = jnp.asarray(decay, dtype=jnp.float32)
-                ema_hi = decay_f32 * old_leaf.astype(compute_dtype) + (
-                    jnp.asarray(1.0, dtype=jnp.float32) - decay_f32
-                ) * win_leaf.astype(compute_dtype)
-                return astype_preserving_sharding(ema_hi, old_leaf.dtype, old_leaf)
+                return _ema_value(old_leaf, win_leaf, step_update[1])
             raise ValueError(f"Unsupported step state reduction: {step_update!r}.")
 
         return jax.tree_util.tree_map_with_path(
@@ -418,6 +427,23 @@ _RNG_STEPS = (
     "make_finetune_update_step, make_finetune_sam_step, "
     "make_stateful_loss_scaled_master_update_step, or make_stateful_sam_step"
 )
+
+
+def _euclidean_gradients(cotangents: Any) -> Any:
+    # JAX differentiates a real loss as df/dx - i df/dy for z = x + iy.
+    return jax.tree.map(lambda g: g.conj() if jnp.iscomplexobj(g) else g, cotangents)
+
+
+def _value_and_grad(
+    loss_fn: Callable[..., Any], *, has_aux: bool
+) -> Callable[..., Any]:
+    differentiate = jax.value_and_grad(loss_fn, has_aux=has_aux)
+
+    def evaluate(*args, **kwargs):
+        value, cotangents = differentiate(*args, **kwargs)
+        return value, _euclidean_gradients(cotangents)
+
+    return evaluate
 
 
 def make_update_step(
@@ -515,16 +541,15 @@ def _direct_update_step(
     *,
     has_aux: bool,
 ) -> Callable[..., Any]:
-    value_and_grad = jax.value_and_grad(loss_fn, has_aux=has_aux)
+    value_and_grad = _value_and_grad(loss_fn, has_aux=has_aux)
 
     def step(trainable, opt_state, *args, **kwargs):
         value, grads = value_and_grad(trainable, *args, **kwargs)
         grads = _guard_objective(
             optimizer, grads, _primary_loss(value, has_aux=has_aux)
         )
-        updates, opt_state = optimizer.update(grads, opt_state, trainable)
-        trainable = optimizer.apply_updates(trainable, updates, stochastic=False)
-        return trainable, opt_state, value
+        commit = _commit_update(optimizer, trainable, None, opt_state, grads)
+        return commit.visible, commit.opt_state, value
 
     return step
 
@@ -562,10 +587,18 @@ def init_accumulation_state(
     accumulation: AccumulationConfig,
     *,
     pending_model_state: Any | None = None,
+    loss_template: LossBundle | None = None,
+    model_state_aggregator: ModelStateAggregator | None = None,
     bundle: OptimizerBundle | None = None,
     exclude_mask: Any | None = None,
 ) -> AccumulationState:
-    """Return an empty accumulation state matching a trainable PyTree."""
+    """Return an empty accumulation state matching a trainable PyTree.
+
+    For a fixed carry across ``lax.scan`` or checkpoint restore, pass the
+    result of ``jax.eval_shape(loss_fn, trainable, *args)`` as ``loss_template``.
+    Only its shapes, dtypes and keys are used. Supply the step's leaf state
+    aggregator when averaging reduced-precision model state.
+    """
 
     if bundle is not None and exclude_mask is not None:
         raise ValueError(
@@ -574,7 +607,23 @@ def init_accumulation_state(
     resolved_exclude_mask = (
         bundle.flora_exclude_mask if bundle is not None else exclude_mask
     )
-    zero = jnp.asarray(0, dtype=jnp.int32)
+    zero_sum = jnp.zeros((), accumulation.accumulate_dtype)
+    pending_valid = pending_model_state is not None
+    if loss_template is None:
+        template = LossBundle(zero_sum, zero_sum, {}, {}, None)
+    else:
+        template = _promote_loss_bundle(
+            jax.tree.map(zeros_like_preserving_sharding, loss_template),
+            accumulation.accumulate_dtype,
+        )
+        if pending_model_state is None:
+            pending_model_state = template.new_model_state
+    if pending_model_state is not None and isinstance(
+        model_state_aggregator, _LeafStateAggregator
+    ):
+        pending_model_state = model_state_aggregator.seed_window(
+            pending_model_state, pending_model_state
+        )
     return AccumulationState(
         config=accumulation,
         grad_numerator=flora.init_buffer(
@@ -585,16 +634,16 @@ def init_accumulation_state(
             trainable,
             accumulation.accumulate_dtype,
         ),
-        loss_sum=jnp.asarray(0, dtype=accumulation.accumulate_dtype),
-        normalizer=jnp.asarray(0, dtype=accumulation.accumulate_dtype),
-        metric_sums={},
-        metric_normalizers={},
-        aux_sums={},
-        aux_normalizers={},
-        microsteps_in_window=zero,
+        loss_sum=zero_sum + template.loss_sum,
+        normalizer=zero_sum + template.normalizer,
+        metric_sums=template.metrics_sums,
+        metric_normalizers=template.metric_normalizers,
+        aux_sums=template.aux_sums,
+        aux_normalizers=template.aux_normalizers,
+        microsteps_in_window=jnp.int32(0),
         all_finite=jnp.asarray(True),
         pending_model_state=pending_model_state,
-        pending_model_state_valid=jnp.asarray(pending_model_state is not None),
+        pending_model_state_valid=jnp.asarray(pending_valid),
     )
 
 
@@ -625,10 +674,12 @@ def init_finetune_step_state(
     pass ``master_params`` built from the original float32 weights, before
     casting them to the low-precision compute copy: masters built from
     ``trainable`` only upcast values that were already rounded. Supplied masters
-    are rejected when the policy keeps none. The optimizer
-    state is initialized from the masters when they exist. The default
-    ``accumulation`` record tracks the window position only; the optimizer
-    state accumulates gradients. When ``bundle.accumulation_config.steps > 1``
+    are rejected when the policy keeps none. The optimizer state is
+    initialized from the masters when they exist. It accumulates gradients.
+    The ``accumulation`` record tracks position and any pending model state.
+    Pass the matching ``accumulation`` record
+    when supplying an optimizer state partway through a window.
+    When ``bundle.accumulation_config.steps > 1``
     and ``model_state`` is provided, ``pending_model_state`` is initialized
     unless ``state_policy`` explicitly opts out (``"frozen"``,
     ``"microbatch_sequential"``, or ``"external"``).
@@ -646,6 +697,7 @@ def init_finetune_step_state(
         master_params = make_master_params(trainable, bundle.precision_config)
     else:
         _check_master_params(trainable, master_params, bundle.precision_config)
+    check_window = optimizer_state is not None or accumulation is not None
     optimizer_params = policy.optimizer_param_template(trainable, master_params)
     if optimizer_state is None:
         optimizer_state = bundle.init(optimizer_params)
@@ -674,6 +726,14 @@ def init_finetune_step_state(
         accumulation = _window_accumulation_state(
             bundle.accumulation_config,
             pending_model_state=pending_template,
+        )
+    if check_window:
+        _validate_window_position(
+            optimizer_state,
+            accumulation,
+            bundle.accumulation_config.steps,
+            aggregate=state_policy == "optimizer_step_aggregate"
+            and model_state is not None,
         )
     if loss_scale is None:
         loss_scale = init_loss_scale_state(bundle.precision_config)
@@ -734,9 +794,9 @@ def make_master_update_step(
     _require_rng_free_rounding(optimizer, "make_master_update_step")
     split_mode = optimizer.precision_config.master_params == "split"
     if split_mode:
-        direct_value_and_grad = jax.value_and_grad(loss_fn, has_aux=has_aux)
+        direct_value_and_grad = _value_and_grad(loss_fn, has_aux=has_aux)
     else:
-        value_and_grad = jax.value_and_grad(
+        value_and_grad = _value_and_grad(
             lambda master, visible_template, *args, **kwargs: loss_fn(
                 _cast_tree_like(master, visible_template),
                 *args,
@@ -749,31 +809,18 @@ def make_master_update_step(
         precision = optimizer.precision_config
         master_params = _resolve_master_params(visible_params, master_params, precision)
         if split_mode:
-            _validate_split_optimizer_state(opt_state, caller="make_master_update_step")
             value, grads = direct_value_and_grad(visible_params, *args, **kwargs)
-            grads = _cast_gradient_tree(grads, precision.gradient_dtype)
-            grads = _guard_objective(
-                optimizer, grads, _primary_loss(value, has_aux=has_aux)
-            )
-            updates, opt_state = optimizer.update(
-                grads, opt_state, visible_params, master_residuals=master_params
-            )
-            visible_params, master_params = optimizer.apply_split_updates(
-                visible_params, master_params, updates, stochastic=False
-            )
-            return visible_params, master_params, opt_state, value
-
-        params = visible_params if master_params is None else master_params
-        value, grads = value_and_grad(params, visible_params, *args, **kwargs)
+        else:
+            params = visible_params if master_params is None else master_params
+            value, grads = value_and_grad(params, visible_params, *args, **kwargs)
         grads = _cast_gradient_tree(grads, precision.gradient_dtype)
         grads = _guard_objective(
             optimizer, grads, _primary_loss(value, has_aux=has_aux)
         )
-        updates, opt_state = optimizer.update(grads, opt_state, params)
-        params = optimizer.apply_updates(params, updates, stochastic=False)
-        visible_params = _cast_tree_like(params, visible_params)
-        master_params = None if master_params is None else params
-        return visible_params, master_params, opt_state, value
+        commit = _commit_update(
+            optimizer, visible_params, master_params, opt_state, grads
+        )
+        return commit.visible, commit.master, commit.opt_state, value
 
     return step
 
@@ -786,18 +833,30 @@ class _Commit(NamedTuple):
     status: UpdateStatus
 
 
+def _committed_slots(state: Any) -> Any:
+    """Exclude the dense or sketched buffer that resets at every boundary."""
+    if isinstance(state, AveragingState):
+        return state._replace(inner_state=_committed_slots(state.inner_state))
+    if isinstance(state, (optax.MultiStepsState, flora._FloraSteps)):
+        return state.inner_opt_state
+    return state
+
+
 def _commit_update(
     optimizer: OptimizerBundle,
     visible_params: Any,
     master_params: Any | None,
     opt_state: optax.OptState,
     grads: Any,
-    grads_finite: jax.Array,
+    grads_finite: jax.Array | None = None,
     *,
-    sr_key: jax.Array | None,
+    sr_key: jax.Array | None = None,
     frozen: Any = _UNSET,
 ) -> _Commit:
-    """Commit parameters and optimizer state together only for a finite update.
+    """Commit parameters only when the optimizer applies an update.
+
+    Direct helpers rely on the optimizer's guard. Passing ``grads_finite``
+    adds a joint vote on projected weights, masters and optimizer slots.
 
     ``master_params`` is ``None`` for master-free storage, full-precision
     masters for ``"auto"``/``"always"``, or ``int8`` residuals for ``"split"``.
@@ -805,68 +864,73 @@ def _commit_update(
     also requires the result to have been committed.
     """
 
-    policy = _MasterStoragePolicy.from_precision(
-        visible_params, optimizer.precision_config
-    )
-    is_split = policy.kind == "split_bf16_int8"
+    is_split = optimizer.precision_config.master_params == "split"
     if is_split:
         _validate_split_optimizer_state(opt_state, caller="_commit_update")
-    params = master_params if policy.kind == "full_fp32" else visible_params
+    params = visible_params if is_split or master_params is None else master_params
     accumulates = optimizer.accumulation_config.steps > 1
-    if not accumulates:
-        grads = _select_tree(grads_finite, grads, _tree_zeros_like(grads))
-
-    def propose():
-        bundle_extra_args: dict[str, Any] = {}
-        if optimizer.project_params_takes_frozen:
-            bundle_extra_args["frozen"] = frozen
-        if is_split:
-            bundle_extra_args["master_residuals"] = master_params
-        updates, candidate_state = optimizer.update(
-            grads, opt_state, params, **bundle_extra_args
-        )
-        if is_split:
-            candidate_visible, candidate_master = optimizer.apply_split_updates(
-                visible_params,
-                master_params,
-                updates,
-                key=sr_key,
-                stochastic=(
-                    optimizer.precision_config.parameter_rounding == "stochastic"
-                ),
-                frozen=frozen,
-            )
-        else:
-            candidate = _apply_parameter_updates(
-                params, updates, optimizer, sr_key, frozen=frozen
-            )
-            candidate_visible = (
-                candidate
-                if master_params is None
-                else _cast_tree_like(candidate, visible_params)
-            )
-            candidate_master = None if master_params is None else candidate
-        return (
-            (candidate_visible, candidate_master, candidate_state),
-            _tree_all_finite((candidate_visible, candidate_master)),
-            _update_status(opt_state, candidate_state),
-        )
-
-    # An accumulating optimizer must still receive a nonfinite microbatch so
-    # its finite guard discards the window at the boundary.
-    attempt = jnp.asarray(True) if accumulates else grads_finite
-    (visible, master, state), accepted, status = _commit_optimizer_result(
-        attempt,
-        propose,
-        (visible_params, master_params, opt_state),
-        optimizer,
+    bundle_extra_args: dict[str, Any] = {}
+    if grads_finite is not None:
+        if not accumulates:
+            grads = _zero_unless(grads_finite, grads)
+        if any(
+            isinstance(s, AlwaysSkipNonFiniteState) for s in _wrapped_states(opt_state)
+        ):
+            bundle_extra_args["_joint_commit"] = "window" if accumulates else "step"
+    if optimizer.project_params_takes_frozen:
+        bundle_extra_args["frozen"] = frozen
+    if is_split:
+        bundle_extra_args["master_residuals"] = master_params
+    updates, candidate_state, status = optimizer.update_with_status(
+        grads, opt_state, params, **bundle_extra_args
     )
-    if optimizer.schedule_config.step_counter == "attempt":
-        # A rejected candidate restores the old state; a completed attempt still
-        # consumes its schedule slot. An accepted candidate already advanced.
-        consumed = jnp.logical_not(jnp.logical_or(accepted, status.accumulating))
-        state = _advance_schedule_clocks(state, consumed)
-    applied = jnp.logical_and(accepted, status.update_applied)
+    if is_split:
+        candidate_visible, candidate_master = optimizer.apply_split_updates(
+            visible_params,
+            master_params,
+            updates,
+            key=sr_key,
+            stochastic=(optimizer.precision_config.parameter_rounding == "stochastic"),
+            frozen=frozen,
+        )
+    else:
+        candidate = _apply_parameter_updates(
+            params, updates, optimizer, sr_key, frozen=frozen
+        )
+        candidate_visible = (
+            candidate
+            if master_params is None
+            else _cast_tree_like(candidate, visible_params)
+        )
+        candidate_master = None if master_params is None else candidate
+    state = candidate_state
+    accepted = jnp.asarray(True)
+    if grads_finite is not None:
+        # A nonfinite accumulator marks an invalid window until the guard
+        # discards it. A completed step must have finite optimizer state too.
+        finite = ~status.update_applied | _tree_all_finite(
+            (candidate_visible, candidate_master)
+        )
+        slots = _committed_slots(candidate_state) if accumulates else candidate_state
+        finite &= status.accumulating | _tree_all_finite(slots)
+        accepted = finite if accumulates else grads_finite & finite
+        # Materialize the scalar vote once. Inlining the whole finite
+        # reduction into every rollback select makes large trees slow to JIT.
+        accepted = jax.lax.optimization_barrier(_agree_across_axes(accepted, optimizer))
+        state = _select_tree(accepted, candidate_state, opt_state)
+        if optimizer.schedule_config.step_counter == "attempt":
+            # A rolled-back state still consumes the completed attempt.
+            consumed = ~(accepted | status.accumulating)
+            state = _advance_schedule_clocks(state, consumed)
+
+    # Even a zero delta can change a latent weight through projection or
+    # split-master rounding. Advance the window without touching either copy.
+    applied = accepted & status.update_applied
+    visible, master = _select_tree(
+        applied,
+        (candidate_visible, candidate_master),
+        (visible_params, master_params),
+    )
     status = UpdateStatus(
         accumulating=status.accumulating,
         update_applied=applied,
@@ -888,10 +952,10 @@ def make_loss_scaled_master_update_step(
     all_finite)``. ``master`` is ``None`` when the policy keeps no masters.
     Masters and loss-scale state passed as ``None`` are created on that call,
     which changes the argument structure; pass them from the first call to
-    avoid retracing under JIT. Nonfinite gradients and nonfinite candidate
-    updates leave parameters and optimizer state unchanged; only gradient
-    overflow lowers a dynamic loss scale. With accumulation, a nonfinite
-    microbatch discards its window.
+    avoid retracing under JIT. A nonfinite primary loss or unscaled gradient
+    lowers a dynamic loss scale and invalidates the window. A nonfinite
+    candidate update rolls back the parameters and optimizer state without
+    lowering the scale.
     """
 
     _require_unary_projection(optimizer, "make_loss_scaled_master_update_step")
@@ -899,7 +963,7 @@ def make_loss_scaled_master_update_step(
     _check_accumulation_guard(optimizer, "make_loss_scaled_master_update_step")
     split_mode = optimizer.precision_config.master_params == "split"
     if split_mode:
-        direct_scaled_value_and_grad = jax.value_and_grad(
+        direct_scaled_value_and_grad = _value_and_grad(
             lambda visible, loss_scale, *args, **kwargs: _scale_loss_value(
                 loss_fn(visible, *args, **kwargs),
                 loss_scale,
@@ -908,7 +972,7 @@ def make_loss_scaled_master_update_step(
             has_aux=True,
         )
     else:
-        scaled_value_and_grad = jax.value_and_grad(
+        scaled_value_and_grad = _value_and_grad(
             lambda master, visible_template, loss_scale, *args, **kwargs: (
                 _scale_loss_value(
                     loss_fn(
@@ -1045,7 +1109,14 @@ def _make_stateful_master_step(
     pass_quantization_key: bool = False,
     manage_model_state: bool = True,
     takes_frozen_arg: bool = False,
+    observed_value_and_grad: Callable[..., Any] | None = None,
 ) -> Callable[..., Any]:
+    """Build a stateful step with optional observations from the backward pass.
+
+    The hook returns a transform with the same cotangents as
+    ``jax.value_and_grad(..., has_aux=True)``, paired with observations.
+    Both paths convert those cotangents to Euclidean gradients here.
+    """
     _check_state_policy(state_policy, model_state_aggregator)
     _check_accumulation_guard(optimizer, helper)
     split_mode = optimizer.precision_config.master_params == "split"
@@ -1078,9 +1149,10 @@ def _make_stateful_master_step(
             has_aux=has_aux,
         )
 
-    scaled_value_and_grad = jax.value_and_grad(
-        scaled_stateful_loss,
-        has_aux=True,
+    scaled_value_and_grad = (
+        jax.value_and_grad(scaled_stateful_loss, has_aux=True)
+        if observed_value_and_grad is None
+        else observed_value_and_grad(scaled_stateful_loss)
     )
 
     def step(
@@ -1112,7 +1184,7 @@ def _make_stateful_master_step(
         eval_params = (
             visible_params if (master_params is None or split_mode) else master_params
         )
-        (_, (value, proposed_model_state)), scaled_grads = scaled_value_and_grad(
+        result = scaled_value_and_grad(
             eval_params,
             visible_params,
             model_state,
@@ -1122,9 +1194,20 @@ def _make_stateful_master_step(
             *args,
             **kwargs,
         )
+        if observed_value_and_grad is not None:
+            result, observations = result
+        (_, (value, proposed_model_state)), cotangents = result
+        # Observed steps vote on objective and gradient failures independently.
+        # Only real gradient overflow may reduce the dynamic loss scale.
+        loss = _primary_loss(value, has_aux=has_aux)
         grads, grads_finite = _unscale_gradients(
-            optimizer, scaled_grads, scale, _primary_loss(value, has_aux=has_aux)
+            optimizer,
+            _euclidean_gradients(cotangents),
+            scale,
+            loss if observed_value_and_grad is None else None,
         )
+        if observed_value_and_grad is not None:
+            value = (value, observations)
         commit = _commit_update(
             optimizer,
             visible_params,
@@ -1389,6 +1472,15 @@ def make_loss_bundle_update_step(
     )
 
 
+def _require_single_step_optimizer(optimizer: OptimizerBundle) -> None:
+    if optimizer.accumulation_config.steps != 1:
+        raise ValueError(
+            "LossBundle requires an optimizer compiled with accumulation steps=1. "
+            "Use make_accumulating_loss_bundle_update_step to accumulate sums "
+            "and normalizers across calls."
+        )
+
+
 def _direct_loss_bundle_step(
     loss_fn: Callable[..., LossBundle],
     optimizer: OptimizerBundle,
@@ -1396,7 +1488,9 @@ def _direct_loss_bundle_step(
     microbatch_axis: int | None,
     microbatch_count: int | None,
 ) -> Callable[..., Any]:
-    value_and_grad = jax.value_and_grad(_loss_bundle_sum, has_aux=True)
+    _require_single_step_optimizer(optimizer)
+    _validate_microbatches(microbatch_axis, microbatch_count)
+    value_and_grad = _value_and_grad(_loss_bundle_sum, has_aux=True)
 
     def step(trainable, opt_state, *args, **kwargs):
         bundle, grads = _evaluate_loss_bundle_value_and_grad(
@@ -1410,10 +1504,14 @@ def _direct_loss_bundle_step(
             accumulate_dtype=optimizer.accumulation_config.accumulate_dtype,
         )
         grads = _tree_divide(grads, bundle.normalizer)
-        grads = _guard_objective(optimizer, grads, (bundle.loss_sum, bundle.normalizer))
-        updates, opt_state = optimizer.update(grads, opt_state, trainable)
-        trainable = optimizer.apply_updates(trainable, updates, stochastic=False)
-        return trainable, opt_state, _normalized_loss_bundle(bundle)
+        normalized = _normalized_loss_bundle(bundle)
+        if optimizer.gradient_policy.nonfinite == "skip":
+            loss = jnp.where(
+                jnp.asarray(bundle.normalizer) > 0, normalized.loss_sum, jnp.nan
+            )
+            grads = _guard_objective(optimizer, grads, (loss, bundle.normalizer))
+        commit = _commit_update(optimizer, trainable, None, opt_state, grads)
+        return commit.visible, commit.opt_state, normalized
 
     return step
 
@@ -1432,11 +1530,7 @@ def make_accumulating_loss_bundle_update_step(
 
     _require_unary_projection(optimizer, "make_accumulating_loss_bundle_update_step")
     _check_direct_precision(optimizer, "make_accumulating_loss_bundle_update_step")
-    if optimizer.accumulation_config.steps != 1:
-        raise ValueError(
-            "make_accumulating_loss_bundle_update_step requires an optimizer "
-            "bundle compiled with accumulation steps=1."
-        )
+    _require_single_step_optimizer(optimizer)
     if accumulation.steps <= 1:
         raise ValueError("stateful accumulation requires accumulation.steps > 1.")
     if (
@@ -1448,20 +1542,18 @@ def make_accumulating_loss_bundle_update_step(
             "aggregators whose step_update is 'replace'; use "
             "make_finetune_update_step for inter-step reductions."
         )
-    value_and_grad = jax.value_and_grad(_loss_bundle_sum, has_aux=True)
+    value_and_grad = _value_and_grad(_loss_bundle_sum, has_aux=True)
 
     def step(trainable, opt_state, accumulation_state, *args, **kwargs):
         config = accumulation_state.config
         if config is None or config.to_dict() != accumulation.to_dict():
             raise ValueError("External accumulation config does not match the step.")
         (_, bundle), grads = value_and_grad(trainable, loss_fn, args, kwargs)
-        if not isinstance(bundle, LossBundle):
-            raise TypeError("loss_fn must return a LossBundle.")
         grads = _cast_gradient_tree(grads, accumulation.accumulate_dtype)
         all_finite = _tree_all_finite(
             (bundle.loss_sum, bundle.normalizer, grads, bundle.new_model_state)
         )
-        safe_grads = _select_tree(all_finite, grads, _tree_zeros_like(grads))
+        safe_grads = _zero_unless(all_finite, grads)
         next_accumulation = _accumulate_loss_bundle_state(
             accumulation_state,
             bundle,
@@ -1483,13 +1575,15 @@ def make_accumulating_loss_bundle_update_step(
                     accumulated_bundle.new_model_state, bundle.new_model_state
                 ),
             )
+        normalized = _normalized_loss_bundle(accumulated_bundle)
         boundary = next_accumulation.microsteps_in_window >= accumulation.steps
         window_finite = jnp.logical_and(
             next_accumulation.all_finite,
             _tree_all_finite(
                 (
                     next_accumulation.grad_numerator,
-                    next_accumulation.loss_sum,
+                    normalized.loss_sum,
+                    normalized.new_model_state,
                     next_accumulation.normalizer,
                 )
             ),
@@ -1501,46 +1595,27 @@ def make_accumulating_loss_bundle_update_step(
         attempt_update = jnp.logical_and(boundary, window_finite)
 
         def apply_accumulated_update(operand):
-            current_trainable, current_opt_state, _ = operand
+            weights, state, _ = operand
             numerator = next_accumulation.grad_numerator
             if accumulation.flora_rank is not None:
-                numerator = flora.reconstruct(
-                    numerator,
-                    current_trainable,
-                    accumulation,
-                    exclude_mask=optimizer.flora_exclude_mask,
-                )
+                numerator = flora.reconstruct(numerator, weights)
             averaged_grads = _tree_divide(numerator, next_accumulation.normalizer)
-            finite = _agree_across_axes(_tree_all_finite(averaged_grads), optimizer)
-
-            def apply_finite(triple):
-                weights, state, _ = triple
-                updates, next_state = optimizer.update(averaged_grads, state, weights)
-                candidate = optimizer.apply_updates(weights, updates, stochastic=False)
-                cand_finite = _agree_across_axes(_tree_all_finite(candidate), optimizer)
-                return (
-                    _select_tree(cand_finite, candidate, weights),
-                    _select_tree(cand_finite, next_state, state),
-                    cand_finite,
-                )
-
-            weights, state, cand_finite = _run_if(
-                finite,
-                apply_finite,
-                (current_trainable, current_opt_state, jnp.asarray(False)),
+            commit = _commit_update(
+                optimizer,
+                weights,
+                None,
+                state,
+                averaged_grads,
+                _tree_all_finite(averaged_grads),
+                sr_key=None,
             )
-            return weights, state, jnp.logical_and(finite, cand_finite)
+            return commit.visible, commit.opt_state, commit.status.update_applied
 
         # Reconstruct sketches and run the optimizer only at finite boundaries.
-        previous_opt_state = opt_state
-        trainable, opt_state, attempt_update = _run_if(
+        trainable, opt_state, update_applied = _run_if(
             attempt_update,
             apply_accumulated_update,
             (trainable, opt_state, jnp.asarray(False)),
-        )
-        update_applied = jnp.logical_and(
-            attempt_update,
-            _update_status(previous_opt_state, opt_state).update_applied,
         )
         if optimizer.schedule_config.step_counter == "attempt":
             # An empty or nonfinite window never reaches the optimizer but
@@ -1548,21 +1623,9 @@ def make_accumulating_loss_bundle_update_step(
             opt_state = _advance_schedule_clocks(
                 opt_state, jnp.logical_and(boundary, jnp.logical_not(attempt_update))
             )
-        reset_accumulation = init_accumulation_state(
-            trainable, accumulation, bundle=optimizer
-        )
-        if accumulation.flora_rank is not None:
-            reset_accumulation = replace(
-                reset_accumulation,
-                grad_numerator=flora.next_window(next_accumulation.grad_numerator),
-            )
-        accumulation_state = _select_accumulation_state(
-            boundary,
-            reset_accumulation,
-            next_accumulation,
-        )
+        accumulation_state = _reset_completed_window(next_accumulation, boundary)
         info = AccumulatingLossBundleInfo(
-            loss_bundle=_normalized_loss_bundle(accumulated_bundle),
+            loss_bundle=normalized,
             update_applied=update_applied,
             all_finite=jnp.where(
                 boundary,
@@ -1627,15 +1690,12 @@ def make_sam_step(
             "SAM/ASAM steps require a base optimizer with accumulation_steps=1; "
             "use microbatch_axis on make_sam_step for exact SAM accumulation."
         )
-    if microbatch_axis is not None and microbatch_axis < 0:
-        raise ValueError("microbatch_axis must be non-negative when provided.")
-    if microbatch_count is not None and microbatch_count <= 0:
-        raise ValueError("microbatch_count must be positive when provided.")
+    _validate_microbatches(microbatch_axis, microbatch_count)
     if microbatch_reduction not in {"mean", "sum"}:
         raise ValueError("microbatch_reduction must be 'mean' or 'sum'.")
     mask = _sam_perturb_mask(plan, config)
     accumulate_dtype = base_optimizer.accumulation_config.accumulate_dtype
-    value_and_grad = jax.value_and_grad(
+    value_and_grad = _value_and_grad(
         _plan_loss(plan, loss_fn),
         has_aux=has_aux,
     )
@@ -1685,12 +1745,9 @@ def make_sam_step(
         perturbed_grads = _guard_objective(
             base_optimizer, perturbed_grads, (loss, perturbed_loss)
         )
-        updates, opt_state = base_optimizer.update(
-            perturbed_grads,
-            opt_state,
-            trainable,
+        commit = _commit_update(
+            base_optimizer, trainable, None, opt_state, perturbed_grads
         )
-        trainable = base_optimizer.apply_updates(trainable, updates, stochastic=False)
         info = SAMStepInfo(
             loss=loss,
             perturbed_loss=perturbed_loss,
@@ -1704,7 +1761,7 @@ def make_sam_step(
             ),
             perturbation_norm=perturbation_norm,
         )
-        return trainable, opt_state, info
+        return commit.visible, commit.opt_state, info
 
     return step
 
@@ -1875,7 +1932,7 @@ def _make_sam_core(
             has_aux=has_aux,
         )
 
-    value_and_grad = jax.value_and_grad(stateful_loss, has_aux=True)
+    value_and_grad = _value_and_grad(stateful_loss, has_aux=True)
 
     def step(
         visible_params,
@@ -1933,7 +1990,7 @@ def _make_sam_core(
         )
         loss, aux = _split_value_aux(value, has_aux=has_aux)
         grads, first_finite = gradients(scaled_grads, loss)
-        safe_grads = _select_tree(first_finite, grads, _tree_zeros_like(grads))
+        safe_grads = _zero_unless(first_finite, grads)
         perturbation, perturbation_norm = sam_perturbation(
             safe_grads,
             params=params,
@@ -2057,48 +2114,21 @@ def _evaluate_sam_value_and_grad(
     if microbatch_axis is None:
         return value_and_grad(trainable, *args, **kwargs)
 
-    count = _resolve_microbatch_count(
-        args,
-        kwargs,
-        axis=microbatch_axis,
-        count=microbatch_count,
-    )
-
-    def evaluate(index):
-        micro_args = _slice_microbatch_tree(
-            args,
-            index=index,
-            axis=microbatch_axis,
-            count=count,
-        )
-        micro_kwargs = _slice_microbatch_tree(
-            kwargs,
-            index=index,
-            axis=microbatch_axis,
-            count=count,
-        )
+    def evaluate(micro_args, micro_kwargs):
         return _promote_accumulator_tree(
             value_and_grad(trainable, *micro_args, **micro_kwargs),
             accumulate_dtype,
         )
 
-    total_value, total_grads = evaluate(0) if count > 0 else (None, None)
-    if count > 1:
-
-        def accumulate(carry, index):
-            value, grads = evaluate(index)
-            return (_tree_add(carry[0], value), _tree_add(carry[1], grads)), None
-
-        # Seed from the first microbatch to retain the original sum order.
-        (total_value, total_grads), _ = jax.lax.scan(
-            accumulate, (total_value, total_grads), jnp.arange(1, count)
-        )
-
-    if microbatch_reduction == "mean":
-        scale = 1.0 / count
-        total_value = _tree_scale(total_value, scale)
-        total_grads = _tree_scale(total_grads, scale)
-    return total_value, total_grads
+    return _reduce_microbatches(
+        evaluate,
+        _tree_add,
+        args,
+        kwargs,
+        axis=microbatch_axis,
+        count=microbatch_count,
+        mean=microbatch_reduction == "mean",
+    )
 
 
 def _loss_bundle_sum(
@@ -2110,7 +2140,7 @@ def _loss_bundle_sum(
     bundle = loss_fn(trainable, *args, **kwargs)
     if not isinstance(bundle, LossBundle):
         raise TypeError("loss_fn must return a LossBundle.")
-    return bundle.loss_sum, _stop_gradient_loss_bundle(bundle)
+    return bundle.loss_sum, _map_loss_totals(bundle, jax.lax.stop_gradient)
 
 
 def _evaluate_loss_bundle_value_and_grad(
@@ -2124,57 +2154,25 @@ def _evaluate_loss_bundle_value_and_grad(
     microbatch_count: int | None,
     accumulate_dtype: Any,
 ) -> tuple[LossBundle, Any]:
-    if microbatch_axis is None:
-        (_, bundle), grads = value_and_grad(trainable, loss_fn, args, kwargs)
-        return bundle, grads
-
-    count = _resolve_microbatch_count(
-        args,
-        kwargs,
-        axis=microbatch_axis,
-        count=microbatch_count,
-    )
-    if count <= 0:
-        raise ValueError("microbatch_count must be positive.")
-
-    def evaluate(index):
-        micro_args = _slice_microbatch_tree(
-            args,
-            index=index,
-            axis=microbatch_axis,
-            count=count,
-        )
-        micro_kwargs = _slice_microbatch_tree(
-            kwargs,
-            index=index,
-            axis=microbatch_axis,
-            count=count,
-        )
+    def evaluate(micro_args, micro_kwargs):
         (_, bundle), grads = value_and_grad(
-            trainable,
-            loss_fn,
-            micro_args,
-            micro_kwargs,
+            trainable, loss_fn, micro_args, micro_kwargs
         )
         return (
             _promote_loss_bundle(bundle, accumulate_dtype),
             _promote_accumulator_tree(grads, accumulate_dtype),
         )
 
-    total_bundle, total_grads = evaluate(0)
-    if count > 1:
-
-        def accumulate(carry, index):
-            bundle, grads = evaluate(index)
-            return (
-                _add_loss_bundles(carry[0], bundle),
-                _tree_add(carry[1], grads),
-            ), None
-
-        (total_bundle, total_grads), _ = jax.lax.scan(
-            accumulate, (total_bundle, total_grads), jnp.arange(1, count)
-        )
-    return total_bundle, total_grads
+    if microbatch_axis is None:
+        return evaluate(args, kwargs)
+    return _reduce_microbatches(
+        evaluate,
+        _add_loss_bundles,
+        args,
+        kwargs,
+        axis=microbatch_axis,
+        count=microbatch_count,
+    )
 
 
 def _add_loss_bundles(left: LossBundle, right: LossBundle) -> LossBundle:
@@ -2208,7 +2206,7 @@ def _accumulate_loss_bundle_state(
     return replace(
         state,
         grad_numerator=flora.accumulate(
-            state.grad_numerator, grads, accumulation, exclude_mask=exclude_mask
+            state.grad_numerator, grads, exclude_mask=exclude_mask
         )
         if accumulation.flora_rank is not None
         else _tree_add(state.grad_numerator, grads),
@@ -2286,52 +2284,28 @@ def _merge_pending_model_state(
     return _select_tree(current_state_valid, merged_state, new_state)
 
 
-def _select_accumulation_state(
-    condition: Any,
-    true_state: AccumulationState,
-    false_state: AccumulationState,
+def _reset_completed_window(
+    state: AccumulationState, boundary: Any
 ) -> AccumulationState:
+    """Reset the live shapes and dtypes, including learned metric keys."""
+    ongoing = jnp.logical_not(boundary)
+    numerator = state.grad_numerator
+    if isinstance(numerator, flora.FloraBuffer):
+        numerator = _select_tree(boundary, flora.next_window(numerator), numerator)
+    else:
+        numerator = _zero_unless(ongoing, numerator)
     return replace(
-        false_state,
-        grad_numerator=_select_tree(
-            condition,
-            true_state.grad_numerator,
-            false_state.grad_numerator,
-        ),
-        loss_sum=jnp.where(condition, true_state.loss_sum, false_state.loss_sum),
-        normalizer=jnp.where(condition, true_state.normalizer, false_state.normalizer),
-        metric_sums=_select_mapping(
-            condition,
-            true_state.metric_sums,
-            false_state.metric_sums,
-        ),
-        metric_normalizers=_select_mapping(
-            condition,
-            true_state.metric_normalizers,
-            false_state.metric_normalizers,
-        ),
-        aux_sums=_select_mapping(
-            condition,
-            true_state.aux_sums,
-            false_state.aux_sums,
-        ),
-        aux_normalizers=_select_mapping(
-            condition,
-            true_state.aux_normalizers,
-            false_state.aux_normalizers,
-        ),
-        microsteps_in_window=jnp.where(
-            condition,
-            true_state.microsteps_in_window,
-            false_state.microsteps_in_window,
-        ),
-        all_finite=jnp.where(condition, true_state.all_finite, false_state.all_finite),
-        pending_model_state=false_state.pending_model_state,
-        pending_model_state_valid=jnp.where(
-            condition,
-            true_state.pending_model_state_valid,
-            false_state.pending_model_state_valid,
-        ),
+        state,
+        grad_numerator=numerator,
+        loss_sum=_zero_unless(ongoing, state.loss_sum),
+        normalizer=_zero_unless(ongoing, state.normalizer),
+        metric_sums=_zero_unless(ongoing, state.metric_sums),
+        metric_normalizers=_zero_unless(ongoing, state.metric_normalizers),
+        aux_sums=_zero_unless(ongoing, state.aux_sums),
+        aux_normalizers=_zero_unless(ongoing, state.aux_normalizers),
+        microsteps_in_window=jnp.where(boundary, 0, state.microsteps_in_window),
+        all_finite=boundary | state.all_finite,
+        pending_model_state_valid=ongoing & state.pending_model_state_valid,
     )
 
 
@@ -2359,26 +2333,11 @@ def _normalized_loss_bundle(bundle: LossBundle) -> LossBundle:
     )
 
 
-def _stop_gradient_loss_bundle(bundle: LossBundle) -> LossBundle:
-    return LossBundle(
-        loss_sum=jax.lax.stop_gradient(bundle.loss_sum),
-        normalizer=jax.lax.stop_gradient(bundle.normalizer),
-        metrics_sums={
-            key: jax.lax.stop_gradient(value)
-            for key, value in bundle.metrics_sums.items()
-        },
-        metric_normalizers={
-            key: jax.lax.stop_gradient(value)
-            for key, value in bundle.metric_normalizers.items()
-        },
+def _map_loss_totals(bundle: LossBundle, fn: Callable[[Any], Any]) -> LossBundle:
+    """Map numeric totals without touching the model state or its gradients."""
+    return replace(
+        jax.tree.map(fn, replace(bundle, new_model_state=None)),
         new_model_state=bundle.new_model_state,
-        aux_sums={
-            key: jax.lax.stop_gradient(value) for key, value in bundle.aux_sums.items()
-        },
-        aux_normalizers={
-            key: jax.lax.stop_gradient(value)
-            for key, value in bundle.aux_normalizers.items()
-        },
     )
 
 
@@ -2390,15 +2349,17 @@ def _add_mappings(
     return {key: left.get(key, 0) + right.get(key, 0) for key in keys}
 
 
-def _select_mapping(
-    condition: Any,
-    true: dict[str, Any],
-    false: dict[str, Any],
-) -> dict[str, Any]:
-    keys = set(true) | set(false)
-    return {
-        key: jnp.where(condition, true.get(key, 0), false.get(key, 0)) for key in keys
-    }
+def _validate_microbatches(axis: int | None, count: int | None) -> None:
+    if axis is not None and (
+        not isinstance(axis, Integral) or isinstance(axis, bool) or axis < 0
+    ):
+        raise ValueError("microbatch_axis must be a non-negative integer.")
+    if count is not None and (
+        not isinstance(count, Integral) or isinstance(count, bool) or count <= 0
+    ):
+        raise ValueError("microbatch_count must be a positive integer.")
+    if count is not None and axis is None:
+        raise ValueError("microbatch_count requires microbatch_axis.")
 
 
 def _resolve_microbatch_count(
@@ -2428,37 +2389,41 @@ def _resolve_microbatch_count(
     return sizes.pop()
 
 
-def _slice_microbatch_tree(
-    tree: Any,
+def _reduce_microbatches(
+    evaluate: Callable[..., tuple[Any, Any]],
+    add_values: Callable[[Any, Any], Any],
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
     *,
-    index: int,
     axis: int,
-    count: int,
-) -> Any:
-    return jax.tree.map(
-        lambda leaf: _slice_microbatch_leaf(
-            leaf,
-            index=index,
-            axis=axis,
-            count=count,
-        ),
-        tree,
-        is_leaf=lambda x: x is None,
-    )
+    count: int | None,
+    mean: bool = False,
+) -> tuple[Any, Any]:
+    """Sum values and gradients in input order without unrolling the batch."""
+    count = _resolve_microbatch_count(args, kwargs, axis=axis, count=count)
+    if count <= 0:
+        raise ValueError("microbatch_count must be positive.")
 
+    def sample(index):
+        def slice_leaf(leaf):
+            shape = getattr(leaf, "shape", ())
+            if len(shape) <= axis or shape[axis] != count:
+                return leaf
+            return jax.lax.dynamic_index_in_dim(
+                leaf, index, axis, keepdims=False, allow_negative_indices=False
+            )
 
-def _slice_microbatch_leaf(
-    leaf: Any,
-    *,
-    index: int,
-    axis: int,
-    count: int,
-) -> Any:
-    if leaf is None or not hasattr(leaf, "shape") or len(leaf.shape) <= axis:
-        return leaf
-    if int(leaf.shape[axis]) != count:
-        return leaf
-    return jnp.take(leaf, index, axis=axis)
+        micro_args, micro_kwargs = jax.tree.map(slice_leaf, (args, kwargs))
+        return evaluate(micro_args, micro_kwargs)
+
+    def accumulate(carry, index):
+        value, grads = sample(index)
+        return (add_values(carry[0], value), _tree_add(carry[1], grads)), None
+
+    totals = sample(0)
+    if count > 1:
+        totals, _ = jax.lax.scan(accumulate, totals, jnp.arange(1, count))
+    return _tree_scale(totals, 1.0 / count) if mean else totals
 
 
 def _tree_add(left: Any, right: Any) -> Any:
@@ -2486,12 +2451,21 @@ def _tree_divide(tree: Any, denominator: Any) -> Any:
     )
 
 
+def _cast_step_leaf(leaf: Any, dtype: Any, reference: Any | None = None) -> Any:
+    value = astype_preserving_sharding(leaf, dtype, reference)
+    if dtype == jnp.float16 and leaf.dtype != jnp.float16:
+        # XLA GPU can elide f32 -> f16 -> f32, including the transposed
+        # cast on a loss-scaled gradient. Overflow must reach the guard.
+        return jax.lax.optimization_barrier(value)
+    return value
+
+
 def _cast_tree_like(tree: Any, template: Any) -> Any:
     return jax.tree.map(
         lambda leaf, target: (
             None
             if leaf is None
-            else astype_preserving_sharding(leaf, target.dtype, target)
+            else _cast_step_leaf(leaf, target.dtype, target)
             if hasattr(target, "dtype")
             else leaf
         ),
@@ -2503,9 +2477,7 @@ def _cast_tree_like(tree: Any, template: Any) -> Any:
 
 def _cast_gradient_tree(tree: Any, dtype: Any) -> Any:
     return jax.tree.map(
-        lambda leaf: astype_preserving_sharding(
-            leaf, gradient_leaf_dtype(leaf.dtype, dtype)
-        ),
+        lambda leaf: _cast_step_leaf(leaf, gradient_leaf_dtype(leaf.dtype, dtype)),
         tree,
     )
 
@@ -2618,8 +2590,8 @@ def _updated_loss_scale_state(
     backed_off_scale = jnp.maximum(
         state.loss_scale * precision.backoff_factor, precision.min_loss_scale
     )
-    # Only gradient overflow lowers the scale. A rejected update from finite
-    # gradients is an optimizer failure that a smaller scale would not fix.
+    # The caller supplies the loss and gradient vote independently of the
+    # candidate update. Reducing the scale cannot fix an invalid optimizer slot.
     succeeded = jnp.logical_and(grads_finite, accepted)
     return LossScaleState(
         loss_scale=jnp.where(
@@ -2641,14 +2613,6 @@ def _tree_all_finite(tree: Any) -> Any:
     return _tree_inexact_all_finite(tree, check_python_scalars=False)
 
 
-def _tree_zeros_like(tree: Any) -> Any:
-    return jax.tree.map(
-        zeros_like_preserving_sharding,
-        tree,
-        is_leaf=lambda x: x is None,
-    )
-
-
 def _select_tree(condition: Any, true_tree: Any, false_tree: Any) -> Any:
     cond_b = jnp.asarray(condition, dtype=jnp.bool_)
     return jax.tree.map(
@@ -2658,40 +2622,6 @@ def _select_tree(condition: Any, true_tree: Any, false_tree: Any) -> Any:
         true_tree,
         false_tree,
         is_leaf=lambda x: x is None,
-    )
-
-
-def _commit_optimizer_result(
-    attempt: jax.Array,
-    propose: Callable[[], tuple[Any, jax.Array, UpdateStatus]],
-    current: Any,
-    optimizer: OptimizerBundle,
-) -> tuple[Any, jax.Array, UpdateStatus]:
-    """Return the proposed candidate when attempted and finite, else ``current``.
-
-    ``propose`` returns ``(candidate, candidate_finite, status)`` and always
-    runs. A lax.cond here copies donated parameters and optimizer state, and
-    when XLA captures it into a CUDA graph it costs ~390 ms per update on H100
-    GPUs (driver 595). Selecting also keeps replica-local flags from changing
-    participation in collectives, and retains where's dtype promotion for
-    transforms that canonicalize state on their first update.
-    """
-
-    candidate, finite, status = propose()
-    accepted = jnp.logical_and(attempt, finite)
-    if _has_declared_collectives(optimizer):
-        # Every partition must reach the same decision.
-        accepted = _agree_across_axes(accepted, optimizer)
-    return _select_tree(accepted, candidate, current), accepted, status
-
-
-def _has_declared_collectives(optimizer: OptimizerBundle) -> bool:
-    policy = optimizer.gradient_policy
-    return (
-        policy.axis_name is not None
-        or policy.partition_axis_names is not None
-        or policy.replicated_axis_names is not None
-        or bool(optimizer.sharding_policy.mesh_axes)
     )
 
 
@@ -2717,7 +2647,7 @@ def _apply_parameter_updates(
 ) -> Any:
     if optimizer.precision_config.parameter_rounding != "stochastic":
         return optimizer.apply_updates(params, updates, stochastic=False, frozen=frozen)
-    partition_axes = optimizer.gradient_policy.partition_axis_names
+    partition_axes = optimizer.gradient_policy.resolve_partition_axes()
     if partition_axes is not None:
         # Parameter shards need independent noise; replicas share the key so
         # replicated parameters stay identical.
@@ -2747,7 +2677,7 @@ def _unscale_gradients(
 ) -> tuple[Any, Any]:
     """Return unscaled gradients in the gradient dtype and their finiteness."""
 
-    if optimizer.accumulation_config.steps > 1:
+    if loss is not None and optimizer.accumulation_config.steps > 1:
         # The window's finite guard sees only gradients. A nonfinite loss can
         # have finite derivatives, so carry its failure into the accumulator.
         scale = jnp.where(jnp.isfinite(loss), scale, jnp.nan)
@@ -2950,7 +2880,6 @@ def _commit_finetune_model_state_and_advance(
         state_policy != "optimizer_step_aggregate"
         or not accumulates
         or old_model_state is None
-        or proposed_model_state is None
     ):
         next_model_state, combined_all_finite = _commit_single_step_model_state(
             state_policy,
@@ -2962,6 +2891,11 @@ def _commit_finetune_model_state_and_advance(
             unfrozen=unfrozen,
         )
     else:
+        if proposed_model_state is None:
+            raise ValueError(
+                "With optimizer_step_aggregate, the loss must return a model state "
+                "on every microbatch when the model has state."
+            )
         if model_state_aggregator is None:
             raise NotImplementedError(
                 "optimizer_step_aggregate requires a model-provided state aggregation hook."
@@ -3076,7 +3010,7 @@ def _window_accumulation_state(
     *,
     pending_model_state: Any | None = None,
 ) -> AccumulationState:
-    """Return an accumulation record that tracks the window position only.
+    """Track the window position, validity and any pending model state.
 
     Composite steps accumulate gradients in the optimizer state, so the record
     holds no gradient-sized buffer.
@@ -3127,20 +3061,15 @@ def _promote_accumulator_tree(tree: Any, dtype: Any) -> Any:
 def _promote_loss_bundle(bundle: LossBundle, dtype: Any) -> LossBundle:
     """Promote a bundle's sums and normalizers, leaving its model state alone."""
 
-    def promote(values: Any) -> dict[str, Any]:
-        return {
-            key: _promote_accumulator(value, dtype) for key, value in values.items()
-        }
+    def promote(value):
+        if hasattr(value, "dtype") and (
+            value.dtype == jnp.bool_
+            or (jnp.issubdtype(value.dtype, jnp.integer) and value.dtype.itemsize < 4)
+        ):
+            return astype_preserving_sharding(value, jnp.int32)
+        return _promote_accumulator(value, dtype)
 
-    return replace(
-        bundle,
-        loss_sum=_promote_accumulator(bundle.loss_sum, dtype),
-        normalizer=_promote_accumulator(bundle.normalizer, dtype),
-        metrics_sums=promote(bundle.metrics_sums),
-        metric_normalizers=promote(bundle.metric_normalizers),
-        aux_sums=promote(bundle.aux_sums),
-        aux_normalizers=promote(bundle.aux_normalizers),
-    )
+    return _map_loss_totals(bundle, promote)
 
 
 def _require_unary_projection(optimizer: OptimizerBundle, caller: str) -> None:

@@ -9,7 +9,7 @@ import pytest
 import auxinax.finetune as axft
 from auxinax import apply_updates
 from auxinax.optim.adam8 import tree_state_nbytes
-from auxinax.optim.galore import GaLoreLeafState, galore_adamw
+from auxinax.optim.galore import GaLoreLeafState
 
 from .helpers import ones_like_trainable, tiny_plan
 
@@ -156,7 +156,22 @@ def test_galore_basis_refresh_canonicalizes_svd_signs():
         assert jnp.all(signs >= 0.0)
 
 
-def test_galore_transport_refresh_is_experimental_and_preserves_shapes():
+@pytest.mark.parametrize(
+    "policy, projection, profile, deviation, version",
+    [
+        (
+            "transport",
+            "std",
+            "experimental_basis_overlap",
+            "basis_transport_experimental_not_reference_validated",
+            2,
+        ),
+        ("reset", "auto", "reset", "basis_reset_restarts_projected_bias_correction", 3),
+    ],
+)
+def test_galore_experimental_refresh_preserves_shapes_and_records_provenance(
+    policy, projection, profile, deviation, version
+):
     plan = tiny_plan()
     bundle = axft.galore_adamw_from_plan(
         plan,
@@ -164,7 +179,8 @@ def test_galore_transport_refresh_is_experimental_and_preserves_shapes():
             rank=1,
             min_matrix_size=1,
             update_interval=1,
-            state_on_basis_refresh="transport",
+            state_on_basis_refresh=policy,
+            projection=projection,
         ),
         total_steps=10,
         schedule="constant",
@@ -187,20 +203,16 @@ def test_galore_transport_refresh_is_experimental_and_preserves_shapes():
     )
     _, state = bundle.update(second_grads, state, plan.trainable)
     projected_states = [leaf for leaf in _galore_leaf_states(state) if leaf.projected]
-    manifest = bundle.manifest()
+    manifest = bundle.manifest()["method_config"]
 
     assert tuple(leaf.mu.shape for leaf in projected_states) == first_shapes
     assert all(jnp.all(leaf.nu >= 0.0) for leaf in projected_states)
-    assert manifest["method_config"]["state_on_basis_refresh"] == "transport"
-    assert (
-        manifest["method_config"]["state_transport_profile"]
-        == "experimental_basis_overlap"
-    )
-    assert manifest["method_config"]["reference_validated"] is False
-    assert (
-        "basis_transport_experimental_not_reference_validated"
-        in manifest["method_config"]["known_deviations"]
-    )
+    assert manifest["state_on_basis_refresh"] == policy
+    assert manifest["state_transport_profile"] == profile
+    assert manifest["update_equation_version"] == version
+    assert manifest["profile_fidelity"] == "experimental"
+    assert manifest["reference_validated"] is False
+    assert deviation in manifest["known_deviations"]
     assert any("experimental" in warning for warning in bundle.report.warnings)
 
 
@@ -292,104 +304,11 @@ def test_galore_sharded_refresh_reports_device_communication_without_host_opt_in
     )
 
 
-@pytest.mark.parametrize("weight_decay", [0.1, lambda count: jnp.asarray(0.0)])
-def test_galore_requires_params_for_configured_weight_decay(weight_decay):
-    params = {"w": jnp.ones((2, 2), dtype=jnp.float32)}
-    grads = jax.tree.map(jnp.ones_like, params)
-    tx = galore_adamw(
-        learning_rate=0.1,
-        rank=1,
-        min_matrix_size=1,
-        weight_decay=weight_decay,
-    )
-
-    with pytest.raises(ValueError, match=r"params.*galore_adamw"):
-        tx.update(grads, tx.init(params))
-
-
-def test_galore_static_zero_weight_decay_allows_missing_params():
-    params = {"w": jnp.ones((2, 2), dtype=jnp.float32)}
-    grads = jax.tree.map(jnp.ones_like, params)
-    tx = galore_adamw(
-        learning_rate=0.1,
-        rank=1,
-        min_matrix_size=1,
-        weight_decay=0.0,
-    )
-
-    updates, _ = tx.update(grads, tx.init(params))
-
-    assert updates["w"].shape == params["w"].shape
-
-
-def test_galore_zero_gradient_decay_uses_params_for_all_leaf_paths():
-    params = {
-        "w": jnp.full((2, 2), 2.0, dtype=jnp.float32),
-        "b": jnp.full((2,), 3.0, dtype=jnp.float32),
-    }
-    grads = jax.tree.map(jnp.zeros_like, params)
-    tx = galore_adamw(
-        learning_rate=0.1,
-        rank=1,
-        min_matrix_size=1,
-        weight_decay=0.2,
-    )
-
-    updates, _ = tx.update(grads, tx.init(params), params)
-
-    assert jax.tree.all(
-        jax.tree.map(
-            lambda update, param: jnp.allclose(update, -0.02 * param),
-            updates,
-            params,
-        )
-    )
-
-
-def test_galore_weight_decay_mask_skips_unselected_leaves():
-    params = {
-        "w": jnp.full((2, 2), 2.0, dtype=jnp.float32),
-        "b": jnp.full((2,), 3.0, dtype=jnp.float32),
-    }
-    grads = jax.tree.map(jnp.zeros_like, params)
-    tx = galore_adamw(
-        learning_rate=0.1,
-        rank=1,
-        min_matrix_size=1,
-        weight_decay=0.2,
-        weight_decay_mask=lambda tree: {"w": True, "b": False},
-    )
-    state = tx.init(params)
-
-    updates, _ = tx.update(grads, state, params)
-    jit_updates, _ = jax.jit(tx.update)(grads, state, params)
-
-    assert jnp.allclose(updates["w"], -0.02 * params["w"])
-    assert jnp.array_equal(updates["b"], jnp.zeros_like(params["b"]))
-    assert jax.tree.all(jax.tree.map(jnp.array_equal, updates, jit_updates))
-
-
-def test_galore_scheduled_weight_decay_matches_eager_under_jit():
-    params = {
-        "w": jnp.ones((2, 2), dtype=jnp.float32),
-        "b": jnp.ones((2,), dtype=jnp.float32),
-    }
-    grads = jax.tree.map(jnp.ones_like, params)
-    schedule = lambda count: jnp.where(count == 0, 0.1, 0.0)
-    tx = galore_adamw(
-        learning_rate=0.1,
-        rank=1,
-        min_matrix_size=1,
-        weight_decay=schedule,
-    )
-    eager_state = tx.init(params)
-    jit_state = tx.init(params)
-    jit_update = jax.jit(tx.update)
-
-    for _ in range(2):
-        eager_updates, eager_state = tx.update(grads, eager_state, params)
-        jit_updates, jit_state = jit_update(grads, jit_state, params)
-        assert jax.tree.all(jax.tree.map(jnp.allclose, eager_updates, jit_updates))
+def test_galore_rejects_incompatible_projection_storage_and_nonintegral_ranks():
+    with pytest.raises(ValueError, match="basis_dtype"):
+        axft.GaLoreConfig(rank=1, basis_dtype=jnp.int8)
+    with pytest.raises(ValueError, match="rank"):
+        axft.GaLoreConfig(rank={"kernel": 1.5})  # type: ignore[arg-type]
 
 
 def _bf16_gradients(trainable, seed=0):

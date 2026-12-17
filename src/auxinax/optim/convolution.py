@@ -14,6 +14,8 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 
+from auxinax.utils import _map_with_keys
+
 from ._tensor_factors import auto_partition_matrix_update
 
 
@@ -156,12 +158,6 @@ def grouped_convolution(
     if layout.mode != "flatten":
         raise ValueError("grouped_convolution requires a flatten layout.")
 
-    def map_groups(fn, *args):
-        # RBG generates a vmapped batch from the first key. Keep each group's stream independent.
-        if str(jax.random.key_impl(key)) in ("rbg", "unsafe_rbg"):
-            return jax.lax.map(lambda inputs: fn(*inputs), args)
-        return jax.vmap(fn)(*args)
-
     def init(params):
         keys = jax.random.split(key, layout.groups)
         matrices = jax.tree.map(layout.matrices, params)
@@ -183,14 +179,14 @@ def grouped_convolution(
                     )
 
                 matrices = jax.tree.map(replicate_groups, matrices)
-        return map_groups(lambda k, p: factory(k).init(p), keys, matrices)
+        return _map_with_keys(lambda k, p: factory(k).init(p), keys, matrices)
 
     @auto_partition_matrix_update
     def update(updates, state, params=None):
         keys = jax.random.split(key, layout.groups)
         matrices = jax.tree.map(layout.matrices, updates)
         p = jax.tree.map(layout.matrices, params)
-        deltas, state = map_groups(
+        deltas, state = _map_with_keys(
             lambda k, g, s, w: factory(k).update(g, s, w), keys, matrices, state, p
         )
         return jax.tree.map(

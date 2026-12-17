@@ -19,6 +19,12 @@ from auxinax.optim.galore import galore_adamw
 from tests.finetune.helpers import TinyGroup, TinyPlan
 
 
+def _payload(value):
+    if jax.dtypes.issubdtype(value.dtype, jax.dtypes.prng_key):
+        return jax.random.key_data(value)
+    return value
+
+
 def _trace(name):
     return json.loads(
         (Path(__file__).parent / "reference" / f"{name}.json").read_text()
@@ -67,6 +73,71 @@ def test_muon_matrix_updates_match_optax_on_wide_and_tall_weights():
                 deltas[name], expected[name], rtol=2e-5, atol=1e-7
             )
         params = ax.apply_updates(params, deltas, stochastic=False)
+
+
+def test_trasmuon_tracks_reference_energy_and_averages_past_clips():
+    trace = _trace("trasmuon")
+    lrs = jnp.array([step["lr"] for step in trace["steps"]], jnp.float32)
+    tx = ax.trasmuon(learning_rate=lambda count: lrs[count])
+    weights = jnp.zeros((3, 8), jnp.float32)
+    state = tx.init(weights)
+    with jax.default_matmul_precision("highest"):
+        update = jax.jit(tx.update)
+        for step in trace["steps"]:
+            delta, state = update(
+                jnp.asarray(step["gradient"], jnp.float32), state, weights
+            )
+            weights = ax.apply_updates(weights, delta, stochastic=False)
+            stats = state.inner_states["trasmuon"].inner_state[0]
+            clip = 0.7 * stats.clip_ema + 0.3 * stats.clip_average
+            np.testing.assert_allclose(clip.ravel(), step["clip"], atol=3e-7)
+            np.testing.assert_allclose(
+                3 * stats.energy_rms**2, step["energy"], rtol=2e-6
+            )
+
+    # The authors' Newton-Schulz path runs in BF16. Also compare with
+    # their identical equations using Auxinax's FP32 working precision.
+    ref = np.asarray(trace["final"])
+    assert np.linalg.norm(np.asarray(weights) - ref) / np.linalg.norm(ref) < 0.012
+    np.testing.assert_allclose(
+        np.asarray(weights), trace["fp32_final"], rtol=2e-5, atol=4e-7
+    )
+
+
+@pytest.mark.parametrize("mode", ["Q0.5EQ1.5", "EQ", "QUAD"])
+def test_kron_whitening_matches_upstream_through_momentum_and_refits(mode):
+    trace = _trace("kron")
+    expected = trace[mode]
+    # KronWhiten fits the squeezed tensor but updates the original parameter.
+    shape = (1, 3, 1, 3)
+    weights = jnp.asarray(trace["initial"], jnp.float32).reshape(shape)
+    tx = ax.kron(
+        0.05,
+        b1=0.75,
+        damping=0.05,
+        grad_clip_max_amps=(0.65, 1.0),
+        preconditioner_update_probability=1.0,
+        preconditioner_mode=mode,
+        update_preconditioner_first=mode != "EQ",
+        whiten_grad=mode != "QUAD",
+        precond_update_precision="highest",
+        precond_grads_precision="highest",
+        key=jax.random.key(42, impl="threefry2x32"),
+    )
+    state = tx.init(weights)
+    step = jax.jit(tx.update)
+    for grad, target in zip(trace["gradients"], expected["params"], strict=True):
+        delta, state = step(
+            jnp.asarray(grad, jnp.float32).reshape(shape), state, weights
+        )
+        weights = ax.apply_updates(weights, delta, stochastic=False)
+        np.testing.assert_allclose(weights.squeeze(), target, rtol=2e-5, atol=1e-6)
+    fitted = state[0]
+    np.testing.assert_allclose(
+        fitted.Qs_preconditioners, expected["factors"], rtol=2e-5, atol=2e-6
+    )
+    np.testing.assert_allclose(fitted.Ls_lipschitz, expected["lipschitz"], rtol=2e-5)
+    np.testing.assert_allclose(fitted.mu.squeeze(), trace["momentum"], atol=2e-7)
 
 
 @pytest.mark.parametrize(
@@ -234,6 +305,37 @@ def test_adapter_optimizer_releases_unrelated_frozen_weights_and_keeps_small_del
     np.testing.assert_array_equal(low["b"], wide["b"])
 
 
+def test_lora_pro_decays_the_adapter_product_once_and_preserves_tiny_updates():
+    plan = adapter_plan(
+        jnp.eye(2), jnp.array([[2.0, 0.5], [1.0, -1.0]]), freeze_a=False
+    )
+    method = ft.LoRAProConfig((ft.AdapterPair("a", "b", 2.0),))
+    params = plan.trainable
+    zero = jax.tree.map(jnp.zeros_like, params)
+    for decay in (0.25, 1e-8):
+        bundle = ft.compile_optimizer(
+            plan,
+            method=method,
+            optimizer=ft.OptimizerConfig(base_lr=0.5, weight_decay=decay),
+        )
+        delta, _ = jax.jit(bundle.update)(zero, bundle.init(params), params)
+        shrink = np.sqrt(1 - 0.5 * decay) - 1
+        for key in ("a", "b"):
+            np.testing.assert_allclose(
+                delta[key], params[key] * shrink, rtol=2e-6, atol=0
+            )
+        result = ax.apply_updates(params, delta, stochastic=False)
+        np.testing.assert_allclose(
+            result["b"] @ result["a"], (1 - 0.5 * decay) * params["b"], rtol=2e-6
+        )
+    with pytest.raises(ValueError, match=r"lr \* weight_decay"):
+        ft.compile_optimizer(
+            plan,
+            method=method,
+            optimizer=ft.OptimizerConfig(base_lr=0.5, weight_decay=3.0),
+        )
+
+
 def test_lora_pro_warm_start_reproduces_dense_adam_on_a_full_output_basis():
     a = jnp.array([[0.25, -0.5, 1.0], [1.0, 0.5, 0.25]])
     b = jnp.array([[2.0, 0.25], [-0.5, 1.0]])
@@ -273,6 +375,38 @@ def test_rank_one_shampoo_matches_its_only_nonzero_singular_direction(dtype):
             atol=5e-6,
             rtol=float(jnp.finfo(dtype).eps),
         )
+
+
+@pytest.mark.parametrize("method", ("soap", "scalable", "paper"))
+def test_tensor_statistics_keep_large_representable_grams_finite(method):
+    # A diagonal gradient makes the roots and projected Adam steps analytic.
+    # The unweighted Gram or the sum G + G.T can exceed FP32 range.
+    lr = 0.03
+    identity = np.eye(2)
+    if method == "soap":
+        grad = jnp.diag(jnp.array([6.5e19, 3.25e19], jnp.bfloat16))
+        tx = ax.soap(lr, weight_decay=0.0, precondition_frequency=1)
+        expected = (0 * identity, -lr * identity)
+    else:
+        magnitude = 1.5e19 if method == "paper" else 3.2e20
+        grad = jnp.asarray(identity * magnitude, jnp.bfloat16)
+        tx = ax.shampoo(
+            lr,
+            profile=method,
+            merge_dims=False,
+            start_preconditioning_step=0,
+            momentum=0.0,
+        )
+        if method == "paper":
+            expected = (-lr * identity, -lr * identity / np.sqrt(17))
+        else:
+            first = -lr * np.asarray(grad, dtype=np.float64)
+            expected = (first, first / 4)
+    update, state = jax.jit(tx.update), tx.init(grad)
+    for g, want in zip((grad, grad / 4), expected, strict=True):
+        delta, state = update(g, state)
+        np.testing.assert_allclose(delta, want, rtol=2e-5, atol=1e-8)
+        assert all(np.isfinite(leaf).all() for leaf in jax.tree.leaves(state))
 
 
 def test_paper_shampoo_cumulative_matrix_roots():
@@ -562,7 +696,7 @@ def test_research_state_memory_estimate_and_first_donated_update(name):
     assert sum(measured.bytes_by_addressable_device.values()) == measured.total_bytes
     grads = jax.tree.map(jnp.ones_like, plan.trainable)
     _, state = jax.jit(bundle.update, donate_argnums=(1,))(grads, state, plan.trainable)
-    assert all(np.isfinite(v).all() for v in jax.tree.leaves(state))
+    assert all(np.isfinite(_payload(v)).all() for v in jax.tree.leaves(state))
 
 
 @pytest.mark.parametrize(
@@ -633,7 +767,8 @@ def test_dense_window_matches_one_update_on_summed_gradients(method):
             jax.tree.leaves(pending.inner_opt_state),
             strict=True,
         ):
-            np.testing.assert_array_equal(actual, prev)
+            assert actual.dtype == prev.dtype
+            np.testing.assert_array_equal(_payload(actual), _payload(prev))
         delta, state, status = update(grads, pending, params, **kwargs)
         expected, ref_state = ref_update(
             jax.tree.map(lambda x: 2 * x.astype(jnp.float32), grads),
@@ -698,6 +833,43 @@ def test_adafactor_matches_optax_with_momentum_decay_and_schedule(shape):
         p = ax.apply_updates(p, u, stochastic=False)
 
 
+def test_adafactor_sparse_and_large_updates_match_fp64_rms():
+    gradients = (
+        jnp.array([[65504.0, 65504.0], [0.0, 0.0]], jnp.float16),
+        jnp.full((2, 4), 1.0e19, jnp.bfloat16),
+        jnp.diag(jnp.array([1.0e5, 1.0e-15], jnp.float32)),
+        jnp.ones(4),
+    )
+    params = (*map(jnp.ones_like, gradients[:3]), jnp.full((4,), 1.0e19))
+    tx = ax.adafactor(min_dim_size_to_factor=2)
+    delta, state = jax.jit(tx.update)(gradients, tx.init(params), params)
+    for grad, param, step in zip(gradients, params, delta, strict=True):
+        g = np.asarray(grad, dtype=np.float64)
+        p = np.asarray(param, dtype=np.float64)
+        moment = g**2 + 1e-30
+        if g.ndim == 2:
+            row, col = moment.mean(axis=1), moment.mean(axis=0)
+            moment = np.outer(row, col) / row.mean()
+        u = g / np.sqrt(moment)
+        u /= max(1.0, np.sqrt(np.mean(u**2)))
+        np.testing.assert_allclose(step, -0.01 * np.sqrt(np.mean(p**2)) * u, rtol=2e-6)
+    for leaf in jax.tree.leaves(state):
+        assert jnp.all(jnp.isfinite(leaf))
+
+
+def test_adafactor_retains_the_epsilon_floor_between_zero_updates():
+    eps = float(jnp.finfo(jnp.float32).tiny)
+    tx = ax.adafactor(min_dim_size_to_factor=2, eps=eps)
+    params = (jnp.zeros((2, 2)), jnp.zeros(2))
+    update, state = jax.jit(tx.update), tx.init(params)
+    for _ in range(2):
+        delta, state = update(params, state, params)
+        for u in delta:
+            np.testing.assert_array_equal(u, 0)
+    for moment in (state[0].v_row[0], state[0].v_col[0], state[0].v[1]):
+        np.testing.assert_array_equal(moment, eps)
+
+
 def test_asam_unit_scale_for_bias_keeps_it_in_global_norm():
     from auxinax.optim.sam import sam_perturbation
 
@@ -717,6 +889,27 @@ def test_asam_unit_scale_for_bias_keeps_it_in_global_norm():
     )
     np.testing.assert_allclose(perturb["bias"], [0.7 * scale], rtol=1e-6)
     assert perturb["frozen"] is None
+
+
+@pytest.mark.parametrize("method", ("dion", "dion2", "dion3"))
+def test_dion_preserves_large_rank_one_directions_and_l1_ordering(method):
+    # Squaring these BF16 values overflows FP32. Even the unscaled L1 scores
+    # of the three largest rows would tie at infinity.
+    matrix = np.broadcast_to(np.arange(1, 5)[:, None], (4, 128))
+    grad = jnp.asarray(matrix * 2.0**120, jnp.bfloat16)
+    options = {"power_iters": 2} if method == "dion" else {}
+    tx = getattr(ax, method)(weight_decay=0, **options)
+    delta, state = jax.jit(tx.update)(grad, tx.init(grad))
+    assert all(jnp.all(jnp.isfinite(leaf)) for leaf in jax.tree.leaves(state))
+    # Rank one is exact. The selected variants keep just the largest row.
+    expected = matrix if method == "dion" else np.where(matrix == 4, matrix, 0)
+    direction = np.asarray(delta, dtype=np.float64)
+    np.testing.assert_allclose(
+        direction / np.linalg.norm(direction),
+        -expected / np.linalg.norm(expected),
+        rtol=2e-5,
+        atol=1e-7,
+    )
 
 
 @pytest.mark.parametrize(
@@ -970,13 +1163,14 @@ def test_dion3_gram_replays_upstream_selected_weights_and_variance(shape, dtype)
         np.testing.assert_allclose(v, expected["variance"], rtol=0.06, atol=1e-7)
 
 
+@pytest.mark.parametrize("shape", [(69, 53), (1029, 65)])
 @pytest.mark.parametrize("dtype", [jnp.float16, jnp.float32])
-def test_dion_symmetric_gemm_mirrors_diagonal_and_ragged_edge_tiles(dtype):
+def test_dion_triangular_product_mirrors_diagonal_and_ragged_edge_tiles(dtype, shape):
     from auxinax.optim._dion_polar import _triangle_product
 
     rng = np.random.default_rng(42)
-    a = jnp.array(rng.normal(size=(69, 53)), dtype)
-    diag = jnp.diag(jnp.arange(69, dtype=dtype))
+    a = jnp.array(rng.normal(size=shape), dtype)
+    diag = jnp.diag(jnp.arange(shape[0], dtype=dtype))
     device = jax.devices()[0]
     is_cuda = (
         "NVIDIA" in device.device_kind
@@ -992,9 +1186,8 @@ def test_dion_symmetric_gemm_mirrors_diagonal_and_ragged_edge_tiles(dtype):
     out = compiled(a, diag)
     if is_cuda:
         assert "__gpu$xla.gpu.triton" in compiled.as_text()
-    expected = -0.3 * np.asarray(a).astype(np.float64) @ np.asarray(
-        a
-    ).T + 0.1 * np.array(diag)
+    wide = np.asarray(a, dtype=np.float64)
+    expected = -0.3 * (wide @ wide.T) + 0.1 * np.asarray(diag, dtype=np.float64)
     np.testing.assert_allclose(
         out, expected, rtol=1e-3 if dtype == jnp.float16 else 1e-5, atol=3e-5
     )

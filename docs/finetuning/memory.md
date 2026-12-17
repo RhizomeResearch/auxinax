@@ -76,13 +76,11 @@ There are two estimates, and they answer different questions:
   `OptimizerStateMemoryEstimate` with a breakdown by category, by plan group and by placement, and one row per state
   leaf. It raises `ValueError` when `plan` is not the plan the bundle was compiled from.
 
-Only plain single-step unmixed AdamW without enabled `StateQuantizationConfig` (and plain single-step unmixed Kron when
-a `preconditioner_dtype` override differs from the compiled dtype) uses the per-leaf model, and its `warnings` field
-says what the model leaves out. For every traced bundle, `optim.report.estimated_state_bytes` matches
-`estimate.total_bytes` and `measured.total_bytes`, without allocating arrays. That matters where the state is not two
-moments per parameter: Muon, Aurora and PRISM keep no second moment for their matrix leaves, Kron keeps preconditioner
-factors, and Schedule-Free keeps one more copy of the parameters. Read `warnings` every time: it is where the estimate
-states its own limits.
+Plain single-step unmixed AdamW without codecs uses a per-leaf model. Its warnings identify the excluded wrapper state.
+Kron always traces the initializer, including when you compare factor dtypes. At the configured precision and without
+optional master copies, a traced bundle's `optim.report.estimated_state_bytes` matches `estimate.total_bytes` and
+`measured.total_bytes`. The shape trace needs no device allocation for the state. It counts each wrapper, key and
+counter once. A model field named `projection` or `v` keeps the category of the optimizer slot that holds it.
 
 ## Measure an initialized state
 
@@ -97,14 +95,19 @@ print(summary.by_category)
 
 ```text
 256830 256800
-{'counter': 12, 'finite_guard': 1, 'first_moment': 128400, 'other': 9, 'rng': 8, 'second_moment': 128400}
+{'counter': 20, 'finite_guard': 2, 'first_moment': 128400, 'rng': 8, 'second_moment': 128400}
 ```
 
-`summary.bytes_by_addressable_device` maps each device to the bytes it holds, counting every replica of a replicated
-array, which is the figure to compare with a device's memory. `by_placement` splits the logical bytes into `unsharded`,
-`replicated` and `globally_sharded` ([distributed training](../distributed.md)). The measured `by_group` attributes only
-the leaves whose state path names a plan group, so it can be empty or partial; use the estimate's `by_group` for a
-per-group breakdown.
+`summary.bytes_by_addressable_device` sums JAX buffer sizes on each local device, including replicas. The total and
+breakdowns use logical array bytes, computed as element count times dtype itemsize. For example, 128 × 256 native INT4
+codes count as 32,768 logical bytes. A backend that packs them already stores 16,384 bytes of codes, so explicitly
+packing them may save no device memory. Count scales separately. Neither measure includes allocator overhead, scratch
+buffers or activations. Profile peak usage during an update before choosing a codec.
+
+`by_placement` splits the logical bytes into `unsharded`, `replicated` and `globally_sharded`
+([distributed training](../distributed.md)). In measured and traced states, `by_group` counts only leaves whose path
+names a compiled plan group. Shared counters and slots indexed by position can make the breakdown partial. The analytic
+AdamW estimate uses the plan labels directly.
 
 ## Compare optimizers
 
@@ -150,7 +153,7 @@ AdamW                  256800  256800  256830
 AdamW, BF16 moments    128400  128400  128430
 AdamW, Companded       112446  112446  112446
 AdamW, 8-bit blocks    110142  110142  110142
-Kron                   181667  181667  181667
+Kron                   181643  181643  181643
 GaLore, rank 4         144210  144210  144210
 ```
 
@@ -164,10 +167,10 @@ parameters. Three things to read from it:
 - The ranking on this toy model does not transfer. Factor and projection sizes depend on each layer's shape, so run the
   comparison on your own plan.
 
-Two keywords adjust the estimate. `preconditioner_dtype=jnp.bfloat16` prices the preconditioner factors in another dtype
-(it halves Kron's 52,900 bytes to 26,450 using the per-leaf model on plain single-step unmixed Kron bundles without
-accumulation, Flora, freeze rules, or `convolution_spec`; combining a conflicting override with those features raises
-`ValueError`). `include_master_params=True` adds a `"master_params"` category when the bundle's
+For a plain, single-step Kron bundle, `preconditioner_dtype=jnp.bfloat16` prices only the real factors in BF16. The
+trace still counts complex64 factors, momentum, bounds and wrapper state in their original dtypes. A conflicting
+override requires a single optimizer with no freeze rules, accumulation, Flora, state quantization or convolution
+routes. `include_master_params=True` adds a `"master_params"` category when the bundle's
 [precision policy](precision.md) keeps FP32 masters or 1 B/elem split `int8` residuals (`master_params="split"`); when
 it does and you leave the keyword off, `warnings` says that masters are excluded. For a measured state, pass
 `master_params=` to the summary.
@@ -333,7 +336,7 @@ Fields of the two results. Both also have `to_dict()` for logs.
 | `replicated_bytes`, `globally_sharded_bytes`, `unsharded_bytes` | yes      | yes     | The three placement totals                                                  |
 | `leaves`                                                        | yes      | yes     | One `StateLeafSummary` per state leaf                                       |
 | `warnings`                                                      | yes      | no      | What the estimate excludes or prices differently                            |
-| `bytes_by_addressable_device`                                   | no       | yes     | Physical bytes per device, replicas included                                |
+| `bytes_by_addressable_device`                                   | no       | yes     | JAX buffer bytes per local device, replicas included                        |
 
 A `StateLeafSummary` has `path`, `category`, `shape`, `dtype`, `bytes`, `group` (`None` when unknown), `storage`
 (`"array"`, `"encoded"`, `"matrix_factor"`, `"diagonal_factor"` or `"scalar_lipschitz"`), `placement` (including

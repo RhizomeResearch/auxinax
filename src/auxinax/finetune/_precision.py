@@ -25,6 +25,7 @@ from auxinax.utils import (
     _check_lignax_roles,
     _is_aux_leaf,
     _unzip_leaf_tuple_tree,
+    astype_preserving_sharding,
     with_reference_sharding,
     zeros_like_preserving_sharding,
 )
@@ -64,6 +65,26 @@ def gradient_leaf_dtype(leaf_dtype: Any, requested: Any) -> jnp.dtype:
     ):
         return jnp.dtype(leaf_dtype)
     return jnp.dtype(requested)
+
+
+@jax.jit
+def _online_mean(mean: jax.Array, value: jax.Array, count: jax.Array) -> jax.Array:
+    """Update an unrounded mean, including opposite finite values near the dtype limit."""
+    dtype = jnp.result_type(mean, value, jnp.float32)
+    mean, value = mean.astype(dtype), value.astype(dtype)
+    diff = value - mean
+    # Keep the online mean's accuracy on the ordinary path. Only the
+    # difference of two large, opposite values can overflow.
+    return jnp.where(
+        jnp.isfinite(diff), mean + diff / count, (mean - mean / count) + value / count
+    )
+
+
+def _ema_value(old: jax.Array, value: jax.Array, decay: float) -> jax.Array:
+    """Compute both weighted terms in at least FP32 before storing the average."""
+    dtype = jnp.result_type(old, value, jnp.float32)
+    result = decay * old.astype(dtype) + (1.0 - decay) * value.astype(dtype)
+    return astype_preserving_sharding(result, old.dtype, old)
 
 
 def master_leaf_dtype(leaf_dtype: Any, master_dtype: Any) -> jnp.dtype:
@@ -388,7 +409,7 @@ def split_bf16_params(
 
 
 def reconstruct_split_params(visible_params: Any, master_residuals: Any) -> Any:
-    """Reconstruct 24-bit FP32 weights on BF16 leaves with ``int8`` residuals."""
+    """Decode BF16 leaves and their ``int8`` residuals into FP32 weights."""
 
     def _reconstruct_leaf(visible: Any, residual: Any) -> Any:
         if _is_aux_leaf(visible) or residual is None:
@@ -404,15 +425,9 @@ def reconstruct_split_params(visible_params: Any, master_residuals: Any) -> Any:
 
 
 def _fold_partition_key(key: jax.Array, partition_axes: AxisName | None) -> jax.Array:
-    if partition_axes is None:
-        return key
-    axes = _axis_name_tuple(partition_axes)
-    if len(axes) == 1:
-        return jax.random.fold_in(key, jax.lax.axis_index(axes[0]))
-    folded = key
-    for ax in axes:
-        folded = jax.random.fold_in(folded, jax.lax.axis_index(ax))
-    return folded
+    for axis in _axis_name_tuple(partition_axes):
+        key = jax.random.fold_in(key, jax.lax.axis_index(axis))
+    return key
 
 
 @dataclass(frozen=True)
@@ -670,7 +685,12 @@ class _MasterStoragePolicy:
             if r is None:
                 return with_reference_sharding(p.astype(v.dtype), v), None
             hi, lo = split_bf16_int8_encode(p, stochastic=stochastic, key=k)
-            return with_reference_sharding(hi, v), with_reference_sharding(lo, r)
+            # A coupled projection can move a coordinate with zero delta.
+            keep = p == split_bf16_int8_decode(v, r)
+            return (
+                with_reference_sharding(jnp.where(keep, v, hi), v),
+                with_reference_sharding(jnp.where(keep, r, lo), r),
+            )
 
         mapped = jax.tree.map(
             _reencode_leaf,

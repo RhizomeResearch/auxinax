@@ -272,88 +272,11 @@ def test_apollo_first_update_matches_author_step_equation():
     assert jnp.allclose(updates["w"], expected, rtol=1e-5, atol=1e-6)
 
 
-@pytest.mark.parametrize("weight_decay", [0.1, lambda count: jnp.asarray(0.0)])
-def test_apollo_requires_params_for_configured_weight_decay(weight_decay):
-    params = {"w": jnp.ones((2, 2), dtype=jnp.float32)}
-    grads = jax.tree.map(jnp.ones_like, params)
-    tx = apollo_adamw(learning_rate=0.1, rank=1, weight_decay=weight_decay)
-
-    with pytest.raises(ValueError, match=r"params.*apollo_adamw"):
-        tx.update(grads, tx.init(params))
-
-
-def test_apollo_static_zero_weight_decay_allows_missing_params():
-    params = {"w": jnp.ones((2, 2), dtype=jnp.float32)}
-    grads = jax.tree.map(jnp.ones_like, params)
-    tx = apollo_adamw(learning_rate=0.1, rank=1, weight_decay=0.0)
-
-    updates, _ = tx.update(grads, tx.init(params))
-
-    assert updates["w"].shape == params["w"].shape
-
-
-def test_apollo_zero_gradient_decay_uses_params_for_all_leaf_paths():
-    params = {
-        "w": jnp.full((2, 2), 2.0, dtype=jnp.float32),
-        "b": jnp.full((2,), 3.0, dtype=jnp.float32),
-    }
-    grads = jax.tree.map(jnp.zeros_like, params)
-    tx = apollo_adamw(learning_rate=0.1, rank=1, weight_decay=0.2)
-
-    updates, _ = tx.update(grads, tx.init(params), params)
-
-    assert jax.tree.all(
-        jax.tree.map(
-            lambda update, param: jnp.allclose(update, -0.02 * param),
-            updates,
-            params,
-        )
-    )
-
-
-def test_apollo_weight_decay_mask_skips_unselected_leaves():
-    params = {
-        "w": jnp.full((2, 2), 2.0, dtype=jnp.float32),
-        "b": jnp.full((2,), 3.0, dtype=jnp.float32),
-    }
-    grads = jax.tree.map(jnp.zeros_like, params)
-    tx = apollo_adamw(
-        learning_rate=0.1,
-        rank=1,
-        weight_decay=0.2,
-        weight_decay_mask=lambda tree: {"w": True, "b": False},
-    )
-    state = tx.init(params)
-
-    updates, _ = tx.update(grads, state, params)
-    jit_updates, _ = jax.jit(tx.update)(grads, state, params)
-
-    assert jnp.allclose(updates["w"], -0.02 * params["w"])
-    assert jnp.array_equal(updates["b"], jnp.zeros_like(params["b"]))
-    assert jax.tree.all(jax.tree.map(jnp.array_equal, updates, jit_updates))
-
-
-def test_apollo_scheduled_weight_decay_matches_eager_under_jit():
-    params = {
-        "w": jnp.ones((2, 2), dtype=jnp.float32),
-        "b": jnp.ones((2,), dtype=jnp.float32),
-    }
-    grads = jax.tree.map(jnp.ones_like, params)
-    schedule = lambda count: jnp.where(count == 0, 0.1, 0.0)
-    tx = apollo_adamw(
-        learning_rate=0.1,
-        rank=1,
-        disable_norm_growth_limiter=True,
-        weight_decay=schedule,
-    )
-    eager_state = tx.init(params)
-    jit_state = tx.init(params)
-    jit_update = jax.jit(tx.update)
-
-    for _ in range(2):
-        eager_updates, eager_state = tx.update(grads, eager_state, params)
-        jit_updates, jit_state = jit_update(grads, jit_state, params)
-        assert jax.tree.all(jax.tree.map(jnp.allclose, eager_updates, jit_updates))
+def test_apollo_config_rejects_unbounded_scaling():
+    with pytest.raises(ValueError, match="scale"):
+        axft.APOLLOConfig(scale=float("inf"))
+    with pytest.raises(ValueError, match="norm_growth_limiter"):
+        axft.APOLLOConfig(norm_growth_limiter=float("nan"))
 
 
 def test_apollo_updates_bf16_gradients_like_their_float32_values():

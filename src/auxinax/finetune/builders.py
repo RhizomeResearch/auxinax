@@ -16,7 +16,7 @@ from jax.sharding import NamedSharding
 from auxinax.optim.adafactor import adafactor
 from auxinax.optim.adam import adamw, scale_by_adam
 from auxinax.optim.apollo import apollo_adamw
-from auxinax.optim.aurora import aurora
+from auxinax.optim.aurora import AuroraPolarSteps, aurora
 from auxinax.optim.cautious import cautious_preconditioner
 from auxinax.optim.codecs import (
     Blockwise8Codec,
@@ -41,7 +41,7 @@ from auxinax.optim.galore import galore_adamw
 from auxinax.optim.muon import muon as auxinax_muon
 from auxinax.optim.normuon import normuon
 from auxinax.optim.prism import prism
-from auxinax.optim.psgd import kron
+from auxinax.optim.psgd import PreconditionerMode, kron
 from auxinax.optim.shampoo import shampoo
 from auxinax.optim.soap import soap
 from auxinax.schedules.schedulefree import (
@@ -353,7 +353,15 @@ def _keyed_matrix_factory(key, *, factory, options):
 
 
 def _build_research_transform(
-    plan, method, optimizer, groups, schedule, precision, key, convolution_spec=None
+    plan,
+    method,
+    optimizer,
+    groups,
+    schedule,
+    precision,
+    gradient_policy,
+    key,
+    convolution_spec=None,
 ):
     _require_optimizer_schedule_clock(schedule, optimizer.name)
     if jnp.dtype(precision.moment_dtype) != jnp.float32:
@@ -364,10 +372,33 @@ def _build_research_transform(
         )
     if any(g.optimizer not in (optimizer.name, "adamw") for g in groups):
         raise ValueError(f"{optimizer.name} requires consistent optimizer groups.")
+    paired = None
     if isinstance(method, (LoRAFAConfig, LoRAProConfig)):
-        return adapter_transform(
-            plan, method, optimizer, groups, build_schedule(schedule, peak_lr=1.0)
+        paired = adapter_transform(plan, method, optimizer, groups, schedule)
+        if not any(group.optimizer == "adamw" for group in groups):
+            return paired
+    root_key = _fresh_prng_key(key)
+    transforms = {
+        group.source_label: _adamw_for_group(
+            group,
+            build_schedule(schedule, peak_lr=group.effective_lr),
+            optimizer,
+            precision,
+            gradient_policy,
+            jax.random.fold_in(root_key, index),
         )
+        for index, group in enumerate(groups)
+        if group.optimizer == "adamw"
+    }
+    if paired is not None:
+        # A pair may span labels. Keep its update joint, then send all
+        # processed leaves through one identity mask in the AdamW partition.
+        native = next(g.source_label for g in groups if g.optimizer != "adamw")
+        labels = jax.tree.map(
+            lambda label: label if label in transforms else native, plan.labels
+        )
+        transforms[native] = optax.identity()
+        return optax.chain(paired, _multi_transform(transforms, labels))
 
     _, factory = _RESEARCH_GROUPS[type(method)]
     options = asdict(method)
@@ -375,22 +406,11 @@ def _build_research_transform(
         options.update(b1=optimizer.b1, b2=optimizer.b2, eps=optimizer.eps)
     if isinstance(method, (DionConfig, Dion2Config, Dion3Config)):
         options.update(adam_b1=optimizer.b1, adam_b2=optimizer.b2, eps=optimizer.eps)
-    root_key = _fresh_prng_key(key)
-    transforms = {}
     for index, group in enumerate(groups):
+        if group.optimizer == "adamw":
+            continue
         lr = build_schedule(schedule, peak_lr=group.effective_lr)
         group_key = jax.random.fold_in(root_key, index)
-        if group.optimizer == "adamw":
-            transforms[group.source_label] = adamw(
-                learning_rate=lr,
-                b1=optimizer.b1,
-                b2=optimizer.b2,
-                eps=optimizer.eps,
-                mu_dtype=jnp.float32,
-                weight_decay=group.weight_decay_value,
-                key=group_key,
-            )
-            continue
         group_options = (
             {**options, "key": group_key} if isinstance(method, DionConfig) else options
         )
@@ -752,6 +772,10 @@ def compile_optimizer(
             schedule_free_plus=method.schedule_free_plus,
         )
         method_config["config"].update(asdict(method))
+        if any(group.optimizer == "adamw" for group in compiled_groups):
+            # The resolved optimizer b1 can be zero even when plain AdamW
+            # groups retain the recipe's first moment.
+            method_config["adam_b1"] = sf_adam_b1
     elif isinstance(
         method, (MuonConfig, NorMuonConfig, AuroraConfig, PrismConfig, KronConfig)
     ):
@@ -843,6 +867,7 @@ def compile_optimizer(
             compiled_groups,
             schedule,
             precision,
+            gradient_policy,
             key,
             convolution_spec,
         )
@@ -1574,7 +1599,7 @@ def hybrid_aurora_adam_from_plan(
     adam_b1: float = 0.9,
     adam_b2: float = 0.999,
     adam_eps: float = 1e-8,
-    polar_ns_iters: int = 12,
+    polar_ns_iters: AuroraPolarSteps = "cans12",
     key: jax.Array | None = None,
     precision: PrecisionConfig | None = None,
     state_quantization: StateQuantizationConfig | None = None,
@@ -1679,6 +1704,7 @@ def hybrid_kron_adam_from_plan(
     swa: SWAConfig | None = None,
     b1: float = 0.9,
     preconditioner_update_probability: float = 1.0,
+    preconditioner_mode: str | PreconditionerMode = PreconditionerMode.Q0P5EQ1P5,
     key: jax.Array | None = None,
     precision: PrecisionConfig | None = None,
     state_quantization: StateQuantizationConfig | None = None,
@@ -1687,6 +1713,7 @@ def hybrid_kron_adam_from_plan(
 
     ``preconditioner_dtype`` is shorthand for ``precision.preconditioner_dtype``.
     Kron stores preconditioner factors in float32 by default.
+    ``preconditioner_mode`` selects the same update as standalone ``kron``.
     """
 
     resolved = _resolve_builder_precision(precision, moment_dtype=moment_dtype)
@@ -1699,13 +1726,13 @@ def hybrid_kron_adam_from_plan(
                 "pass only one."
             )
         resolved = replace(resolved, preconditioner_dtype=preconditioner_dtype)
-    elif precision is not None:
-        preconditioner_dtype = precision.preconditioner_dtype
     return _hybrid_optimizer_from_plan(
         plan,
         optimizer_name="kron_adam",
         method=KronConfig(
-            beta=b1, preconditioner_update_probability=preconditioner_update_probability
+            beta=b1,
+            preconditioner_update_probability=preconditioner_update_probability,
+            preconditioner_mode=preconditioner_mode,
         ),
         total_steps=total_steps,
         base_lr=base_lr,
@@ -1875,22 +1902,6 @@ def _group_moment_storage(
             )
         return jnp.dtype(jnp.float32)
     return jnp.dtype(precision.moment_dtype)
-
-
-def _leaf_storage_for_group(
-    group: CompiledGroup,
-    *,
-    precision: PrecisionConfig,
-    state_quantization: StateQuantizationConfig,
-    codec: StateCodec | None,
-) -> Any:
-    if group_forces_fp32_moments(group):
-        return jnp.dtype(jnp.float32)
-    if state_quantization.enabled and codec is not None:
-        if quantize_group_state(group, state_quantization):
-            return codec
-        return jnp.dtype(jnp.float32)
-    return None
 
 
 def _build_codec_leaf_plans_and_warnings(
@@ -2256,6 +2267,20 @@ def _build_grouped_schedule_free_transform(
         group.source_label: (group.optimizer == "schedule_free_adam")
         for group in groups
     }
+    if sf_b1_anneal_steps > 0 and sf_b1_max not in (None, sf_b1):
+        # A frozen y and z must keep their interpolation coefficient for x
+        # to stay fixed. All participating groups share that scalar in state.
+        end = sf_b1_anneal_steps + 1
+        horizons = {
+            end if g.freeze_after_steps is None else min(g.freeze_after_steps, end)
+            for g in groups
+            if g.leaf_count and sf_by_label[g.source_label]
+        }
+        if len(horizons) > 1:
+            raise ValueError(
+                "Schedule-Free groups need the same freeze horizon during "
+                "sf_b1 annealing. Freeze them together or after annealing."
+            )
     averaging_mask = jax.tree.map(
         lambda label: None if label is None else sf_by_label[str(label)],
         labels,
@@ -2513,26 +2538,19 @@ def _build_factorized_adamw_transform(
         for group in groups
     }
     weight_decays = {group.source_label: group.weight_decay_value for group in groups}
-    groups_by_label = {group.source_label: group for group in groups}
     needs_leaf_storage = state_quantization.enabled or (
         jnp.dtype(precision.moment_dtype) != jnp.dtype(jnp.float32)
         and any(group_forces_fp32_moments(group) for group in groups)
     )
     if needs_leaf_storage:
-        codec = (
-            state_quantization.resolved_codec() if state_quantization.enabled else None
-        )
+        storage = {
+            group.source_label: _group_moment_storage(
+                group, precision, state_quantization
+            )
+            for group in groups
+        }
         leaf_storage = jax.tree.map(
-            lambda label: (
-                None
-                if label is None
-                else _leaf_storage_for_group(
-                    groups_by_label[str(label)],
-                    precision=precision,
-                    state_quantization=state_quantization,
-                    codec=codec,
-                )
-            ),
+            lambda label: None if label is None else storage[str(label)],
             labels,
             is_leaf=lambda x: x is None,
         )
@@ -2651,7 +2669,7 @@ def _build_grouped_transform(
     group_freeze_steps: Mapping[str, int] | None = None,
     flora_exclude_mask: Any | None = None,
 ) -> optax.GradientTransformation:
-    if _can_use_factorized_adamw(groups, optimizer, precision, state_quantization):
+    if _can_use_factorized_adamw(groups, optimizer):
         return _build_factorized_adamw_transform(
             labels=labels,
             groups=groups,
@@ -2675,8 +2693,6 @@ def _build_grouped_transform(
             peak_lr=group.effective_lr,
             total_steps=schedule.total_steps,
         )
-        if group.optimizer == "adamw8" and not state_quantization.enabled:
-            raise ValueError("adamw8 groups require StateQuantizationConfig.enabled.")
         transforms[group.source_label] = _adamw_for_group(
             group,
             lr_schedule,
@@ -2907,12 +2923,13 @@ def _hybrid_profile_warnings(family: str) -> tuple[str, ...]:
     if family == "kron":
         return (
             (
-                "Kron/PSGD builder is experimental until validated against public "
-                "PSGD/Kron references."
+                "Kron/PSGD remains experimental for pretrained fine-tuning. "
+                "The whitening updates match a five-step FP32 PyTorch replay "
+                "with shared random draws."
             ),
             (
-                "kron_adam uses Auxinax's PSGD Kron transform for each routed "
-                "group; the transform does not include an internal Adam fallback."
+                "kron_adam applies PSGD to every leaf in each Kron group. "
+                "Select AdamW groups explicitly because Kron has no internal Adam fallback."
             ),
         )
     return ()
@@ -2994,12 +3011,10 @@ def _hybrid_method_config(
             "fallback_optimizer": None,
             "matrix_eligibility": "caller_routed_group_leaves",
             "paper_profile": False,
-            "known_deviations": (
-                "reference_parity_fixture_pending",
-                "no_internal_adam_fallback_in_kron_transform",
-            ),
+            "known_deviations": ("no_internal_adam_fallback_in_kron_transform",),
             "profile_fidelity": "experimental",
             "reference_validated": False,
+            "reference_validation": "cpu_fp32_kronwhiten_shared_draws",
         }
     return {"method": family}
 
@@ -3108,10 +3123,7 @@ def _state_policies(
 def _can_use_factorized_adamw(
     groups: tuple[CompiledGroup, ...],
     optimizer: OptimizerConfig,
-    precision: PrecisionConfig,
-    state_quantization: StateQuantizationConfig,
 ) -> bool:
-    del precision
     return (
         bool(groups)
         and optimizer.name in ("adamw", "adamw8")
@@ -3188,13 +3200,20 @@ def _galore_profile_warnings(galore: GaLoreConfig) -> tuple[str, ...]:
     warnings = []
     if galore.projection == "auto":
         warnings.append(
-            "GaLore projection='auto' uses Auxinax's memory-minimizing "
-            "orientation policy, not the public GaLore std projection profile."
+            "GaLore projection='auto' projects the longer side to minimize the "
+            "moment count. Total bytes depend on the basis and moment dtypes. "
+            "Use projection='std' for the authors' orientation."
         )
     if galore.state_on_basis_refresh == "transport":
         warnings.append(
             "GaLore basis-aware projected-state transport is experimental and not "
             "reference-validated."
+        )
+    elif galore.state_on_basis_refresh == "reset":
+        warnings.append(
+            "GaLore state_on_basis_refresh='reset' is experimental. Each basis "
+            "change restarts projected moments and their bias correction. The "
+            "learning-rate schedule and dense fallback keep their global clocks."
         )
     return tuple(warnings)
 
@@ -3206,10 +3225,10 @@ def _galore_method_config(
     refresh_communication_bytes: int,
 ) -> dict[str, Any]:
     rank = dict(galore.rank) if isinstance(galore.rank, Mapping) else int(galore.rank)
-    known_deviations = _galore_known_deviations(galore)
+    refresh = galore.state_on_basis_refresh
     return {
         "method": "galore",
-        "update_equation_version": 2,
+        "update_equation_version": 3 if refresh == "reset" else 2,
         "rank": rank,
         "update_interval": galore.update_interval,
         "scale": galore.scale,
@@ -3221,14 +3240,16 @@ def _galore_method_config(
         "canonicalize_basis": galore.canonicalize_basis,
         "allow_gathered_svd": galore.allow_gathered_svd,
         "basis_dtype": jnp.dtype(galore.basis_dtype).name,
-        "state_on_basis_refresh": galore.state_on_basis_refresh,
+        "state_on_basis_refresh": refresh,
         "state_transport_profile": (
-            "experimental_basis_overlap"
-            if galore.state_on_basis_refresh == "transport"
-            else galore.state_on_basis_refresh
+            "experimental_basis_overlap" if refresh == "transport" else refresh
         ),
-        "known_deviations": known_deviations,
-        "profile_fidelity": "safe_default" if known_deviations else "experimental",
+        "known_deviations": _galore_known_deviations(galore),
+        "profile_fidelity": (
+            "safe_default"
+            if galore.projection == "auto" and refresh == "reuse_coordinates"
+            else "experimental"
+        ),
         "reference_validated": False,
         "min_matrix_size": galore.min_matrix_size,
         "basis_refresh_communication_bytes": refresh_communication_bytes,
@@ -3255,6 +3276,8 @@ def _galore_known_deviations(galore: GaLoreConfig) -> tuple[str, ...]:
         deviations.append("projection_auto_uses_memory_min_orientation_not_galore_std")
     if galore.state_on_basis_refresh == "transport":
         deviations.append("basis_transport_experimental_not_reference_validated")
+    elif galore.state_on_basis_refresh == "reset":
+        deviations.append("basis_reset_restarts_projected_bias_correction")
     return tuple(deviations)
 
 

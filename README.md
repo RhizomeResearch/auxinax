@@ -46,14 +46,17 @@ them.
 
 ## Installation
 
+For Auxinax 3.0 before publication, use the [source installation](docs/getting-started.md#installation), including
+matching sibling checkouts for joint training. After publication, install the matching major release.
+
 ```bash
-pip install auxinax
+pip install "auxinax>=3,<4"
 ```
 
-Auxinax requires Python 3.12+, JAX 0.11.1+ and Optax `>=0.2.8,<0.3.0`. Helpers that read layer types from an Equinox
-model need the optional extra: `pip install "auxinax[equinox]"`.
+Auxinax requires Python 3.12+, JAX 0.11.2+ and Optax `>=0.2.8,<0.3.0`. Helpers that read layer types from an Equinox
+model need the optional extra: `pip install "auxinax[equinox]>=3,<4"`.
 
-To fine-tune Meristax models, install Meristax 3.x next to Auxinax: `pip install auxinax "meristax>=3,<4"`.
+To fine-tune Meristax models, install Meristax 3.x next to Auxinax: `pip install "auxinax>=3,<4" "meristax>=3,<4"`.
 
 ## Quickstart
 
@@ -220,7 +223,8 @@ Every Python example in this README and in the guides runs as part of the test s
 
 ## Contributing
 
-Run the checks CI runs before opening a change:
+Before Lignax and Meristax are published, [build their wheels](docs/release-checklist.md#candidate-wheels) from matching
+checkouts and export `UV_FIND_LINKS` before the first `uv sync` or `uv run`. Then run the same checks as CI.
 
 ```bash
 uv run ruff check . && uv run ruff format --check . && uv run ty check

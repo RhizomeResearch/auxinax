@@ -38,13 +38,14 @@ third-party dependencies to Auxinax's base import path.
   `LignaxQSpecCodec` methods and raises `ImportError` with installation guidance when absent.
 - `LignaxQSpecCodec` spec validation, init, and non-finite contracts (`[lignax.py:LignaxQSpecCodec]`): Remains hashable
   as a frozen dataclass (marking cached `to_dict()` representations `hash=False`/`compare=False`), eagerly rejects
-  `Fixed` and `Learned` range estimators (`ValueError`) and specs lacking JSON-serializable `to_dict()`, emits a
-  stateless `UserWarning` whenever `nu_spec is None` and `mu_spec` uses a signed format, checks `forbidden_axes` and
-  shape divisibility via `lignax.spec.compute_blocked_view` (falling back cleanly to `resolved_fallback_dtype`),
-  initializes exact step-0 zeros (using `zero_code=7` for `NF4` with zeroed trailing pad lanes when `packed=True` and
-  `pad_last > 0`, and unit `0x7F` bits for `float8_e8m0fnu` scales), clamps finite `nu` values to `>= 0` while
-  preserving non-finite sentinels, poisons per-group scales (`NaN` / `0xFF` on E8M0) whenever any input element in a
-  group is non-finite, reshards halo/packed/codebook buffers safely under `AxisType.Explicit` meshes
+  `Fixed` and `Learned` range estimators (`ValueError`), moment codebooks lacking an exact zero, multi-axis flattened
+  rows (`encoding.row_ndim != 1`) and specs lacking JSON-serializable `to_dict()`, emits a stateless `UserWarning`
+  whenever `nu_spec is None` and `mu_spec` uses a signed format, checks `forbidden_axes` and shape divisibility via
+  `lignax.spec.compute_blocked_view` (falling back cleanly to `resolved_fallback_dtype`), returns independent
+  descriptors from `to_dict()`, initializes exact step-0 zeros (using `zero_code=7` for `NF4` with zeroed trailing pad
+  lanes when `packed=True` and `pad_last > 0`, and unit `0x7F` bits for `float8_e8m0fnu` scales), clamps finite `nu`
+  values to `>= 0` while preserving non-finite sentinels, poisons per-group scales (`NaN` / `0xFF` on E8M0) whenever any
+  input element in a group is non-finite, reshards halo/packed/codebook buffers safely under `AxisType.Explicit` meshes
   (`_reshard_for_lignax_explicit`), and packs flat `(values, scale[, zero_point][, global_scale])` arrays into
   `EncodedStateLeaf` with sharding preserved via `_scale_sharding_like`.
 - Structural plan validation (`[meristax.py:_validate_meristax_like_plan]`): Plans passed to the adapters must expose

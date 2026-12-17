@@ -9,7 +9,7 @@ import pytest
 import auxinax.finetune as axft
 from auxinax import Blockwise8Codec
 
-from .helpers import large_plan, leaf_estimation_plan, tiny_plan
+from .helpers import TinyGroup, TinyPlan, large_plan, leaf_estimation_plan, tiny_plan
 
 
 def test_state_paths_keep_encoded_leaves_atomic_and_ignore_masked_nodes():
@@ -55,6 +55,9 @@ def test_state_memory_summary_measures_adamw_state_categories():
     assert summary.total_bytes >= bundle.report.estimated_state_bytes
     assert summary.by_category["first_moment"] == 14 * 4
     assert summary.by_category["second_moment"] == 14 * 4
+    # Adam age, LR schedule and two nonfinite counters. Both guard flags are bools.
+    assert summary.by_category["counter"] == 4 * 4
+    assert summary.by_category["finite_guard"] == 2
     assert summary.preconditioner_bytes == 0
     assert sum(summary.by_placement.values()) == summary.total_bytes
     assert (
@@ -146,6 +149,34 @@ def test_state_memory_summary_accounts_for_blockwise_int8_state():
     )
 
 
+@pytest.mark.parametrize(
+    ("method", "first", "second", "factors"),
+    [
+        (None, 32, 32, 0),
+        (axft.KronConfig(), 32, 0, 64),
+        (axft.APOLLOConfig(rank=1), 16, 16, 16),
+        (axft.DionConfig(rank_fraction=0.5), 32, 0, 16),
+    ],
+)
+def test_model_fields_do_not_change_state_categories(method, first, second, factors):
+    class Layer(NamedTuple):
+        projection: Any
+        v: Any
+
+    plan = TinyPlan(
+        trainable=Layer(jnp.ones((2, 2)), jnp.ones((2, 2))),
+        labels=Layer("head_decay", "head_decay"),
+        group_specs={"head_decay": TinyGroup("head_decay", "head", None, 1.0, True)},
+    )
+    bundle = axft.compile_optimizer(plan, method=method, total_steps=10)
+    estimate = axft.estimate_optimizer_state_memory(plan, bundle)
+    actual = axft.optimizer_state_memory_summary(bundle, bundle.init(plan.trainable))
+    for report in (estimate, actual):
+        assert report.by_category["first_moment"] == first
+        assert report.by_category.get("second_moment", 0) == second
+        assert report.preconditioner_bytes == factors
+
+
 def test_state_memory_summary_reports_kron_preconditioner_factors():
     plan = tiny_plan()
     bundle = axft.hybrid_kron_adam_from_plan(
@@ -225,39 +256,57 @@ def test_state_estimates_match_state_that_is_not_two_moments_per_parameter(
 
 def test_state_memory_estimate_honors_kron_preconditioner_dtype():
     plan = tiny_plan()
-    bundle = axft.hybrid_kron_adam_from_plan(
+    plan = replace(
         plan,
-        total_steps=10,
-        schedule="constant",
-        clip_global_norm=None,
-        preconditioner_dtype=jnp.bfloat16,
-        preconditioner_update_probability=1.0,
+        trainable={**plan.trainable, "head": {"w": jnp.ones((2, 1), jnp.complex64)}},
     )
 
+    def build(dtype):
+        return axft.hybrid_kron_adam_from_plan(
+            plan, total_steps=10, preconditioner_dtype=dtype
+        )
+
+    bundle = build(jnp.bfloat16)
     estimate = axft.estimate_optimizer_state_memory(
-        plan,
-        bundle,
-        preconditioner_dtype=jnp.bfloat16,
+        plan, bundle, preconditioner_dtype=jnp.bfloat16
     )
     measured = axft.optimizer_state_memory_summary(bundle, bundle.init(plan.trainable))
-
+    assert estimate == axft.estimate_optimizer_state_memory(plan, bundle)
     assert estimate.preconditioner_bytes == measured.preconditioner_bytes
-    assert {factor.dtype for factor in estimate.preconditioner_factors} == {"bfloat16"}
+    assert {factor.dtype for factor in estimate.preconditioner_factors} == {
+        "bfloat16",
+        "complex64",
+    }
 
-    # Analytic override works on plain single-step kron_adam when conflicting dtype is passed,
-    # and raises ValueError on mixed/frozen/Flora kron_adam bundles.
     hypothetical = axft.estimate_optimizer_state_memory(
         plan, bundle, preconditioner_dtype=jnp.float32
     )
+    target = build(jnp.float32)
+    state = target.init(plan.trainable)
+    actual = axft.optimizer_state_memory_summary(target, state)
+    assert hypothetical.total_bytes == sum(
+        leaf.size * leaf.dtype.itemsize for leaf in jax.tree.leaves(state)
+    )
+    assert hypothetical.by_category == actual.by_category
+    assert hypothetical.by_group == actual.by_group
+    assert hypothetical.warnings == ()
     assert {factor.dtype for factor in hypothetical.preconditioner_factors} == {
-        "float32"
+        "float32",
+        "complex64",
     }
+
+
+def test_state_memory_estimate_rejects_unsupported_kron_overrides():
+    plan = tiny_plan()
+    bundle = axft.hybrid_kron_adam_from_plan(plan, total_steps=10)
+    with pytest.raises(ValueError, match="float32 or bfloat16"):
+        axft.estimate_optimizer_state_memory(
+            plan, bundle, preconditioner_dtype=jnp.float16
+        )
 
     frozen_bundle = axft.hybrid_kron_adam_from_plan(
         plan,
         total_steps=10,
-        schedule="constant",
-        clip_global_norm=None,
         preconditioner_dtype=jnp.bfloat16,
         group_rules=(axft.GroupRule(label="head_decay", freeze_after_steps=5),),
     )

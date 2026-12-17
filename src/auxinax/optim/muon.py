@@ -43,6 +43,7 @@ from auxinax.optim.orthogonalization import (
 )
 from auxinax.utils import (
     MomentumAccumulator,
+    _add_decayed_weights,
     _apply_weight_decay_tree,
     _fresh_prng_key,
     _has_nonzero_or_scheduled,
@@ -53,7 +54,7 @@ from auxinax.utils import (
     _require_trainable_tree,
     _resolve_mask,
     _resolve_scalar,
-    _tree_momentum_lookahead,
+    _tree_update_moment_f32,
     _validate_beta_static_scalar,
     _validate_positive_static_scalar,
 )
@@ -306,8 +307,8 @@ def scale_by_muon(
             ):
                 # Algorithm 1 shapes the uncorrected EMA lookahead.
                 x = (
-                    _tree_momentum_lookahead(
-                        m, g, beta1, momentum_accumulator=momentum_accumulator
+                    _tree_update_moment_f32(
+                        g, m, beta1, momentum_accumulator=momentum_accumulator
                     )
                     if nesterov
                     else m
@@ -459,9 +460,7 @@ def _build_unscaled_muon_branch(
             )
         )
         if _has_nonzero_or_scheduled(weight_decay):
-            components.append(
-                optax.add_decayed_weights(weight_decay, weight_decay_mask)
-            )
+            components.append(_add_decayed_weights(weight_decay, weight_decay_mask))
 
     return optax.chain(*components)
 

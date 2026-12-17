@@ -8,6 +8,8 @@ from typing import Literal
 import jax
 import jax.numpy as jnp
 
+from auxinax.utils import _scaled_array_l2_norm
+
 PolarDType = Literal["float32", "float16"]
 
 # Microsoft Dion's standard FP32 replay normalizes the input with a 1.02 safety factor.
@@ -49,7 +51,9 @@ def _triangle_product(a, bt, addend=None, *, alpha=1.0, beta=0.0, interpret=Fals
     from jax.experimental.pallas import triton as pt
 
     n, k = a.shape
-    tile, block_k = 16, 64
+    # Wider tiles reuse both inputs once enough independent tiles remain
+    # to fill the GPU. Keep a finer triangular grid for small matrices.
+    tile, block_k = (32, 32) if n >= 1024 else (16, 64)
     tiles = math.ceil(n / tile)
     precision = (
         jax.lax.DotAlgorithmPreset.TF32_TF32_F32_X3
@@ -147,8 +151,9 @@ def _symmetric_product(a, b, addend=None, *, gram=False, alpha=1.0, beta=0.0, ke
 def dion_polar(x, eps, *, use_gram, kernels, dtype):
     tall = x.shape[0] > x.shape[1]
     x = x.T if tall else x
-    scale = 1.0 if use_gram else 1.02
-    x = (x / (scale * jnp.linalg.norm(x) + eps)).astype(dtype)
+    safety = 1.0 if use_gram else 1.02
+    norm, scale = _scaled_array_l2_norm(x)
+    x = ((x * scale) / (safety * norm + eps * scale)).astype(dtype)
     sym = partial(_symmetric_product, kernels=kernels)
     coefficients = _GRAM_COEFFICIENTS if use_gram else _STANDARD_COEFFICIENTS
 

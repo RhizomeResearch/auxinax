@@ -13,10 +13,10 @@ import jax.numpy as jnp
 import jax.tree_util as jtu
 import numpy as np
 
-from auxinax.finetune import ArrayCheckpointLimits
+import auxinax.finetune as axft
 
 # Generous reader and writer bounds for small test checkpoints.
-ARRAY_LIMITS = ArrayCheckpointLimits(
+ARRAY_LIMITS = axft.ArrayCheckpointLimits(
     max_manifest_bytes=2_000_000,
     max_arrays=10_000,
     max_shards=20_000,
@@ -77,6 +77,23 @@ class TinyPlan:
 
 def _is_none_leaf(value: Any) -> bool:
     return value is None
+
+
+def precision_bundle(
+    plan: TinyPlan, precision: axft.PrecisionConfig
+) -> axft.OptimizerBundle:
+    return axft.compile_optimizer(
+        plan,
+        optimizer=axft.OptimizerConfig(
+            base_lr=1e-3,
+            weight_decay=0.0,
+            b1=0.0,
+            b2=0.0,
+        ),
+        schedule=axft.ScheduleConfig(kind="constant", total_steps=10),
+        gradient_policy=axft.GradientPolicy(clip_global_norm=None),
+        precision=precision,
+    )
 
 
 def _none_tree_like(tree: Any) -> Any:
@@ -227,13 +244,22 @@ def zeros_like_trainable(tree):
 
 
 def assert_tree_allclose(left, right):
-    for lhs, rhs in zip(jax.tree.leaves(left), jax.tree.leaves(right), strict=True):
-        np.testing.assert_allclose(lhs, rhs)
-
-
-def assert_rng_equal(left, right):
-    for name in ("forward", "sam", "stochastic_rounding", "quantization"):
-        np.testing.assert_allclose(getattr(left, name), getattr(right, name))
+    """Allow roundoff only in floating and complex state, never in keys or counters."""
+    paths, structure = jtu.tree_flatten_with_path(left)
+    leaves, expected = jax.tree.flatten(right)
+    assert structure == expected
+    for (path, lhs), rhs in zip(paths, leaves, strict=True):
+        name = jtu.keystr(path)
+        dtype = getattr(lhs, "dtype", type(lhs))
+        if jax.dtypes.issubdtype(dtype, jax.dtypes.prng_key):
+            assert lhs.dtype == rhs.dtype, name
+            lhs, rhs = jax.random.key_data(lhs), jax.random.key_data(rhs)
+        if jax.dtypes.issubdtype(dtype, jnp.inexact):
+            np.testing.assert_allclose(
+                lhs, rhs, strict=True, equal_nan=False, err_msg=name
+            )
+        else:
+            np.testing.assert_array_equal(lhs, rhs, strict=True, err_msg=name)
 
 
 def find_adam_mu(state: Any) -> dict[str, Any]:

@@ -221,7 +221,7 @@ methods.
 | Memory                        | [Memory and diagnostics](memory.md): estimates before training, 8-bit state, host offload                                              |
 | Segmentation and query models | [Query models and stateful updates](query_models.md)                                                                                   |
 | Evidence                      | [Research profiles](research_profiles.md): equations, pinned upstream code and known deviations per method                             |
-| Upgrading                     | [Compatibility and migration](compatibility.md): moving to the current APIs, resuming 2.x runs                                         |
+| Upgrading                     | [Compatibility and migration](compatibility.md): moving to the current APIs, loading weights from 2.x                                  |
 
 Runnable scripts for these workflows are in [`examples/finetuning/`](../../examples/README.md). Meristax documents the
 model side of each method (selectors, PEFT wrappers, heads, deltas) in its own fine-tuning guides.

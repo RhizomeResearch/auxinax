@@ -41,33 +41,30 @@ def test_scale_by_normuon_second_moment_shape(matrix_shape, kwargs, moment_shape
     assert jnp.all(jnp.isfinite(updates["w"]))
 
 
-def test_scale_by_normuon_preserves_muon_update_norm_by_default():
-    params = {"w": jnp.ones((4, 4), dtype=jnp.float32)}
-    grads = {"w": jnp.arange(16, dtype=jnp.float32).reshape(4, 4) + 1.0}
-    muon_tx = scale_by_normuon(
-        beta1=0.0,
-        beta2=None,
+def test_normuon_matches_row_variances_and_preserves_the_polar_norm():
+    # NorMuon Algorithm 1 puts epsilon outside the root. The small row
+    # distinguishes this from shifting the variance itself.
+    eps = 1e-4
+    tx = scale_by_normuon(
+        beta1=0,
+        beta2=0.95,
         nesterov=False,
-        ns_iters=2,
+        ns_iters=1,
+        ns_coeffs=(1.0, 0.0, 0.0),
+        eps=eps,
     )
-    normuon_tx = scale_by_normuon(
-        beta1=0.0,
-        beta2=0.0,
-        nesterov=False,
-        ns_iters=2,
-    )
-
-    muon_updates, _ = muon_tx.update(grads, muon_tx.init(params), params)
-    normuon_updates, _ = normuon_tx.update(grads, normuon_tx.init(params), params)
-    muon_updates = cast(dict[str, jax.Array], muon_updates)
-    normuon_updates = cast(dict[str, jax.Array], normuon_updates)
-
-    assert jnp.allclose(
-        jnp.linalg.norm(normuon_updates["w"]),
-        jnp.linalg.norm(muon_updates["w"]),
-        rtol=1e-5,
-        atol=1e-5,
-    )
+    params = jnp.zeros((3, 2), jnp.float32)
+    state = tx.init(params)
+    nu = 0.0
+    for factor in (1.0, -2.0, 0.5):
+        grad = np.array([[3.0, 4.0], [1e-4, 2e-5 * factor], [0.0, 0.0]])
+        polar = grad / (np.linalg.norm(grad) + eps)
+        nu = 0.95 * nu + 0.05 * np.mean(polar**2, axis=-1, keepdims=True)
+        adapted = polar / (np.sqrt(nu) + eps)
+        expected = adapted * np.linalg.norm(polar) / (np.linalg.norm(adapted) + eps)
+        actual, state = tx.update(jnp.asarray(grad, jnp.float32), state, params)
+        np.testing.assert_allclose(actual, expected, rtol=3e-6, atol=1e-8)
+        np.testing.assert_allclose(state.nu[0], nu, rtol=3e-6)
 
 
 def test_scale_by_normuon_fixed_rms_rescale():
@@ -280,7 +277,8 @@ def test_contramuon_preserves_pre_contra_update_norm():
     )
 
 
-def test_contramuon_matches_the_reference_update():
+@pytest.mark.parametrize("scale", [1.0, 2.0**78])
+def test_contramuon_matches_the_reference_update(scale):
     # modded-nanogpt PR 275: subtract contra / 2 times the momentum over its
     # largest singular value from the polar factor, then restore the polar
     # factor's Frobenius norm.
@@ -303,8 +301,9 @@ def test_contramuon_matches_the_reference_update():
         contra_power_iters=30,
     )
     params = {"w": jnp.ones((4, 3), dtype=jnp.float32)}
-    grads = {"w": jnp.asarray(grad, dtype=jnp.float32)}
-    updates, _ = tx.update(grads, tx.init(params), params)
+    grads = {"w": jnp.asarray(grad * scale, dtype=jnp.float32)}
+    with jax.default_matmul_precision("highest"):
+        updates, _ = tx.update(grads, tx.init(params), params)
     updates = cast(dict[str, jax.Array], updates)
 
     np.testing.assert_allclose(updates["w"], expected, atol=1e-4)

@@ -58,14 +58,15 @@ built around Optax schedules and `GradientTransformationExtraArgs`.
   `jnp.maximum(0.0, val)`. WSD includes count `warmup_steps` in the warmup and its positive-length decay reaches the
   requested floor at count `total_steps - 1`.
 - Schedule-Free constructor, parameter, masking, projection, and dtype contracts (`[schedulefree.py:schedule_free]`):
-  Validates `c_warmup >= 0`, `b1_anneal_steps >= 0`, `0.0 <= polyak_beta < 1.0`, and `b1 > 0.0` when `polyak=True`
-  (`ValueError`); calls `_require_trainable_tree` in `init` and rejects complex-valued PyTrees in `init` and `update`
-  via `_reject_complex_tree`; requires `params is not None` on `update`; allows `None` and `optax.MaskedNode` auxiliary
-  leaves; allows `None` learning-rate leaves while requiring every non-`None` learning-rate leaf to be scalar
+  Validates `c_warmup >= 0`, `b1_anneal_steps >= 0`, `0.0 <= polyak_beta < 1.0`, `polyak_eps > 0`,
+  `adamc_weight_decay >= 0` and interpolation coefficients `b1` and active `b1_max` in `(0, 1]` (`ValueError`); calls
+  `_require_trainable_tree` in `init` and rejects complex-valued PyTrees in `init` and `update` via
+  `_reject_complex_tree`; requires `params is not None` on `update`; allows `None` and `optax.MaskedNode` auxiliary
+  leaves; allows `None` learning rates only for excluded leaves and requires every other learning-rate leaf to be scalar
   (`shape == ()`); rejects `StateCodec` on `state_dtype` via `_resolve_moment_storage(..., preserve_none=True)`;
   accumulates `z` updates in `float32` with stochastic `bfloat16` rounding via `_storage._store_float_leaf` when `z`
   leaves are `bfloat16`; strips `{"function_value", "loss", "value", "frozen"}` from `extra_args` before calling
-  `base_optimizer.update` (requiring a loss key when `polyak=True` and requiring `frozen=` when
+  `base_optimizer.update` (requiring a scalar loss when `polyak=True` and requiring `frozen=` when
   `project_params_takes_frozen=True`). Validates `(project_params_fn, project_params_takes_frozen)` at entry via
   `_validate_projection_mode`. When `averaging_mask` marks leaves `False`, per-leaf state trees (`z`, `weight_sum`,
   `lr_max`, `scheduled_lr`) store `None` across both `init` and `update`, non-participating gradients are excluded from
@@ -79,20 +80,22 @@ built around Optax schedules and `GradientTransformationExtraArgs`.
   `[schedulefree.py:schedule_free_kron]`, `[schedulefree.py:schedule_free_prism]`): `WeightingMode.POWER` forces
   `use_lr_max=True`; while `step_count < c_warmup`, `weight_sum` is held constant and `ck = 1.0`;
   `schedule_free_plus=True` defaults `polyak`, `use_adamc`, and `sf_use_lr_max` to `True`, moves weight decay to outer
-  `adamc_weight_decay`, and shifts omitted Adam `(b1, b2)` defaults to `(0.9, 0.95)`. The four prebuilt wrappers pass
-  `final_lr_ratio=1 / decay_steps` to their WSD schedule (`[schedulefree.py:_cooldown_floor]`), so the cooldown is
-  `(total_steps - count) / decay_steps` and the last update of a run is not zero.
+  `adamc_weight_decay`, and shifts omitted Adam `(b1, b2)` defaults to `(0.9, 0.95)`. When the inner optimizer owns
+  decay, `[schedulefree.py:_append_decayed_weights_and_lr]` uses the common FP32 coefficient before learning-rate
+  scaling. The Polyak step carries the raw gradient-norm EMA and bias-corrects it for the denominator. A zero EMA gives
+  a zero multiplier. Averaging uses differences of iterates to preserve a stationary `x == y == z` exactly. The four
+  prebuilt wrappers pass `final_lr_ratio=1 / decay_steps` to their WSD schedule (`[schedulefree.py:_cooldown_floor]`),
+  so the cooldown is `(total_steps - count) / decay_steps` and the last update of a run is not zero.
 - Evaluation reconstruction (`[schedulefree.py:schedule_free_eval_params]`): Validates
   `(project_params_fn, project_params_takes_frozen)` via `_validate_projection_mode`, accepts `ScheduleFreeState` (or
   objects with non-`None` `b1` and a `z` attribute, including single-leaf `z is None` trees; `ValueError` otherwise),
-  clamps `b1` to `>= 1e-8`, reconstructs `x` on participating (`z is not None`) leaves, applies
+  reconstructs `x = y + ((1 - b1) / b1) * (y - z)` on participating (`z is not None`) leaves, applies
   `_apply_validated_projection` when `project_params_fn` is set (ignoring `frozen` when `project_params_fn is None`),
   and restores non-participating leaves to current `params` verbatim.
 
 ## Side Effects
 
-- Import-time schedule construction (`[schedulefree.py:_DEFAULT_SCHEDULE_FREE_KRON_SCHEDULE]`): Evaluates
-  `precond_update_prob_schedule()` at module import time.
+- `schedule_free_kron` shares the default refit schedule with `kron` (`[../optim/psgd.py:_DEFAULT_KRON_SCHEDULE]`).
 - SPMD collectives (`[schedulefree.py:schedule_free]`): Emits `jax.lax.psum` (on `grad_l1` and `ip_term`) and
   `jax.lax.pmean` (on `f_value`) across `polyak_axis_name` during `update` when `polyak=True` and `polyak_axis_name` is
   set.

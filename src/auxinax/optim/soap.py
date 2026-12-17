@@ -14,16 +14,18 @@ from auxinax.utils import (
     _resolve_scalar,
     _run_if,
     _safe_increment,
+    _scaled_array_l2_norm,
 )
 
 from ._projected_adam import corrected_step_size, decay_after_step, moments
 from ._tensor_factors import (
     auto_partition_matrix_update,
-    axis_gram,
     axis_product,
     factor_sharding,
     flatten_parameters,
+    gram_inputs,
     merged_shape,
+    update_grams,
     validate_dimension,
 )
 from .cautious import _cautious_direction
@@ -114,7 +116,10 @@ def soap(
 
     def initial_basis(states):
         def initialize(s):
-            bases = jax.tree.map(lambda m: jnp.linalg.eigh(m)[1][:, ::-1], s.statistics)
+            bases = jax.tree.map(
+                lambda m: jnp.linalg.eigh(m, symmetrize_input=False)[1][:, ::-1],
+                s.statistics,
+            )
             return s._replace(bases=bases)
 
         return tuple(initialize(s) if isinstance(s, SOAPLeaf) else s for s in states)
@@ -157,24 +162,28 @@ def soap(
                 updates.append(g)
                 states.append(s)
                 continue
-            tensor = g.astype(jnp.float32).reshape(s.mu.shape)
-            projected = _rotate(tensor, s.bases)
+            tensor = g.reshape(s.mu.shape)
+            stats = s.statistics
+            if any(gram is not None for gram in stats):
+                # Share the FP32 tensor between the projection and all Grams.
+                data, scale, weight = gram_inputs(tensor, beta)
+                projected = _rotate(data, s.bases) / scale
+                stats = update_grams(data, stats, beta, weight)
+            else:
+                projected = tensor.astype(jnp.float32)
             mu, nu = moments(projected, s.mu, s.nu, b1, b2)
             direction = _rotate(mu / (jnp.sqrt(nu) + eps), s.bases, back=True)
             if normalize_grads:
-                direction = direction / (jnp.sqrt(jnp.mean(direction**2)) + 1e-30)
+                norm, scale = _scaled_array_l2_norm(direction)
+                direction = direction / (
+                    (norm / math.sqrt(direction.size)) / scale + 1e-30
+                )
             direction = direction.reshape(g.shape)
             if caution:
                 direction = _cautious_direction(g, direction)
             delta = decay_after_step(-step_size * direction, p, lr, weight_decay)
             updates.append(
                 jnp.where(first, 0.0, delta).astype(jnp.result_type(g, jnp.float32))
-            )
-            stats = tuple(
-                None
-                if gram is None
-                else beta * gram + (1 - beta) * axis_gram(tensor, i)
-                for i, gram in enumerate(s.statistics)
             )
             states.append(
                 SOAPLeaf(

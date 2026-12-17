@@ -268,6 +268,18 @@ def test_config_validation_rejects_invalid_values():
         axft.ScheduleConfig(warmup_fraction=1.5)
     with pytest.raises(ValueError, match="steps"):
         axft.AccumulationConfig(steps=0)
+    with pytest.raises(ValueError, match="steps"):
+        axft.AccumulationConfig(steps=1.5)
+    with pytest.raises(ValueError, match="normalization"):
+        axft.AccumulationConfig(normalization="unknown")
+    with pytest.raises(ValueError, match="accumulate_dtype"):
+        axft.AccumulationConfig(accumulate_dtype=jnp.int8)
+    with pytest.raises(ValueError, match="clip_global_norm"):
+        axft.GradientPolicy(clip_global_norm=float("nan"))
+    with pytest.raises(ValueError, match="eps"):
+        axft.OptimizerConfig(eps=float("inf"))
+    with pytest.raises(ValueError, match="state_dtype"):
+        axft.SWAConfig(state_dtype=jnp.int32)
     with pytest.raises(ValueError, match="lr_multiplier"):
         axft.GroupRule(label="head", lr_multiplier=0.0)
     with pytest.raises(ValueError, match="weight_decay_value"):

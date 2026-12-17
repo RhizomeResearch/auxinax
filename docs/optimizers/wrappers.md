@@ -309,7 +309,7 @@ Every Auxinax optimizer is an Optax transform, and what may follow it in a chain
 clipped_muon = optax.chain(optax.clip_by_global_norm(1.0), ax.muon(learning_rate=3e-2))
 by_hand = optax.chain(
     ax.scale_by_adam(),
-    optax.add_decayed_weights(1e-4),
+    optax.add_decayed_weights(jnp.float32(1e-4)),
     optax.scale_by_learning_rate(3e-2),
 )
 _ = run("clip -> Muon", clipped_muon)

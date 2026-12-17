@@ -71,7 +71,7 @@ differ in learning rate and weight decay:
 | `prompts_adamw(total_steps=...)`                                     | `1e-3`        | `0.0`                | Prompt and prefix tuning                           |
 | `bitfit_adamw(total_steps=...)`                                      | `1e-3`        | `0.0`                | Bias-only training                                 |
 | `head_backbone_adamw(backbone_lr=..., head_lr=..., total_steps=...)` | `backbone_lr` | `0.05` (head `0.01`) | Different rates for head and backbone              |
-| `qat_adamw(total_steps=..., eps=1e-8, caution=False, ...)`           | `1e-4`        | `0.05` (latent `0`)  | ParetoQ / LSQ+ QAT (`C-AdamW` optional)            |
+| `qat_adamw(total_steps=..., eps=1e-8, caution=False, ...)`           | `1e-4`        | `0.05` (latent `0`)  | QAT with zero latent decay and optional `C-AdamW`  |
 | `qat_scale_only_adamw(total_steps=..., eps=1e-8)`                    | `5e-5`        | `0.0`                | EfficientQAT `E2E-QP` fixed-code scale-only tuning |
 
 Each takes `base_lr=` and `weight_decay=` to change those two. `compile_optimizer` accepts the recipe and any field you
@@ -142,7 +142,7 @@ Shared arguments:
 | `muon_adam_from_plan`          | `MuonConfig`         | `muon=axft.MuonConfig(...)`, `adam_b1`, `adam_b2`, `adam_eps`                                       |
 | `hybrid_aurora_adam_from_plan` | `AuroraConfig`       | `b1`, `polar_ns_iters`                                                                              |
 | `hybrid_prism_adam_from_plan`  | `PrismConfig`        | `b1`, `ns_iters`                                                                                    |
-| `hybrid_kron_adam_from_plan`   | `KronConfig`         | `b1`, `preconditioner_update_probability`, `preconditioner_dtype`                                   |
+| `hybrid_kron_adam_from_plan`   | `KronConfig`         | `b1`, `preconditioner_mode`, `preconditioner_update_probability`, `preconditioner_dtype`            |
 | `galore_adamw_from_plan`       | `GaLoreConfig`       | `galore=axft.GaLoreConfig(rank=...)` (required)                                                     |
 | `apollo_adamw_from_plan`       | `APOLLOConfig`       | `apollo=axft.APOLLOConfig(...)`                                                                     |
 
@@ -193,7 +193,7 @@ What each config selects:
 | -------------------- | -------------------------------------------------------------------------------- | ---------------------------------- | ------------------------------------------------------------ |
 | `MuonConfig`         | Momentum orthogonalized with Newton-Schulz iterations                            | Matrices; AdamW for the rest       | [Muon family](../optimizers/muon.md)                         |
 | `NorMuonConfig`      | Muon followed by per-neuron second-moment normalization                          | Matrices; AdamW for the rest       | [Muon family](../optimizers/muon.md)                         |
-| `AuroraConfig`       | Leverage-balanced polar updates for rectangular matrices                         | Matrices; Adam for the rest        | [Spectral optimizers](../optimizers/spectral.md)             |
+| `AuroraConfig`       | Polar updates with row balancing for tall matrices                               | Matrices; Adam for the rest        | [Spectral optimizers](../optimizers/spectral.md)             |
 | `PrismConfig`        | Anisotropic spectral shaping                                                     | Matrices; Adam for the rest        | [Spectral optimizers](../optimizers/spectral.md)             |
 | `KronConfig`         | PSGD with Kronecker-factored preconditioners                                     | Every trainable leaf               | [Preconditioned optimizers](../optimizers/preconditioned.md) |
 | `SOAPConfig`         | Adam in the eigenbasis of Shampoo statistics                                     | Every trainable leaf               | [Preconditioned optimizers](../optimizers/preconditioned.md) |
@@ -216,9 +216,8 @@ the trained parameters from the same call, so evaluation code written this way s
 
 ### Defaults without a recipe
 
-`compile_optimizer(plan, method=..., total_steps=...)` with no recipe does not fall back to the AdamW recipe defaults.
-It uses a constant learning rate, no gradient clipping, and optimizer defaults taken from the method's reference
-implementation:
+`compile_optimizer(plan, method=..., total_steps=...)` uses the settings below when you omit the recipe. Gradient
+clipping is off. Adafactor uses a relative step size. The other methods use a constant learning rate.
 
 | `method=`                                                                                                    | `base_lr` | `weight_decay` | `b1`, `b2`     | `eps`  | Schedule             |
 | ------------------------------------------------------------------------------------------------------------ | --------- | -------------- | -------------- | ------ | -------------------- |
@@ -230,10 +229,29 @@ implementation:
 | `APOLLOConfig`                                                                                               | `1e-3`    | from config    | `0.9`, `0.999` | `1e-6` | constant             |
 | `MuonConfig`, `NorMuonConfig`, `AuroraConfig`, `PrismConfig`, `KronConfig`, `ShampooConfig`, `LoRAProConfig` | `5e-4`    | `0.0`          | `0.9`, `0.999` | `1e-8` | constant             |
 
+For the hybrid optimizers (Muon, NorMuon, Aurora, Prism and Kron), the table's `b1`, `b2` and `eps` apply to AdamW
+groups. Set the main method's momentum on its config, even when supplying a recipe. Muon and NorMuon default to
+`beta1=0.95`, Aurora and Prism to `beta=0.95`, and Kron to `beta=0.9`. For example, `axft.MuonConfig(beta1=0.9)` changes
+Muon's momentum and leaves the AdamW groups alone.
+
+`axft.KronConfig()` uses `"Q0.5EQ1.5"` and requests a refit on each update. Set `preconditioner_update_probability` to
+use a fixed lower probability. The [standalone Kron optimizer](../optimizers/preconditioned.md#psgd-kron) defaults to a
+schedule that starts at 1 and decays towards 0.03 after 500 updates.
+
+To compare [factor updates](../optimizers/preconditioned.md#preconditioner-modes) under one recipe, change only
+`preconditioner_mode`. Both builders accept the same strings and `auxinax.PreconditionerMode` members. Start each
+comparison from the same parameters with fresh optimizer state.
+
+```python
+for mode in ("Q0.5EQ1.5", "EQ", "QUAD"):
+    method = axft.KronConfig(preconditioner_mode=mode)
+    bundle = axft.compile_optimizer(plan, recipe=recipe, method=method)
+    assert bundle.manifest()["method_config"]["preconditioner_mode"] == mode
+```
+
 `ScheduleFreeConfig(schedule_free_plus=True)` changes its `b1`, `b2` to `0.9`, `0.95`.
 
-With a recipe, the recipe's optimizer settings and schedule replace this table for every method, including the ones
-designed around different settings. Schedule-Free is the exception, because two AdamW settings contradict it:
+A recipe overrides the settings in the table. Schedule-Free adapts two of the recipe's settings.
 
 - **Momentum.** Schedule-Free's momentum is the interpolation coefficient `sf_b1`. The `b1` of an AdamW recipe would add
   a second, inner momentum, so `ScheduleFreeConfig()` compiles with `b1=0.0`, as in the
@@ -379,7 +397,10 @@ Auxinax provides three zero-optional-dependency recipe helpers and plan-compiled
   - A ParetoQ latent-weight decay rule (`terms_any=("quant.latent", "latent_weight")`, `weight_decay_value=0.0`, default
     `priority=1`) so latent weights stay undecayed while unquantized float heads and embeddings keep their configured
     weight decay—without conflicting with `head_backbone_adamw`'s `priority=0` head rule. Pass
-    `latent_weight_decay=None` for QLoRA + learned-scales plans that have no latent weights.
+    `latent_weight_decay=None` to omit the rule when latent weights are frozen. With the other arguments at their
+    defaults this returns an empty tuple. For example,
+    `axft.qat_group_rules(latent_weight_decay=None, scale_lr_multiplier=0.5)` halves the rate for already trainable grid
+    parameters.
   - A joint `terms_any=("quant.scale", "quant.zero_point")` rule for shared `scale_lr_multiplier` and cooldown freeze
     horizons (`freeze_scales_after_steps` / `freeze_scales_after_fraction`), producing zero unmatched-rule warnings on
     symmetric QAT plans that have no `"quant.zero_point"` group (or split rules when `zero_point_lr_multiplier`

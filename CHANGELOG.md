@@ -10,6 +10,29 @@ All notable changes to Auxinax, published as Rollfast until 1.7.1, are documente
 
 Detailed release notes are available in [`docs/releases/3.0.0.md`](./docs/releases/3.0.0.md).
 
+- Count per-device optimizer bytes from the local shard buffers, including native sub-byte arrays. Totals and estimates
+  continue to report logical bytes.
+
+- Conjugate complex JAX cotangents once in fine-tuning steps for real losses, including SAM and observed updates. Direct
+  optimizer calls still take Euclidean gradients.
+
+- Preserve FP16 overflow detection in compiled CUDA master-parameter updates. Start new QAT groups with fresh Adam
+  moments and bias correction, reporting any other leaves whose shared state must restart.
+
+- Use the resolved parameter axes for [stochastic rounding](./docs/finetuning/precision.md#distributed-training).
+  Master-free BF16 and split masters now draw independent noise on inferred shards and share it across replicas.
+
+- Prevent finite update spikes in compressed Adam, GaLore, APOLLO and Pion when variance rounds to zero but momentum
+  survives. Reject E8M0 as direct or fallback moment storage and preserve device order on explicit meshes.
+
+- Align [PSGD Kron](./docs/optimizers/preconditioned.md#psgd-kron) with Li's whitening updates. Keep `Q0.5EQ1.5`
+  (default), `EQ` and `QUAD`. Remove `EXP`, `TAYLOR2`, `HYPER` and `NS`. Omit length-one axes from the factor state and
+  default to `"highest"` matmul precision for fitting and applying the factors. Expose `preconditioner_mode` in
+  `KronConfig` and `hybrid_kron_adam_from_plan`. Keep fitted scales and random streams when relabeling groups. Preserve
+  independent AdamW rounding streams across a rule change and keep the learning-rate clock when toggling decay.
+
+- Use Lignax 0.3 for optional codec integration. Reject flattened multi-axis moment layouts at construction.
+
 - Forward the fallback AdamW arguments that some constructors dropped: `adam_nesterov` on `contramuon`, `contranormuon`,
   `rmnp`, `trasmuon`, `pion`, `rmnp_hyperball`, `prism_hyperball`, `soda_prism` and `soda_rmnp`; `adam_eps` on
   `trasmuon`; `adam_eps_root` on `pion`; `adam_eps`, `adam_nesterov` and `orthogonalize_fn` on `muon_hyperball` and
@@ -21,7 +44,7 @@ Detailed release notes are available in [`docs/releases/3.0.0.md`](./docs/releas
 - Add opt-in convolution layouts for Fourier Muon-C, NorMuon and original PRISM, groupwise matrix optimizers, Equinox
   routing and fine-tuning checkpoint manifests.
 
-- Require JAX 0.11.1 or later. Compiled matrix optimizer initialization partitions factored state on explicit mesh axes.
+- Require JAX 0.11.2 or later. Compiled matrix optimizer initialization partitions factored state on explicit mesh axes.
   Array checkpoints accept shape-only restore templates for typed PRNG keys.
 
 - Add FP32 Adafactor and the Dion, Dion2 and Dion3 optimizer families. Support compressed Dion replica averaging,
@@ -44,8 +67,9 @@ Detailed release notes are available in [`docs/releases/3.0.0.md`](./docs/releas
   timings, persistent state per device and compiler temporary buffers.
   [Research profiles](docs/finetuning/research_profiles.md).
 
-- Record the effective momentum and averaging settings in new checkpoints. 2.x continuation depends on the method.
-  [2.x migration](docs/finetuning/compatibility.md#resuming-a-2x-run).
+- Record the effective momentum and averaging settings in new checkpoints. Resume 2.x runs with their
+  [original checkpoint reader](docs/finetuning/compatibility.md#choosing-a-checkpoint-reader). To start a new 3.0 run
+  from [2.x weights](docs/finetuning/compatibility.md#starting-from-2x-weights), initialize fresh optimizer state.
 
 - Stabilize Shampoo inverse roots for rank-deficient gradients, apply LoRA-Pro's coupled update when starting from
   trained adapters, and preserve movable JAX counters when restoring a checkpoint to a device mesh.

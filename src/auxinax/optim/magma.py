@@ -4,7 +4,7 @@ from functools import partial
 import jax
 import jax.numpy as jnp
 
-from auxinax.utils import _is_aux_leaf, dist_reduce
+from auxinax.utils import _is_aux_leaf, _map_with_keys, _shared_prng_key, dist_reduce
 
 
 def validate_magma_args(p: float, tau: float) -> None:
@@ -15,35 +15,8 @@ def validate_magma_args(p: float, tau: float) -> None:
         raise ValueError(f"magma_tau must be finite and positive, got {tau!r}.")
 
 
-def _reduce_slices(values, op, axes):
-    zeros = tuple(jnp.zeros((), x.dtype) for x in values)
-    return jax.lax.reduce(
-        values,
-        zeros,
-        lambda left, right: tuple(op(a, b) for a, b in zip(left, right)),
-        axes,
-    )
-
-
-@partial(jax.custom_jvp, nondiff_argnums=(1,))
-def _sum_slices(values, axes):
-    return _reduce_slices(values, jax.lax.add, axes)
-
-
-@_sum_slices.defjvp
-def _sum_slices_jvp(axes, primals, tangents):
-    # JAX's generic tuple reduction cannot transpose a mix of active and constant
-    # inputs. Each tuple component is an independent linear sum.
-    return _sum_slices(primals[0], axes), tuple(
-        jnp.sum(x, axis=axes) for x in tangents[0]
-    )
-
-
 def _block_cosine(gradient, moment, axis_name):
     dtype = jnp.result_type(gradient.dtype, moment.dtype, jnp.float32)
-    # Reducing the longest dimension together lets XLA fuse normalization and
-    # keep only per-slice statistics for the final reduction.
-    axes = (gradient.shape.index(max(gradient.shape)),) if gradient.ndim else ()
 
     def magnitude(x):
         if jnp.issubdtype(x.dtype, jnp.complexfloating):
@@ -53,11 +26,7 @@ def _block_cosine(gradient, moment, axis_name):
     # Rescaling each vector preserves the cosine. Its derivative is independent
     # of the scale, including at ties for the largest component.
     magnitudes = tuple(magnitude(jax.lax.stop_gradient(x)) for x in (gradient, moment))
-    # XLA requires one element type for all operands of a variadic reduction.
-    magnitude_dtype = jnp.result_type(*magnitudes)
-    magnitudes = tuple(x.astype(magnitude_dtype) for x in magnitudes)
-    maxima = _reduce_slices(magnitudes, jax.lax.max, axes)
-    scales = jnp.stack([jnp.max(x, initial=0) for x in maxima])
+    scales = jnp.stack([jnp.max(x, initial=0) for x in magnitudes])
     scales = dist_reduce(scales, axis_name, "max").astype(
         jnp.result_type(scales, jnp.float32)
     )
@@ -67,10 +36,17 @@ def _block_cosine(gradient, moment, axis_name):
     )
     g, m = gradient.astype(dtype) / scales[0], moment.astype(dtype) / scales[1]
     products = ((g.conj() * m).real, (g.conj() * g).real, (m.conj() * m).real)
-    sums = jnp.stack([jnp.sum(x) for x in _sum_slices(products, axes)])
+    sums = jnp.stack([jnp.sum(x) for x in products])
     dot, g_sq, m_sq = dist_reduce(sums, axis_name, "sum")
     norm = jnp.sqrt(g_sq) * jnp.sqrt(m_sq)
     return jnp.clip(dot / jnp.where(norm > 0, norm, 1), -1, 1)
+
+
+@partial(jax.jit, static_argnames=("axis_name",))
+def _mask_block(g, mu, delta, score, keep, tau, axis_name):
+    cosine = _block_cosine(g, mu, axis_name).astype(jnp.float32)
+    score = 0.9 * score + 0.1 * jax.nn.sigmoid(cosine / tau)
+    return jnp.where(keep, score * delta, 0).astype(delta.dtype), score
 
 
 def apply_magma_internal(
@@ -121,33 +97,21 @@ def apply_magma_internal(
     leaves_delta = flatten_matching(base_updates, "base_updates")
     leaves_s = flatten_matching(magma_s_prev, "magma_s_prev")
 
-    if axis_name is not None:
-        # All shards of a block draw one mask from the first replica's entire key.
-        key_bits = jax.random.key_data(key)
-        key_bits = jax.lax.psum(
-            jnp.where(jax.lax.axis_index(axis_name) == 0, key_bits, 0), axis_name
-        )
-        key = jax.random.wrap_key_data(key_bits, impl=jax.random.key_impl(key))
-
-    subkeys = jax.random.split(key, len(leaves_g))
+    subkeys = jax.random.split(_shared_prng_key(key, axis_name), len(leaves_g))
+    masks = _map_with_keys(lambda k: jax.random.bernoulli(k, p), subkeys)
 
     new_delta_leaves = []
     new_s_leaves = []
 
-    for g, mu, delta, s_prev, block_key in zip(
-        leaves_g, leaves_mu, leaves_delta, leaves_s, subkeys
+    for g, mu, delta, s_prev, keep in zip(
+        leaves_g, leaves_mu, leaves_delta, leaves_s, masks
     ):
         if _is_aux_leaf(g) or _is_aux_leaf(mu) or _is_aux_leaf(delta):
             new_delta_leaves.append(delta)
             new_s_leaves.append(s_prev)
             continue
 
-        cossim = _block_cosine(g, mu, axis_name).astype(jnp.float32)
-        s_tilde = jax.nn.sigmoid(cossim / tau)
-        s_new = 0.9 * s_prev + 0.1 * s_tilde
-        keep = jax.random.bernoulli(block_key, p)
-        delta_magma = jnp.where(keep, s_new * delta, 0).astype(delta.dtype)
-
+        delta_magma, s_new = _mask_block(g, mu, delta, s_prev, keep, tau, axis_name)
         new_delta_leaves.append(delta_magma)
         new_s_leaves.append(s_new)
 

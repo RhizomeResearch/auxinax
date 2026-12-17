@@ -1,44 +1,43 @@
 """AdamW variants with FP32 moments, stochastic BF16 storage, state codecs, and Magma support."""
 
 from collections.abc import Callable
-from functools import partial
-from typing import Any, NamedTuple, cast
+from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
 import optax
-from optax._src import numerics
 
-from auxinax._storage import _store_float_leaf
 from auxinax.optim.cautious import cautious_preconditioner
 from auxinax.optim.codecs import (
+    CodecRole,
     EncodedStateLeaf,
     MomentStorage,
     PairedStateCodec,
     StateCodec,
-    _is_state_or_aux_leaf,
+    _encode_fallback_leaf,
+    _init_fallback_leaf,
     _resolve_moment_storage,
 )
 from auxinax.optim.magma import apply_magma_internal, validate_magma_args
 from auxinax.utils import (
     AxisName,
+    _add_decayed_weights,
     _apply_weight_decay_tree,
-    _cast_state_tree,
+    _bias_correction,
     _fresh_prng_key,
     _has_nonzero_or_scheduled,
     _init_magma_state,
     _is_aux_leaf,
+    _momentum_grad_scale,
     _reject_complex_tree,
     _require_trainable_tree,
     _resolve_mask,
     _resolve_scalar,
-    _safe_bias_correction,
     _safe_increment,
-    _tree_stochastic_cast,
-    _tree_update_moment_f32,
-    _tree_update_moment_sq_f32,
+    _squared_magnitude_f32,
     _unzip_leaf_tuple_tree,
-    _zeros_like_tree,
+    _validate_beta_static_scalar,
+    _validate_nonnegative_static_scalar,
     zeros_like_preserving_sharding,
 )
 
@@ -54,31 +53,57 @@ def _is_storage_spec_leaf(x: Any) -> bool:
     return x is None or isinstance(x, StateCodec)
 
 
-@partial(jax.jit, static_argnums=(10,))
-def _adam_codec_step_f32(
+def _compressed_second_moment(nu) -> bool:
+    return isinstance(nu, EncodedStateLeaf) or nu.dtype.itemsize < 4
+
+
+def _supported_momentum(mu, nu, b2):
+    # With positive b2, an exact zero variance implies zero past gradients.
+    # Rounding just the variance to zero would amplify stale momentum by 1/eps.
+    lost = (nu == 0) & (b2 > 0) & jnp.isfinite(mu)
+    return jnp.where(lost, 0, mu)
+
+
+@jax.jit(static_argnames=("compressed_nu",))
+def _adam_step(
     g: jax.Array,
     mu_prev: jax.Array,
     nu_prev: jax.Array,
     b1_f32: jax.Array,
     b2_f32: jax.Array,
+    mu_weight: jax.Array,
+    nu_weight: jax.Array,
     mu_bc_factor: jax.Array,
     nu_bc_factor: jax.Array,
-    mu_bc_factor_next: jax.Array,
+    mu_bc_factor_next: jax.Array | None,
     eps_f32: jax.Array,
     eps_root_f32: jax.Array,
-    nesterov: bool,
+    *,
+    compressed_nu: bool,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    g_f32 = g.astype(jnp.float32)
-    mu_f32 = b1_f32 * mu_prev + (jnp.float32(1.0) - b1_f32) * g_f32
-    nu_f32 = b2_f32 * nu_prev + (jnp.float32(1.0) - b2_f32) * jnp.square(g_f32)
-    if nesterov:
-        mu_hat = b1_f32 * (mu_f32 / mu_bc_factor_next) + (jnp.float32(1.0) - b1_f32) * (
-            g_f32 / mu_bc_factor
+    """Compute one direction before narrowing either moment for storage."""
+    complex_moment = jnp.issubdtype(g.dtype, jnp.complexfloating) or jnp.issubdtype(
+        mu_prev.dtype, jnp.complexfloating
+    )
+    dtype = jnp.complex64 if complex_moment else jnp.float32
+    g_f32 = g.astype(dtype)
+    mu_prev = mu_prev.astype(dtype)
+    nu_prev = nu_prev.astype(jnp.float32)
+    if compressed_nu:
+        mu_prev = _supported_momentum(mu_prev, nu_prev, b2_f32)
+    weighted_square = _squared_magnitude_f32(g_f32, weight=nu_weight)
+    mu_f32 = b1_f32 * mu_prev + mu_weight * g_f32
+    nu_f32 = b2_f32 * nu_prev + weighted_square
+    if mu_bc_factor_next is not None:
+        mu_hat = (
+            b1_f32 * (mu_f32 / mu_bc_factor_next) + (mu_weight / mu_bc_factor) * g_f32
         )
     else:
         mu_hat = mu_f32 / mu_bc_factor
-    nu_hat = nu_f32 / nu_bc_factor
-    adam_u = mu_hat / (jnp.sqrt(nu_hat + eps_root_f32) + eps_f32)
+    # The uncorrected moment and its corrected root can both fit in FP32
+    # even when the corrected second moment itself overflows.
+    root = jnp.sqrt(nu_f32 + eps_root_f32 * nu_bc_factor) * jax.lax.rsqrt(nu_bc_factor)
+    adam_u = mu_hat / (root + eps_f32)
     return adam_u, mu_f32, nu_f32
 
 
@@ -89,7 +114,50 @@ class ScaleByAdamState(NamedTuple):
     mu: optax.Updates
     nu: optax.Updates
     magma_s: Any
-    key: jax.Array | None
+    key: jax.Array
+
+
+def _moment_keys(
+    state: ScaleByAdamState,
+    storage: Any,
+    *,
+    per_leaf: bool,
+    use_magma: bool,
+) -> tuple[Any, Any, Any, Any]:
+    """Preserve the independent streams of plain, per-leaf, and Magma updates."""
+    specs, tree = jax.tree.flatten(storage, is_leaf=_is_storage_spec_leaf)
+
+    def needs_key(moments: Any, role: CodecRole) -> bool:
+        for spec, leaf in zip(specs, tree.flatten_up_to(moments), strict=True):
+            if isinstance(leaf, EncodedStateLeaf):
+                if spec.needs_prng_key(role):
+                    return True
+            elif not _is_aux_leaf(leaf) and leaf.dtype == jnp.bfloat16:
+                return True
+        return False
+
+    mu_sr = needs_key(state.mu, "mu")
+    nu_sr = needs_key(state.nu, "nu")
+    next_key = state.key
+    magma_key = mu_key = nu_key = None
+    if use_magma:
+        next_key, sr_key, magma_key = jax.random.split(state.key, 3)
+        if mu_sr or nu_sr:
+            mu_key, nu_key = jax.random.split(sr_key)
+    elif mu_sr or nu_sr:
+        if per_leaf:
+            mu_key, nu_key, next_key = jax.random.split(state.key, 3)
+        else:
+            next_key, sr_key = jax.random.split(state.key)
+            mu_key, nu_key = jax.random.split(sr_key)
+
+    def split(key: jax.Array | None, needed: bool) -> Any:
+        if not needed:
+            return tree.unflatten([None] * len(specs))
+        assert key is not None
+        return tree.unflatten(jax.random.split(key, len(specs)))
+
+    return next_key, magma_key, split(mu_key, mu_sr), split(nu_key, nu_sr)
 
 
 def scale_by_adam(
@@ -111,7 +179,10 @@ def scale_by_adam(
 ) -> optax.GradientTransformation:
     r"""Rescale updates according to the Adam algorithm.
 
-    See :func:`optax.adam` for more details.
+    See :func:`optax.adam` for more details. When ``b2 > 0`` and a compressed
+    or low-precision second moment decodes to zero, discard stale finite
+    momentum at that coordinate before adding the current gradient. The
+    bias-correction schedule continues.
 
     Args:
         b1: Decay rate for the exponentially weighted average of grads.
@@ -154,6 +225,10 @@ def scale_by_adam(
         arXiv preprint arXiv:2602.15322.
     """
 
+    _validate_beta_static_scalar("b1", b1)
+    _validate_beta_static_scalar("b2", b2)
+    _validate_nonnegative_static_scalar("eps", eps)
+    _validate_nonnegative_static_scalar("eps_root", eps_root)
     resolved_mu_storage = _resolve_moment_storage(
         mu_dtype,
         allow_ema_codec=True,
@@ -198,18 +273,6 @@ def scale_by_adam(
         if isinstance(resolved_mu_storage, StateCodec)
         else resolved_mu_storage
     )
-    canonical_mu_dtype = (
-        None if isinstance(resolved_mu_storage, StateCodec) else resolved_mu_storage
-    )
-    canonical_nu_dtype = (
-        None
-        if canonical_mu_dtype is None
-        else (
-            jnp.dtype(jnp.float32)
-            if jnp.issubdtype(canonical_mu_dtype, jnp.complexfloating)
-            else canonical_mu_dtype
-        )
-    )
 
     def _expand_storage(tree: Any) -> Any:
         if resolved_leaf_storage is None:
@@ -228,72 +291,31 @@ def scale_by_adam(
             is_leaf=_is_storage_spec_leaf,
         )
 
+    def _init_leaf(p: Any, spec: Any) -> tuple[Any, Any]:
+        if _is_aux_leaf(p):
+            return p, p
+        if isinstance(spec, StateCodec):
+            if jnp.issubdtype(p.dtype, jnp.complexfloating):
+                _reject_complex_tree(p, "scale_by_adam with a StateCodec")
+            return (
+                spec.init_leaf(p, role="mu", resolved_fallback=default_fallback_dtype),
+                spec.init_leaf(p, role="nu", resolved_fallback=default_fallback_dtype),
+            )
+        nu_dtype = jnp.float32 if jnp.issubdtype(spec, jnp.complexfloating) else spec
+        return _init_fallback_leaf(p, spec), zeros_like_preserving_sharding(p, nu_dtype)
+
     def init_fn(params):
         _require_trainable_tree(params, caller="scale_by_adam")
-        state_key = _fresh_prng_key(key)
-
-        if not has_codec and resolved_leaf_storage is None:
-            assert canonical_mu_dtype is not None and canonical_nu_dtype is not None
-            mu = _zeros_like_tree(params, canonical_mu_dtype)
-            nu = jax.tree.map(
-                lambda p: (
-                    p
-                    if _is_aux_leaf(p)
-                    else zeros_like_preserving_sharding(p, canonical_nu_dtype)
-                ),
-                params,
-                is_leaf=_is_aux_leaf,
-            )
-        else:
-            if has_codec and resolved_leaf_storage is None:
-                _reject_complex_tree(params, "scale_by_adam with a StateCodec")
-            storage_tree = _expand_storage(params)
-
-            def _init_leaf(p: Any, spec: Any) -> tuple[Any, Any]:
-                if _is_aux_leaf(p):
-                    return p, p
-                if isinstance(spec, StateCodec):
-                    if jnp.issubdtype(p.dtype, jnp.complexfloating):
-                        _reject_complex_tree(params, "scale_by_adam with a StateCodec")
-                    return (
-                        spec.init_leaf(
-                            p, role="mu", resolved_fallback=default_fallback_dtype
-                        ),
-                        spec.init_leaf(
-                            p, role="nu", resolved_fallback=default_fallback_dtype
-                        ),
-                    )
-                mu_leaf_dtype = (
-                    jnp.complex64
-                    if jnp.issubdtype(p.dtype, jnp.complexfloating)
-                    and not jnp.issubdtype(spec, jnp.complexfloating)
-                    else spec
-                )
-                nu_leaf_dtype = (
-                    jnp.dtype(jnp.float32)
-                    if jnp.issubdtype(spec, jnp.complexfloating)
-                    else spec
-                )
-                return (
-                    zeros_like_preserving_sharding(p, mu_leaf_dtype),
-                    zeros_like_preserving_sharding(p, nu_leaf_dtype),
-                )
-
-            mapped = jax.tree.map(
-                _init_leaf, params, storage_tree, is_leaf=_is_aux_leaf
-            )
-            mu, nu = _unzip_leaf_tuple_tree(
-                mapped, 2, like=params, is_leaf=_is_aux_leaf
-            )
-
-        magma_s = _init_magma_state(params) if use_magma else ()
-
+        mapped = jax.tree.map(
+            _init_leaf, params, _expand_storage(params), is_leaf=_is_aux_leaf
+        )
+        mu, nu = _unzip_leaf_tuple_tree(mapped, 2, like=params, is_leaf=_is_aux_leaf)
         return ScaleByAdamState(
             count=jnp.zeros([], jnp.int32),
             mu=mu,
             nu=nu,
-            magma_s=magma_s,
-            key=state_key,
+            magma_s=_init_magma_state(params) if use_magma else (),
+            key=_fresh_prng_key(key),
         )
 
     def _apply_decay(adam_updates: Any, count: jax.Array, params: Any) -> Any:
@@ -326,322 +348,82 @@ def scale_by_adam(
         b2_f32 = jnp.asarray(b2, dtype=jnp.float32)
         eps_f32 = jnp.asarray(eps, dtype=jnp.float32)
         eps_root_f32 = jnp.asarray(eps_root, dtype=jnp.float32)
-        mu_bc_factor = jnp.float32(1.0) - jnp.power(b1_f32, count_inc)
-        nu_bc_factor = jnp.float32(1.0) - jnp.power(b2_f32, count_inc)
+        mu_weight = _momentum_grad_scale(b1, "ema")
+        nu_weight = _momentum_grad_scale(b2, "ema")
+        mu_bc_factor = _bias_correction(b1, count_inc)
+        nu_bc_factor = _bias_correction(b2, count_inc)
         mu_bc_factor_next = (
-            jnp.float32(1.0) - jnp.power(b1_f32, optax.safe_increment(count_inc))
-            if nesterov
-            else None
+            _bias_correction(b1, _safe_increment(count_inc)) if nesterov else None
         )
-        mu_bc_factor_next_arr = (
-            mu_bc_factor if mu_bc_factor_next is None else mu_bc_factor_next
+        storage = _expand_storage(updates)
+        next_key, magma_key, mu_keys, nu_keys = _moment_keys(
+            state,
+            storage,
+            per_leaf=has_codec or resolved_leaf_storage is not None,
+            use_magma=use_magma,
         )
 
-        if has_codec or (resolved_leaf_storage is not None and not use_magma):
-            if has_codec and resolved_leaf_storage is None:
-                _reject_complex_tree(updates, "scale_by_adam with a StateCodec")
-            storage_tree = _expand_storage(updates)
-            mu_leaves, mu_treedef = jax.tree.flatten(
-                state.mu, is_leaf=_is_state_or_aux_leaf
-            )
-            nu_leaves = jax.tree.leaves(state.nu, is_leaf=_is_state_or_aux_leaf)
-            spec_leaves = jax.tree.leaves(storage_tree, is_leaf=_is_state_or_aux_leaf)
-
-            needs_mu_key = False
-            needs_nu_key = False
-            for spec, mu_leaf, nu_leaf in zip(
-                spec_leaves, mu_leaves, nu_leaves, strict=True
-            ):
-                if not _is_aux_leaf(mu_leaf):
-                    if isinstance(mu_leaf, EncodedStateLeaf):
-                        needs_mu_key = needs_mu_key or (
-                            isinstance(spec, StateCodec) and spec.needs_prng_key("mu")
-                        )
-                    elif hasattr(mu_leaf, "dtype") and mu_leaf.dtype == jnp.bfloat16:
-                        needs_mu_key = True
-                if not _is_aux_leaf(nu_leaf):
-                    if isinstance(nu_leaf, EncodedStateLeaf):
-                        needs_nu_key = needs_nu_key or (
-                            isinstance(spec, StateCodec) and spec.needs_prng_key("nu")
-                        )
-                    elif hasattr(nu_leaf, "dtype") and nu_leaf.dtype == jnp.bfloat16:
-                        needs_nu_key = True
-
-            n_leaves = len(mu_leaves)
-            if needs_mu_key or needs_nu_key:
-                key_mu, key_nu, next_state_key = jax.random.split(
-                    cast(jax.Array, state.key), 3
-                )
-                mu_keys = (
-                    list(jax.random.split(key_mu, n_leaves))
-                    if needs_mu_key and n_leaves > 0
-                    else [None] * n_leaves
-                )
-                nu_keys = (
-                    list(jax.random.split(key_nu, n_leaves))
-                    if needs_nu_key and n_leaves > 0
-                    else [None] * n_leaves
-                )
+        def _update_leaf(g: Any, mu: Any, nu: Any, spec: Any, k_mu: Any, k_nu: Any):
+            if _is_aux_leaf(g) or _is_aux_leaf(mu) or _is_aux_leaf(nu):
+                return g, mu, nu, mu
+            if isinstance(spec, StateCodec):
+                if jnp.issubdtype(g.dtype, jnp.complexfloating):
+                    _reject_complex_tree(g, "scale_by_adam with a StateCodec")
+                m = spec.decode_leaf(mu, role="mu")
+                v = spec.decode_leaf(nu, role="nu")
             else:
-                next_state_key = state.key
-                mu_keys = [None] * n_leaves
-                nu_keys = [None] * n_leaves
-
-            mu_keys_tree = jax.tree.unflatten(mu_treedef, mu_keys)
-            nu_keys_tree = jax.tree.unflatten(mu_treedef, nu_keys)
-
-            def _fused_adam_leaf(
-                g: Any,
-                mu_stored: Any,
-                nu_stored: Any,
-                spec: Any,
-                k_mu: jax.Array | None,
-                k_nu: jax.Array | None,
-            ) -> tuple[Any, Any, Any]:
-                if (
-                    _is_aux_leaf(g)
-                    or _is_aux_leaf(mu_stored)
-                    or _is_aux_leaf(nu_stored)
-                ):
-                    return g, mu_stored, nu_stored
-                if isinstance(spec, StateCodec):
-                    if jnp.issubdtype(g.dtype, jnp.complexfloating):
-                        raise ValueError(
-                            "scale_by_adam with a StateCodec does not support complex leaves."
-                        )
-                    mu_prev = spec.decode_leaf(mu_stored, role="mu")
-                    nu_prev = spec.decode_leaf(nu_stored, role="nu")
-                    adam_u, mu_f32, nu_f32 = _adam_codec_step_f32(
-                        g,
-                        mu_prev,
-                        nu_prev,
-                        b1_f32,
-                        b2_f32,
-                        mu_bc_factor,
-                        nu_bc_factor,
-                        mu_bc_factor_next_arr,
-                        eps_f32,
-                        eps_root_f32,
-                        nesterov,
-                    )
-                    mu_next = spec.encode_leaf(mu_f32, mu_stored, role="mu", key=k_mu)
-                    nu_next = spec.encode_leaf(nu_f32, nu_stored, role="nu", key=k_nu)
-                    return adam_u, mu_next, nu_next
-
-                compute_dtype = (
-                    jnp.complex64
-                    if jnp.issubdtype(g.dtype, jnp.complexfloating)
-                    or jnp.issubdtype(mu_stored.dtype, jnp.complexfloating)
-                    else jnp.float32
-                )
-                g_c = g.astype(compute_dtype)
-                mu_f32 = (
-                    b1_f32 * mu_stored.astype(compute_dtype)
-                    + (jnp.float32(1.0) - b1_f32) * g_c
-                )
-                sq_norm = (
-                    numerics.abs_sq(g_c)
-                    if jnp.issubdtype(compute_dtype, jnp.complexfloating)
-                    else jnp.square(g_c)
-                )
-                nu_f32 = (
-                    b2_f32 * jnp.real(nu_stored).astype(jnp.float32)
-                    + (jnp.float32(1.0) - b2_f32) * sq_norm
-                )
-                if nesterov:
-                    mu_hat = b1_f32 * (mu_f32 / cast(jax.Array, mu_bc_factor_next)) + (
-                        jnp.float32(1.0) - b1_f32
-                    ) * (g_c / mu_bc_factor)
-                else:
-                    mu_hat = mu_f32 / mu_bc_factor
-                nu_hat = nu_f32 / nu_bc_factor
-                adam_u = mu_hat / (jnp.sqrt(nu_hat + eps_root) + eps)
-                mu_target_dtype = jnp.dtype(mu_stored.dtype)
-                nu_target_dtype = jnp.dtype(nu_stored.dtype)
-                mu_next = _store_float_leaf(
-                    mu_f32,
-                    mu_target_dtype,
-                    key=k_mu,
-                    stochastic=(mu_target_dtype == jnp.dtype(jnp.bfloat16)),
-                    preserve_complex=True,
-                    reference=mu_stored,
-                )
-                nu_next = _store_float_leaf(
-                    nu_f32,
-                    nu_target_dtype,
-                    key=k_nu,
-                    stochastic=(nu_target_dtype == jnp.dtype(jnp.bfloat16)),
-                    preserve_complex=False,
-                    reference=nu_stored,
-                )
-                return adam_u, mu_next, nu_next
-
-            mapped = jax.tree.map(
-                _fused_adam_leaf,
-                updates,
-                state.mu,
-                state.nu,
-                storage_tree,
-                mu_keys_tree,
-                nu_keys_tree,
-                is_leaf=_is_state_or_aux_leaf,
+                m, v = mu, nu
+            direction, m, v = _adam_step(
+                g,
+                m,
+                v,
+                b1_f32,
+                b2_f32,
+                mu_weight,
+                nu_weight,
+                mu_bc_factor,
+                nu_bc_factor,
+                mu_bc_factor_next,
+                eps_f32,
+                eps_root_f32,
+                compressed_nu=_compressed_second_moment(nu),
             )
-            adam_updates, mu_stored, nu_stored = _unzip_leaf_tuple_tree(
-                mapped, 3, like=updates, is_leaf=_is_state_or_aux_leaf
-            )
-            adam_updates = _apply_decay(adam_updates, state.count, params)
-            return adam_updates, ScaleByAdamState(
-                count=count_inc,
-                mu=mu_stored,
-                nu=nu_stored,
-                magma_s=state.magma_s,
-                key=next_state_key,
-            )
+            if isinstance(spec, StateCodec):
+                mu_next = spec.encode_leaf(m, mu, role="mu", key=k_mu)
+                nu_next = spec.encode_leaf(v, nu, role="nu", key=k_nu)
+            else:
+                mu_next = _encode_fallback_leaf(m, mu, key=k_mu)
+                nu_next = _encode_fallback_leaf(v, nu, key=k_nu)
+            return direction, mu_next, nu_next, m if use_magma else None
 
-        # Plain float path (supports use_magma=True and optional float leaf_storage)
-        assert canonical_mu_dtype is not None and canonical_nu_dtype is not None
-        raw_gradients = updates
-        mu_leaves_plain = jax.tree.leaves(state.mu, is_leaf=_is_aux_leaf)
-        nu_leaves_plain = jax.tree.leaves(state.nu, is_leaf=_is_aux_leaf)
-        any_bf16 = (
-            canonical_mu_dtype == jnp.bfloat16
-            if resolved_leaf_storage is None
-            else any(
-                (not _is_aux_leaf(leaf))
-                and hasattr(leaf, "dtype")
-                and leaf.dtype == jnp.bfloat16
-                for leaf in (*mu_leaves_plain, *nu_leaves_plain)
-            )
-        )
-
-        if use_magma:
-            next_state_key, sr_key, magma_key = jax.random.split(
-                cast(jax.Array, state.key), 3
-            )
-        elif any_bf16:
-            next_state_key, sr_key = jax.random.split(cast(jax.Array, state.key), 2)
-            magma_key = None
-        else:
-            next_state_key = state.key
-            sr_key = None
-            magma_key = None
-
-        mu_f32 = _tree_update_moment_f32(updates, state.mu, b1)
-        nu_f32 = _tree_update_moment_sq_f32(updates, state.nu, b2)
-
-        if nesterov:
-            mu_bc = _safe_bias_correction(mu_f32, cast(jax.Array, mu_bc_factor_next))
-            updates_f32 = _cast_state_tree(updates, jnp.float32)
-            g_bc = _safe_bias_correction(updates_f32, mu_bc_factor)
-            mu_hat = jax.tree.map(
-                lambda m, g: (
-                    m
-                    if _is_aux_leaf(m)
-                    else (b1 * m + (1.0 - b1) * g if m is not None else None)
-                ),
-                mu_bc,
-                g_bc,
-                is_leaf=_is_aux_leaf,
-            )
-        else:
-            mu_hat = _safe_bias_correction(mu_f32, mu_bc_factor)
-
-        nu_hat = _safe_bias_correction(nu_f32, nu_bc_factor)
-
-        adam_updates = jax.tree.map(
-            lambda m, v: (
-                m
-                if _is_aux_leaf(m)
-                else (None if m is None else m / (jnp.sqrt(v + eps_root) + eps))
-            ),
-            mu_hat,
-            nu_hat,
+        mapped = jax.tree.map(
+            _update_leaf,
+            updates,
+            state.mu,
+            state.nu,
+            storage,
+            mu_keys,
+            nu_keys,
             is_leaf=_is_aux_leaf,
         )
-
-        adam_updates = _apply_decay(adam_updates, state.count, params)
-
+        direction, mu, nu, mu_f32 = _unzip_leaf_tuple_tree(
+            mapped, 4, like=updates, is_leaf=_is_aux_leaf
+        )
+        direction = _apply_decay(direction, state.count, params)
+        magma_s = state.magma_s
         if use_magma:
-            final_updates, new_magma_s = apply_magma_internal(
-                raw_gradients=raw_gradients,
+            direction, magma_s = apply_magma_internal(
+                raw_gradients=updates,
                 first_moments=mu_f32,
-                base_updates=adam_updates,
-                magma_s_prev=state.magma_s,
+                base_updates=direction,
+                magma_s_prev=magma_s,
                 key=magma_key,
                 p=magma_p,
                 tau=magma_tau,
                 axis_name=axis_name,
             )
-        else:
-            final_updates = adam_updates
-            new_magma_s = state.magma_s
-
-        if resolved_leaf_storage is None:
-            if canonical_mu_dtype == jnp.bfloat16:
-                k1, k2 = jax.random.split(cast(jax.Array, sr_key))
-                mu_stored = _tree_stochastic_cast(mu_f32, jnp.bfloat16, k1)
-                nu_stored = _tree_stochastic_cast(nu_f32, jnp.bfloat16, k2)
-            else:
-                mu_stored = _cast_state_tree(mu_f32, canonical_mu_dtype)
-                nu_stored = _cast_state_tree(nu_f32, canonical_nu_dtype)
-        else:
-            k1, k2 = (
-                jax.random.split(cast(jax.Array, sr_key)) if any_bf16 else (None, None)
-            )
-            mu_treedef = jax.tree.structure(state.mu, is_leaf=_is_aux_leaf)
-            mu_ks = (
-                list(jax.random.split(cast(jax.Array, k1), len(mu_leaves_plain)))
-                if any_bf16 and mu_leaves_plain
-                else [None] * len(mu_leaves_plain)
-            )
-            nu_ks = (
-                list(jax.random.split(cast(jax.Array, k2), len(nu_leaves_plain)))
-                if any_bf16 and nu_leaves_plain
-                else [None] * len(nu_leaves_plain)
-            )
-            mu_stored = jax.tree.map(
-                lambda val, tmpl, k: (
-                    tmpl
-                    if _is_aux_leaf(tmpl)
-                    else _store_float_leaf(
-                        val,
-                        tmpl.dtype,
-                        key=k,
-                        stochastic=(tmpl.dtype == jnp.bfloat16),
-                        preserve_complex=True,
-                        reference=tmpl,
-                    )
-                ),
-                mu_f32,
-                state.mu,
-                jax.tree.unflatten(mu_treedef, mu_ks),
-                is_leaf=_is_aux_leaf,
-            )
-            nu_stored = jax.tree.map(
-                lambda val, tmpl, k: (
-                    tmpl
-                    if _is_aux_leaf(tmpl)
-                    else _store_float_leaf(
-                        val,
-                        tmpl.dtype,
-                        key=k,
-                        stochastic=(tmpl.dtype == jnp.bfloat16),
-                        preserve_complex=False,
-                        reference=tmpl,
-                    )
-                ),
-                nu_f32,
-                state.nu,
-                jax.tree.unflatten(mu_treedef, nu_ks),
-                is_leaf=_is_aux_leaf,
-            )
-
-        return final_updates, ScaleByAdamState(
-            count=count_inc,
-            mu=mu_stored,
-            nu=nu_stored,
-            magma_s=new_magma_s,
-            key=next_state_key,
+        return direction, ScaleByAdamState(
+            count=count_inc, mu=mu, nu=nu, magma_s=magma_s, key=next_key
         )
 
     return optax.GradientTransformation(init_fn, update_fn)
@@ -850,7 +632,7 @@ def adamw(
     components: list[optax.GradientTransformation] = [direction_transform]
 
     if _has_nonzero_or_scheduled(weight_decay) and not use_magma:
-        components.append(optax.add_decayed_weights(weight_decay, weight_decay_mask))
+        components.append(_add_decayed_weights(weight_decay, weight_decay_mask))
 
     components.append(optax.scale_by_learning_rate(learning_rate))
     return optax.chain(*components)

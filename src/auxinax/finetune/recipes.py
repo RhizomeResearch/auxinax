@@ -460,9 +460,10 @@ def bf16_split_master_precision(
 ) -> PrecisionConfig:
     """Return BF16 parameter storage paired with 1 B/elem ``int8`` split residuals.
 
-    Preserves 24-bit FP32 precision at 3 B/param total instead of 6 B/param for
-    separate FP32 master copies. Pass ``stochastic_rounding=True`` to apply
-    unbiased stochastic residual rounding on the ``int8`` low byte.
+    Store each BF16 parameter and its signed residual in three bytes.
+    Reconstruction in FP32 retains sub-BF16 updates with a quantized
+    residual. Pass ``stochastic_rounding=True`` to round that residual
+    stochastically.
     """
 
     if type(stochastic_rounding) is not bool:

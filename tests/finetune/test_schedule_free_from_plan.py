@@ -1,3 +1,5 @@
+import math
+
 import jax.numpy as jnp
 import pytest
 
@@ -5,6 +7,8 @@ import auxinax.finetune as axft
 from auxinax import apply_updates
 
 from .helpers import (
+    TinyGroup,
+    TinyPlan,
     ones_like_trainable,
     tiny_lora_plan,
     tiny_plan,
@@ -77,6 +81,93 @@ def test_schedule_free_plus_on_adamw_recipe_keeps_inner_momentum():
     )
 
     assert bundle.optimizer_config.b1 == recipe.optimizer.b1
+
+
+def _mixed_quantizer_plan():
+    return TinyPlan(
+        trainable={"w": jnp.ones(4), "s": jnp.ones(2)},
+        labels={"w": "weight", "s": "scale"},
+        group_specs={
+            "weight": TinyGroup("weight", "backbone", 0, 1.0, False),
+            "scale": TinyGroup("scale", "quant.scale", 0, 1.0, False),
+        },
+    )
+
+
+def test_schedule_free_checkpoint_distinguishes_plain_adamw_momentum():
+    plan = _mixed_quantizer_plan()
+    lr = 0.01
+
+    def build(beta):
+        return axft.compile_optimizer(
+            plan,
+            method=axft.ScheduleFreeConfig(),
+            optimizer=axft.OptimizerConfig(base_lr=lr, b1=beta, eps=1e-8),
+        )
+
+    beta = 0.7
+    bundle = build(beta)
+    target = build(0.9)
+    assert bundle.optimizer_config.b1 == target.optimizer_config.b1 == 0.0
+    params = plan.trainable
+    grads = ones_like_trainable(params)
+    updates, state = bundle.update(grads, bundle.init(params), params)
+    checkpoint = axft.make_state_checkpoint(bundle, state, model_checkpoint_id="step-1")
+    with pytest.raises(axft.OptimizerStateRestoreError, match="method_config"):
+        axft.restore_state_checkpoint(target, checkpoint, model_checkpoint_id="step-1")
+
+    restored = axft.restore_state_checkpoint(
+        bundle, checkpoint, model_checkpoint_id="step-1"
+    )
+    params = apply_updates(params, updates, stochastic=False)
+    grads["s"] = -grads["s"]
+    updates, _ = bundle.update(grads, restored, params)
+    # For gradients +1 then -1 the corrected second moment is one.
+    assert jnp.allclose(updates["s"], lr * (1 - beta) / (1 + beta))
+
+
+def test_polyak_multiplier_does_not_scale_plain_adamw_quantizers():
+    plan = _mixed_quantizer_plan()
+    bundle = axft.compile_optimizer(
+        plan,
+        method=axft.ScheduleFreeConfig(schedule_free_plus=True, sf_b1_anneal_steps=4),
+        optimizer=axft.OptimizerConfig(
+            name="schedule_free_adam", base_lr=1.0, b2=0.95, eps=1e-8, weight_decay=0.0
+        ),
+        group_rules=(
+            axft.GroupRule(
+                terms_any=("quant.scale", "quant.zero_point"),
+                lr_multiplier=0.0025,
+                freeze_after_steps=2,
+            ),
+        ),
+    )
+    rates = {g.optimizer: g.effective_lr for g in bundle.report.groups}
+    assert rates == {"adamw": 0.0025, "schedule_free_adam": 1.0}
+    updates, _ = bundle.update(
+        ones_like_trainable(plan.trainable),
+        bundle.init(plan.trainable),
+        plan.trainable,
+        loss=1.0,
+    )
+    assert jnp.allclose(updates["w"], -1.0 / (4 * math.sqrt(math.pi / 2)))
+    assert jnp.allclose(updates["s"], -0.0025)
+
+
+def test_schedule_free_rejects_staggered_freezes_while_beta_changes():
+    method = axft.ScheduleFreeConfig(sf_b1_anneal_steps=4)
+    with pytest.raises(ValueError, match="freeze horizon"):
+        axft.compile_optimizer(
+            tiny_plan(),
+            method=method,
+            group_rules=(axft.GroupRule(role="head", freeze_after_steps=2),),
+        )
+    # After the fifth update the shared beta has reached its final value.
+    axft.compile_optimizer(
+        tiny_plan(),
+        method=method,
+        group_rules=(axft.GroupRule(role="head", freeze_after_steps=5),),
+    )
 
 
 def test_schedule_free_on_adamw_recipe_honors_explicit_schedule():

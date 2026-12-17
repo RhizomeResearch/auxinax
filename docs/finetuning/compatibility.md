@@ -46,12 +46,13 @@ format. Retain that pinned reader for historical resume or export. Do not pass i
 current fine-tuning checkpoint APIs without changing historical artifacts. If conversion is needed later, qualify it
 against actual saved artifacts and compare the next update and random state before relying on it.
 
-## Resuming a 2.x run
+## Starting from 2.x weights
 
-Prior to first PyPI publication, Auxinax 3.0 establishes a clean `SCHEMA_VERSION = 1` (and array-checkpoint
-`_VERSION = 1`) baseline and drops internal Rollfast 1.x and pre-release 2.x manifest backfill shims. Treat earlier
-pre-release 2.x checkpoints as weights-only warm starts: restore the saved model or adapter weights with their producer,
-then initialize a fresh 3.0 optimizer bundle, master parameters (or split residuals), counters, and RNG streams.
+Use the original checkout to recover model or adapter tensors from an earlier development run. Initialize a fresh 3.0
+optimizer, master parameters or split residuals, counters, random streams and controller. Reproducing the next update of
+an older run requires its original environment.
+
+## Restoring a 3.0 run
 
 Within Auxinax 3.0, keep the model and optimizer checkpoints together and rebuild the bundle with the same plan,
 precision policy, `StateQuantizationConfig` codec, schedule, group settings, and `model_checkpoint_id`:
@@ -67,10 +68,9 @@ precision policy, `StateQuantizationConfig` codec, schedule, group settings, and
 - **Dynamic projection metadata:** `"has_project_params_fn"` is checked strictly on restore while
   `"project_params_takes_frozen"` is recorded as informational metadata, so unary-closure QAT checkpoints resume cleanly
   under dynamic-`frozen` projection.
-- **0-child registered PyTrees:** Registered PyTrees outside the field-schema dataclasses (`RNGStreams`, `StepCounters`)
-  serialize uniformly under `"registered_pytree"` and restore through the trusted local template.
+- Registered PyTrees outside the field schemas for `RNGStreams` and `StepCounters` encode their child names and nested
+  structures, including empty nodes. Use a matching local template. Earlier development checkpoints that flattened
+  nonempty registered subtrees can fail this check.
 
-For a weights-only warm start, restore the model or adapter tensors with their producer, then initialize the 3.0 bundle,
-masters, counters, RNG streams and controller as a new training run. A 3.0 composite step checkpoint can include
-`adalora_state`. To restore a factor-level controller, initialize the template with the same rank groups and factor
-shapes; see [state and checkpoints](state_and_checkpoints.md).
+A 3.0 composite step checkpoint can include `adalora_state`. To restore a factor-level controller, initialize the
+template with the same rank groups and factor shapes; see [state and checkpoints](state_and_checkpoints.md).

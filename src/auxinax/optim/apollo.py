@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any, Literal, NamedTuple
 
 import jax
@@ -12,29 +12,34 @@ import jax.numpy as jnp
 import optax
 
 from auxinax.utils import (
+    _has_nonzero_or_scheduled,
     _is_aux_leaf,
+    _max_component,
     _reject_complex_tree,
     _require_trainable_tree,
-    _resolve_mask,
     _resolve_scalar,
     _run_if,
     _safe_increment,
+    _scaled_array_l2_norm,
 )
 
-from ._projected_adam import corrected_step_size, decay_after_step, moments
+from ._projected_adam import (
+    corrected_step_size,
+    direction_and_moments,
+    init_moments,
+    moment_pair_nbytes,
+    resolve_storage,
+    update_leaves,
+    validate_adam,
+)
 from ._tensor_factors import (
     auto_partition_matrix_update,
     factor_sharding,
     normal_sketches_from_keys,
     place_factor,
+    validate_dimension,
 )
-from .codecs import (
-    MomentStorage,
-    SplitCodec,
-    StateCodec,
-    _resolve_moment_storage,
-    tree_state_nbytes,
-)
+from .codecs import MomentStorage
 
 Scaling = Literal["channel", "tensor"]
 Orientation = Literal["left", "right", "full"]
@@ -42,7 +47,7 @@ REFERENCE_EPS = 1e-6
 SCALING_FACTOR_EPS = 1e-8
 
 
-@jax.tree_util.register_pytree_with_keys_class
+@jax.tree_util.register_dataclass
 @dataclass(frozen=True)
 class APOLLOLeafState:
     """Per-leaf APOLLO or fallback Adam state."""
@@ -51,40 +56,10 @@ class APOLLOLeafState:
     mu: Any
     nu: Any
     prev_update_norm: jax.Array
-    orientation: Orientation
-    projected: bool
-    shape: tuple[int, ...]
-    leaf_index: int
-
-    def tree_flatten(self):
-        return (self.projection, self.mu, self.nu, self.prev_update_norm), (
-            self.orientation,
-            self.projected,
-            self.shape,
-            self.leaf_index,
-        )
-
-    def tree_flatten_with_keys(self):
-        children, metadata = self.tree_flatten()
-        keys = map(
-            jax.tree_util.GetAttrKey, ("projection", "mu", "nu", "prev_update_norm")
-        )
-        return tuple(zip(keys, children, strict=True)), metadata
-
-    @classmethod
-    def tree_unflatten(cls, aux_data, children):
-        orientation, projected, shape, leaf_index = aux_data
-        projection, mu, nu, prev_update_norm = children
-        return cls(
-            projection=projection,
-            mu=mu,
-            nu=nu,
-            prev_update_norm=prev_update_norm,
-            orientation=orientation,
-            projected=projected,
-            shape=shape,
-            leaf_index=leaf_index,
-        )
+    orientation: Orientation = field(metadata={"static": True})
+    projected: bool = field(metadata={"static": True})
+    shape: tuple[int, ...] = field(metadata={"static": True})
+    leaf_index: int = field(metadata={"static": True})
 
 
 class ScaleByAPOLLOState(NamedTuple):
@@ -92,12 +67,21 @@ class ScaleByAPOLLOState(NamedTuple):
 
     count: jax.Array
     leaves: Any
+    key: jax.Array | None
 
 
-@dataclass(frozen=True)
-class _LeafUpdateResult:
-    update: Any
-    state: Any
+def _validate_apollo_projection(
+    *, rank, projection_refresh_interval, scaling, scale, norm_growth_limiter
+):
+    validate_dimension("APOLLO rank", rank)
+    if projection_refresh_interval is not None:
+        validate_dimension("projection_refresh_interval", projection_refresh_interval)
+    if scaling not in {"channel", "tensor"}:
+        raise ValueError("APOLLO scaling must be 'channel' or 'tensor'.")
+    if scale is not None and not 0.0 < scale < math.inf:
+        raise ValueError("APOLLO scale must be finite and positive.")
+    if not 1.0 < norm_growth_limiter < math.inf:
+        raise ValueError("norm_growth_limiter must be finite and greater than 1.")
 
 
 def apollo_adamw(
@@ -123,40 +107,24 @@ def apollo_adamw(
     """AdamW using APOLLO low-rank projected gradient-scaling factors.
 
     ``weight_decay_mask`` is a tree with the structure of the params, or a
-    callable returning one, whose boolean leaves select the leaves to decay.
-    By default every leaf decays.
+    callable returning one. Boolean scalars select whole leaves, and arrays
+    select individual entries. By default every leaf decays.
     """
 
-    if rank < 1:
-        raise ValueError("APOLLO rank must be >= 1.")
-    if projection_refresh_interval is not None and projection_refresh_interval < 1:
-        raise ValueError("projection_refresh_interval must be >= 1 when provided.")
-    if scaling not in {"channel", "tensor"}:
-        raise ValueError("APOLLO scaling must be 'channel' or 'tensor'.")
+    validate_adam(b1, b2, eps, eps_root, weight_decay)
+    _validate_apollo_projection(
+        rank=rank,
+        projection_refresh_interval=projection_refresh_interval,
+        scaling=scaling,
+        scale=scale,
+        norm_growth_limiter=norm_growth_limiter,
+    )
     if scale is None:
         scale = 128.0 if mini else 1.0
-    if scale <= 0.0:
-        raise ValueError("APOLLO scale must be positive.")
-    if norm_growth_limiter <= 1.0:
-        raise ValueError("norm_growth_limiter must be greater than 1.")
-
     resolved_rank = 1 if mini else rank
     resolved_scaling: Scaling = "tensor" if mini else scaling
-    resolved_mu_storage = _resolve_moment_storage(
-        mu_dtype,
-        allow_ema_codec=False,
-        allow_split_codec=True,
-        caller="apollo_adamw",
-    )
-    if isinstance(resolved_mu_storage, StateCodec) and (
-        resolved_mu_storage.needs_prng_key("mu")
-        or resolved_mu_storage.needs_prng_key("nu")
-    ):
-        raise ValueError(
-            "apollo_adamw does not support stochastic StateCodecs such as "
-            f"{type(resolved_mu_storage).__name__}(stochastic_rounding=True)."
-        )
-    decay_requires_params = callable(weight_decay) or weight_decay != 0.0
+    resolved_mu_storage = resolve_storage(mu_dtype, caller="apollo_adamw")
+    decay_requires_params = _has_nonzero_or_scheduled(weight_decay)
 
     def init_fn(params):
         _require_trainable_tree(params, caller="apollo_adamw")
@@ -167,9 +135,10 @@ def apollo_adamw(
             for i, p in enumerate(flat)
             if _eligible(p)
         }
-        projections = dict(
-            zip(shapes, _draw_projections(projection_seed, 0, shapes), strict=True)
-        )
+        # A grouped convolution can supply a different seed per group. Save
+        # the stream for redraws even if the resumed factory uses another key.
+        key = jax.random.key(projection_seed) if shapes else None
+        projections = dict(zip(shapes, _draw_projections(key, 0, shapes), strict=True))
         leaves = tree.unflatten(
             [
                 _init_leaf_state(
@@ -178,7 +147,11 @@ def apollo_adamw(
                 for i, p in enumerate(flat)
             ]
         )
-        return ScaleByAPOLLOState(count=jnp.zeros([], jnp.int32), leaves=leaves)
+        return ScaleByAPOLLOState(
+            count=jnp.zeros([], jnp.int32),
+            leaves=leaves,
+            key=key if projection_refresh_interval is not None else None,
+        )
 
     @auto_partition_matrix_update
     @jax.default_matmul_precision("highest")
@@ -186,21 +159,6 @@ def apollo_adamw(
         _reject_complex_tree(updates, "APOLLO")
         if params is not None:
             _reject_complex_tree(params, "APOLLO")
-        if not decay_requires_params:
-            params = jax.tree.map(lambda _: None, updates)
-        elif params is None:
-            raise ValueError(
-                "`params` must be provided to `apollo_adamw` when weight_decay "
-                "is nonzero or scheduled."
-            )
-        elif weight_decay_mask is not None:
-            # Leaves without params are not decayed.
-            params = jax.tree.map(
-                lambda param, decays: param if decays else None,
-                params,
-                _resolve_mask(weight_decay_mask, params),
-                is_leaf=_is_aux_leaf,
-            )
         count_inc = _safe_increment(state.count)
         wd_step = _resolve_scalar(weight_decay, state.count)
         lr = _resolve_scalar(learning_rate, state.count)
@@ -208,18 +166,22 @@ def apollo_adamw(
         leaves = _refresh_projections(
             state.leaves,
             count=state.count,
-            projection_seed=projection_seed,
+            key=state.key,
             projection_refresh_interval=projection_refresh_interval,
         )
-        results = jax.tree.map(
-            lambda grad, leaf_state, param: _update_leaf(
+        step_size = corrected_step_size(lr, count_inc, b1, b2)
+        first_step = state.count == 0
+        new_updates, new_leaves = update_leaves(
+            updates,
+            leaves,
+            params,
+            caller="apollo_adamw",
+            step=lambda grad, leaf: _update_leaf(
                 grad,
-                leaf_state,
-                param,
-                count=state.count,
-                count_inc=count_inc,
+                leaf,
+                step_size=step_size,
+                first_step=first_step,
                 scaling=resolved_scaling,
-                scale=scale,
                 scale_front=scale_front,
                 disable_norm_growth_limiter=disable_norm_growth_limiter,
                 norm_growth_limiter=norm_growth_limiter,
@@ -227,54 +189,17 @@ def apollo_adamw(
                 b2=b2,
                 eps=eps,
                 eps_root=eps_root,
-                weight_decay=wd_step,
-                learning_rate=lr,
+                scale=scale,
                 mu_storage=resolved_mu_storage,
             ),
-            updates,
-            leaves,
-            params,
-            is_leaf=_is_state_or_passthrough,
+            learning_rate=lr,
+            weight_decay=wd_step,
+            weight_decay_mask=weight_decay_mask,
+            decay_requires_params=decay_requires_params,
         )
-        new_updates = jax.tree.map(
-            lambda result: result.update,
-            results,
-            is_leaf=lambda x: isinstance(x, _LeafUpdateResult),
-        )
-        new_leaves = jax.tree.map(
-            lambda result: result.state,
-            results,
-            is_leaf=lambda x: isinstance(x, _LeafUpdateResult),
-        )
-        return new_updates, ScaleByAPOLLOState(count=count_inc, leaves=new_leaves)
+        return new_updates, state._replace(count=count_inc, leaves=new_leaves)
 
     return optax.GradientTransformation(init_fn, update_fn)
-
-
-def _moment_pair_nbytes(
-    moment_shape: tuple[int, ...],
-    moment_storage: MomentStorage,
-) -> int:
-    resolved = _resolve_moment_storage(
-        moment_storage,
-        allow_ema_codec=False,
-        allow_split_codec=True,
-        caller="apollo_state_nbytes",
-    )
-    numel = math.prod(moment_shape)
-    if isinstance(resolved, SplitCodec):
-        elem_bytes = (
-            3
-            if numel >= resolved.min_size
-            else resolved.resolved_fallback_dtype(jnp.float32).itemsize
-        )
-        return int(numel * elem_bytes * 2)
-    if isinstance(resolved, StateCodec):
-        struct = jax.ShapeDtypeStruct(moment_shape, jnp.float32)
-        mu_s = jax.eval_shape(lambda x: resolved.init_leaf(x, role="mu"), struct)
-        nu_s = jax.eval_shape(lambda x: resolved.init_leaf(x, role="nu"), struct)
-        return tree_state_nbytes((mu_s, nu_s))
-    return int(numel * jnp.dtype(resolved).itemsize * 2)
 
 
 def apollo_state_nbytes(
@@ -285,11 +210,16 @@ def apollo_state_nbytes(
     moment_dtype: MomentStorage = jnp.float32,
     projection_dtype: jax.typing.DTypeLike = jnp.float32,
 ) -> int:
-    """Estimate APOLLO projection plus moment buffers for one leaf."""
+    """Estimate APOLLO state for one leaf, including its tracked norm.
 
-    projection_itemsize = jnp.dtype(projection_dtype).itemsize
+    The optimizer stores projections in FP32. Override ``projection_dtype``
+    only to estimate the cost of a different representation.
+    """
+
+    validate_dimension("APOLLO rank", rank)
+    projection_itemsize = jax.dtypes.canonicalize_dtype(projection_dtype).itemsize
     if len(shape) != 2:
-        return _moment_pair_nbytes(shape, moment_dtype) + 4
+        return moment_pair_nbytes(shape, moment_dtype, caller="apollo_state_nbytes") + 4
 
     rows, cols = shape
     orientation = _resolve_orientation(rows, cols)
@@ -299,7 +229,9 @@ def apollo_state_nbytes(
     projection_items = resolved_rank * projected_dim
     return (
         int(projection_items * projection_itemsize)
-        + _moment_pair_nbytes((resolved_rank, channel_dim), moment_dtype)
+        + moment_pair_nbytes(
+            (resolved_rank, channel_dim), moment_dtype, caller="apollo_state_nbytes"
+        )
         + 4
     )
 
@@ -315,12 +247,7 @@ def _init_leaf_state(
         return param
     if not _eligible(param):
         empty = jnp.zeros((0,), dtype=jnp.float32)
-        if isinstance(mu_storage, StateCodec):
-            mu = mu_storage.init_leaf(param, role="mu")
-            nu = mu_storage.init_leaf(param, role="nu")
-        else:
-            mu = jnp.zeros_like(param, dtype=mu_storage)
-            nu = jnp.zeros_like(mu)
+        mu, nu = init_moments(param, mu_storage)
         return APOLLOLeafState(
             empty,
             mu,
@@ -339,19 +266,12 @@ def _init_leaf_state(
     axis = 0 if orientation == "left" else 1
     projection = place_factor(projection, param, None, axis)
     subspace_sharding = factor_sharding(param, None, 1 - axis)
-    if isinstance(mu_storage, StateCodec):
-        coord_struct = jax.ShapeDtypeStruct(
-            (resolved_rank, channel_dim), jnp.float32, sharding=subspace_sharding
-        )
-        mu = mu_storage.init_leaf(coord_struct, role="mu")
-        nu = mu_storage.init_leaf(coord_struct, role="nu")
-    else:
-        mu = jnp.zeros(
-            (resolved_rank, channel_dim),
-            dtype=mu_storage,
-            device=subspace_sharding,
-        )
-        nu = jnp.zeros_like(mu)
+    mu, nu = init_moments(
+        param,
+        mu_storage,
+        shape=(resolved_rank, channel_dim),
+        sharding=subspace_sharding,
+    )
     return APOLLOLeafState(
         projection,
         mu,
@@ -367,10 +287,9 @@ def _init_leaf_state(
 def _update_leaf(
     grad: Any,
     state: Any,
-    param: Any,
     *,
-    count,
-    count_inc,
+    step_size,
+    first_step,
     scaling: Scaling,
     scale: float,
     scale_front: bool,
@@ -380,65 +299,40 @@ def _update_leaf(
     b2,
     eps,
     eps_root,
-    weight_decay,
-    learning_rate,
     mu_storage: MomentStorage,
-) -> _LeafUpdateResult:
-    if _is_aux_leaf(grad) or _is_aux_leaf(state):
-        return _LeafUpdateResult(grad, state)
-    codec = mu_storage if isinstance(mu_storage, StateCodec) else None
-    projected = isinstance(state, APOLLOLeafState) and state.projected
-    projection = state.projection
-    # Project and square in float32: low-precision matmuls and squares lose
-    # the small gradient components the moments accumulate.
-    moment_grad = grad.astype(jnp.float32)
-    if projected:
-        moment_grad = _project(moment_grad, projection, state.orientation)
-    mu, nu = moments(moment_grad, state.mu, state.nu, b1, b2, codec=codec)
-    step_size = corrected_step_size(learning_rate, count_inc, b1, b2)
-    update = mu / (jnp.sqrt(nu + eps_root) + eps)
+) -> tuple[jax.Array, APOLLOLeafState]:
+    # Low-precision products and squares lose the small gradient components
+    # the moments accumulate.
+    grad = grad.astype(jnp.float32)
+    moment_grad = (
+        _project(grad, state.projection, state.orientation) if state.projected else grad
+    )
+    update, mu, nu = direction_and_moments(
+        moment_grad, state.mu, state.nu, b1, b2, eps, eps_root, mu_storage
+    )
     update_norm = state.prev_update_norm
-    if projected:
-        factors = _scaling_factors(
-            moment_grad,
-            update,
-            scaling=scaling,
-            eps=SCALING_FACTOR_EPS,
-        )
-        update = _apply_scaling(grad.astype(jnp.float32), factors, state.orientation)
-        update, update_norm = _apply_reference_scale_and_limiter(
-            update,
-            previous_norm=state.prev_update_norm,
-            first_step=count_inc == 1,
-            scale=scale,
-            scale_front=scale_front,
-            disable_norm_growth_limiter=disable_norm_growth_limiter,
-            norm_growth_limiter=norm_growth_limiter,
-        )
-    update = decay_after_step(-step_size * update, param, learning_rate, weight_decay)
-    update = update.astype(jnp.result_type(grad, jnp.float32))
-    mu_next = (
-        codec.encode_leaf(mu, state.mu, role="mu")
-        if codec is not None
-        else mu.astype(mu_storage)
-    )
-    nu_next = (
-        codec.encode_leaf(nu, state.nu, role="nu")
-        if codec is not None
-        else nu.astype(mu_storage)
-    )
-    return _LeafUpdateResult(
-        update,
-        APOLLOLeafState(
-            projection,
-            mu_next,
-            nu_next,
-            update_norm.astype(jnp.float32),
-            state.orientation,
-            state.projected,
-            state.shape,
-            state.leaf_index,
-        ),
+    if state.projected:
+        axis = None if scaling == "tensor" else 0
+        factors = _norm(update, axis) / (_norm(moment_grad, axis) + SCALING_FACTOR_EPS)
+        if scaling == "channel" and state.orientation == "right":
+            factors = factors[:, None]
+        scale_factor = math.sqrt(scale)
+        if scale_front:
+            factors = factors * scale_factor
+        if disable_norm_growth_limiter:
+            update = grad * factors
+        else:
+            update, update_norm = _limited_update(
+                grad,
+                factors,
+                previous_norm=update_norm,
+                first_step=first_step,
+                growth=norm_growth_limiter,
+            )
+        if not scale_front:
+            update = update * scale_factor
+    return -step_size * update, replace(
+        state, mu=mu, nu=nu, prev_update_norm=update_norm.astype(jnp.float32)
     )
 
 
@@ -446,12 +340,12 @@ def _refresh_projections(
     leaves: Any,
     *,
     count,
-    projection_seed: int,
+    key: jax.Array | None,
     projection_refresh_interval: int | None,
 ) -> Any:
     """Redraw every projected leaf's projection on refresh steps."""
 
-    if projection_refresh_interval is None:
+    if key is None or projection_refresh_interval is None:
         return leaves
     flat, treedef = jax.tree.flatten(leaves, is_leaf=_is_state_or_passthrough)
     projected = [
@@ -459,12 +353,10 @@ def _refresh_projections(
         for index, leaf in enumerate(flat)
         if isinstance(leaf, APOLLOLeafState) and leaf.projected
     ]
-    if not projected:
-        return leaves
 
     def redraw(_):
         shapes = {flat[i].leaf_index: flat[i].projection.shape for i in projected}
-        return _draw_projections(projection_seed, count, shapes)
+        return _draw_projections(key, count, shapes)
 
     # One skip for all leaves: each _run_if is a while loop that splits the
     # update's CUDA graph, which costs ~20 us per loop on A100 GPUs.
@@ -478,22 +370,20 @@ def _refresh_projections(
     return jax.tree.unflatten(treedef, flat)
 
 
-def _draw_projections(seed, step, shapes):
+def _draw_projections(root, step, shapes):
     if not shapes:
         return []
-    root = jax.random.PRNGKey(seed)
 
     def key(index):
         return jax.random.fold_in(jax.random.fold_in(root, index), step)
 
-    # RBG's vmap sampler uses the first key for every draw in the batch.
-    if str(jax.random.key_impl(root)) in ("rbg", "unsafe_rbg"):
-        draws = [
-            jax.random.normal(key(i), shape, jnp.float32) for i, shape in shapes.items()
-        ]
+    indices = jnp.asarray(list(shapes), dtype=jnp.uint32)
+    # unsafe_rbg also generates keys via its bit sampler.
+    if str(jax.random.key_impl(root)) == "unsafe_rbg":
+        keys = jax.lax.map(key, indices)
     else:
-        keys = jax.vmap(key)(jnp.asarray(list(shapes), dtype=jnp.uint32))
-        draws = normal_sketches_from_keys(keys, shapes.values())
+        keys = jax.vmap(key)(indices)
+    draws = normal_sketches_from_keys(keys, shapes.values())
     return [
         draw / math.sqrt(shape[0])
         for draw, shape in zip(draws, shapes.values(), strict=True)
@@ -512,56 +402,23 @@ def _project(
     raise ValueError("full fallback leaves are not projected.")
 
 
-def _scaling_factors(
-    projected_grad: jax.Array,
-    projected_update: jax.Array,
-    *,
-    scaling: Scaling,
-    eps,
-) -> jax.Array:
-    if scaling == "tensor":
-        return jnp.linalg.norm(projected_update) / (
-            jnp.linalg.norm(projected_grad) + eps
-        )
-    update_norm = jnp.linalg.norm(projected_update, axis=0)
-    grad_norm = jnp.linalg.norm(projected_grad, axis=0)
-    return update_norm / (grad_norm + eps)
+def _norm(x, axis):
+    norm, scale = _scaled_array_l2_norm(x, axis)
+    return norm / scale
 
 
-def _apply_scaling(
-    grad: jax.Array,
-    factors: jax.Array,
-    orientation: Orientation,
-) -> jax.Array:
-    if factors.ndim == 0:
-        return grad * factors
-    if orientation == "left":
-        return grad * factors[None, :]
-    if orientation == "right":
-        return grad * factors[:, None]
-    raise ValueError("full fallback leaves are not APOLLO-scaled.")
-
-
-def _apply_reference_scale_and_limiter(
-    update: jax.Array,
-    *,
-    previous_norm: jax.Array,
-    first_step: jax.Array,
-    scale: float,
-    scale_front: bool,
-    disable_norm_growth_limiter: bool,
-    norm_growth_limiter: float,
-) -> tuple[jax.Array, jax.Array]:
-    scale_factor = math.sqrt(scale)
-    update = update * scale_factor if scale_front else update
-    if disable_norm_growth_limiter:
-        tracked_norm = jnp.linalg.norm(update)
-        return (update if scale_front else update * scale_factor), tracked_norm
-    norm = jnp.linalg.norm(update)
-    ratio = norm / ((previous_norm + SCALING_FACTOR_EPS) * norm_growth_limiter)
-    limiter = jnp.where(first_step, 1.0, jnp.maximum(ratio, 1.0))
-    update = update / limiter
-    return (update if scale_front else update * scale_factor), norm / limiter
+def _limited_update(grad, factors, *, previous_norm, first_step, growth):
+    """Apply Fira's growth bound without overflowing near a null projection."""
+    # A nearly orthogonal gradient can have a tiny projected norm despite a
+    # large full-space norm. Keep gains at most one until after clipping.
+    gain = jnp.maximum(1, _max_component(factors))
+    update = grad * (factors / gain)
+    norm, scale = _scaled_array_l2_norm(update)
+    bound = (previous_norm + SCALING_FACTOR_EPS) * growth
+    limited = ~first_step & (norm > bound * scale / gain)
+    multiplier = jnp.where(limited, bound / jnp.where(limited, norm, 1), gain)
+    update = (update * jnp.where(limited, scale, 1)) * multiplier
+    return update, jnp.where(limited, bound, norm / scale * gain)
 
 
 def _eligible(param: Any) -> bool:

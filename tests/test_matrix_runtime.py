@@ -1,366 +1,176 @@
-from typing import Any, cast
-
 import jax
 import jax.numpy as jnp
+import numpy as np
+import optax
 import pytest
-from optax.transforms import _masking
 
+import auxinax as ax
 from auxinax.optim._matrix_runtime import (
+    _clip_per_tensor_rms,
     apply_matrix_post_shape_lookahead,
-    finish_matrix_runtime_step,
-    init_matrix_magma_state,
-    init_matrix_momentum_state,
     prepare_matrix_runtime_step,
 )
 
 
 def test_matrix_runtime_aux_leaves_bypass_shared_state_paths():
-    masked = _masking.MaskedNode()
-    params = {
-        "w": jnp.ones((2, 2), dtype=jnp.float32),
-        "masked": masked,
-        "none": None,
-    }
-    grads = {
-        "w": jnp.ones((2, 2), dtype=jnp.float32),
-        "masked": masked,
-        "none": None,
-    }
-    mu = init_matrix_momentum_state(params, jnp.bfloat16)
-    magma_s = init_matrix_magma_state(params, use_magma=True)
-
-    runtime = prepare_matrix_runtime_step(
-        grads,
-        count=jnp.zeros([], dtype=jnp.int32),
-        mu=mu,
-        key=jax.random.PRNGKey(0),
-        beta=0.9,
+    masked = optax.MaskedNode()
+    params = {"w": jnp.ones((2, 2)), "masked": masked, "none": None}
+    tx = ax.scale_by_prism(
+        b1=0.9,
         nesterov=True,
-        shape_nesterov=True,
         bias_correction=True,
-        momentum_accumulator="ema",
         mu_dtype=jnp.bfloat16,
         raw_global_grad_clip=0.5,
-        permissive_spike_protection=True,
         use_magma=True,
-        axis_name=None,
-    )
-    shaped = {
-        "w": jnp.ones((2, 2), dtype=jnp.float32),
-        "masked": masked,
-        "none": None,
-    }
-
-    updates, new_magma_s = finish_matrix_runtime_step(
-        shaped,
-        runtime,
-        params=params,
-        magma_s=magma_s,
-        use_magma=True,
-        magma_p=1.0,
-        magma_tau=2.0,
         weight_decay=0.1,
         weight_decay_mask={"w": True, "masked": True, "none": True},
         grad_clip_max_amps=(0.25, 0.5),
-        axis_name=None,
+        key=jax.random.key(0),
+    )
+    updates, state = tx.update(params, tx.init(params), params)
+    for tree in (updates, state.mu, state.magma_s):
+        assert tree["none"] is None
+        assert isinstance(tree["masked"], optax.MaskedNode)
+    assert jnp.all(jnp.isfinite(updates["w"]))
+
+
+def _momentum_step(grads, accumulator, *, shape=True):
+    return prepare_matrix_runtime_step(
+        grads,
+        count=jnp.int32(0),
+        mu=jax.tree.map(jnp.zeros_like, grads),
+        key=jax.random.key(0),
+        beta=0.5,
+        nesterov=shape,
+        shape_nesterov=shape,
+        bias_correction=shape,
+        momentum_accumulator=accumulator,
+        mu_dtype=jnp.float32,
+        use_magma=False,
     )
 
-    updates = cast(dict[str, object], updates)
-    mu_cast = cast(dict[str, object], runtime.mu_cast)
-    new_magma_s = cast(dict[str, object], new_magma_s)
 
-    assert updates["none"] is None
-    assert mu_cast["none"] is None
-    assert new_magma_s["none"] is None
-    assert isinstance(updates["masked"], _masking.MaskedNode)
-    assert isinstance(mu_cast["masked"], _masking.MaskedNode)
-    assert isinstance(new_magma_s["masked"], _masking.MaskedNode)
-    assert jnp.all(jnp.isfinite(cast(jax.Array, updates["w"])))
+@pytest.mark.parametrize(
+    "factory", [ax.scale_by_prism, ax.scale_by_aurora, ax.scale_by_kron]
+)
+def test_matrix_clipping_rejects_invalid_thresholds_at_construction(factory):
+    with pytest.raises(ValueError, match="raw_global_grad_clip"):
+        factory(raw_global_grad_clip=0.0)
+    for bound in (0.0, -1.0, float("nan")):
+        with pytest.raises(ValueError, match="grad_clip_max_amps"):
+            factory(grad_clip_max_amps=(bound, 10.0))
 
 
 def test_matrix_runtime_rejects_invalid_momentum_accumulator():
-    params = {"w": jnp.ones((2, 2), dtype=jnp.float32)}
-    mu = init_matrix_momentum_state(params, jnp.float32)
-
     with pytest.raises(ValueError, match="momentum_accumulator"):
-        prepare_matrix_runtime_step(
-            params,
-            count=jnp.zeros([], dtype=jnp.int32),
-            mu=mu,
-            key=jax.random.PRNGKey(0),
-            beta=0.9,
-            nesterov=False,
-            shape_nesterov=False,
-            bias_correction=False,
-            momentum_accumulator=cast(Any, "bad"),
-            mu_dtype=jnp.float32,
-            raw_global_grad_clip=None,
-            permissive_spike_protection=True,
-            use_magma=False,
-            axis_name=None,
-        )
+        _momentum_step(jnp.ones(2), "bad")
 
 
-def test_matrix_runtime_permissive_raw_global_clip_updates_momentum():
-    grads = {"w": jnp.array([[3.0, 4.0]], dtype=jnp.float32)}
-    mu = init_matrix_momentum_state(grads, jnp.float32)
-
-    runtime = prepare_matrix_runtime_step(
-        grads,
-        count=jnp.zeros([], dtype=jnp.int32),
-        mu=mu,
-        key=jax.random.PRNGKey(0),
-        beta=0.0,
-        nesterov=False,
-        shape_nesterov=False,
-        bias_correction=False,
-        momentum_accumulator="ema",
-        mu_dtype=jnp.float32,
-        raw_global_grad_clip=1.0,
-        permissive_spike_protection=True,
-        use_magma=False,
-        axis_name=None,
-    )
-    effective_updates = cast(dict[str, jax.Array], runtime.effective_updates)
-    mu_f32 = cast(dict[str, jax.Array], runtime.mu_f32)
-
-    assert bool(runtime.should_skip) is False
-    assert jnp.allclose(effective_updates["w"], grads["w"] / 5.0)
-    assert jnp.allclose(mu_f32["w"], grads["w"] / 5.0)
-
-
-def test_matrix_runtime_bias_corrected_nesterov_target_is_value_level():
-    grads = {"w": jnp.ones((2, 2), dtype=jnp.float32) * 2.0}
-    mu = init_matrix_momentum_state(grads, jnp.float32)
-
-    runtime = prepare_matrix_runtime_step(
-        grads,
-        count=jnp.zeros([], dtype=jnp.int32),
-        mu=mu,
-        key=jax.random.PRNGKey(0),
-        beta=0.5,
-        nesterov=True,
-        shape_nesterov=True,
-        bias_correction=True,
-        momentum_accumulator="ema",
-        mu_dtype=jnp.float32,
-        raw_global_grad_clip=None,
-        permissive_spike_protection=True,
-        use_magma=False,
-        axis_name=None,
-    )
-    mu_f32 = cast(dict[str, jax.Array], runtime.mu_f32)
-    target_for_shape = cast(dict[str, jax.Array], runtime.target_for_shape)
-
-    assert jnp.allclose(mu_f32["w"], jnp.ones_like(grads["w"]))
-    assert jnp.allclose(target_for_shape["w"], jnp.ones_like(grads["w"]) * (8.0 / 3.0))
+@pytest.mark.parametrize(
+    "accumulator,mu,target", [("ema", 1.0, 8.0 / 3.0), ("heavy_ball", 2.0, 3.0)]
+)
+def test_bias_corrected_nesterov_uses_the_next_momentum_count(accumulator, mu, target):
+    grads = {"w": jnp.full((2, 2), 2.0)}
+    runtime = _momentum_step(grads, accumulator)
+    np.testing.assert_allclose(runtime.mu_f32["w"], mu)
+    np.testing.assert_allclose(runtime.target_for_shape["w"], target, rtol=2e-7)
 
 
 def test_matrix_runtime_post_shape_lookahead_uses_effective_updates():
-    grads = {"w": jnp.ones((2, 2), dtype=jnp.float32) * 2.0}
-    mu = init_matrix_momentum_state(grads, jnp.float32)
-
-    runtime = prepare_matrix_runtime_step(
-        grads,
-        count=jnp.zeros([], dtype=jnp.int32),
-        mu=mu,
-        key=jax.random.PRNGKey(0),
-        beta=0.5,
-        nesterov=False,
-        shape_nesterov=False,
-        bias_correction=False,
-        momentum_accumulator="ema",
-        mu_dtype=jnp.float32,
-        raw_global_grad_clip=None,
-        permissive_spike_protection=True,
-        use_magma=False,
-        axis_name=None,
-    )
-    shaped = {"w": jnp.ones((2, 2), dtype=jnp.float32) * 10.0}
-
+    grads = {"w": jnp.full((2, 2), 2.0)}
     looked_ahead = apply_matrix_post_shape_lookahead(
-        shaped,
-        runtime,
+        {"w": jnp.full((2, 2), 10.0)},
+        _momentum_step(grads, "ema", shape=False),
         beta=0.5,
         nesterov=True,
         shape_nesterov=False,
         momentum_accumulator="ema",
     )
-    looked_ahead = cast(dict[str, jax.Array], looked_ahead)
-
-    assert jnp.allclose(looked_ahead["w"], jnp.ones_like(grads["w"]) * 6.0)
+    np.testing.assert_allclose(looked_ahead["w"], 6.0)
 
 
-def test_matrix_runtime_heavy_ball_nesterov_target():
-    grads = {"w": jnp.ones((2, 2), dtype=jnp.float32) * 2.0}
-    mu = init_matrix_momentum_state(grads, jnp.float32)
-
-    runtime = prepare_matrix_runtime_step(
-        grads,
-        count=jnp.zeros([], dtype=jnp.int32),
-        mu=mu,
-        key=jax.random.PRNGKey(0),
-        beta=0.5,
-        nesterov=True,
-        shape_nesterov=True,
-        bias_correction=True,
-        momentum_accumulator="heavy_ball",
-        mu_dtype=jnp.float32,
-        raw_global_grad_clip=None,
-        permissive_spike_protection=True,
-        use_magma=False,
-        axis_name=None,
-    )
-    mu_f32 = cast(dict[str, jax.Array], runtime.mu_f32)
-    target_for_shape = cast(dict[str, jax.Array], runtime.target_for_shape)
-
-    assert jnp.allclose(mu_f32["w"], grads["w"])
-    assert jnp.allclose(target_for_shape["w"], jnp.ones_like(grads["w"]) * 3.0)
-
-
-def test_matrix_runtime_scheduled_weight_decay_uses_pre_increment_count():
-    params = {"w": jnp.ones((2, 2), dtype=jnp.float32)}
+def test_scheduled_matrix_decay_uses_pre_increment_count_and_array_mask():
+    params = {"w": jnp.ones((2, 2))}
     grads = jax.tree.map(jnp.zeros_like, params)
-    mu = init_matrix_momentum_state(params, jnp.float32)
-    runtime = prepare_matrix_runtime_step(
-        grads,
-        count=jnp.zeros([], dtype=jnp.int32),
-        mu=mu,
-        key=jax.random.PRNGKey(0),
-        beta=0.0,
+    tx = ax.scale_by_prism(
+        b1=0.0,
         nesterov=False,
-        shape_nesterov=False,
-        bias_correction=False,
-        momentum_accumulator="ema",
-        mu_dtype=jnp.float32,
-        raw_global_grad_clip=None,
-        permissive_spike_protection=True,
-        use_magma=False,
-        axis_name=None,
-    )
-
-    updates, _ = finish_matrix_runtime_step(
-        grads,
-        runtime,
-        params=params,
-        magma_s=(),
-        use_magma=False,
-        magma_p=1.0,
-        magma_tau=2.0,
         weight_decay=lambda count: jnp.where(count == 0, 0.2, 0.9),
-        weight_decay_mask=None,
+        weight_decay_mask={"w": jnp.eye(2, dtype=bool)},
         grad_clip_max_amps=None,
-        axis_name=None,
     )
-    updates = cast(dict[str, jax.Array], updates)
-
-    assert jnp.allclose(updates["w"], jnp.ones_like(params["w"]) * 0.2)
-
-
-def test_matrix_runtime_weight_decay_accepts_array_mask():
-    params = {"w": jnp.ones((2, 2), dtype=jnp.float32)}
-    grads = jax.tree.map(jnp.zeros_like, params)
-    mu = init_matrix_momentum_state(params, jnp.float32)
-    runtime = prepare_matrix_runtime_step(
-        grads,
-        count=jnp.zeros([], dtype=jnp.int32),
-        mu=mu,
-        key=jax.random.PRNGKey(0),
-        beta=0.0,
-        nesterov=False,
-        shape_nesterov=False,
-        bias_correction=False,
-        momentum_accumulator="ema",
-        mu_dtype=jnp.float32,
-        raw_global_grad_clip=None,
-        permissive_spike_protection=True,
-        use_magma=False,
-        axis_name=None,
-    )
-
-    updates, _ = finish_matrix_runtime_step(
-        grads,
-        runtime,
-        params=params,
-        magma_s=(),
-        use_magma=False,
-        magma_p=1.0,
-        magma_tau=2.0,
-        weight_decay=0.2,
-        weight_decay_mask={"w": jnp.array([[True, False], [False, True]])},
-        grad_clip_max_amps=None,
-        axis_name=None,
-    )
-    updates = cast(dict[str, jax.Array], updates)
-
-    expected = jnp.array([[0.2, 0.0], [0.0, 0.2]], dtype=jnp.float32)
-    assert jnp.allclose(updates["w"], expected)
-
-
-def test_matrix_runtime_requires_params_for_weight_decay():
-    grads = {"w": jnp.zeros((2, 2), dtype=jnp.float32)}
-    mu = init_matrix_momentum_state(grads, jnp.float32)
-    runtime = prepare_matrix_runtime_step(
-        grads,
-        count=jnp.zeros([], dtype=jnp.int32),
-        mu=mu,
-        key=jax.random.PRNGKey(0),
-        beta=0.0,
-        nesterov=False,
-        shape_nesterov=False,
-        bias_correction=False,
-        momentum_accumulator="ema",
-        mu_dtype=jnp.float32,
-        raw_global_grad_clip=None,
-        permissive_spike_protection=True,
-        use_magma=False,
-        axis_name=None,
-    )
-
+    state = tx.init(params)
     with pytest.raises(ValueError, match=r"params.*weight_decay"):
-        finish_matrix_runtime_step(
-            grads,
-            runtime,
-            params=None,
-            magma_s=(),
-            use_magma=False,
-            magma_p=1.0,
-            magma_tau=2.0,
-            weight_decay=0.1,
-            weight_decay_mask=None,
-            grad_clip_max_amps=None,
-            axis_name=None,
-        )
+        tx.update(grads, state)
+    for rate in (0.2, 0.9):
+        updates, state = tx.update(grads, state, params)
+        np.testing.assert_allclose(updates["w"], np.eye(2) * rate)
 
 
-def test_matrix_runtime_axis_name_global_clip_smoke():
-    def run(grad_leaf):
-        grads = {"w": grad_leaf}
-        mu = init_matrix_momentum_state(grads, jnp.float32)
-        runtime = prepare_matrix_runtime_step(
-            grads,
-            count=jnp.zeros([], dtype=jnp.int32),
-            mu=mu,
-            key=jax.random.PRNGKey(0),
-            beta=0.0,
-            nesterov=False,
-            shape_nesterov=False,
-            bias_correction=False,
-            momentum_accumulator="ema",
-            mu_dtype=jnp.float32,
-            raw_global_grad_clip=1.0,
-            permissive_spike_protection=True,
-            use_magma=False,
-            axis_name="devices",
-        )
-        effective_updates = cast(dict[str, jax.Array], runtime.effective_updates)
-        return effective_updates["w"]
-
-    run = jax.pmap(run, axis_name="devices")
-    grads = jnp.ones((jax.local_device_count(), 2, 2), dtype=jnp.float32)
-    clipped = run(grads)
-    expected_scale = 1.0 / (
-        2.0 * jnp.sqrt(jnp.asarray(jax.local_device_count(), dtype=jnp.float32))
+def test_global_clip_precedes_momentum_and_includes_all_shards():
+    tx = ax.scale_by_prism(
+        b1=0.0, nesterov=False, raw_global_grad_clip=1.0, axis_name="model"
     )
 
-    assert jnp.allclose(clipped, grads * expected_scale)
+    def step(g):
+        _, state = tx.update(g, tx.init(g), g)
+        return state.mu
+
+    grads = jnp.array([[[3.0, 0.0]], [[0.0, 4.0]]])
+    clipped = jax.jit(jax.vmap(step, axis_name="model"))(grads)
+    np.testing.assert_allclose(clipped, grads / 5.0)
+
+
+@pytest.mark.parametrize(
+    "dtype, magnitude",
+    [(jnp.float16, 512.0), (jnp.bfloat16, 2.0**110), (jnp.float32, 2.0**-100)],
+)
+def test_per_tensor_clip_bounds_rms_then_elements(dtype, magnitude):
+    direction = jnp.array([3.0, 4.0], dtype=dtype) * magnitude
+    bound = min(1.0, magnitude)
+    actual = jax.jit(lambda u: _clip_per_tensor_rms(u, bound, bound))(direction)
+    np.testing.assert_allclose(
+        actual, np.minimum([3.0, 4.0] / np.sqrt(12.5), 1.0) * bound, rtol=2e-6
+    )
+
+
+@pytest.mark.parametrize(
+    "factory, options",
+    [
+        (ax.prism, {"use_magma": True}),
+        (ax.aurora_hyperball, {"caution": True, "fallback_weight_decay": True}),
+        (
+            ax.kron,
+            {"preconditioner_update_probability": lambda i: jnp.where(i < 2, 1.0, 0.5)},
+        ),
+        (ax.soda_prism, {"total_steps": 40}),
+        (
+            ax.schedule_free_kron,
+            {"total_steps": 40, "preconditioner_update_probability": 0.25},
+        ),
+    ],
+)
+def test_rejected_spike_preserves_partitions_decay_clocks_and_keys(factory, options):
+    params = {"w": jnp.eye(2), "bias": jnp.ones(2)}
+    tx = factory(
+        0.1,
+        raw_global_grad_clip=1.0,
+        permissive_spike_protection="preconditioner_update_probability" in options,
+        **options,
+        **({} if factory is ax.soda_prism else {"weight_decay": 0.1}),
+    )
+    step = jax.jit(tx.update)
+    small = jax.tree.map(lambda p: p * 0.1, params)
+    accepted, state = step(small, tx.init(params), params)
+    params = optax.apply_updates(params, accepted)
+    # The matrix alone is below the threshold. Only the fallback branch spikes.
+    for value in (10.0, jnp.nan, jnp.inf):
+        spike = {**small, "bias": jnp.full((2,), value)}
+        delta, after = step(spike, state, params)
+        for leaf in jax.tree.leaves(delta):
+            np.testing.assert_array_equal(leaf, 0.0)
+        assert jax.tree.structure(state) == jax.tree.structure(after)
+        for old, new in zip(
+            jax.tree.leaves(state), jax.tree.leaves(after), strict=True
+        ):
+            assert jnp.array_equal(old, new)

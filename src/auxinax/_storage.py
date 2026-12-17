@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from functools import partial
-from typing import Any, cast
+from typing import Any
 
 import jax
 import jax.core
@@ -51,7 +51,10 @@ def _key_to_words(key: jax.Array) -> jax.Array:
     if raw.ndim >= 1 and raw.shape[-1] == 2:
         return raw
     if raw.ndim >= 1 and raw.shape[-1] == 4:
-        return jax.lax.bitwise_xor(raw[..., :2], raw[..., 2:])
+        # RBG duplicates the two seed words. XOR alone cancels every such key.
+        left, right = raw[..., :2], raw[..., 2:]
+        repeated = jnp.all(left == right, axis=-1, keepdims=True)
+        return jnp.where(repeated, left, left ^ right)
     if is_typed:
         if key.ndim == 0:
             return jax.random.bits(key, (2,), dtype=jnp.uint32)
@@ -333,35 +336,14 @@ def _exp2_int32(k: jax.Array) -> jax.Array:
     return jax.lax.bitcast_convert_type(bits, jnp.float32)
 
 
-def _scale_by_exp2(x: jax.Array, s: jax.Array) -> jax.Array:
-    """Two-step scaling by ``2**s`` for normal FP32 values with ``s`` in ``[-134, 134]``.
-
-    Splitting ``s`` into ``s1 = s >> 1`` and ``s2 = s - s1`` keeps both factors
-    inside ``[2^-67, 2^67]``, well within normal FP32 range even at ``bf16 == 0``
-    (``ls == -134``).
-    """
-    s1 = s >> jnp.int32(1)
-    s2 = s - s1
-    return (x * _exp2_int32(s1)) * _exp2_int32(s2)
-
-
-def _scale_up_daz_safe(x: jax.Array, s: jax.Array) -> jax.Array:
-    """Compute ``x * 2**s`` without flushing subnormal FP32 inputs under DAZ/FTZ."""
-    u = jax.lax.bitcast_convert_type(x, jnp.uint32)
-    is_sub = ((u >> jnp.uint32(23)) & jnp.uint32(0xFF)) == jnp.uint32(0)
-    sign = u & jnp.uint32(0x80000000)
-    mant = u & jnp.uint32(0x007FFFFF)
-    signed_one = jax.lax.bitcast_convert_type(
-        sign | jnp.uint32(0x3F800000), jnp.float32
-    )
-    # Exact x * 2^126 computed entirely in normal FP32 [1.0, 2.0).
-    sub_times_2p126 = (
-        jax.lax.bitcast_convert_type(sign | jnp.uint32(0x3F800000) | mant, jnp.float32)
-        - signed_one
-    )
-    s_sub = jnp.clip(s - jnp.int32(126), -126, 127)
-    sub_scaled = sub_times_2p126 * _exp2_int32(s_sub)
-    return jnp.where(is_sub, sub_scaled, _scale_by_exp2(x, s))
+def _split_rounding_args(
+    value: jax.Array, stochastic: bool, key: jax.Array | None
+) -> tuple[jax.Array | None, Any]:
+    if not stochastic:
+        return None, None
+    if key is None:
+        raise ValueError("Stochastic split rounding requires a PRNG key.")
+    return _key_to_words(key), _explicit_iota_sharding(value, value.shape)
 
 
 def _split_bf16_int8_encode_impl(
@@ -372,16 +354,19 @@ def _split_bf16_int8_encode_impl(
 ) -> tuple[jax.Array, jax.Array]:
     x = jnp.asarray(x_f32, dtype=jnp.float32)
     bf16_hi = x.astype(jnp.bfloat16)
-    hi_f32 = _widen_bf16_exact(bf16_hi)
-    finite = jnp.isfinite(hi_f32)
-    ls = _half_shifted_log_ulp(bf16_hi)
-
-    # Scale both operands into [0, 512) before subtracting so small normal and
-    # subnormal values do not flush residuals to zero under FTZ/DAZ.
-    x_safe = jnp.where(finite, x, jnp.float32(0.0))
-    hi_safe = jnp.where(finite, hi_f32, jnp.float32(0.0))
-    residual_scaled = _scale_up_daz_safe(x_safe, -ls) - _scale_up_daz_safe(hi_safe, -ls)
-    z = jnp.clip(residual_scaled, -1.0, 1.0) * jnp.float32(127.0)
+    bits = jax.lax.bitcast_convert_type(x, jnp.int32)
+    hi = jax.lax.bitcast_convert_type(bf16_hi, jnp.uint16).astype(jnp.int32)
+    mag = hi & 0x7FFF
+    finite = mag < 0x7F80
+    # The discarded bits count FP32 spacings from the nearest BF16 value.
+    # On a carry into a new normal exponent, one half-ULP spans twice as
+    # many spacings. The minimum normal shares its spacing with subnormals.
+    residual = bits - (hi << 16)
+    carry = (residual < 0) & ((mag & 0x7F) == 0) & (mag >= 0x100)
+    units = jnp.where(bits < 0, -residual, residual)
+    z = units.astype(jnp.float32) * jnp.where(
+        carry, jnp.float32(127 / 65536), jnp.float32(127 / 32768)
+    )
 
     if key_words is not None:
         u = _uniform_f32_from_words_impl(key_words, z.shape, out_sharding)
@@ -391,27 +376,13 @@ def _split_bf16_int8_encode_impl(
     else:
         q_f32 = jnp.sign(z) * jnp.floor(jnp.abs(z) + jnp.float32(0.5))
 
-    q_clipped = jnp.clip(q_f32, -127.0, 127.0)
-    int8_lo = jnp.where(finite, q_clipped, jnp.float32(0.0)).astype(jnp.int8)
+    int8_lo = jnp.where(finite, q_f32, jnp.float32(0.0)).astype(jnp.int8)
     return bf16_hi, int8_lo
 
 
-@jax.jit
-def _split_bf16_int8_encode_nearest_kernel(
-    x_f32: jax.Array,
-) -> tuple[jax.Array, jax.Array]:
-    return _split_bf16_int8_encode_impl(x_f32, key_words=None)
-
-
-@partial(jax.jit, static_argnums=(2,))
-def _split_bf16_int8_encode_sr_kernel(
-    x_f32: jax.Array,
-    key_words: jax.Array,
-    out_sharding: Any = None,
-) -> tuple[jax.Array, jax.Array]:
-    return _split_bf16_int8_encode_impl(
-        x_f32, key_words=key_words, out_sharding=out_sharding
-    )
+_split_bf16_int8_encode_kernel = jax.jit(
+    _split_bf16_int8_encode_impl, static_argnames=("out_sharding",)
+)
 
 
 def split_bf16_int8_encode(
@@ -425,22 +396,12 @@ def split_bf16_int8_encode(
     ``stochastic=False`` applies round-half-away-from-zero matching FlashOptim's
     error-compensation code (ECC). ``stochastic=True`` applies unbiased
     stochastic residual rounding matching HeavyBall's ``_ULPState``.
-    Non-finite values (including ``|x_f32| > bf16_max``) preserve the BF16
-    sentinel and zero out ``int8_lo``.
+    When the BF16 high part is non-finite, preserve it and zero the residual.
     """
-    if stochastic and key is None:
-        raise ValueError(
-            "split_bf16_int8_encode requires a PRNG key when stochastic=True."
-        )
-
-    x = jnp.asarray(x_f32, dtype=jnp.float32)
-    if stochastic:
-        out_sharding = _explicit_iota_sharding(x_f32, x.shape)
-        bf16_hi, int8_lo = _split_bf16_int8_encode_sr_kernel(
-            x, _key_to_words(cast(jax.Array, key)), out_sharding
-        )
-    else:
-        bf16_hi, int8_lo = _split_bf16_int8_encode_nearest_kernel(x)
+    words, sharding = _split_rounding_args(x_f32, stochastic, key)
+    bf16_hi, int8_lo = _split_bf16_int8_encode_kernel(
+        x_f32, key_words=words, out_sharding=sharding
+    )
     return _with_sharding(bf16_hi, x_f32), _with_sharding(int8_lo, x_f32)
 
 
@@ -462,7 +423,7 @@ def _split_bf16_int8_decode_impl(bf16_hi: jax.Array, int8_lo: jax.Array) -> jax.
         & ((hi_i32 ^ lo_i32) < jnp.int32(0))
     )
     # Exact fixed-point round(lo * 32768 / 127) or round(lo * 65536 / 127):
-    # 0x00810204 = round(2^22 / 127) fits safely in int32 even at int8_lo == -128.
+    # 0x00810204 = round(2^30 / 127) fits safely in int32 even at int8_lo == -128.
     prod = lo_i32 * jnp.int32(0x00810204)
     delta = (
         prod + jnp.where(double_ulp, jnp.int32(0x2000), jnp.int32(0x4000))
@@ -477,9 +438,7 @@ def _split_bf16_int8_decode_impl(bf16_hi: jax.Array, int8_lo: jax.Array) -> jax.
     return jax.lax.bitcast_convert_type(res_u32, jnp.float32)
 
 
-@jax.jit
-def _split_bf16_int8_decode_kernel(bf16_hi: jax.Array, int8_lo: jax.Array) -> jax.Array:
-    return _split_bf16_int8_decode_impl(bf16_hi, int8_lo)
+_split_bf16_int8_decode_kernel = jax.jit(_split_bf16_int8_decode_impl)
 
 
 def split_bf16_int8_decode(bf16_hi: jax.Array, int8_lo: jax.Array) -> jax.Array:
@@ -493,32 +452,23 @@ def split_bf16_int8_decode(bf16_hi: jax.Array, int8_lo: jax.Array) -> jax.Array:
     return _with_sharding(_split_bf16_int8_decode_kernel(bf16_hi, int8_lo), bf16_hi)
 
 
-@jax.jit
-def _split_bf16_int8_add_update_nearest_kernel(
-    bf16_hi: jax.Array,
-    int8_lo: jax.Array,
-    delta: jax.Array,
-) -> tuple[jax.Array, jax.Array]:
-    updated = _split_bf16_int8_decode_impl(bf16_hi, int8_lo) + jnp.asarray(
-        delta, dtype=jnp.float32
-    )
-    return _split_bf16_int8_encode_impl(updated, key_words=None)
-
-
 @partial(jax.jit, static_argnums=(4,))
-def _split_bf16_int8_add_update_sr_kernel(
+def _split_bf16_int8_add_update_kernel(
     bf16_hi: jax.Array,
     int8_lo: jax.Array,
     delta: jax.Array,
-    key_words: jax.Array,
+    key_words: jax.Array | None,
     out_sharding: Any = None,
 ) -> tuple[jax.Array, jax.Array]:
-    updated = _split_bf16_int8_decode_impl(bf16_hi, int8_lo) + jnp.asarray(
-        delta, dtype=jnp.float32
-    )
-    return _split_bf16_int8_encode_impl(
+    delta = jnp.asarray(delta, dtype=jnp.float32)
+    updated = _split_bf16_int8_decode_impl(bf16_hi, int8_lo) + delta
+    hi, lo = _split_bf16_int8_encode_impl(
         updated, key_words=key_words, out_sharding=out_sharding
     )
+    # A saturated residual can decode to a tie whose nearest BF16 is the
+    # other neighbour. Stochastic re-encoding can also move an idle residual.
+    keep = delta == 0
+    return jnp.where(keep, bf16_hi, hi), jnp.where(keep, int8_lo, lo)
 
 
 def split_bf16_int8_add_update(
@@ -530,17 +480,8 @@ def split_bf16_int8_add_update(
     key: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Leaf-local decode -> FP32 add -> re-encode for split BF16+INT8 storage."""
-    if stochastic and key is None:
-        raise ValueError(
-            "split_bf16_int8_encode requires a PRNG key when stochastic=True."
-        )
-    if stochastic:
-        out_sharding = _explicit_iota_sharding(bf16_hi, bf16_hi.shape)
-        next_hi, next_lo = _split_bf16_int8_add_update_sr_kernel(
-            bf16_hi, int8_lo, delta, _key_to_words(cast(jax.Array, key)), out_sharding
-        )
-    else:
-        next_hi, next_lo = _split_bf16_int8_add_update_nearest_kernel(
-            bf16_hi, int8_lo, delta
-        )
+    words, sharding = _split_rounding_args(bf16_hi, stochastic, key)
+    next_hi, next_lo = _split_bf16_int8_add_update_kernel(
+        bf16_hi, int8_lo, delta, words, sharding
+    )
     return _with_sharding(next_hi, bf16_hi), _with_sharding(next_lo, int8_lo)

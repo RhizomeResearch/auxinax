@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import jax
@@ -10,7 +11,7 @@ import jax.numpy as jnp
 from auxinax.utils import (
     AxisName,
     _is_aux_leaf,
-    _squared_magnitude_f32,
+    _scaled_l2_norm,
     resolve_partition_norm_axis_name,
 )
 
@@ -24,20 +25,13 @@ def global_l2_norm(
 ) -> jax.Array:
     """Return the global L2 norm over local leaves and parameter-shard axes."""
 
-    sq_sum = sum(
-        jnp.sum(_squared_magnitude_f32(leaf))
-        for leaf in jax.tree.leaves(tree, is_leaf=lambda x: x is None)
-        if leaf is not None
-    )
-    sq_sum = jnp.asarray(sq_sum, dtype=jnp.float32)
     norm_axis_name = resolve_partition_norm_axis_name(
         axis_name=axis_name,
         partition_axis_names=partition_axis_names,
         replicated_axis_names=replicated_axis_names,
     )
-    if norm_axis_name is not None:
-        sq_sum = jax.lax.psum(sq_sum, axis_name=norm_axis_name)
-    return jnp.sqrt(sq_sum)
+    norm, scale = _scaled_l2_norm(tree, norm_axis_name)
+    return norm / scale
 
 
 def sam_perturbation(
@@ -62,11 +56,11 @@ def sam_perturbation(
     ``||T_w * grad||``. An included leaf with a false adaptive_mask uses T=1.
     """
 
-    if rho <= 0.0:
+    if not 0.0 < rho < math.inf:
         raise ValueError("rho must be positive.")
-    if eta < 0.0:
+    if not 0.0 <= eta < math.inf:
         raise ValueError("eta must be non-negative.")
-    if eps <= 0.0:
+    if not 0.0 < eps < math.inf:
         raise ValueError("eps must be positive.")
     if adaptive and params is None:
         raise ValueError("adaptive SAM requires params.")
@@ -100,16 +94,16 @@ def sam_perturbation(
         included,
         is_leaf=_is_aux_leaf,
     )
-    direction_norm = global_l2_norm(
-        direction,
+    axes = resolve_partition_norm_axis_name(
         axis_name=axis_name,
         partition_axis_names=partition_axis_names,
         replicated_axis_names=replicated_axis_names,
     )
-    scale = rho / (direction_norm + eps)
+    norm, prescale = _scaled_l2_norm(direction, axes)
+    scale = rho / (norm + eps * prescale)
     perturbation = jax.tree.map(
         lambda d, factor, use: (
-            d if _is_aux_leaf(d) else jnp.where(use, d * factor * scale, 0)
+            d if _is_aux_leaf(d) else jnp.where(use, d * prescale * scale * factor, 0)
         ),
         direction,
         factors,

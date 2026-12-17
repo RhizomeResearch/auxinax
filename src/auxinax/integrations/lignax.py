@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import warnings
+from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -36,7 +37,7 @@ def _import_lignax() -> Any:
         import lignax
     except ImportError as exc:
         raise ImportError(
-            "LignaxQSpecCodec requires lignax>=0.1.2,<0.3.0 to be installed."
+            "LignaxQSpecCodec requires lignax>=0.3.0,<0.4.0 to be installed."
         ) from exc
     return lignax
 
@@ -60,11 +61,18 @@ def _validate_dynamic_spec(lignax_mod: Any, spec: Any, *, name: str) -> dict[str
         raise TypeError(
             f"{name} must be a lignax.QSpec instance, got {type(spec).__name__}."
         )
+    if spec.encoding.row_ndim != 1:
+        raise ValueError(f"{name} must use row_ndim=1 for optimizer-state storage.")
     if isinstance(spec.range, (lignax_mod.Fixed, lignax_mod.Learned)):
         raise ValueError(
             f"{name} uses range estimator {type(spec.range).__name__!r}, which is "
             "incompatible with dynamic optimizer-state quantization. Use a dynamic "
-            "estimator such as lignax.absmax() or lignax.minmax()."
+            "estimator such as range=lignax.absmax or range=lignax.minmax."
+        )
+    fmt = spec.encoding.format
+    if isinstance(fmt, lignax_mod.CodebookFormat) and 0.0 not in fmt.levels:
+        raise ValueError(
+            f"{name} requires an exact zero level to initialize optimizer moments."
         )
     return _canonicalize_spec_dict(spec, name=name)
 
@@ -75,8 +83,7 @@ def _format_is_signed(fmt: Any) -> bool:
 
 def _zero_code_for_format(lignax_mod: Any, fmt: Any) -> int:
     if isinstance(fmt, lignax_mod.CodebookFormat):
-        levels = fmt.levels
-        return min(range(len(levels)), key=lambda i: abs(float(levels[i])))
+        return fmt.levels.index(0.0)
     return 0
 
 
@@ -216,6 +223,9 @@ class LignaxQSpecCodec(StateCodec):
     ``CodebookFormat`` zero codes (such as NF4 code ``7 == 0.0``),
     asymmetric ``zero_point`` buffers, two-level ``global_scale`` buffers,
     and per-group non-finite scale poisoning.
+
+    Codebooks must contain an exact zero. Other custom formats must decode
+    zero-filled native codes at unit scale to zero and round-trip zero exactly.
     """
 
     codec_id: ClassVar[str] = "lignax_qspec"
@@ -554,8 +564,8 @@ class LignaxQSpecCodec(StateCodec):
     def to_dict(self) -> dict[str, Any]:
         return {
             "codec_id": self.codec_id,
-            "mu_spec": self._mu_spec_dict,
-            "nu_spec": None if self.nu_spec is None else self._nu_spec_dict,
+            "mu_spec": deepcopy(self._mu_spec_dict),
+            "nu_spec": None if self.nu_spec is None else deepcopy(self._nu_spec_dict),
             "min_size": self.min_size,
             "fallback_dtype": None
             if self._fallback_dtype is None

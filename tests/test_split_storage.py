@@ -81,7 +81,7 @@ def test_split_bf16_int8_matches_pinned_reference_trace():
         else:
             np.testing.assert_allclose(actual, float(expected), rtol=1e-6, atol=0.0)
 
-    # Also check JIT parity for encode/decode/add_update.
+    # Check that composition preserves the stored rounding.
     hi_j, lo_j = jax.jit(split_bf16_int8_encode)(x_f32)
     np.testing.assert_array_equal(
         np.asarray(jax.lax.bitcast_convert_type(hi_j, jnp.uint16)), hi_u16
@@ -125,13 +125,61 @@ def test_split_bf16_int8_matches_pinned_reference_trace():
     assert bool(jnp.all(jnp.isfinite(neg128)))
 
 
+def test_split_residual_at_an_exponent_boundary():
+    # The subnormal-to-normal transition has no change of spacing. Every
+    # later exponent transition, including at 1, doubles the spacing.
+    centers = np.exp2(np.array([-126, -125, 0, 127], dtype=np.float64))
+    expected_hi = np.concatenate((centers, -centers))[:, None]
+    values = (expected_hi * np.linspace(1.0 - 2**-9, 1.0, 257)).astype(np.float32)
+    hi, lo = jax.jit(split_bf16_int8_encode)(jnp.asarray(values))
+    np.testing.assert_array_equal(
+        np.asarray(hi, np.float32), np.broadcast_to(expected_hi, values.shape)
+    )
+    z = (values.astype(np.float64) - expected_hi) * (127 * 256 / np.abs(expected_hi))
+    np.testing.assert_array_equal(lo, np.copysign(np.floor(np.abs(z) + 0.5), z))
+
+
+@pytest.mark.parametrize("project", [False, True])
+def test_split_zero_update_preserves_midpoint_and_rounded_residual(project):
+    plan = _bf16_plan()
+    bundle = axft.compile_optimizer(
+        plan,
+        optimizer=axft.OptimizerConfig(name="adamw", base_lr=1e-2, weight_decay=0.1),
+        schedule=axft.ScheduleConfig(kind="constant", total_steps=2),
+        group_rules=(axft.GroupRule(tag="backbone", freeze_after_steps=0),),
+        precision=axft.bf16_split_master_precision(stochastic_rounding=True),
+        project_params_fn=(lambda p: {**p, "w": jnp.clip(p["w"], -1.5, 1.5)})
+        if project
+        else None,
+    )
+    # The residual reaches +127 just below a midpoint. Re-encoding the
+    # decoded master would choose the other BF16 neighbour on an even tie.
+    w = jnp.full((8, 8), 1.01171875 - 2**-23, jnp.float32).at[0].set(2.0)
+    hi, lo = split_bf16_int8_encode(w)
+    params = {**plan.trainable, "w": hi}
+    residuals = {"w": lo, "bias": None, "none_slot": None}
+    state = bundle.init(params)
+
+    @jax.jit
+    def step(p, r, state):
+        grads = jax.tree.map(jnp.ones_like, p)
+        updates, _ = bundle.update(grads, state, p, master_residuals=r)
+        return bundle.apply_split_updates(p, r, updates, key=jax.random.key(42))
+
+    updated, new_residuals = step(params, residuals, state)
+    expected = hi.at[0].set(1.5) if project else hi
+    np.testing.assert_array_equal(updated["w"], expected)
+    np.testing.assert_array_equal(new_residuals["w"], lo)
+    assert not jnp.array_equal(updated["bias"], params["bias"])
+
+
 def test_split_bf16_int8_stochastic_rounding_is_unbiased_and_tracks_tiny_updates():
     with pytest.raises(ValueError, match="key"):
         split_bf16_int8_encode(jnp.ones(4), stochastic=True, key=None)
 
     base = jnp.full((4096,), 1.0, dtype=jnp.float32)
     hi0, lo0 = split_bf16_int8_encode(base, stochastic=False)
-    # 0.25 of one bf16+int8 residual step (~2^-15 / 127 ≈ 2.4e-7): deterministic stalls.
+    # About 1/8 of one bf16+int8 residual step (2^-8 / 127): deterministic stalls.
     tiny = jnp.full((4096,), 2.0**-18, dtype=jnp.float32)
     hi_det, lo_det = split_bf16_int8_add_update(hi0, lo0, tiny, stochastic=False)
     np.testing.assert_array_equal(np.asarray(hi_det), np.asarray(hi0))
@@ -457,7 +505,7 @@ def test_split_master_end_to_end_steps_ema_projection_sam_and_checkpoints(tmp_pa
         master_params=res_with_none,
         rng_seed=11,
     )
-    # Step-0 EMA is seeded from 24-bit reconstructed weights, preserving residuals!
+    # EMA starts from the reconstruction, including the contribution of the residuals.
     np.testing.assert_allclose(
         step_state.optimizer_state.ema_params["w"],
         axft.reconstruct_split_params(plan.trainable, res_with_none)["w"],
@@ -482,12 +530,29 @@ def test_split_master_end_to_end_steps_ema_projection_sam_and_checkpoints(tmp_pa
     jit_step = jax.jit(step_fn)
     params = plan.trainable
     for micro_idx in range(4):
+        prev_params, prev_state = params, step_state
         params, step_state, info = jit_step(params, step_state, plan.frozen, x)
         assert bool(info.update_applied) == (micro_idx % 2 == 1)
         assert params["w"].dtype == jnp.bfloat16
         assert step_state.master_params["w"].dtype == jnp.int8
         assert step_state.master_params["bias"] is None
-        assert jnp.all(jnp.abs(params["w"]) <= 0.36)
+        if info.update_applied:
+            # At 0.35 one BF16 ULP is 2**-9. Stochastic residual rounding
+            # can move the projected value by at most one residual code.
+            projected = axft.reconstruct_split_params(params, step_state.master_params)
+            peak = float(jnp.max(jnp.abs(projected["w"])))
+            assert peak <= 0.35 + 2**-9 / 254
+            if micro_idx == 1:
+                assert peak == pytest.approx(0.35, abs=2**-9 / 254)
+        else:
+            np.testing.assert_array_equal(params["w"], prev_params["w"])
+            np.testing.assert_array_equal(
+                step_state.master_params["w"], prev_state.master_params["w"]
+            )
+            np.testing.assert_array_equal(
+                jax.random.key_data(step_state.rng.stochastic_rounding),
+                jax.random.key_data(prev_state.rng.stochastic_rounding),
+            )
 
     # Non-finite gradient leaves visible, residuals, and opt_state intact.
     prev_params = params

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any, NamedTuple, cast
 
 import jax
@@ -21,7 +22,12 @@ from auxinax.utils import (
     zeros_like_preserving_sharding,
 )
 
-from ._precision import reconstruct_split_params
+from ._precision import (
+    _ema_value,
+    _online_mean,
+    gradient_leaf_dtype,
+    reconstruct_split_params,
+)
 from .config import (
     AveragingSourceView,
     EMAConfig,
@@ -337,7 +343,8 @@ def make_averaging_eval_fn(
             else:
                 if not swa.enabled or averaging_state is None:
                     raise ValueError("SWA eval params are not enabled for this bundle.")
-                resolved = _eval_swa(params, averaging_state)
+                _require_initialized(averaging_state.swa_count, "SWA")
+                resolved = averaging_state.swa_params
             if project_params_fn is not None:
                 return _apply_validated_projection(
                     project_params_fn,
@@ -396,7 +403,7 @@ def _reseed_averaging_state(
     ema: EMAConfig,
     swa: SWAConfig,
 ) -> Any:
-    """Seed step-0 EMA/SWA buffers from 24-bit reconstructed split parameters."""
+    """Seed step-0 EMA/SWA buffers from the decoded split parameters."""
     if not isinstance(opt_state, AveragingState):
         return opt_state
     ema_params = (
@@ -417,9 +424,10 @@ def _init_ema_params(params: Any, ema: EMAConfig) -> Any:
         return None
     if ema.debias:
         return jax.tree.map(
-            lambda x: zeros_like_preserving_sharding(x, ema.state_dtype),
+            lambda x: zeros_like_preserving_sharding(
+                x, gradient_leaf_dtype(x.dtype, ema.state_dtype)
+            ),
             params,
-            is_leaf=lambda x: x is None,
         )
     return _copy_cast_tree(params, ema.state_dtype)
 
@@ -441,16 +449,13 @@ def _update_ema(
     should_update = applied & (step >= config.start_step) & cadence
 
     def update(current):
-        cast_params = _cast_tree(params, config.state_dtype)
         next_ema = jax.tree.map(
-            lambda old, new: (
-                None if old is None else config.decay * old + (1.0 - config.decay) * new
-            ),
-            current,
-            cast_params,
-            is_leaf=lambda x: x is None,
+            lambda old, new: _ema_value(old, new, config.decay), current, params
         )
-        return _where_mask_tree(mask, next_ema, cast_params)
+        if mask is None:
+            return next_ema
+        excluded = jax.tree.map(lambda x, old: x.astype(old.dtype), params, current)
+        return _where_mask_tree(mask, next_ema, excluded)
 
     # Select instead of skipping. A lax.cond captured into a CUDA graph stalls
     # H100 GPUs (driver 595) for ~390 ms per step, and any skip copies the
@@ -479,18 +484,14 @@ def _update_swa(
     should_update = applied & (step >= swa_start_step) & cadence
 
     def update(current):
-        cast_params = _cast_tree(params, config.state_dtype)
         next_count = swa_count + jnp.asarray(1, dtype=jnp.int32)
-        return jax.tree.map(
-            lambda old, new: (
-                None
-                if old is None
-                else old + (new - old) / next_count.astype(new.dtype)
-            ),
-            current,
-            cast_params,
-            is_leaf=lambda x: x is None,
-        )
+
+        def average(old, new):
+            # The first snapshot replaces the initial template exactly.
+            value = jnp.where(swa_count == 0, new, _online_mean(old, new, next_count))
+            return astype_preserving_sharding(value, old.dtype, old)
+
+        return jax.tree.map(average, current, params)
 
     return (
         _where_tree(should_update, update(swa_params), swa_params),
@@ -502,22 +503,17 @@ def _eval_ema(params: Any, state: AveragingState, config: EMAConfig) -> Any:
     _require_initialized(state.ema_count, "EMA")
     if not config.debias:
         return _where_mask_tree(state.ema_mask, state.ema_params, params)
-    correction = 1.0 - jnp.power(
-        jnp.asarray(config.decay, dtype=jnp.float32),
-        state.ema_count.astype(jnp.float32),
+    # Keep the same decay as the host-computed (1 - decay) in the EMA.
+    # Rounding decay to FP32 before subtracting can bias the first views.
+    correction = (
+        -jnp.expm1(state.ema_count.astype(jnp.float32) * math.log(config.decay))
+        if config.decay
+        else jnp.float32(1)
     )
     corrected = jax.tree.map(
-        lambda x: None if x is None else x / jnp.maximum(correction, 1e-8),
-        state.ema_params,
-        is_leaf=lambda x: x is None,
+        lambda x: (x / correction).astype(x.dtype), state.ema_params
     )
-    debiased = _where_tree(state.ema_count > 0, corrected, params)
-    return _where_mask_tree(state.ema_mask, debiased, params)
-
-
-def _eval_swa(params: Any, state: AveragingState) -> Any:
-    _require_initialized(state.swa_count, "SWA")
-    return _where_tree(state.swa_count > 0, state.swa_params, params)
+    return _where_mask_tree(state.ema_mask, corrected, params)
 
 
 def _require_initialized(count: jax.Array, name: str) -> None:
@@ -532,19 +528,9 @@ def _copy_cast_tree(tree: Any, dtype: Any) -> Any:
     """Copy and cast array leaves so initial averages never alias donated params."""
     return jax.tree.map(
         lambda x: (
-            with_reference_sharding(jnp.array(x, dtype=dtype, copy=True), x)
-            if x is not None and hasattr(x, "astype")
-            else x
-        ),
-        tree,
-        is_leaf=lambda x: x is None,
-    )
-
-
-def _cast_tree(tree: Any, dtype: Any) -> Any:
-    return jax.tree.map(
-        lambda x: (
-            astype_preserving_sharding(x, dtype)
+            with_reference_sharding(
+                jnp.array(x, dtype=gradient_leaf_dtype(x.dtype, dtype), copy=True), x
+            )
             if x is not None and hasattr(x, "astype")
             else x
         ),

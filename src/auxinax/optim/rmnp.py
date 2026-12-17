@@ -23,6 +23,7 @@ import jax
 import jax.numpy as jnp
 import optax
 
+from auxinax.optim._matrix_runtime import _normalize_rows
 from auxinax.optim._tensor_factors import auto_partition_matrix_update
 from auxinax.optim.adam import adamw
 from auxinax.optim.codecs import MomentStorage, _resolve_moment_storage
@@ -38,6 +39,7 @@ from auxinax.optim.dimension_numbers import (
 from auxinax.optim.muon import _scale_by_shape
 from auxinax.utils import (
     MomentumAccumulator,
+    _add_decayed_weights,
     _fresh_prng_key,
     _has_nonzero_or_scheduled,
     _init_first_moment_tree,
@@ -64,10 +66,7 @@ def _row_normalize_matrix(
 ) -> jax.Array:
     reshape_fn, inverse_fn = _compute_matrix_reshape(x, dim_nums)
     matrix = reshape_fn(x).astype(jnp.float32)
-    eps32 = jnp.asarray(eps, dtype=jnp.float32)
-    row_norm = jnp.linalg.norm(matrix, axis=-1, keepdims=True)
-    normalized = matrix / jnp.maximum(row_norm, eps32)
-    return inverse_fn(normalized).astype(x.dtype)
+    return inverse_fn(_normalize_rows(matrix, eps)).astype(x.dtype)
 
 
 def _rmnp_leaf_update(
@@ -267,9 +266,7 @@ def rmnp(
         ),
     ]
     if _has_nonzero_or_scheduled(weight_decay):
-        rmnp_components.append(
-            optax.add_decayed_weights(weight_decay, weight_decay_mask)
-        )
+        rmnp_components.append(_add_decayed_weights(weight_decay, weight_decay_mask))
     rmnp_components.append(optax.scale_by_learning_rate(learning_rate))
 
     return optax.partition(

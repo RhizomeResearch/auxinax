@@ -4,6 +4,8 @@ Pion preserves each optimized matrix's singular values up to truncation error. T
 initial spectrum as part of the model design: avoid zero, rank-deficient, badly
 conditioned, or intentionally under-scaled initialization for matrices routed to
 Pion, because the optimizer will not repair those properties later.
+Near repeated singular values, the two actions on the weight can almost
+cancel. Use ``alternating=True`` to avoid dividing by that small joint norm.
 
 Do not route every 2D tensor blindly. Large embedding tables and LM heads can be
 expensive because Pion stores in-side and out-side square moment matrices; route
@@ -31,7 +33,7 @@ import optax
 
 from auxinax._storage import _needs_bf16_stochastic_key
 from auxinax.optim._tensor_factors import auto_partition_matrix_update, factor_sharding
-from auxinax.optim.adam import adamw
+from auxinax.optim.adam import _compressed_second_moment, _supported_momentum, adamw
 from auxinax.optim.codecs import (
     MomentStorage,
     StateCodec,
@@ -56,6 +58,8 @@ from auxinax.utils import (
     _resolve_scalar,
     _run_if,
     _safe_increment,
+    _scaled_array_l2_norm,
+    _squared_magnitude_f32,
     _tree_stochastic_cast,
     _unzip_leaf_tuple_tree,
     _validate_beta_static_scalar,
@@ -124,15 +128,36 @@ def _zeros_for_pion(
     return m_in, v_in, m_out, v_out
 
 
-def _e2(
-    A: jax.Array,
-    eta_alpha: jax.Array,
-    precision: jax.lax.PrecisionLike,
-) -> jax.Array:
-    size = A.shape[-1]
-    eye = jnp.eye(size, dtype=A.dtype)
-    X = eta_alpha[..., None, None] * A
-    return eye + X + 0.5 * jnp.matmul(X, X, precision=precision)
+def _codec_keys(state: ScaleByPionState, codec: StateCodec, second: bool):
+    """Split only active streams, in first-moment then second-moment order."""
+
+    def needs_key(role, slots):
+        return codec.needs_prng_key(role) or any(
+            not _is_state_or_aux_leaf(leaf) and leaf.dtype == jnp.bfloat16
+            for leaf in jax.tree.leaves(slots, is_leaf=_is_state_or_aux_leaf)
+        )
+
+    first_key = needs_key("mu", (state.m_in, state.m_out))
+    second_key = second and needs_key("nu", (state.v_in, state.v_out))
+    tree = jax.tree.structure(state.m_in, is_leaf=_is_state_or_aux_leaf)
+    count = 2 * (int(first_key) + int(second_key))
+    if not count or not tree.num_leaves:
+        return state.key, ()
+
+    next_key, *keys_by_slot = jax.random.split(cast(jax.Array, state.key), 1 + count)
+    streams = iter(keys_by_slot)
+
+    def keys(enabled):
+        leaves = (
+            jax.random.split(next(streams), tree.num_leaves)
+            if enabled
+            else [None] * tree.num_leaves
+        )
+        return tree.unflatten(list(leaves))
+
+    mi, mo = keys(first_key), keys(first_key)
+    vi, vo = keys(second_key), keys(second_key)
+    return next_key, (mi, vi, mo, vo)
 
 
 @dataclass(frozen=True)
@@ -206,93 +231,93 @@ def _pion_matrix_update(
     W = reshape_fn(param).astype(jnp.float32)
     G = reshape_fn(grad).astype(jnp.float32)
 
-    G_in = jnp.matmul(jnp.swapaxes(W, -1, -2), G, precision=precision)
-    G_in = G_in - jnp.swapaxes(G_in, -1, -2)
-    G_out = jnp.matmul(G, jnp.swapaxes(W, -1, -2), precision=precision)
-    G_out = G_out - jnp.swapaxes(G_out, -1, -2)
-
     grad_scale = _momentum_grad_scale(b1, momentum_accumulator)
-    m_in_prev_f32 = (
-        codec.decode_leaf(m_in_prev, role="mu")
-        if codec is not None
-        else m_in_prev.astype(jnp.float32)
-    )
-    m_out_prev_f32 = (
-        codec.decode_leaf(m_out_prev, role="mu")
-        if codec is not None
-        else m_out_prev.astype(jnp.float32)
-    )
-    m_in = b1 * m_in_prev_f32 + grad_scale * G_in
-    m_out = b1 * m_out_prev_f32 + grad_scale * G_out
-    v_in = v_out = None
-    A_in, A_out = -m_in, -m_out
-    if b2 is not None:
-        v_in_prev_f32 = (
-            codec.decode_leaf(v_in_prev, role="nu")
-            if codec is not None
-            else v_in_prev.astype(jnp.float32)
-        )
-        v_out_prev_f32 = (
-            codec.decode_leaf(v_out_prev, role="nu")
-            if codec is not None
-            else v_out_prev.astype(jnp.float32)
-        )
-        v_in = b2 * v_in_prev_f32 + (1.0 - b2) * jnp.square(G_in)
-        v_out = b2 * v_out_prev_f32 + (1.0 - b2) * jnp.square(G_out)
-        A_in /= jnp.sqrt(v_in) + eps
-        A_out /= jnp.sqrt(v_out) + eps
 
-    rows, cols = W.shape[-2], W.shape[-1]
-    target_rms = rms_constant * math.sqrt(rows * cols)
-    lr = _resolve_scalar(learning_rate, count)
-    lr = jnp.asarray(lr, dtype=jnp.float32)
+    def generator(product, m_slot, v_slot, m_key, v_key):
+        skew = product - product.mT
+        prior = (
+            codec.decode_leaf(m_slot, role="mu")
+            if codec is not None
+            else m_slot.astype(jnp.float32)
+        )
+        # Independent storage rounding can break skew/symmetry across the
+        # diagonal. Restore it before the elementwise moment update.
+        if codec is not None or m_slot.dtype == jnp.bfloat16:
+            prior = 0.5 * prior - 0.5 * prior.mT
+        v = None
+        if b2 is not None:
+            variance = (
+                codec.decode_leaf(v_slot, role="nu")
+                if codec is not None
+                else v_slot.astype(jnp.float32)
+            )
+            if codec is not None or v_slot.dtype == jnp.bfloat16:
+                variance = 0.5 * variance + 0.5 * variance.mT
+            if _compressed_second_moment(v_slot):
+                prior = _supported_momentum(prior, variance, b2)
+            v = b2 * variance + _squared_magnitude_f32(skew, weight=1.0 - b2)
+        m = b1 * prior + grad_scale * skew
+        direction = -m if v is None else -m / (jnp.sqrt(v) + eps)
+        if codec is not None:
+            m = codec.encode_leaf(m, m_slot, role="mu", key=m_key)
+            if v is not None:
+                v = codec.encode_leaf(v, v_slot, role="nu", key=v_key)
+        return direction, m, v
+
+    A_in, m_in, v_in = generator(
+        jnp.matmul(W.mT, G, precision=precision),
+        m_in_prev,
+        v_in_prev,
+        key_m_in,
+        key_v_in,
+    )
+    A_out, m_out, v_out = generator(
+        jnp.matmul(G, W.mT, precision=precision),
+        m_out_prev,
+        v_out_prev,
+        key_m_out,
+        key_v_out,
+    )
+    rows, cols = W.shape[-2:]
+    target = rms_constant * math.sqrt(rows * cols)
+    lr = jnp.float32(_resolve_scalar(learning_rate, count))
+
+    def rotation(direction):
+        # Normalize the generator in the same units as its action on W.
+        # Forming lr / ||direction|| first can flush a valid rotation to zero.
+        norm, scale = _scaled_array_l2_norm(direction, axis=(-2, -1), keepdims=True)
+        step = lr * (target / (norm + 1e-12 * scale))
+
+        def quadratic_exponential(generator):
+            x = (generator * scale) * step
+            return (
+                jnp.eye(x.shape[-1], dtype=x.dtype)
+                + x
+                + 0.5 * jnp.matmul(x, x, precision=precision)
+            )
+
+        return quadratic_exponential
 
     def out_step():
-        direction = jnp.matmul(A_out, W, precision=precision)
-        alpha = target_rms / (jnp.linalg.norm(direction, axis=(-2, -1)) + 1e-12)
-        E_out = _e2(A_out, lr * alpha, precision)
-        return jnp.matmul(E_out, W, precision=precision)
+        rotate = rotation(jnp.matmul(A_out, W, precision=precision))
+        return jnp.matmul(rotate(A_out), W, precision=precision)
 
     def in_step():
-        direction = jnp.matmul(W, A_in, precision=precision)
-        alpha = target_rms / (jnp.linalg.norm(direction, axis=(-2, -1)) + 1e-12)
-        E_in = _e2(A_in, lr * alpha, precision)
-        return jnp.matmul(W, E_in, precision=precision)
+        rotate = rotation(jnp.matmul(W, A_in, precision=precision))
+        return jnp.matmul(W, rotate(A_in), precision=precision)
 
-    def bilateral_step():
-        left = jnp.matmul(A_out, W, precision=precision)
-        right = jnp.matmul(W, A_in, precision=precision)
-        alpha = target_rms / (jnp.linalg.norm(left + right, axis=(-2, -1)) + 1e-12)
-        E_out = _e2(A_out, lr * alpha, precision)
-        E_in = _e2(A_in, lr * alpha, precision)
-        return jnp.matmul(
-            jnp.matmul(E_out, W, precision=precision), E_in, precision=precision
-        )
-
-    def finish(W_new):
-        return inverse_fn(W_new - W).astype(param.dtype)
-
-    if codec is not None:
-        m_in_out = codec.encode_leaf(m_in, m_in_prev, role="mu", key=key_m_in)
-        m_out_out = codec.encode_leaf(m_out, m_out_prev, role="mu", key=key_m_out)
-        v_in_out = (
-            codec.encode_leaf(v_in, v_in_prev, role="nu", key=key_v_in)
-            if v_in is not None
-            else None
-        )
-        v_out_out = (
-            codec.encode_leaf(v_out, v_out_prev, role="nu", key=key_v_out)
-            if v_out is not None
-            else None
-        )
-    else:
-        m_in_out, v_in_out, m_out_out, v_out_out = m_in, v_in, m_out, v_out
+    def finish(new_weight):
+        return inverse_fn(new_weight - W)
 
     if alternating:
-        # The update is completed for all leaves at once by _alternate_sides.
-        step = _AlternatingStep(W, out_step, in_step, finish)
-        return step, m_in_out, v_in_out, m_out_out, v_out_out
-    return finish(bilateral_step()), m_in_out, v_in_out, m_out_out, v_out_out
+        update = _AlternatingStep(W, out_step, in_step, finish)
+    else:
+        left = jnp.matmul(A_out, W, precision=precision)
+        right = jnp.matmul(W, A_in, precision=precision)
+        rotate = rotation(left + right)
+        rotated = jnp.matmul(rotate(A_out), W, precision=precision)
+        update = finish(jnp.matmul(rotated, rotate(A_in), precision=precision))
+    return update, m_in, v_in, m_out, v_out
 
 
 def scale_by_pion(
@@ -313,8 +338,9 @@ def scale_by_pion(
     For a matrix parameter ``W`` and gradient ``G``, Pion forms skew-symmetric
     in/out Lie-algebra gradients and their first moments. Both sides use a
     second-order exponential update with target RMS 0.2. Set ``b2`` to
-    normalize by second moments, or ``alternating=True`` to start with the in side. The returned Optax update is ``W_next - W`` because Optax
-    applies updates by addition.
+    normalize by second moments, or ``alternating=True`` to rotate one side
+    per update, starting with the input side. Return ``W_next - W`` in FP32
+    so Optax can apply the delta to a master weight without extra rounding.
     """
     _validate_beta_static_scalar("b1", b1)
     if b2 is not None:
@@ -377,113 +403,19 @@ def scale_by_pion(
                 "a `weight_dimension_numbers` tree that marks every updated leaf."
             )
 
+        next_key, key_trees = state.key, ()
         if codec is not None:
-            m_in_leaves, treedef = jax.tree.flatten(state.m_in, is_leaf=is_pion_leaf)
-            n_leaves = len(m_in_leaves)
+            next_key, key_trees = _codec_keys(state, codec, b2 is not None)
 
-            def _has_bf16_fallback(tree: Any) -> bool:
-                return any(
-                    (not _is_state_or_aux_leaf(leaf))
-                    and hasattr(leaf, "dtype")
-                    and leaf.dtype == jnp.bfloat16
-                    for leaf in jax.tree.leaves(tree, is_leaf=is_pion_leaf)
-                )
-
-            need_m_key = (
-                codec.needs_prng_key("mu")
-                or _has_bf16_fallback(state.m_in)
-                or _has_bf16_fallback(state.m_out)
-            )
-            need_v_key = b2 is not None and (
-                codec.needs_prng_key("nu")
-                or _has_bf16_fallback(state.v_in)
-                or _has_bf16_fallback(state.v_out)
-            )
-            active_slots = (2 if need_m_key else 0) + (2 if need_v_key else 0)
-            if active_slots > 0 and n_leaves > 0:
-                splits = jax.random.split(cast(jax.Array, state.key), 1 + active_slots)
-                next_key = splits[0]
-                cursor = 1
-                if need_m_key:
-                    km_in = list(jax.random.split(splits[cursor], n_leaves))
-                    km_out = list(jax.random.split(splits[cursor + 1], n_leaves))
-                    cursor += 2
-                else:
-                    km_in = km_out = [None] * n_leaves
-                if need_v_key:
-                    kv_in = list(jax.random.split(splits[cursor], n_leaves))
-                    kv_out = list(jax.random.split(splits[cursor + 1], n_leaves))
-                else:
-                    kv_in = kv_out = [None] * n_leaves
-            else:
-                next_key = state.key
-                km_in = km_out = kv_in = kv_out = [None] * n_leaves
-
-            km_in_tree = jax.tree.unflatten(treedef, km_in)
-            kv_in_tree = jax.tree.unflatten(treedef, kv_in)
-            km_out_tree = jax.tree.unflatten(treedef, km_out)
-            kv_out_tree = jax.tree.unflatten(treedef, kv_out)
-
-            out = jax.tree.map(
-                lambda g, p, mi, vi, mo, vo, d, kmi, kvi, kmo, kvo: _pion_matrix_update(
-                    g,
-                    p,
-                    mi,
-                    vi,
-                    mo,
-                    vo,
-                    d,
-                    learning_rate,
-                    b1,
-                    b2,
-                    rms_constant,
-                    eps,
-                    alternating,
-                    state.count,
-                    precision,
-                    momentum_accumulator,
-                    codec=codec,
-                    key_m_in=kmi,
-                    key_v_in=kvi,
-                    key_m_out=kmo,
-                    key_v_out=kvo,
-                ),
-                updates,
-                params,
-                state.m_in,
-                state.v_in,
-                state.m_out,
-                state.v_out,
-                dim_nums,
-                km_in_tree,
-                kv_in_tree,
-                km_out_tree,
-                kv_out_tree,
-                is_leaf=is_pion_leaf,
-            )
-            new_updates, m_in, v_in, m_out, v_out = _unzip_leaf_tuple_tree(
-                out, 5, like=updates, is_leaf=is_pion_leaf
-            )
-            if alternating:
-                new_updates = _alternate_sides(new_updates, count_inc)
-            return new_updates, ScaleByPionState(
-                count=count_inc,
-                m_in=m_in,
-                v_in=v_in,
-                m_out=m_out,
-                v_out=v_out,
-                key=next_key,
-            )
-
-        out = jax.tree.map(
-            lambda g, p, mi, vi, mo, vo, d: _pion_matrix_update(
+        def update_leaf(g, p, mi, vi, mo, vo, dims, *keys):
+            return _pion_matrix_update(
                 g,
                 p,
                 mi,
                 vi,
                 mo,
                 vo,
-                d,
+                dims,
                 learning_rate,
                 b1,
                 b2,
@@ -493,7 +425,12 @@ def scale_by_pion(
                 state.count,
                 precision,
                 momentum_accumulator,
-            ),
+                codec,
+                *keys,
+            )
+
+        out = jax.tree.map(
+            update_leaf,
             updates,
             params,
             state.m_in,
@@ -501,39 +438,29 @@ def scale_by_pion(
             state.m_out,
             state.v_out,
             dim_nums,
+            *key_trees,
             is_leaf=is_pion_leaf,
         )
-
-        new_updates, m_in, v_in, m_out, v_out = _unzip_leaf_tuple_tree(
+        new_updates, *moments = _unzip_leaf_tuple_tree(
             out, 5, like=updates, is_leaf=is_pion_leaf
         )
         if alternating:
             new_updates = _alternate_sides(new_updates, count_inc)
 
-        float_mu_dtype = cast(jnp.dtype, resolved_mu_storage)
-        if _needs_bf16_stochastic_key(float_mu_dtype):
-            next_key, sr_in, sr_vin, sr_out, sr_vout = jax.random.split(
-                cast(jax.Array, state.key), 5
-            )
-            m_in = _tree_stochastic_cast(m_in, float_mu_dtype, sr_in)
-            v_in = _tree_stochastic_cast(v_in, float_mu_dtype, sr_vin)
-            m_out = _tree_stochastic_cast(m_out, float_mu_dtype, sr_out)
-            v_out = _tree_stochastic_cast(v_out, float_mu_dtype, sr_vout)
-        else:
-            next_key = state.key
-            m_in = _cast_state_tree(m_in, float_mu_dtype)
-            v_in = _cast_state_tree(v_in, float_mu_dtype)
-            m_out = _cast_state_tree(m_out, float_mu_dtype)
-            v_out = _cast_state_tree(v_out, float_mu_dtype)
+        if codec is None:
+            dtype = cast(jnp.dtype, resolved_mu_storage)
+            if _needs_bf16_stochastic_key(dtype):
+                next_key, *rounding_keys = jax.random.split(
+                    cast(jax.Array, state.key), 5
+                )
+                moments = [
+                    _tree_stochastic_cast(slot, dtype, key)
+                    for slot, key in zip(moments, rounding_keys, strict=True)
+                ]
+            else:
+                moments = [_cast_state_tree(slot, dtype) for slot in moments]
 
-        return new_updates, ScaleByPionState(
-            count=count_inc,
-            m_in=m_in,
-            v_in=v_in,
-            m_out=m_out,
-            v_out=v_out,
-            key=next_key,
-        )
+        return new_updates, ScaleByPionState(count_inc, *moments, key=next_key)
 
     return optax.GradientTransformation(init_fn, update_fn)
 

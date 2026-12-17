@@ -100,13 +100,21 @@ whole fine-tuning plan before anything is allocated ([memory](../finetuning/memo
 
 ## PSGD Kron
 
-PSGD fits a factor `Q` per axis so that `P = QᴴQ` whitens the gradient, using small multiplicative updates that avoid
-explicit matrix inversion. A matrix axis gets a dense `d×d` factor or, when it is too large or too skewed, a diagonal
-one; vectors and scalars get a diagonal factor.
+Start with `ax.kron(learning_rate=1e-3)`. The optimizer fits a factor per logical axis so that `P = QᴴQ` whitens the
+gradient. It applies the fitted preconditioner to momentum when `b1 > 0` and to the gradient otherwise. The fit ignores
+length-one axes. For example, `(1, 3, 1, 4)` and `(3, 4)` have the same factors. A scalar has one scalar factor. By
+default a vector has one diagonal factor.
 
-The fit is the expensive part, so it does not run every step. `preconditioner_update_probability` is the chance that a
-step refits the factors. Its default, `ax.precond_update_prob_schedule()`, holds the probability at 1 for 500 steps and
-then decays it exponentially to 0.03. Pass a number, or build your own schedule:
+`preconditioner_update_probability` controls the cost of refitting. The standalone schedule sees one-based steps, holds
+the probability at 1 for 500 updates, then decays it exponentially to 0.03. The plan builder
+`hybrid_kron_adam_from_plan` accepts a fixed probability and defaults to 1. Use a fixed 1 to reproduce a short reference
+run. For longer runs, compare quality and throughput after the probability has decayed.
+
+For a comparison with
+[Li's standalone defaults](https://github.com/lixilinx/psgd_torch/blob/5060d946587d3f79893ec8db74ccca685874c91b/psgd.py#L537-L540),
+set `b1=0` and `preconditioner_update_probability=1.0`. The reference has no factor size cap. Auxinax uses diagonal
+factors for dimensions above `max_size_triangular=8192`. Match the factor shapes before comparing updates. The
+[reference checks](../../tests/reference/README.md#psgd-kron) also match the random probes across frameworks.
 
 ```python
 often_then_rarely = ax.precond_update_prob_schedule(
@@ -128,7 +136,7 @@ _ = run(
 | `b1`                                | `0.9`                               | Momentum decay; `0` removes the momentum buffer                                                                                                                                  |
 | `weight_decay`                      | `0.0`                               | Decoupled weight decay                                                                                                                                                           |
 | `preconditioner_update_probability` | `ax.precond_update_prob_schedule()` | Probability of refitting the factors on a step; a number or a function of the step. The schedule's defaults are `max_prob=1.0`, `min_prob=0.03`, `decay=0.001`, `flat_start=500` |
-| `preconditioner_lr`                 | `0.1`                               | Step size of the factor fit, divided by a Lipschitz estimate                                                                                                                     |
+| `preconditioner_lr`                 | `0.1`                               | Relative step in \[0, 1), divided by a Lipschitz estimate                                                                                                                        |
 | `preconditioner_mode`               | `ax.PreconditionerMode.Q0P5EQ1P5`   | Update rule for dense factors; see the table below                                                                                                                               |
 | `preconditioner_init_scale`         | `None`                              | Initial scale of `Q`. `None` estimates it from the first gradient                                                                                                                |
 | `max_size_triangular`               | `8192`                              | An axis larger than this gets a diagonal factor                                                                                                                                  |
@@ -136,28 +144,84 @@ _ = run(
 | `memory_save_mode`                  | `None`                              | `"one_diag"` makes the largest axis diagonal, `"all_diag"` every axis                                                                                                            |
 | `whiten_grad`                       | `True`                              | `True` fits the factors on raw gradients. `False` fits them on the momentum, needs `b1 > 0`, and wants a smaller learning rate                                                   |
 | `track_lipschitz`                   | `True`                              | Keep a running Lipschitz estimate per factor (`beta_lipschitz=0.9`) to set the fit's step. `False` uses the current step's estimate alone                                        |
-| `precond_dtype`                     | `None`                              | Storage dtype of the factors; `None` is FP32. BF16 factors are rounded stochastically. `mu_dtype` does the same for the momentum                                                 |
+| `precond_dtype`                     | `None`                              | FP32 by default. Choose BF16 for stochastic rounding. Complex factors stay complex64.                                                                                            |
 | `grad_clip_mode`                    | `ax.GradClipMode.PER_TENSOR_RMS`    | With `grad_clip_max_amps=(2.0, 10.0)`: clip each preconditioned tensor's RMS and entries. `ax.GradClipMode.GLOBAL_RMS` scales all tensors by one factor                          |
 
-With `whiten_grad=False`, `verbose=True` prints the suggested learning-rate reduction, `sqrt((1 + b1) / (1 - b1))`, and
-the size of the factors. `raw_global_grad_clip` is one of the [shared clipping arguments](index.md), with one rule
-specific to Kron: a clipped step is still applied (`permissive_spike_protection`) only while the refit probability is 1.
-Once the probability has decayed, a spike skips the step and leaves the state unchanged.
+For complex parameters use plain momentum storage. Pass [Euclidean gradients](index.md#complex-parameters) to `update`.
+The factors use conjugate transposes and stay in complex64 even with BF16 storage for the real leaves.
+
+The first accepted step sets the overall factor scale to `(max_layer mean(abs(g)**4) + damping**4)**(-1/8)` unless you
+supply a scale in `[2**-63, 2**63]`. Each scanned layer contributes a separate candidate. With zero signal and zero
+damping the fallback is the identity. Each refit perturbs its input with Gaussian noise scaled by
+`damping + eps * abs(g)`. The default damping is `1e-9`. When fitting on momentum, try reducing the parameter learning
+rate by `sqrt((1 + b1) / (1 - b1))`.
+
+A [raw gradient spike](index.md) skips the whole step unless `permissive_spike_protection=True` and the refit
+probability is 1. In that case the clipped gradient enters the fit. Post-fit RMS clipping is separate. Global RMS uses a
+single rescaling and omits the per-entry clamp. Decay accepts a schedule and a boolean tree prefix or elementwise masks.
+A skipped step preserves the key, factors, moments and schedule position. With raw clipping enabled a nonfinite norm
+always skips the step. Clipping preserves the gradient dtype, which determines the noise distribution and machine
+epsilon.
+
+Keep the default damping unless the experiment calls for another value. Without damping, fitting on a null space can
+increase the factors without limit. The range for an explicit gain keeps its square in the normal FP32 range. Automatic
+initialization also caps gain at `2**63`. With very small damping or large explicit initialization it also limits the
+product of peak factor components after refits. This safeguard can affect whitening near the FP32 underflow limit. The
+saved Lipschitz estimate saturates at FP32 maximum if the physical bound exceeds its range. Subsequent EQ updates can
+then differ from a rescaled reference even when the direction remains finite.
+
+All replicas agree on whether to refit. At each refit, each tensor with more than one factor has its own 1% chance of
+rebalancing. Each scanned layer counts as a tensor. Rebalancing equalizes the largest absolute entries of the factors
+and preserves their product up to rounding.
 
 ### Preconditioner modes
 
-`preconditioner_mode` selects how a dense factor `Q` is updated from the fit's gradient `G`. Pass an
-`ax.PreconditionerMode` member or its string. Diagonal factors use an elementwise multiplicative rule in every mode.
+Auxinax implements three
+[PSGD KronWhiten updates](https://github.com/lixilinx/psgd_torch/blob/5060d946587d3f79893ec8db74ccca685874c91b/psgd.py#L279-L482)
+for `Q`. Set `preconditioner_mode` to an `ax.PreconditionerMode` member or its string. The alternate upstream spelling
+`"Q0p5EQ1p5"` also selects the default. Diagonal factors use an elementwise multiplicative rule in every mode.
 
-| String        | Enum member | Update of a dense factor                                                                                           | Cost per refit                                               |
-| ------------- | ----------- | ------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------ |
-| `"Q0.5EQ1.5"` | `Q0P5EQ1P5` | Gradient step, then one online orthogonal-Procrustes rotation that pulls `Q` back towards symmetric                | Matrix products only. The default                            |
-| `"EQ"`        | `EQ`        | `Q <- Q - step * triu(A Aᴴ - B Bᴴ) Q`, which keeps `Q` upper triangular                                            | Adds a triangular solve; the only mode with a triangular `Q` |
-| `"QUAD"`      | `QUAD`      | Two half steps, from the left and from the right, then symmetrization                                              | Matrix products only                                         |
-| `"NS"`        | `NS`        | Gradient step, then `newton_schulz_iters=5` Newton-Schulz iterations projecting `Q` to symmetric positive definite | Extra products per iteration                                 |
-| `"EXP"`       | `EXP`       | `Q <- Q expm(-step * G)`: a geodesic step, then symmetrization                                                     | A matrix exponential per factor                              |
-| `"TAYLOR2"`   | `TAYLOR2`   | Second-order Taylor expansion of the `EXP` step, with the step limited to its trust region                         | Matrix products only                                         |
-| `"HYPER"`     | `HYPER`     | First-order multiplicative step `Q <- Q (I - step * G)` with a capped step, then symmetrization                    | Matrix products only                                         |
+| String        | Enum member | Update of a dense factor                                                                            | Cost per refit                        |
+| ------------- | ----------- | --------------------------------------------------------------------------------------------------- | ------------------------------------- |
+| `"Q0.5EQ1.5"` | `Q0P5EQ1P5` | Gradient step, then one online orthogonal-Procrustes rotation that pulls `Q` back towards symmetric | Matrix products only. The default     |
+| `"EQ"`        | `EQ`        | `Q <- Q - step * triu(A Aᴴ - B Bᴴ) Q`, which keeps `Q` upper triangular                             | One triangular solve per dense factor |
+| `"QUAD"`      | `QUAD`      | Two half steps, from the left and from the right, then symmetrization                               | Matrix products only                  |
+
+With `precond_dtype=jnp.bfloat16`, `QUAD` keeps a symmetric dense factor by copying its stochastically rounded lower
+triangle to the upper one. This shares one rounding outcome per pair without biasing either entry. A stacked diagonal
+factor still stores one vector per layer.
+
+The default projects the updated factor towards Hermitian form with one second-order Procrustes step.
+`update_preconditioner_first=False` uses the incoming factors for the current direction and commits the fit for the next
+step. Both `precond_update_precision` and `precond_grads_precision` default to `"highest"`. This keeps FP32 fit and
+application results close when distributing scanned layers across GPUs. It can cost throughput on large dense factors.
+For a speed comparison on NVIDIA GPUs, try `precond_update_precision="tensorfloat32"` and `precond_grads_precision=None`
+(backend default). Compare updates and factors on your target mesh and measure time to the same validation score before
+adopting that setting.
+
+A four-GPU check used a 2 × 2 mesh, a stack of four FP32 matrices of shape `(16, 8)`, a refit on each of three steps,
+and both automatic and explicit sharding. It compared each step with an unsharded run at the same precision. On H100
+with JAX 0.11.2 and B200 with 0.12.1, the largest absolute update difference was `4.77e-7` with both settings at
+`"highest"` and `1.80e-3` with the faster settings above. Only the first configuration passed all direction, factor and
+Lipschitz checks at `rtol=3e-5, atol=2e-6`. In a separate single-GPU timing control, refitting on four 1024 × 1024 BF16
+gradients took about 5 ms at the default precision and 2.5 ms with the faster settings. This measures a refit step on
+one workload. The schedule, shapes and diagonal-factor choices determine how much that costs over a training run.
+
+The [CPU reference checks](../../tests/reference/README.md#psgd-kron) compare all three modes to PyTorch with shared
+random draws. Use [`KronConfig(preconditioner_mode="EQ")`](../finetuning/optimizers.md#switch-method-with-method) to try
+the triangular update in a fine-tuning plan. See
+[distributed training](../distributed.md#axis-arguments-of-the-core-optimizers) for sharding.
+
+One way to check a fit is to draw matrix gradients `A @ Z @ B.T`, where `Z` has independent standard normal entries.
+After fitting, compute the singular values of `Q.T @ Q @ A` on the left and the analogous product with `B` on the right.
+The pairwise products give the population standard deviations after preconditioning, before momentum or clipping. A
+ratio of largest to smallest near one indicates good whitening.
+
+On 24 × 24 gradients with a ratio of 4,096, the default schedule gave median ratios of 2.56 for `Q0.5EQ1.5`, 3.25 for
+`EQ` and 3.14 for `QUAD` after 4,096 updates in FP32. With BF16 gradients and FP32 factors the medians were 4.08, 3.55
+and 4.56 respectively. Each median pools four seeds on CPU and RTX 4080 with JAX 0.11.2 and 0.12.1. The same fit on
+isotropic gradients increased the ratio from one to about two. Use this check to diagnose a fit. Compare time to the
+same validation score before choosing a rule for a model.
 
 ### Scanned layers
 
@@ -193,8 +257,7 @@ _ = run("Kron, scanned layers", scanned, deep, deep_loss)
 `lax_map_scanned_layers=False` (the default) maps with `jax.vmap`. `True` uses `jax.lax.map`, which processes
 `lax_map_batch_size` layers (default `8`) at a time to save memory.
 
-`ax.scale_by_kron` is the same transform without the learning rate. It takes every other argument of `ax.kron` and
-returns a positive preconditioned direction: follow it with `optax.scale_by_learning_rate`.
+`ax.scale_by_kron` returns the unscaled direction. Follow it with `optax.scale_by_learning_rate`.
 
 Reference: *Stochastic Hessian Fittings with Lie Groups* (Li, 2024,
 [arXiv:2402.11858](https://arxiv.org/abs/2402.11858)) and the author's
@@ -244,8 +307,14 @@ Every argument after `learning_rate` is keyword-only. The default `weight_decay`
 | `caution`                | `False` | Zero the entries whose sign disagrees with the gradient and rescale the rest ([Cautious Optimizers](https://arxiv.org/abs/2411.16085)) |
 
 SOAP and Shampoo reject complex parameters, keep their statistics in FP32, and return FP32 updates for BF16 or FP16
-gradients. Reference: the [SOAP paper](https://arxiv.org/abs/2409.11321) (Vyas et al.) and the
-[authors' code](https://github.com/nikhilvyas/SOAP/tree/a1e553530fde97d0e6b307d7c82ac6d38b072340).
+gradients. With moving averages they can apply part of the averaging weight before forming the Gram. This avoids
+overflow when only the weighted statistic fits in FP32. See the [SOAP paper](https://arxiv.org/abs/2409.11321) (Vyas et
+al.) and the [authors' code](https://github.com/nikhilvyas/SOAP/tree/a1e553530fde97d0e6b307d7c82ac6d38b072340).
+
+Repeated eigenvalues allow several valid bases. This is common on the larger axis of a rectangular matrix, where the
+first Gram can have a multidimensional null space. Adam scales coordinates independently, so two solvers can produce
+different SOAP steps from the same Gram. For cross-framework checks, compare the Gram first and align the initial bases
+before comparing the optimizer trajectory.
 
 ## Shampoo
 
