@@ -548,3 +548,130 @@ def test_equinox_convolution_spec_unwraps_wrapped_layers_and_excludes_siblings()
     assert specs.scale_only.weight.quantizer.raw_scale is None
     assert specs.w1.weight == ax.MatrixDimensionNumbers()
     assert specs.w1.quantizer.raw_scale is None
+
+
+def test_structural_auxinax_layer_kind_protocol_and_generic_conv():
+    import subprocess
+    import sys
+    from typing import Any, ClassVar
+
+    class _MockLinear(eqx.Module):
+        _auxinax_layer_kind: ClassVar[str] = "linear"
+        weight: Any
+        bias: Any = None
+
+    class _MockConv(eqx.Module):
+        _auxinax_layer_kind: ClassVar[str] = "conv"
+        weight: Any
+        bias: Any = None
+        kernel_size: tuple[int, ...] = eqx.field(static=True, default=(3, 3))
+        groups: int = eqx.field(static=True, default=1)
+        in_channels: int = eqx.field(static=True, default=4)
+
+    class _MockConvTranspose(eqx.Module):
+        _auxinax_layer_kind: ClassVar[str] = "conv_transpose"
+        weight: Any
+        kernel_size: tuple[int, ...] = eqx.field(static=True, default=(3, 3))
+        groups: int = eqx.field(static=True, default=2)
+        in_channels: int = eqx.field(static=True, default=4)
+
+    class _UnknownKind(eqx.Module):
+        _auxinax_layer_kind: ClassVar[str] = "attention"
+        weight: jax.Array
+
+    class _Container(eqx.Module):
+        lin: _MockLinear
+        frozen_lin: _MockLinear
+        conv: _MockConv
+        dw_conv: _MockConv
+        conv_t: _MockConvTranspose
+        generic_conv: eqx.nn.Conv
+        unknown: _UnknownKind
+        cls_ref: Any = eqx.field(static=True, default=_MockLinear)
+
+    key = jax.random.key(0)
+    model = _Container(
+        lin=_MockLinear(weight=jnp.ones((8, 4)), bias=jnp.zeros((8,))),
+        frozen_lin=_MockLinear(weight=None, bias=None),
+        conv=_MockConv(
+            weight=jnp.ones((8, 2, 3, 3)),
+            bias=jnp.zeros((8,)),
+            kernel_size=(3, 3),
+            groups=2,
+            in_channels=4,
+        ),
+        dw_conv=_MockConv(
+            weight=jnp.ones((4, 1, 3, 3)),
+            kernel_size=(3, 3),
+            groups=4,
+            in_channels=4,
+        ),
+        conv_t=_MockConvTranspose(weight=jnp.ones((8, 2, 3, 3))),
+        generic_conv=eqx.nn.Conv(2, 4, 8, 3, key=key),
+        unknown=_UnknownKind(weight=jnp.ones((4, 4))),
+    )
+
+    conv_specs = ax.equinox_convolution_spec(model, mode="fourier")
+    assert conv_specs.lin.weight == ax.MatrixDimensionNumbers(1, 0)
+    assert conv_specs.lin.bias is None
+    assert conv_specs.frozen_lin.weight is None
+    assert conv_specs.conv.weight == ax.ConvLayout(groups=2, mode="fourier")
+    assert conv_specs.conv.bias is None
+    assert conv_specs.conv_t.weight == ax.ConvLayout(groups=2, mode="fourier")
+    assert conv_specs.generic_conv.weight == ax.ConvLayout(groups=1, mode="fourier")
+    # Unrecognized _auxinax_layer_kind falls through to default rank-2 matrix leaf.
+    assert conv_specs.unknown.weight == ax.MatrixDimensionNumbers()
+    # type-object static field is not treated as a layer instance.
+    assert conv_specs.cls_ref is _MockLinear
+
+    for get_spec in (ax.get_equinox_prism_spec, ax.get_equinox_aurora_spec):
+        specs_skip = get_spec(model, skip_depthwise_conv=True)
+        assert specs_skip.lin.weight == ax.MatrixDimensionNumbers(1, 0)
+        assert specs_skip.lin.bias is None
+        assert specs_skip.frozen_lin.weight is None
+        assert specs_skip.conv.weight == ax.MatrixDimensionNumbers((1, 2, 3), 0)
+        assert specs_skip.dw_conv.weight is None
+        assert specs_skip.conv_t.weight == ax.MatrixDimensionNumbers((1, 2, 3), 0)
+        assert specs_skip.generic_conv.weight == ax.MatrixDimensionNumbers((1, 2, 3), 0)
+        assert specs_skip.unknown.weight is None
+
+        specs_keep = get_spec(model, skip_depthwise_conv=False)
+        assert specs_keep.dw_conv.weight == ax.MatrixDimensionNumbers((1, 2, 3), 0)
+
+    # Missing required attributes raise ValueError eagerly (before skip_depthwise_conv).
+    class _NoWeightLinear(eqx.Module):
+        _auxinax_layer_kind: ClassVar[str] = "linear"
+        bias: jax.Array
+
+    class _NoKernelConv(eqx.Module):
+        _auxinax_layer_kind: ClassVar[str] = "conv"
+        weight: jax.Array
+        groups: int = eqx.field(static=True, default=1)
+        in_channels: int = eqx.field(static=True, default=4)
+
+    class _NoInChannelsConv(eqx.Module):
+        _auxinax_layer_kind: ClassVar[str] = "conv"
+        weight: jax.Array
+        kernel_size: tuple[int, ...] = eqx.field(static=True, default=(3, 3))
+        groups: int = eqx.field(static=True, default=4)
+
+    with pytest.raises(ValueError, match="weight"):
+        ax.equinox_convolution_spec(_NoWeightLinear(bias=jnp.zeros((4,))))
+    with pytest.raises(ValueError, match="weight"):
+        ax.get_equinox_prism_spec(_NoWeightLinear(bias=jnp.zeros((4,))))
+    with pytest.raises(ValueError, match="kernel_size"):
+        ax.equinox_convolution_spec(_NoKernelConv(weight=jnp.ones((4, 4, 3, 3))))
+    with pytest.raises(ValueError, match="in_channels"):
+        ax.get_equinox_prism_spec(
+            _NoInChannelsConv(weight=jnp.ones((4, 1, 3, 3))),
+            skip_depthwise_conv=True,
+        )
+
+    # Base import stays free of meristax and lignax.
+    subprocess.check_call(
+        [
+            sys.executable,
+            "-c",
+            "import sys, auxinax; assert 'meristax' not in sys.modules and 'lignax' not in sys.modules",
+        ]
+    )

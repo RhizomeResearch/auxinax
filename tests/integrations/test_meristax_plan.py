@@ -727,3 +727,88 @@ def test_calibrated_meristax_models_train_with_generic_recipes(source):
         assert bool(info.update_applied)
         losses.append(float(info.value))
     assert losses[-1] < losses[0]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("mode", ("full_muon", "full_prism", "lora_muon"))
+def test_meristax_compute_linear_muon_prism_and_rng_quantization_stream(mode):
+    pytest.importorskip("lignax")
+    lc = pytest.importorskip("lignax.compute")
+    mxq = pytest.importorskip("meristax.quantize")
+    mxvm = pytest.importorskip("meristax.vision.models")
+    optax = pytest.importorskip("optax")
+
+    import auxinax as ax
+
+    model = mxvm.VisionTransformer(
+        img_size=16,
+        in_channels=3,
+        dim=32,
+        patch_size=8,
+        num_heads=[2],
+        depths=[1],
+        num_classes=4,
+        key=jax.random.key(0),
+    )
+    plan_c = mxq.compute_plan(
+        model, lc.presets.nvfp4, min_in_features=16, min_out_features=16
+    )
+    comp_model = mxq.prepare_compute(model, plan_c, backend="emulated")
+    if mode == "lora_muon":
+        comp_model = mxft.apply_lora(
+            comp_model, mxft.LoRAConfig(rank=4, alpha=8.0), key=jax.random.key(9)
+        )
+        trainable_spec = mxft.TrainableSpec(mode="peft", method_name="lora")
+    else:
+        trainable_spec = mxft.TrainableSpec(mode="full")
+
+    plan = mxft.prepare_finetune(comp_model, trainable=trainable_spec)
+
+    # Structural _auxinax_layer_kind routes ComputeLinear weights cleanly.
+    conv_spec = ax.equinox_convolution_spec(plan.trainable, mode="fourier")
+    prism_spec = ax.get_equinox_prism_spec(plan.trainable)
+    if mode == "lora_muon":
+        assert conv_spec.blocks[0].blocks[0].attn.qkv.base.weight is None
+        assert prism_spec.blocks[0].blocks[0].attn.qkv.base.weight is None
+        assert conv_spec.blocks[0].blocks[0].mlp.fc1.weight is None
+        assert prism_spec.blocks[0].blocks[0].mlp.fc1.weight is None
+    else:
+        assert conv_spec.blocks[0].blocks[
+            0
+        ].mlp.fc1.weight == ax.MatrixDimensionNumbers(1, 0)
+        assert prism_spec.blocks[0].blocks[
+            0
+        ].mlp.fc1.weight == ax.MatrixDimensionNumbers(1, 0)
+
+    method = axft.PrismConfig() if mode == "full_prism" else axft.MuonConfig()
+    recipe = (
+        axft.lora_adamw(total_steps=6, base_lr=1e-3)
+        if mode == "lora_muon"
+        else axft.full_ft_adamw(total_steps=6, base_lr=1e-3)
+    )
+    bundle = axft.compile_optimizer(
+        plan,
+        recipe=recipe,
+        method=method,
+        convolution_spec="fourier",
+    )
+
+    images = jax.random.normal(jax.random.key(1), (4, 3, 16, 16), dtype=jnp.float32)
+    targets = jnp.arange(4) % 4
+
+    def loss_fn(m, model_state, forward_key, batch_x, batch_y, *, quantization_key):
+        del forward_key
+        bound = mxq.bind_compute_keys(m, quantization_key)
+        logits = jax.vmap(lambda img: bound(img, inference=True))(batch_x)
+        loss = optax.softmax_cross_entropy_with_integer_labels(logits, batch_y)
+        return loss.mean(), model_state
+
+    step = eqx.filter_jit(
+        axft.make_finetune_update_step(loss_fn, bundle, pass_quantization_key=True)
+    )
+    params = plan.trainable
+    state = axft.init_finetune_step_state(bundle, params)
+    for _ in range(4):
+        params, state, info = step(params, state, plan.frozen, images, targets)
+        assert bool(info.update_applied)
+        assert jnp.isfinite(info.value)

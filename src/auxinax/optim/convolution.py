@@ -102,6 +102,8 @@ def equinox_convolution_spec(
         MatrixDimensionNumbers,
         _assign_layer_weight_spec,
         _map_default_matrix_leaf,
+        _require_layer_attrs,
+        _structural_layer_kind,
     )
 
     if mode not in ("fourier", "flatten", "delegate") or pointwise not in (
@@ -115,12 +117,17 @@ def equinox_convolution_spec(
     modules = (eqx.nn.Conv, eqx.nn.ConvTranspose, eqx.nn.Linear)
 
     def _module_spec(node: Any) -> Any:
-        if not isinstance(node, modules):
+        kind = _structural_layer_kind(node)
+        if not isinstance(node, modules) and kind is None:
             return None
-        if isinstance(node, eqx.nn.Linear):
+        if isinstance(node, eqx.nn.Linear) or kind == "linear":
+            if kind == "linear":
+                _require_layer_attrs(node, kind, ())
             return _assign_layer_weight_spec(
                 node, lambda _: MatrixDimensionNumbers(1, 0)
             )
+        if kind in ("conv", "conv_transpose"):
+            _require_layer_attrs(node, kind, ("kernel_size", "groups"))
         selected = pointwise if math.prod(node.kernel_size) == 1 else mode
         if selected == "delegate":
             return _assign_layer_weight_spec(node, lambda _: None)

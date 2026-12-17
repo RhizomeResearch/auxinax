@@ -83,3 +83,57 @@ def test_dora_replays_forward_gradients_optimizer_step_and_merge(
     compare(folded.weight, expected["merged"])
     compare(jax.vmap(folded)(x), expected["folded"])
     assert updated.lora_B.sharding.is_equivalent_to(rows, 2)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("use_qarray", (False, True))
+def test_dora_compute_linear_and_qdora_optimizer_step(use_qarray):
+    lignax = pytest.importorskip("lignax")
+    lc = pytest.importorskip("lignax.compute")
+    mxq = pytest.importorskip("meristax.quantize")
+
+    key = jax.random.PRNGKey(10)
+    base = eqx.nn.Linear(32, 32, use_bias=True, key=key)
+    base = eqx.tree_at(
+        lambda m: (m.weight, m.bias),
+        base,
+        (base.weight.astype(jnp.bfloat16), base.bias.astype(jnp.bfloat16)),
+    )
+    if use_qarray:
+        q_w = lignax.quantize(
+            base.weight, lignax.presets.nvfp4_2d, compute_dtype=jnp.bfloat16
+        )
+        comp = mxq.ComputeLinear(
+            q_w, base.bias, policy=lc.presets.nvfp4, backend="emulated"
+        )
+    else:
+        comp = mxq.ComputeLinear.from_linear(
+            base, lc.presets.fp8_rowwise, backend="emulated"
+        )
+
+    layer = mxft.apply_dora(
+        comp,
+        mxft.DoRAConfig(
+            rank=4,
+            alpha=8.0,
+            target=mxft.TargetSpec(include=("weight",)),
+        ),
+        key=jax.random.PRNGKey(11),
+    )
+    plan = mxft.prepare_finetune(
+        layer, trainable=mxft.TrainableSpec(mode="peft", method_name="dora")
+    )
+    x = jax.random.normal(jax.random.PRNGKey(12), (4, 32), dtype=jnp.bfloat16)
+
+    def loss_fn(trainable):
+        bound = mxq.bind_compute_keys(plan.combine(trainable), jax.random.PRNGKey(13))
+        y = bound(x, inference=True)
+        return jnp.mean(y.astype(jnp.float32) ** 2)
+
+    val, grads = jax.jit(jax.value_and_grad(loss_fn))(plan.trainable)
+    assert jnp.isfinite(val)
+    tx = ax.adamw(1e-2, weight_decay=0.01)
+    updates, _ = jax.jit(tx.update)(grads, tx.init(plan.trainable), plan.trainable)
+    updated = ax.apply_updates(plan.trainable, updates, stochastic=False)
+    for leaf in jax.tree.leaves(updated):
+        assert bool(jnp.all(jnp.isfinite(leaf)))

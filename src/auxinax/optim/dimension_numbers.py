@@ -393,6 +393,37 @@ def _make_matrix_partition_fns(
     )
 
 
+_STRUCTURAL_LAYER_KINDS = ("linear", "conv", "conv_transpose")
+
+
+def _structural_layer_kind(node: Any) -> str | None:
+    """Return validated ``_auxinax_layer_kind`` on non-type instances, else ``None``."""
+    if isinstance(node, type):
+        return None
+    kind = getattr(node, "_auxinax_layer_kind", None)
+    if kind in _STRUCTURAL_LAYER_KINDS:
+        return kind
+    return None
+
+
+def _require_layer_attrs(
+    node: Any,
+    kind: str,
+    static_attrs: tuple[str, ...],
+) -> None:
+    if not hasattr(node, "weight"):
+        raise ValueError(
+            f"Layer {type(node).__name__} with _auxinax_layer_kind={kind!r} "
+            "must expose a 'weight' attribute."
+        )
+    for attr in static_attrs:
+        if getattr(node, attr, None) is None:
+            raise ValueError(
+                f"Layer {type(node).__name__} with _auxinax_layer_kind={kind!r} "
+                f"must provide a non-None {attr!r} attribute."
+            )
+
+
 def _make_equinox_matrix_spec(model: Any, *, skip_depthwise_conv: bool) -> DimNumsTree:
     """Build PRISM/Aurora dimension specs for Equinox Linear/Conv modules."""
     try:
@@ -404,25 +435,25 @@ def _make_equinox_matrix_spec(model: Any, *, skip_depthwise_conv: bool) -> DimNu
             'Install the optional Equinox dependency with `pip install "auxinax[equinox]"`.'
         ) from exc
 
-    conv_types = (
-        eqx.nn.Conv1d,
-        eqx.nn.Conv2d,
-        eqx.nn.Conv3d,
-        eqx.nn.ConvTranspose1d,
-        eqx.nn.ConvTranspose2d,
-        eqx.nn.ConvTranspose3d,
-    )
+    conv_types = (eqx.nn.Conv, eqx.nn.ConvTranspose)
     layer_types = (eqx.nn.Linear, *conv_types)
 
     def _layer_to_spec(layer: Any):
         if _is_aux_leaf(layer):
             return layer
-        if isinstance(layer, eqx.nn.Linear):
+        kind = _structural_layer_kind(layer)
+        if isinstance(layer, eqx.nn.Linear) or kind == "linear":
+            if kind == "linear":
+                _require_layer_attrs(layer, kind, ())
             return _assign_layer_weight_spec(
                 layer,
                 lambda _: MatrixDimensionNumbers(reduction_axis=1, output_axis=0),
             )
-        if isinstance(layer, conv_types) and not (
+        is_conv = isinstance(layer, conv_types)
+        if kind in ("conv", "conv_transpose"):
+            _require_layer_attrs(layer, kind, ("groups", "in_channels"))
+            is_conv = True
+        if is_conv and not (
             skip_depthwise_conv
             and layer.groups > 1
             and layer.groups == layer.in_channels
@@ -439,7 +470,11 @@ def _make_equinox_matrix_spec(model: Any, *, skip_depthwise_conv: bool) -> DimNu
     return jax.tree.map(
         _layer_to_spec,
         model,
-        is_leaf=lambda x: _is_aux_leaf(x) or isinstance(x, layer_types),
+        is_leaf=lambda x: (
+            _is_aux_leaf(x)
+            or isinstance(x, layer_types)
+            or _structural_layer_kind(x) is not None
+        ),
     )
 
 

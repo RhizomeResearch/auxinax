@@ -49,7 +49,12 @@ momentum-masked (`magma`) optimizers.
 
   - `ConvLayout` describes the channel axes and group packing of a 1D, 2D or 3D kernel. `equinox_convolution_spec` reads
     Conv and ConvTranspose metadata, including grouped and depthwise layers. It delegates bias and, by default,
-    pointwise kernels. For bare arrays, supply layouts explicitly.
+    pointwise kernels. Both `equinox_convolution_spec` and `_make_equinox_matrix_spec` (`get_equinox_prism_spec`,
+    `get_equinox_aurora_spec`) also recognize non-`type` instances exposing the zero-import structural attribute
+    `_auxinax_layer_kind in ("linear", "conv", "conv_transpose")` (requiring a `.weight` attribute, treating
+    `weight is None` as a partitioned/frozen leaf like `eqx.nn.Linear`, and validating non-`None` static metadata
+    `kernel_size`/`groups` or `groups`/`in_channels` eagerly with `ValueError` before `skip_depthwise_conv`). For bare
+    arrays, supply layouts explicitly.
   - Fourier Muon applies the polar iteration to each group's channel matrix at each spatial frequency and rescales the
     real kernel direction to `target_rms`. Fourier NorMuon uses a variance per output filter. Original PRISM includes
     the innovation in the frequency block. Kernels of up to 27 taps use cached DFT matrices and larger kernels use a
