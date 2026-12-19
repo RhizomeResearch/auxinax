@@ -7,8 +7,12 @@ grouped optimizer with schedules, clipping, checkpoints and reports. This page g
 
 ## Installation
 
-Auxinax 3.0.0 requires Python 3.12 or newer, JAX 0.11.2 or newer and Optax `>=0.2.8,<0.3.0`. Choose the PyPI install
-that matches your workload.
+Auxinax 3.0.0 requires Python 3.12 or newer, JAX 0.11.2 or newer and Optax `>=0.2.8,<0.3.0`. From a checkout, install
+the base package with `uv pip install .` in your project environment. To run every example before all versions reach
+PyPI, clone the Lignax and Meristax sources alongside Auxinax. Run `uv pip install . ../lignax ../meristax` from the
+Auxinax directory. Set `JAX_PLATFORMS=cpu` for the CPU paths.
+
+For published releases, use these version constraints.
 
 | You want                                                                                 | Install                                              |
 | ---------------------------------------------------------------------------------------- | ---------------------------------------------------- |
@@ -19,7 +23,7 @@ that matches your workload.
 
 Auxinax never imports Meristax at import time, and Meristax never imports Auxinax. `auxinax.finetune` reads a plan
 through a small structural contract, so the two libraries only have to agree on that contract
-([fine-tuning plans](finetuning/plans.md)).
+([fine-tuning plans](concepts/plans.md)).
 
 The guides use these aliases throughout:
 
@@ -71,14 +75,15 @@ def fit(optimizer, params, steps=200):
 
 start = float(loss_fn(params, inputs, targets))
 _, adamw_loss = fit(ax.adamw(learning_rate=1e-2, weight_decay=1e-4), params)
+assert 0 <= adamw_loss < start
 print(f"AdamW: {start:.3f} -> {adamw_loss:.4f}")
 ```
 
-Two things differ from plain Optax:
+The final mean squared error should be below its initial value. Check two Auxinax conventions before adapting the loop.
 
 - **`ax.apply_updates` rounds explicitly.** It defaults to `stochastic=True`, which needs a PRNG key and rounds BF16
   parameters stochastically so that small updates are not lost. Pass `stochastic=False` for the usual round-to-nearest
-  behavior, as above. [Low precision](low-precision.md) explains when the stochastic path matters.
+  behavior, as above. [Low precision](concepts/low-precision.md) explains when the stochastic path matters.
 - **Always pass `params` to `update`.** Weight decay, Hyperball, Schedule-Free and the matrix optimizers read them.
 
 ## Switch optimizer
@@ -100,9 +105,9 @@ for name, optimizer in candidates.items():
 ```
 
 These numbers are not a benchmark: every method runs at the same untuned learning rate on a toy problem, and each one
-has its own sensible range. [Choosing an optimizer](optimizers/index.md) compares them, including what state each one
-stores and where to start tuning. Schedule-Free optimizers train one sequence and evaluate another; see
-[schedules](schedules.md#schedule-free-optimizers) before using one for validation.
+has its own sensible range. [Choosing an optimizer](concepts/optimizer-routing.md) compares them, including what state
+each one stores and where to start tuning. Schedule-Free optimizers train one sequence and evaluate another; see
+[schedules](how-to/schedules.md#schedule-free-optimizers) before using one for validation.
 
 ## Train an Equinox or Meristax model
 
@@ -160,8 +165,8 @@ print(f"loss {losses[0]:.3f} -> {losses[-1]:.3f}")
 ```
 
 `trainable_mask` keeps buffers out of the optimizer, and `weight_decay_mask` exempts biases, norms and position
-embeddings from decay. The model above is tiny and randomly initialized so the example runs offline in seconds; a
-pretrained backbone such as `mxvm.dinov2_vits14_reg(pretrained=True)` trains the same way.
+embeddings from decay. The model above is tiny and randomly initialized so the example runs offline on CPU. A pretrained
+backbone such as `mxvm.dinov2_vits14_reg(pretrained=True)` trains the same way.
 
 ## Fine-tune with a plan
 
@@ -199,19 +204,19 @@ kron = axft.compile_optimizer(plan, recipe=recipe, method=axft.KronConfig())
 print({row["label"]: row["optimizer"] for row in muon.report.group_table()})
 ```
 
-The [fine-tuning overview](finetuning/index.md) explains the pieces, and the [tutorial](finetuning/tutorial.md) runs a
+The [fine-tuning overview](concepts/fine-tuning.md) explains the pieces, and the [tutorial](tutorials/lora.md) runs a
 LoRA fine-tune from plan to resumed checkpoint.
 
 ## Where to go next
 
-| If you want to                                           | Read                                                                             |
-| -------------------------------------------------------- | -------------------------------------------------------------------------------- |
-| Pick an optimizer and understand its state and options   | [Choosing an optimizer](optimizers/index.md)                                     |
-| Use learning-rate schedules or Schedule-Free training    | [Schedules](schedules.md)                                                        |
-| Train in BF16 or FP16                                    | [Low precision](low-precision.md), [precision policies](finetuning/precision.md) |
-| Train on several devices                                 | [Multi-device training](distributed.md)                                          |
-| Fine-tune a pretrained model with LoRA, LLRD, EMA or SAM | [Fine-tuning](finetuning/index.md)                                               |
-| Save and resume optimizer state                          | [State and checkpoints](finetuning/state_and_checkpoints.md)                     |
-| Know what is stable across 3.x releases                  | [Stability policy](stability.md)                                                 |
+| If you want to                                           | Read                                                                                  |
+| -------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| Pick an optimizer and understand its state and options   | [Choosing an optimizer](concepts/optimizer-routing.md)                                |
+| Use learning-rate schedules or Schedule-Free training    | [Schedules](how-to/schedules.md)                                                      |
+| Train in BF16 or FP16                                    | [Low precision](concepts/low-precision.md), [precision policies](how-to/precision.md) |
+| Train on several devices                                 | [Multi-device training](how-to/distributed.md)                                        |
+| Fine-tune a pretrained model with LoRA, LLRD, EMA or SAM | [Fine-tuning](concepts/fine-tuning.md)                                                |
+| Save and resume optimizer state                          | [State and checkpoints](how-to/state-and-checkpoints.md)                              |
+| Know what is stable across 3.x releases                  | [Stability policy](reference/stability.md)                                            |
 
 Runnable scripts for most of these live in [`examples/`](../examples/README.md).

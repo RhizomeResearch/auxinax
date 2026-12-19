@@ -2,11 +2,11 @@
 
 All notable changes to Auxinax, published as Rollfast until 1.7.1, are documented here. Auxinax follows
 [Semantic Versioning](https://semver.org/) for the supported public API defined in
-[`docs/stability.md`](./docs/stability.md).
+[`docs/reference/stability.md`](docs/reference/stability.md).
 
 ## [3.0.0]
 
-Detailed release notes are available in [`docs/releases/3.0.0.md`](./docs/releases/3.0.0.md).
+Detailed release notes are available in [`docs/dev/releases/3.0.0.md`](docs/dev/releases/3.0.0.md).
 
 - Count per-device optimizer bytes from the local shard buffers, including native sub-byte arrays. Totals and estimates
   continue to report logical bytes.
@@ -17,17 +17,17 @@ Detailed release notes are available in [`docs/releases/3.0.0.md`](./docs/releas
 - Preserve FP16 overflow detection in compiled CUDA master-parameter updates. Start new QAT groups with fresh Adam
   moments and bias correction, reporting any other leaves whose shared state must restart.
 
-- Use the resolved parameter axes for [stochastic rounding](./docs/finetuning/precision.md#distributed-training).
-  Master-free BF16 and split masters now draw independent noise on inferred shards and share it across replicas.
+- Use the resolved parameter axes for [stochastic rounding](docs/how-to/precision.md#distributed-training). Master-free
+  BF16 and split masters now draw independent noise on inferred shards and share it across replicas.
 
 - Prevent finite update spikes in compressed Adam, GaLore, APOLLO and Pion when variance rounds to zero but momentum
   survives. Reject E8M0 as direct or fallback moment storage and preserve device order on explicit meshes.
 
-- Align [PSGD Kron](./docs/optimizers/preconditioned.md#psgd-kron) with Li's whitening updates. Keep `Q0.5EQ1.5`
-  (default), `EQ` and `QUAD`. Remove `EXP`, `TAYLOR2`, `HYPER` and `NS`. Omit length-one axes from the factor state and
-  default to `"highest"` matmul precision for fitting and applying the factors. Expose `preconditioner_mode` in
-  `KronConfig` and `hybrid_kron_adam_from_plan`. Keep fitted scales and random streams when relabeling groups. Preserve
-  independent AdamW rounding streams across a rule change and keep the learning-rate clock when toggling decay.
+- Align [PSGD Kron](docs/reference/preconditioned.md#psgd-kron) with Li's whitening updates. Keep `Q0.5EQ1.5` (default),
+  `EQ` and `QUAD`. Remove `EXP`, `TAYLOR2`, `HYPER` and `NS`. Omit length-one axes from the factor state and default to
+  `"highest"` matmul precision for fitting and applying the factors. Expose `preconditioner_mode` in `KronConfig` and
+  `hybrid_kron_adam_from_plan`. Keep fitted scales and random streams when relabeling groups. Preserve independent AdamW
+  rounding streams across a rule change and keep the learning-rate clock when toggling decay.
 
 - Use Lignax 0.3 for optional codec integration. Reject flattened multi-axis moment layouts at construction.
 
@@ -62,12 +62,11 @@ Detailed release notes are available in [`docs/releases/3.0.0.md`](./docs/releas
   LoRA+ learning-rate anchors and adapter binding from Meristax plans.
 
 - Add upstream CPU update fixtures, mixed-precision sharding checks, and benchmark reporting of steady and refresh
-  timings, persistent state per device and compiler temporary buffers.
-  [Research profiles](docs/finetuning/research_profiles.md).
+  timings, persistent state per device and compiler temporary buffers. [Research profiles](docs/research/profiles.md).
 
 - Record the effective momentum and averaging settings in new checkpoints. Resume 2.x runs with their
-  [original checkpoint reader](docs/finetuning/compatibility.md#choosing-a-checkpoint-reader). To start a new 3.0 run
-  from [2.x weights](docs/finetuning/compatibility.md#starting-from-2x-weights), initialize fresh optimizer state.
+  [original checkpoint reader](docs/reference/compatibility.md#choosing-a-checkpoint-reader). To start a new 3.0 run
+  from [2.x weights](docs/reference/compatibility.md#starting-from-2x-weights), initialize fresh optimizer state.
 
 - Stabilize Shampoo inverse roots for rank-deficient gradients, apply LoRA-Pro's coupled update when starting from
   trained adapters, and preserve movable JAX counters when restoring a checkpoint to a device mesh.
@@ -88,16 +87,16 @@ Detailed release notes are available in [`docs/releases/3.0.0.md`](./docs/releas
 - Compile `ScheduleFreeConfig` on an AdamW recipe as the authors' Schedule-Free AdamW: no inner first moment, and the
   recipe's warmup followed by a constant learning rate instead of its decay. ScheduleFree+ keeps the recipe's `b1`, and
   an explicit `schedule=` or an optimizer config named `schedule_free_adam` is used as given.
-  [Defaults with and without a recipe](docs/finetuning/optimizers.md#defaults-without-a-recipe).
+  [Defaults with and without a recipe](docs/how-to/optimizers.md#defaults-without-a-recipe).
 
 - End the cooldown of `schedule_free_adam`, `schedule_free_prism`, `schedule_free_aurora` and `schedule_free_kron` at
   `1 / decay_steps` of the peak, as in the schedule analysed for Schedule-Free, instead of zero. The last update of a
-  run was zero. [Prebuilt optimizers](docs/schedules.md#prebuilt-optimizers).
+  run was zero. [Prebuilt optimizers](docs/how-to/schedules.md#prebuilt-optimizers).
 
 - Size the state of Muon, Aurora, PRISM and Schedule-Free plans from their initializer, in both
   `estimate_optimizer_state_memory` and the compile report, which also covers Kron. They assumed two moments per
   parameter: on a small ViT that overstated Muon's state by 63% and omitted Schedule-Free's averaged sequence.
-  [Optimizer memory](docs/finetuning/memory.md#estimate-before-training).
+  [Optimizer memory](docs/how-to/memory.md#estimate-before-training).
 
 - Accept `accumulation=AccumulationConfig(...)` in every `*_from_plan` builder, next to the `accumulation_steps`
   shorthand. It raised `TypeError`, so Flora and the other accumulation options needed `compile_optimizer`.
@@ -130,8 +129,8 @@ Detailed release notes are available in [`docs/releases/3.0.0.md`](./docs/releas
 
 Rollfast is now Auxinax: the PyPI distribution is `auxinax` and the import package is `auxinax`. The algorithms,
 defaults, and optimizer state structure are unchanged from Rollfast 1.7.1, but checkpoints are not portable. Detailed
-release notes are available in [`docs/releases/2.0.0.md`](./docs/releases/2.0.0.md), and
-[`docs/migrating-to-2.0.md`](./docs/migrating-to-2.0.md) covers the switch.
+release notes are available in [`docs/dev/releases/2.0.0.md`](docs/dev/releases/2.0.0.md), and
+[`docs/dev/releases/migrating-to-2.0.md`](docs/dev/releases/migrating-to-2.0.md) covers the switch.
 
 ### Changed
 
@@ -153,7 +152,7 @@ release notes are available in [`docs/releases/2.0.0.md`](./docs/releases/2.0.0.
 ## [1.7.1] - 2026-12-08
 
 Rollfast has been renamed to Auxinax. This is the last Rollfast release. Detailed release notes are available in
-[`docs/releases/1.7.1.md`](./docs/releases/1.7.1.md).
+[`docs/dev/releases/1.7.1.md`](docs/dev/releases/1.7.1.md).
 
 ### Changed
 
@@ -164,7 +163,7 @@ Rollfast has been renamed to Auxinax. This is the last Rollfast release. Detaile
 
 `ScheduleConfig` can hold any schedule for a fixed number of updates, such as once per epoch, and adds PyTorch's
 `CosineAnnealingLR` as `kind="cosine_annealing"`. Every fine-tuning builder accepts a `GradientPolicy`. Detailed release
-notes are available in [`docs/releases/1.7.0.md`](./docs/releases/1.7.0.md).
+notes are available in [`docs/dev/releases/1.7.0.md`](docs/dev/releases/1.7.0.md).
 
 ### Added
 
@@ -194,7 +193,7 @@ notes are available in [`docs/releases/1.7.0.md`](./docs/releases/1.7.0.md).
 
 Optimizer and fine-tuning updates no longer stall on H100 GPUs with NVIDIA driver 595, and `ScheduleConfig` can index
 the learning-rate schedule by update attempts. Detailed release notes are available in
-[`docs/releases/1.6.0.md`](./docs/releases/1.6.0.md).
+[`docs/dev/releases/1.6.0.md`](docs/dev/releases/1.6.0.md).
 
 ### Added
 
@@ -222,7 +221,7 @@ the learning-rate schedule by update attempts. Detailed release notes are availa
 
 Non-finite rejection no longer branches around the optimizer, which removes about 390 ms per update on H100 GPUs. Kron
 and Riemannian Aurora update and compile faster, and `ScheduleConfig` can select WSD warmup and decay shapes. Detailed
-release notes are available in [`docs/releases/1.5.0.md`](./docs/releases/1.5.0.md).
+release notes are available in [`docs/dev/releases/1.5.0.md`](docs/dev/releases/1.5.0.md).
 
 ### Added
 
@@ -257,7 +256,7 @@ release notes are available in [`docs/releases/1.5.0.md`](./docs/releases/1.5.0.
 ## [1.4.0] - 2026-10-21
 
 Supplied master parameters follow the precision policy, and the AdamW builders name their Adam hyperparameters. Detailed
-release notes are available in [`docs/releases/1.4.0.md`](./docs/releases/1.4.0.md).
+release notes are available in [`docs/dev/releases/1.4.0.md`](docs/dev/releases/1.4.0.md).
 
 ### Added
 
@@ -275,7 +274,7 @@ release notes are available in [`docs/releases/1.4.0.md`](./docs/releases/1.4.0.
 
 Low-precision fine-tuning: explicit BF16/FP16 precision modes, master-free stochastic parameter rounding, and composite
 steps that honor the whole precision policy. Detailed release notes are available in
-[`docs/releases/1.3.0.md`](./docs/releases/1.3.0.md).
+[`docs/dev/releases/1.3.0.md`](docs/dev/releases/1.3.0.md).
 
 ### Added
 
@@ -296,7 +295,7 @@ steps that honor the whole precision policy. Detailed release notes are availabl
   `estimate_optimizer_state_memory`.
 - Report `grads_finite` and `update_applied` in stateful step info.
 - Document the precision modes, helper capabilities, and troubleshooting in
-  [`docs/finetuning/precision.md`](./docs/finetuning/precision.md), with a runnable example.
+  [`docs/how-to/precision.md`](docs/how-to/precision.md), with a runnable example.
 
 ### Changed
 
@@ -344,7 +343,7 @@ steps that honor the whole precision policy. Detailed release notes are availabl
 ## [1.2.0] - 2026-09-24
 
 Fine-tuning state, checkpoint, and update coordination improvements. Detailed release notes are available in
-[`docs/releases/1.2.0.md`](./docs/releases/1.2.0.md).
+[`docs/dev/releases/1.2.0.md`](docs/dev/releases/1.2.0.md).
 
 ### Added
 
@@ -374,7 +373,7 @@ Fine-tuning state, checkpoint, and update coordination improvements. Detailed re
 ## [1.1.0] - 2026-09-05
 
 Performance and maintenance improvements with the existing v1 public API, optimizer defaults, and checkpoint layouts
-preserved. Detailed release notes are available in [`docs/releases/1.1.0.md`](./docs/releases/1.1.0.md).
+preserved. Detailed release notes are available in [`docs/dev/releases/1.1.0.md`](docs/dev/releases/1.1.0.md).
 
 ### Performance
 
@@ -405,8 +404,8 @@ preserved. Detailed release notes are available in [`docs/releases/1.1.0.md`](./
 ## [1.0.0] - 2026-07-13
 
 The first stable API release. Detailed release notes are available in
-[`docs/releases/1.0.0.md`](./docs/releases/1.0.0.md), and 0.x users should read
-[`docs/migrating-to-1.0.md`](./docs/migrating-to-1.0.md).
+[`docs/dev/releases/1.0.0.md`](docs/dev/releases/1.0.0.md), and 0.x users should read
+[`docs/dev/releases/migrating-to-1.0.md`](docs/dev/releases/migrating-to-1.0.md).
 
 ### Added
 

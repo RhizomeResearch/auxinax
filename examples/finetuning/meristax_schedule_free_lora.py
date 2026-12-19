@@ -7,14 +7,22 @@ import meristax.vision.models as mxvm
 import optax
 
 import auxinax.finetune as axft
-from auxinax import apply_updates
 
-key = jax.random.PRNGKey(0)
-model = mxvm.vit_tiny_patch16_224(num_classes=10, key=key)
+key = jax.random.key(0)
+model = mxvm.VisionTransformer(
+    img_size=16,
+    in_channels=3,
+    dim=32,
+    patch_size=8,
+    num_heads=2,
+    depths=[2],
+    num_classes=10,
+    key=key,
+)
 lora_model = mxft.apply_lora(
     model,
     mxft.LoRAConfig(rank=8, alpha=16.0),
-    key=jax.random.PRNGKey(1),
+    key=jax.random.key(1),
 )
 plan = mxft.prepare_finetune(
     lora_model,
@@ -31,17 +39,19 @@ optim = axft.schedule_free_adam_from_plan(
 opt_state = optim.init(plan.trainable)
 
 
-def loss_fn(trainable, x, y):
+def loss_fn(trainable, x, y, forward_key):
     model = plan.combine(trainable)
-    logits = jax.vmap(lambda image: model(image, key=key, inference=False))(x)
+    keys = jax.random.split(forward_key, x.shape[0])
+    logits = jax.vmap(lambda image, k: model(image, key=k, inference=False))(x, keys)
     return optax.softmax_cross_entropy_with_integer_labels(logits, y).mean()
 
 
-x = jnp.ones((2, 3, 224, 224), dtype=jnp.float32)
+x = jax.random.normal(jax.random.key(2), (2, 3, 16, 16))
 y = jnp.array([0, 1], dtype=jnp.int32)
-loss, grads = jax.value_and_grad(loss_fn)(plan.trainable, x, y)
-updates, opt_state = optim.update(grads, opt_state, plan.trainable)
-trainable = apply_updates(plan.trainable, updates, stochastic=False)
+loss, grads = jax.value_and_grad(loss_fn)(plan.trainable, x, y, jax.random.key(3))
+updates, opt_state, status = optim.update_with_status(grads, opt_state, plan.trainable)
+assert bool(status.update_applied) and bool(jnp.isfinite(loss))
+trainable = optim.apply_updates(plan.trainable, updates)
 
 # Use eval params for validation/checkpointing with Schedule-Free optimizers.
 eval_model = plan.combine(optim.eval_params(trainable, opt_state))

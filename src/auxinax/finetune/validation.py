@@ -195,7 +195,7 @@ def plan_fingerprint(
     Format v1 hashes canonical JSON of typed PyTree nodes and supported static
     metadata, including named callables and partial arguments. Unsupported static
     metadata raises TypeError. Raw parameter values are intentionally excluded.
-    See docs/finetuning/state_and_checkpoints.md for the identity contract.
+    See docs/how-to/state-and-checkpoints.md for the identity contract.
     """
 
     _check_treedef_alignment(trainable, labels, "trainable", "labels")

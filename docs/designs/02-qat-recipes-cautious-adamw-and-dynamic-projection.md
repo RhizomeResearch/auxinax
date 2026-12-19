@@ -693,8 +693,8 @@ nonzero epsilon, a tiny zero-point gradient, zero decay, an overflow before free
   `Block(16)` FP32-scale QAT (`17.5 GB` frozen scales), this adds `k - 1` elementwise scale passes per optimizer step;
   when HBM-bound, operators should reduce `k` or use 1-byte E8M0 / coarser block scales.
 - **Cross-repo testing** uses the development dependency `lignax>=0.3.0,<0.4.0` and a compatible Meristax. Before wheel
-  publication, use the [editable checkout setup](../getting-started.md). Base imports stay independent of these
-  packages.
+  publication, use the [adjacent source checkouts](../getting-started.md#installation). Base imports stay independent of
+  these packages.
 - **Donation safety for `grid_flip_fraction`:** Calling `grid_flip_fraction` on full `(before, after)` parameter trees
   across a `donate_argnums=(0, 1)` step triggers `RuntimeError: Array has been deleted`; operators must snapshot compact
   `lignax.quantized_codes(trainable, frozen=plan.frozen)` pre-step on periodic logging steps.
@@ -730,17 +730,17 @@ ______________________________________________________________________
   pre-PyPI `2.x` backfill shims) must restore cleanly under strict compatibility checks;
   `tests/compat/test_optimizer_signatures.py` and `tests/compat/test_public_imports.py` (checking
   `tests/compat/public_api_v3.json`) must pass; and all code must pass `ty check`, `ruff`, `mdformat`,
-  `tests/test_docs_snippets.py`, and CI's `test-minimum` (`jax==0.11.2`, `optax==0.2.8`).
+  `tests/test_docs_snippets.py`, `tests/test_examples.py`, and CI's `test-minimum` (`jax==0.11.2`, `optax==0.2.8`).
 
 ## Additional Resources
 
 - [Spec 01: Quantization-Aware Parameter Routing, Wrapped-Layer Discovery, and Step Hooks](01-quantization-routing-and-steps.md)
-- [Public Stability Policy](../stability.md) and
-  [Fine-Tuning Compatibility and Migration](../finetuning/compatibility.md)
-- [Adam and Cautious Optimizers Guide](../optimizers/adam.md) and
+- [Public Stability Policy](../reference/stability.md) and
+  [Fine-tuning and checkpoint compatibility](../reference/compatibility.md)
+- [Adam and cautious updates](../reference/adam.md#cautious-updates) and
   [Pinned HeavyBall Cautious Trace](../../tests/reference/cautious.json)
-- [Optimizer references and implementation differences](../optimizers/references.md),
-  [preconditioned optimizers](../optimizers/preconditioned.md) and
+- [Optimizer references and implementation differences](../research/references.md),
+  [preconditioned optimizers](../reference/preconditioned.md) and
   [reference trace generation](../../tests/reference/README.md) cover the non-Adam families, including PSGD.
 - Grounding literature:
   - Esser et al., *Learned Step Size Quantization (LSQ)* (ICLR 2020,

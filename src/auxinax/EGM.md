@@ -9,7 +9,11 @@ while organizing plan-based fine-tuning and third-party adapters into dedicated 
 
 ## Interface
 
+- `py.typed` exposes inline annotations to wheel consumers. The [packaged skill](.agents/skills/auxinax/SKILL.md)
+  carries optimizer contracts for the installed version. Its discovery requires no import-time hooks.
+
 - Top-Level Package Exports (`[__init__.py:__all__]`):
+
   - `__version__` (`[__init__.py:__version__]`): Package version string (`"3.0.0"`).
   - Parameter Update Application (`[utils.py:apply_updates]`, `[utils.py:apply_updates_prefix]`):
     - `apply_updates(params, updates, key=None, stochastic=True) -> optax.Params`
@@ -32,7 +36,9 @@ while organizing plan-based fine-tuning and third-party adapters into dedicated 
   - Re-exported Schedule Symbols (`[__init__.py:__all__]` from `./schedules`): `WeightingMode`,
     `cosine_annealing_schedule`, `interval_schedule`, `power_decay_schedule`, `schedule_free`, `schedule_free_adam`,
     `schedule_free_aurora`, `schedule_free_eval_params`, `schedule_free_kron`, `schedule_free_prism`, `wsd_schedule`.
+
 - Shared Runtime Utilities (`[utils.py]`):
+
   - `MomentumAccumulator`, `MaskOrFn`, `AxisName`, `ProjectParamsFn`, `FirstMomentRuntime`
     (`[utils.py:MomentumAccumulator]`, `[utils.py:MaskOrFn]`, `[utils.py:AxisName]`, `[utils.py:ProjectParamsFn]`,
     `[utils.py:FirstMomentRuntime]`).
@@ -43,11 +49,15 @@ while organizing plan-based fine-tuning and third-party adapters into dedicated 
     `[utils.py:_check_lignax_frozen_leaves]`, `[utils.py:_require_trainable_tree]`, `[utils.py:_UNSET]`,
     `[utils.py:_validate_projection_mode]`, `[utils.py:_apply_validated_projection]`, and
     `[utils.py:_AUXINAX_SKIP_FILE_PREFIXES]`.
+
 - Internal Leaf Storage & Split-Precision Primitives (`[_storage.py]`):
+
   - `_needs_bf16_stochastic_key`, `_elementwise_threefry_u32`, `_elementwise_uniform_f32`, `_stochastic_round_bf16`,
     `_store_float_leaf`, `_widen_bf16_exact`, `_half_shifted_log_ulp`, `_exp2_int32`, `split_bf16_int8_encode`,
     `split_bf16_int8_decode`, `split_bf16_int8_add_update`.
+
 - Subpackages:
+
   - [`finetune`](./finetune/EGM.md): Plan validation, parameter-group rules, recipes, optimizer/step compilation, paired
     adapter methods, AdaLoRA, Flora microbatch accumulation, split-master precision, state codecs, evaluation views,
     diagnostics, host offload, state migration, and checkpoints.
@@ -141,5 +151,7 @@ while organizing plan-based fine-tuning and third-party adapters into dedicated 
   `axis_name` when `axis_name is not None`.
 
 ## Verification
+
+- `uv build --no-sources && uv run python tests/doctor/verify_release.py` for package data.
 
 - `uv run pytest tests/compat tests/test_api.py tests/test_utils.py tests/test_stochastic_rounding.py tests/test_split_storage.py tests/test_codecs.py tests/test_research_profiles.py`

@@ -134,7 +134,5 @@ with TemporaryDirectory() as directory:
     step = jax.jit(axft.make_finetune_update_step(loss_fn, optimizer))
     expected, _, _ = step(params, state, plan.frozen)
     actual, _, _ = step(params, resumed, plan.frozen)
-    print(
-        "Resumed step matches the uninterrupted run:",
-        bool(jnp.array_equal(actual["head"]["weight"], expected["head"]["weight"])),
-    )
+    assert jnp.array_equal(actual["head"]["weight"], expected["head"]["weight"])
+    print("Resumed weights match the uninterrupted run.")

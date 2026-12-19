@@ -6,8 +6,17 @@ import meristax.vision.models as mxvm
 
 import auxinax.finetune as axft
 
-key = jax.random.PRNGKey(0)
-model = mxvm.vit_tiny_patch16_224(num_classes=10, key=key)
+key = jax.random.key(0)
+model = mxvm.VisionTransformer(
+    img_size=16,
+    in_channels=3,
+    dim=32,
+    patch_size=8,
+    num_heads=2,
+    depths=[2],
+    num_classes=10,
+    key=key,
+)
 
 stage1 = mxft.prepare_finetune(
     model,

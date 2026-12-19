@@ -1,3 +1,11 @@
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS'
+      when: never
+    - when: always
+
+# Jobs without explicit rules would be excluded from merge request pipelines.
 stages:
   - lint
   - test
@@ -5,6 +13,9 @@ stages:
   - publish
 
 variables:
+  JAX_PLATFORMS: cpu
+  MERISTAX_REF: main
+  LIGNAX_REF: main
   UV_CACHE_DIR: .cache/uv
   MIN_JAX_VERSION: "0.11.2"
   MIN_OPTAX_VERSION: "0.2.8"
@@ -19,9 +30,40 @@ default:
     paths:
       - .cache/uv
   before_script:
+    - &use_siblings |
+      if [ -d "$CI_PROJECT_DIR/candidate-wheels" ]; then
+        export UV_FIND_LINKS="$CI_PROJECT_DIR/candidate-wheels"
+      fi
     - uv sync --group dev
 
+# Development versions can precede their PyPI releases. Tag pipelines must resolve from the index.
+sibling-wheels:
+  stage: .pre
+  rules:
+    - if: $CI_COMMIT_TAG
+      when: never
+    - when: on_success
+  before_script:
+    - apt-get update
+    - apt-get install --yes --no-install-recommends git ca-certificates
+  script:
+    - |
+      build_sibling() {
+        git init "../$1"
+        git -C "../$1" fetch --depth 1 "https://gitlab.com/rhizome-labs/public/$1.git" "$2"
+        git -C "../$1" checkout --detach FETCH_HEAD
+        git -C "../$1" rev-parse HEAD
+        uv build --wheel --no-sources --out-dir "$CI_PROJECT_DIR/candidate-wheels" "../$1"
+      }
+      build_sibling lignax "$LIGNAX_REF"
+      build_sibling meristax "$MERISTAX_REF"
+  artifacts:
+    paths:
+      - candidate-wheels/*.whl
+    expire_in: 1 day
+
 lint:
+  rules: [{when: on_success}]
   stage: lint
   script:
     - uv run ruff check .
@@ -31,6 +73,7 @@ lint:
     - uv run python -c "import tomllib, auxinax; version = tomllib.load(open('pyproject.toml', 'rb'))['project']['version']; assert auxinax.__version__ == version, f'auxinax.__version__={auxinax.__version__} != pyproject.toml version={version}'"
 
 minimal-import:
+  rules: [{when: on_success}]
   stage: test
   before_script:
     - uv venv
@@ -39,6 +82,7 @@ minimal-import:
     - .venv/bin/python -c "import auxinax"
 
 test:
+  rules: [{when: on_success}]
   stage: test
   script:
     - uv run pytest --junitxml=report.xml
@@ -47,10 +91,12 @@ test:
       junit: report.xml
 
 test-minimum:
+  rules: [{when: on_success}]
   stage: test
   variables:
     XLA_FLAGS: "--xla_force_host_platform_device_count=4"
   before_script:
+    - *use_siblings
     - uv venv
     - uv pip install -e . --group dev "jax==$MIN_JAX_VERSION" "jaxlib==$MIN_JAX_VERSION" "optax==$MIN_OPTAX_VERSION" "equinox==0.13.6"
   script:
@@ -60,6 +106,7 @@ test-minimum:
       junit: report-minimum.xml
 
 test-multidevice-cpu:
+  rules: [{when: on_success}]
   stage: test
   variables:
     XLA_FLAGS: "--xla_force_host_platform_device_count=4"
@@ -71,19 +118,20 @@ test-multidevice-cpu:
       junit: report-multidevice.xml
 
 smoke:
+  rules: [{when: on_success}]
   stage: test
   script:
-    - uv run python examples/adamw_quickstart.py
-    - uv run python examples/schedule_free_eval.py
-    - uv run python examples/finetuning/state_memory_report.py
-    - uv run python examples/finetuning/low_precision.py
     - uv run python benchmarks/finetuning/memory.py
     - uv run python benchmarks/finetuning/throughput.py
     - uv run python benchmarks/finetuning/convergence.py
 
 package:
+  rules: [{when: on_success}]
   stage: package
   needs:
+    - job: sibling-wheels
+      optional: true
+      artifacts: true
     - lint
     - minimal-import
     - test
@@ -91,13 +139,65 @@ package:
     - test-multidevice-cpu
     - smoke
   script:
-    - uv build
+    - uv build --no-sources
     - uv venv --clear /tmp/auxinax-wheel-venv
     - uv pip install --python /tmp/auxinax-wheel-venv/bin/python dist/*.whl
-    - (cd /tmp && /tmp/auxinax-wheel-venv/bin/python -c "import auxinax")
+    - cp tests/typing/public.py /tmp/auxinax-wheel-venv/
+    - (cd /tmp/auxinax-wheel-venv && bin/python -I -c 'from importlib.resources import files; import auxinax; assert (files(auxinax) / "py.typed").is_file()')
+    - (cd /tmp/auxinax-wheel-venv && "$CI_PROJECT_DIR/.venv/bin/ty" check --python bin/python public.py)
   artifacts:
     paths:
       - dist/
+
+verify:release:
+  stage: package
+  rules: [{when: on_success}]
+  needs:
+    - job: package
+      artifacts: true
+  variables:
+    GIT_DEPTH: "0"
+  before_script:
+    - |
+      if [ "$CI_PIPELINE_SOURCE" = merge_request_event ]; then
+        apt-get update
+        apt-get install --yes --no-install-recommends git
+      fi
+  script:
+    - python tests/doctor/verify_release.py
+    # Job IDs and checksums become available only after the wheel has been checked.
+    - |
+      . dist/verified.env
+      cat > dist/qualify.yml <<EOF
+      starter:
+        variables:
+          CANDIDATE_LIBRARY: "auxinax"
+          CANDIDATE_COMMIT: "$CI_COMMIT_SHA"
+          CANDIDATE_JOB: "$UPSTREAM_JOB_ID"
+          CANDIDATE_SHA256: "$WHEEL_SHA256"
+        trigger:
+          project: rhizome-labs/public/rhizome-starter
+          strategy: mirror
+      EOF
+  artifacts:
+    paths:
+      - dist/qualify.yml
+      - dist/*.whl
+      - dist/verified.env
+    reports:
+      dotenv: dist/verified.env
+    expire_in: 1 week
+
+qualify:starter:
+  stage: publish
+  needs: ["verify:release"]
+  rules:
+    - if: '$CI_PROJECT_PATH == "rhizome-labs/public/auxinax"'
+  trigger:
+    include:
+      - artifact: dist/qualify.yml
+        job: verify:release
+    strategy: mirror
 
 publish:
   stage: publish
@@ -108,13 +208,17 @@ publish:
   variables:
     GIT_DEPTH: "0"
   needs:
+    - job: qualify:starter
+      artifacts: false
+    - job: verify:release
+      artifacts: false
     - job: lint
     - job: minimal-import
     - job: test
     - job: package
       artifacts: true
   rules:
-    - if: $CI_COMMIT_TAG
+    - if: '$CI_COMMIT_TAG && $CI_PROJECT_PATH == "rhizome-labs/public/auxinax"'
   id_tokens:
     PYPI_ID_TOKEN:
       aud: pypi
@@ -140,4 +244,4 @@ publish:
         exit 1
       fi
 
-    - uv publish dist/*
+    - uv publish dist/*.whl dist/*.tar.gz

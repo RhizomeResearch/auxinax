@@ -63,7 +63,7 @@ momentum-masked (`magma`) optimizers.
     real kernel direction to `target_rms`. Fourier NorMuon uses a variance per output filter. Original PRISM includes
     the innovation in the frequency block. Kernels of up to 27 taps use cached DFT matrices and larger kernels use a
     real FFT on the stored spatial support.
-    [Convolution modes and optimizer coverage](../../../docs/finetuning/research_profiles.md#convolution-kernels)
+    [Convolution modes and optimizer coverage](../../../docs/research/profiles.md#convolution-kernels)
   - Flatten mode forms one `(outputs_per_group, inputs_per_group * taps)` matrix per group. `grouped_convolution` adapts
     a keyed matrix optimizer to this view with independent group state and keys. `partition_convolutions` combines these
     kernels, ordinary matrices and a caller-supplied fallback in one transform.

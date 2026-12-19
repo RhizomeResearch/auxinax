@@ -457,7 +457,7 @@ quantizer-parameter groups:
   `adam_b1` when the matrix method sets its momentum. They use `adam_b2`, `adam_eps`, the resolved `adam_nesterov`,
   `use_magma=False` and the per-group storage rules in §2.1. Kron has no internal Adam fallback. Its method manifest
   records `adam_b1` only when the plan has an AdamW partition. Both `KronConfig` and `hybrid_kron_adam_from_plan` select
-  the same [three factor updates](../optimizers/preconditioned.md#preconditioner-modes). Store the canonical string
+  the same [three factor updates](../reference/preconditioned.md#preconditioner-modes). Store the canonical string
   `preconditioner_mode` in the method manifest. Equal-shaped factors from different update rules are incompatible on
   strict restore.
 - **Research (`dion`, `dion2`, `dion3`, `soap`, `shampoo`, `adafactor`, `lora_fa`, `lora_pro`):** Builds plain FP32
@@ -465,12 +465,12 @@ quantizer-parameter groups:
   `adapter_transform` rejects paired adapter factors routed to `"adamw"` or `LoRA-Pro` pairs with mismatched
   `freeze_after_steps` (`ValueError`). Both factors may have different labels. A LoRA-Pro pair shares one dense moment
   pair at B. LoRA-FA stores moments for B and can reuse a correction derived from frozen A. See the
-  [adapter guide](../finetuning/adapters.md) for the two gradient conventions. The paired transform runs before the
-  AdamW partition so the pair can be updated jointly. Without overrides it returns a single `AdapterState`. In a mixed
-  plan the paired directions pass through one identity partition, and each AdamW group owns its own moments, bias
-  correction and learning-rate clock. The joint count pauses when all native groups freeze. The compiled label map
-  determines memory attribution. Position-indexed slots and shared counters contribute to total bytes even where group
-  ownership cannot be inferred.
+  [adapter guide](../how-to/adapters.md#switch-to-lora-pro-or-lora-fa) for the two gradient conventions. The paired
+  transform runs before the AdamW partition so the pair can be updated jointly. Without overrides it returns a single
+  `AdapterState`. In a mixed plan the paired directions pass through one identity partition, and each AdamW group owns
+  its own moments, bias correction and learning-rate clock. The joint count pauses when all native groups freeze. The
+  compiled label map determines memory attribution. Position-indexed slots and shared counters contribute to total bytes
+  even where group ownership cannot be inferred.
 - **Projected (`galore_adamw`, `apollo_adamw`).** AdamW fallback groups use the same storage rules as hybrids (§2.1).
 - **Schedule-Free (`schedule_free_adam`):** Uses single-outer
   `schedule_free(..., averaging_mask=..., project_params_fn=project_params_fn)` wrapping a unified clipped
@@ -614,7 +614,7 @@ For a fixed scan carry and a fresh checkpoint template, pass the loss abstract r
 `init_accumulation_state` with the same observer aggregator as the step. Initialize metric and auxiliary mappings from
 the result's keys, shapes and dtypes. A model-state template allocates buffers without marking them valid. Window
 completion clears the totals, invalidates the pending proposal and advances any Flora sketch key without changing the
-array layout. The [checkpoint example](../finetuning/state_and_checkpoints.md#weighted-accumulation-windows) exercises a
+array layout. The [checkpoint example](../how-to/state-and-checkpoints.md#weighted-accumulation-windows) exercises a
 mid-window restore.
 
 ### 5. `RNGStreams.quantization` and Window-Atomic `model_state` Aggregation
@@ -912,7 +912,7 @@ ______________________________________________________________________
 - [src/auxinax/EGM.md](../../src/auxinax/EGM.md), [src/auxinax/optim/EGM.md](../../src/auxinax/optim/EGM.md),
   [src/auxinax/schedules/EGM.md](../../src/auxinax/schedules/EGM.md), and
   [src/auxinax/finetune/EGM.md](../../src/auxinax/finetune/EGM.md) — Package contracts and verification suites.
-- [docs/stability.md](../stability.md) and [docs/finetuning/compatibility.md](../finetuning/compatibility.md) — Auxinax
+- [stability policy](../reference/stability.md) and [checkpoint compatibility](../reference/compatibility.md) — Auxinax
   `3.x` public API surface, checkpoint contract, and supported runtime matrix.
 - Upstream Lignax core design (`lignax` `docs/designs/01-core-spine.md`) — `FakeQuantized`, `LearnedQuantizer`,
   `StaticQuantizer`, `QArray`, `roles`, `clip_latent`, and `round_to` semantics.

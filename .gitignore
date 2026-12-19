@@ -271,3 +271,6 @@ devenv.local.nix
 # EGM scratch and raw team intake (see AGENTS.md)
 /tmp/egm/
 /tmp/intake/
+
+# Local issue drafts require separate approval before publication.
+/.rhizome/issues/

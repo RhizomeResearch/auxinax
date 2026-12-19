@@ -17,7 +17,7 @@ captures used version 2.10.0 on CPU with FP32 inputs. Scalable Shampoo used JAX 
 | Magma                | Wrap PyTorch AdamW (LR 0.03, decay 0.1, betas 0.9 and 0.999, epsilon 1e-8, foreach disabled) with the independent Magma wrapper. Set its per-parameter alignment to 0.5 before the first step. Use PyTorch seed 11, the stored FP32 gradients and default keep probability and temperature. Record each Bernoulli draw, score, both moments and weights. |
 
 The replay tests document SVD sign alignment and tolerances for the upstream LoRA-Pro BF16 operand.
-[Papers, implementation links and profile settings](../../docs/finetuning/research_profiles.md).
+[Papers, implementation links and profile settings](../../docs/research/profiles.md).
 
 ## TrasMuon
 
@@ -71,7 +71,7 @@ Across both JAX versions and the same schedules, the maximum parameter differenc
 scaled array error was below `1.23e-6`.
 
 These checks use matched draws and sampled Gaussian inputs. See the
-[Kron guide](../../docs/optimizers/preconditioned.md#psgd-kron) for limits near the FP32 range boundaries.
+[Kron guide](../../docs/reference/preconditioned.md#psgd-kron) for limits near the FP32 range boundaries.
 
 ## Dion, Flora and DoRA
 

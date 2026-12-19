@@ -6,7 +6,7 @@ Source root (`src/`) for the `auxinax` Python library of experimental JAX/Optax 
 schedules, Schedule-Free wrappers, plan-driven fine-tuning pipelines, and optional third-party plan integrations. All
 training code resides under the [`auxinax`](./auxinax/EGM.md) package and operates on JAX PyTrees. Plan compilation,
 diagnostics and checkpoint I/O run on the host. The supported runtime is Python 3.12+, JAX 0.11.2+ and Optax
-`>=0.2.8,<0.3.0`. [Support policy](../docs/stability.md)
+`>=0.2.8,<0.3.0`. [Support policy](../docs/reference/stability.md)
 
 ## Subdirectories & System Boundaries
 
@@ -32,19 +32,25 @@ diagnostics and checkpoint I/O run on the host. The supported runtime is Python 
 
 ## Global Invariants
 
+- The wheel includes `auxinax/py.typed` and the [canonical skill](auxinax/.agents/skills/auxinax/SKILL.md). Keep source
+  maps out of wheel data. The [release verifier](../tests/doctor/verify_release.py) checks artifact parity.
+
 - Optax & JAX PyTree Purity (`[auxinax/utils.py]`, `[auxinax/optim/_matrix_runtime.py]`, `[auxinax/finetune/step.py]`):
   Optimizer `init` and `update` paths remain pure functions over JAX PyTrees compatible with `jax.jit`, preserving
   `None` and `optax.MaskedNode` leaves, preserving input shardings (`with_reference_sharding`), and validating static
   arguments at construction time without converting traced arrays to Python scalars/booleans.
+
 - Numerical Precision & Stochastic Rounding (`[auxinax/utils.py:apply_updates]`, `[auxinax/finetune/_precision.py]`,
   `[auxinax/optim/aurora.py:_polar]`): Numerically sensitive reductions, norms, moment updates, bias corrections and
   matrix iterations normally execute in FP32 or complex64. Aurora uses FP32 CANS-12 by default. Its fixed quintic
   alternative and Dion's polynomial storage allow narrower dtypes. Keep Frobenius normalization in FP32. Applying
   parameter deltas with stochastic BF16 rounding requires an explicit key. Optimizers that round their internal state
   can own a seeded key themselves.
+
 - CUDA-Graph-Safe Branching (`[auxinax/utils.py:_run_if]`, `[auxinax/finetune/transforms.py:always_skip_nonfinite]`):
   Traced update paths avoid top-level `jax.lax.cond`, using `jnp.where` for cheap elementwise selection and shared
   `_run_if` zero-or-one-trip `while_loop` gates for expensive periodic or probabilistic work.
+
 - Optional Dependency & Trust Boundaries (`[auxinax/__init__.py]`, `[auxinax/integrations/meristax.py]`,
   `[auxinax/finetune/serialization.py]`, `[auxinax/finetune/array_storage.py]`): The base installation requires JAX and
   Optax. `load_state_checkpoint` rejects pickle deserialization unless `trusted=True`, and `load_array_state_checkpoint`

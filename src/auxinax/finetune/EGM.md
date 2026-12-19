@@ -105,8 +105,7 @@ single-file or multi-host array checkpoints.
 - `compile_optimizer(convolution_spec=...)` accepts an explicit layout tree or an Equinox routing mode. Muon, NorMuon
   and original PRISM support Fourier kernels. Aurora, Dion/Dion2/Dion3, GaLore and APOLLO support groupwise flattening
   or delegation. The manifest records matrix axes, convolution layouts and delegated leaves by logical parameter ID
-  under `method_config["convolution_routes"]`.
-  [Routing guide](../../../docs/finetuning/research_profiles.md#convolution-kernels)
+  under `method_config["convolution_routes"]`. [Routing guide](../../../docs/research/profiles.md#convolution-kernels)
 
 - `compile_optimizer(method=...)` and `FineTuneOptimizerRecipe.method` accept typed projected, tensor, hybrid,
   Schedule-Free and paired adapter methods. `Dion3Config` serializes and forwards the Gram recurrence, symmetric kernel
