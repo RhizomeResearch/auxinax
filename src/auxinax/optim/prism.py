@@ -153,8 +153,9 @@ def _double_sided_inv_fourth_root(
         a, b, c = coeffs
         factor = _sym(a * identity + b * gram + c * _sym(mm(gram, gram)))
         square = _sym(mm(factor, factor))
-        fourth = _sym(mm(square, square))
-        return _sym(mm(gram, fourth)), factor
+        # The polynomial commutes with the Gram in exact arithmetic. Applying
+        # its square on both sides limits roundoff in nearly null directions.
+        return _sym(mm(mm(square, gram), square)), factor
 
     left, eye_l, norm_l = normalize(left)
     right, eye_r, norm_r = normalize(right)

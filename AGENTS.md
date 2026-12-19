@@ -83,3 +83,6 @@ uv build --no-sources && uv run python tests/doctor/verify_release.py
   `--group pyproject.toml:dev` into an external venv and run `ty check --python <venv>/bin/python`.
 - Read the [qualification notes](docs/dev/index.md#numerical-and-hardware-qualification) before changing matrix layouts,
   precision, PRNG, placement, stage transfers, state accounting or optimizer kernels.
+- **Bidirectional PRISM:** Check `tests/test_prism.py` on minimum and latest JAX when changing the inverse-root
+  iteration. Forming the full fourth power on one side of a rectangular input's Gram amplifies FP32 roundoff near its
+  null space.

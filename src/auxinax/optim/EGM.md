@@ -122,7 +122,8 @@ momentum-masked (`magma`) optimizers.
   - `PrismDimensionNumbers`, `ScaleByPrismState`, `get_equinox_prism_spec`, `scale_by_prism`, `prism` (`[prism.py]`).
     Use the post-update raw momentum in the innovation even when shaping a Nesterov lookahead. Both modes rescale before
     forming the weighted innovation. Bidirectional shaping keeps the joint norm in scaled units, then adds a separate
-    ridge to each Gram and solver.
+    ridge to each Gram and solver. In `_double_sided_inv_fourth_root`, apply the squared polynomial on both sides of
+    each Gram and symmetrize the result to limit rounding drift in nearly null directions.
   - `AuroraDimensionNumbers`, `AuroraWeightDimNumOrFn`, `ScaleByAuroraState`, `get_equinox_aurora_spec`,
     `scale_by_aurora`, `scale_by_riemannian_aurora`, `aurora`, `riemannian_aurora` (`[aurora.py]`).
   - `ScaleByRmnpState`, `scale_by_rmnp`, `scale_by_rmnp_shape`, `rmnp` (`[rmnp.py:__all__]`).

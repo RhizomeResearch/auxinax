@@ -236,7 +236,9 @@ three layouts.
 
 [PRISM](https://arxiv.org/abs/2602.03096) uses the raw innovation with a separate optional lookahead. An independent SVD
 checks the original polar block and two symmetric eigendecompositions check the bidirectional solver with unequal
-damping. Both tests include a case with a representable mean whose unscaled sum would overflow.
+damping. Both tests include a case with a representable mean whose unscaled sum would overflow. With zero innovation,
+the [bidirectional tests](../../tests/test_prism.py) compare tall and wide FP32 and BF16 inputs against the SVD polar
+factor in eager and JIT execution.
 
 [Kron whitening](../reference/preconditioned.md#psgd-kron) matches a five-step PyTorch replay for all three supported
 modes, including the final factors, momentum and Lipschitz estimates. The report's

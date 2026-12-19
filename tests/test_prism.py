@@ -15,10 +15,15 @@ from auxinax.optim.prism import (
 from tests._typing import as_array_dict
 
 
-@pytest.mark.parametrize("shape", [(3, 5), (5, 3)])
+# Exercise roundoff in both the left and right Gram null spaces.
+@pytest.mark.parametrize(
+    ("shape", "seed"), [((3, 5), 21), ((5, 3), 21), ((3, 5), 796), ((5, 3), 2121)]
+)
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16])
-def test_bidirectional_prism_without_innovation_matches_polar_factor(shape, dtype):
-    matrix = jax.random.normal(jax.random.PRNGKey(21), shape).astype(dtype)
+def test_bidirectional_prism_without_innovation_matches_polar_factor(
+    shape, seed, dtype
+):
+    matrix = jax.random.normal(jax.random.PRNGKey(seed), shape).astype(dtype)
     u, _, vh = np.linalg.svd(
         np.asarray(matrix.astype(jnp.float32)), full_matrices=False
     )
