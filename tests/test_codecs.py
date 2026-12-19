@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 
 import auxinax
-import auxinax.finetune as axft
+import auxinax.training as axt
 from auxinax import (
     Blockwise8Codec,
     CompandedCodec,
@@ -30,7 +30,7 @@ from auxinax.optim.codecs import (
 )
 from auxinax.optim.galore import galore_adamw, projected_state_nbytes
 
-from .finetune.helpers import TinyGroup, TinyPlan, find_adam_mu, ones_like_trainable
+from .training.helpers import TinyGroup, TinyPlan, find_adam_mu, ones_like_trainable
 
 _COMPANDED_REF = Path(__file__).parent / "reference" / "flashoptim_companded.json"
 
@@ -52,7 +52,7 @@ def test_companded_moments_preserve_finite_scales_at_both_extremes(scale_dtype, 
     @jax.jit
     def roundtrip(x):
         stored = codec.encode_leaf(x, template, role=role)
-        fraction = axft.codec_state_health(stored)["floor_clamped_scale_fraction"]
+        fraction = axt.codec_state_health(stored)["floor_clamped_scale_fraction"]
         return codec.decode_leaf(stored, role=role), stored, fraction
 
     actual, stored, fraction = roundtrip(values)
@@ -120,7 +120,7 @@ def test_companded_codec_matches_pinned_flashoptim_reference_trace():
     # Multi-step FlashAdamW trajectory (FP16 scales + 24-bit split bf16+int8 params).
     traj = ref["flash_adamw_trajectory"]
     w0 = jnp.asarray(traj["initial_weights_f32"], dtype=jnp.float32)
-    vis0, res0 = axft.split_bf16_params({"w": w0})
+    vis0, res0 = axt.split_bf16_params({"w": w0})
     plan = TinyPlan(
         trainable=vis0,
         labels={"w": "backbone_decay"},
@@ -129,7 +129,7 @@ def test_companded_codec_matches_pinned_flashoptim_reference_trace():
         },
         frozen={"w": None},
     )
-    bundle = axft.adamw_from_plan(
+    bundle = axt.adamw_from_plan(
         plan,
         total_steps=len(traj["steps"]),
         base_lr=traj["lr"],
@@ -139,8 +139,8 @@ def test_companded_codec_matches_pinned_flashoptim_reference_trace():
         b2=traj["b2"],
         eps=traj["eps"],
         clip_global_norm=None,
-        precision=axft.bf16_split_master_precision(stochastic_rounding=False),
-        state_quantization=axft.StateQuantizationConfig(
+        precision=axt.bf16_split_master_precision(stochastic_rounding=False),
+        state_quantization=axt.StateQuantizationConfig(
             enabled=True,
             codec=CompandedCodec(group_size=32, scale_dtype=jnp.float16, min_size=0),
         ),
@@ -151,7 +151,7 @@ def test_companded_codec_matches_pinned_flashoptim_reference_trace():
         grads = {"w": jnp.asarray(g_vals, dtype=jnp.float32)}
         updates, opt_state = bundle.update(grads, opt_state, vis, master_residuals=res)
         vis, res = bundle.apply_split_updates(vis, res, updates)
-        rec = np.asarray(axft.reconstruct_split_params(vis, res)["w"])
+        rec = np.asarray(axt.reconstruct_split_params(vis, res)["w"])
         np.testing.assert_allclose(
             rec,
             np.asarray(exp_step["weights_f32"], dtype=np.float32),
@@ -569,38 +569,38 @@ def test_state_quantization_config_roundtrip_fallback_migration_and_checkpoint(
     tmp_path,
 ):
     # Default codec is "companded".
-    default_sq = axft.StateQuantizationConfig(enabled=True)
+    default_sq = axt.StateQuantizationConfig(enabled=True)
     assert isinstance(default_sq.resolved_codec(), CompandedCodec)
 
     # Closed from_dict dispatch for all built-in codecs + shorthands.
     for cfg in (
-        axft.StateQuantizationConfig(enabled=False),
-        axft.StateQuantizationConfig(enabled=True, codec="companded"),
-        axft.StateQuantizationConfig(enabled=True, codec="split"),
-        axft.StateQuantizationConfig(enabled=True, codec="blockwise"),
-        axft.StateQuantizationConfig(
+        axt.StateQuantizationConfig(enabled=False),
+        axt.StateQuantizationConfig(enabled=True, codec="companded"),
+        axt.StateQuantizationConfig(enabled=True, codec="split"),
+        axt.StateQuantizationConfig(enabled=True, codec="blockwise"),
+        axt.StateQuantizationConfig(
             enabled=True,
             codec=PairedStateCodec(CompandedCodec(min_size=128), SplitCodec()),
         ),
     ):
         d = cfg.to_dict()
-        restored = axft.StateQuantizationConfig.from_dict(d)
+        restored = axt.StateQuantizationConfig.from_dict(d)
         assert restored.to_dict() == d
 
     # Rejects lignax_qspec and unknown custom codec_id with actionable guidance.
     with pytest.raises(ValueError, match="LignaxQSpecCodec"):
-        axft.StateQuantizationConfig.from_dict(
+        axt.StateQuantizationConfig.from_dict(
             {
-                "schema_version": axft.SCHEMA_VERSION,
+                "schema_version": axt.SCHEMA_VERSION,
                 "enabled": True,
                 "codec": {"codec_id": "lignax_qspec"},
                 "keep_fp32_tags": ["bias"],
             }
         )
     with pytest.raises(ValueError, match="custom"):
-        axft.StateQuantizationConfig.from_dict(
+        axt.StateQuantizationConfig.from_dict(
             {
-                "schema_version": axft.SCHEMA_VERSION,
+                "schema_version": axt.SCHEMA_VERSION,
                 "enabled": True,
                 "codec": {"codec_id": "my_custom_codec"},
                 "keep_fp32_tags": [],
@@ -628,16 +628,16 @@ def test_state_quantization_config_roundtrip_fallback_migration_and_checkpoint(
         frozen={"w": None, "small": None, "bias": None},
     )
     with pytest.raises(ValueError, match="enabled=True"):
-        axft.adamw8_from_plan(
+        axt.adamw8_from_plan(
             plan,
             total_steps=4,
-            state_quantization=axft.StateQuantizationConfig(enabled=False),
+            state_quantization=axt.StateQuantizationConfig(enabled=False),
         )
     with pytest.raises(ValueError, match="Blockwise8Codec"):
-        axft.adamw8_from_plan(
+        axt.adamw8_from_plan(
             plan,
             total_steps=4,
-            state_quantization=axft.StateQuantizationConfig(
+            state_quantization=axt.StateQuantizationConfig(
                 enabled=True, codec="companded"
             ),
         )
@@ -652,10 +652,10 @@ def test_state_quantization_config_roundtrip_fallback_migration_and_checkpoint(
         frozen={"z": None},
     )
     with pytest.raises(ValueError, match="complex"):
-        axft.adamw_from_plan(
+        axt.adamw_from_plan(
             complex_plan,
             total_steps=4,
-            state_quantization=axft.StateQuantizationConfig(enabled=True),
+            state_quantization=axt.StateQuantizationConfig(enabled=True),
         )
 
     # PairedStateCodec warns when nu hits incompatible_shape even if mu succeeds.
@@ -667,10 +667,10 @@ def test_state_quantization_config_roundtrip_fallback_migration_and_checkpoint(
         },
         frozen={"w": None},
     )
-    b_paired_odd = axft.adamw_from_plan(
+    b_paired_odd = axt.adamw_from_plan(
         odd_plan,
         total_steps=4,
-        state_quantization=axft.StateQuantizationConfig(
+        state_quantization=axt.StateQuantizationConfig(
             enabled=True,
             codec=PairedStateCodec(SplitCodec(min_size=0), CompandedCodec(min_size=0)),
         ),
@@ -678,11 +678,11 @@ def test_state_quantization_config_roundtrip_fallback_migration_and_checkpoint(
     assert any("incompatible_shape" in w for w in b_paired_odd.report.warnings)
 
     # NorMuonConfig with StateQuantizationConfig reports codec state_policies accurately.
-    b_normuon_q = axft.compile_optimizer(
+    b_normuon_q = axt.compile_optimizer(
         plan,
-        method=axft.NorMuonConfig(),
-        schedule=axft.ScheduleConfig(kind="constant", total_steps=4),
-        state_quantization=axft.StateQuantizationConfig(enabled=True),
+        method=axt.NorMuonConfig(),
+        schedule=axt.ScheduleConfig(kind="constant", total_steps=4),
+        state_quantization=axt.StateQuantizationConfig(enabled=True),
     )
     assert b_normuon_q.report.state_policies["backbone_decay"] == "companded_moments"
     assert (
@@ -690,11 +690,11 @@ def test_state_quantization_config_roundtrip_fallback_migration_and_checkpoint(
     )
 
     # fallback_dtype=None inherits bf16_master_free_precision(moment_dtype=bf16) without collision!
-    b_comp = axft.adamw_from_plan(
+    b_comp = axt.adamw_from_plan(
         plan,
         total_steps=6,
-        precision=axft.bf16_master_free_precision(moment_dtype=jnp.bfloat16),
-        state_quantization=axft.StateQuantizationConfig(
+        precision=axt.bf16_master_free_precision(moment_dtype=jnp.bfloat16),
+        state_quantization=axt.StateQuantizationConfig(
             enabled=True, codec=CompandedCodec(group_size=32, min_size=128)
         ),
     )
@@ -705,7 +705,7 @@ def test_state_quantization_config_roundtrip_fallback_migration_and_checkpoint(
     assert isinstance(mu_comp["w"], EncodedStateLeaf)
     assert mu_comp["small"].dtype == jnp.bfloat16
     assert mu_comp["bias"].dtype == jnp.float32
-    est = axft.estimate_optimizer_state_memory(plan, b_comp)
+    est = axt.estimate_optimizer_state_memory(plan, b_comp)
     assert (
         b_comp.report.estimated_state_bytes
         == est.total_bytes
@@ -716,26 +716,26 @@ def test_state_quantization_config_roundtrip_fallback_migration_and_checkpoint(
     grads = ones_like_trainable(plan.trainable)
     _, s_comp = b_comp.update(grads, s_comp, plan.trainable)
     mu_comp = find_adam_mu(s_comp)
-    health = jax.jit(axft.codec_state_health)(s_comp)
+    health = jax.jit(axt.codec_state_health)(s_comp)
     assert int(health["nonfinite_scale_count"]) == 0
     assert int(health["nonfinite_value_count"]) == 0
 
     ckpt_dir = tmp_path / "comp_ckpt"
-    ckpt = axft.make_state_checkpoint(
+    ckpt = axt.make_state_checkpoint(
         b_comp,
         s_comp,
         model_checkpoint_id="comp-test",
-        rng=axft.init_rng_streams(0),
+        rng=axt.init_rng_streams(0),
     )
-    limits = axft.ArrayCheckpointLimits(
+    limits = axt.ArrayCheckpointLimits(
         max_manifest_bytes=1024 * 1024,
         max_arrays=128,
         max_shards=128,
         max_array_bytes=16 * 1024 * 1024,
         max_total_bytes=64 * 1024 * 1024,
     )
-    axft.save_array_state_checkpoint(ckpt_dir, ckpt, limits=limits)
-    loaded = axft.load_array_state_checkpoint(
+    axt.save_array_state_checkpoint(ckpt_dir, ckpt, limits=limits)
+    loaded = axt.load_array_state_checkpoint(
         ckpt_dir,
         b_comp,
         template=ckpt,
@@ -748,16 +748,16 @@ def test_state_quantization_config_roundtrip_fallback_migration_and_checkpoint(
     )
 
     # Migration between CompandedCodec and SplitCodec: strict=True fails, strict=False resets with warning.
-    b_split = axft.adamw_from_plan(
+    b_split = axt.adamw_from_plan(
         plan,
         total_steps=6,
-        precision=axft.bf16_master_free_precision(moment_dtype=jnp.bfloat16),
-        state_quantization=axft.StateQuantizationConfig(
+        precision=axt.bf16_master_free_precision(moment_dtype=jnp.bfloat16),
+        state_quantization=axt.StateQuantizationConfig(
             enabled=True, codec=SplitCodec(min_size=128)
         ),
     )
     with pytest.raises(ValueError):
-        axft.reconfigure_optimizer(
+        axt.reconfigure_optimizer(
             old_plan=plan,
             old_bundle=b_comp,
             old_state=s_comp,
@@ -766,7 +766,7 @@ def test_state_quantization_config_roundtrip_fallback_migration_and_checkpoint(
             state_policy="preserve_shared",
             strict=True,
         )
-    _, migrated, report = axft.reconfigure_optimizer(
+    _, migrated, report = axt.reconfigure_optimizer(
         old_plan=plan,
         old_bundle=b_comp,
         old_state=s_comp,
@@ -783,8 +783,8 @@ def test_state_quantization_config_roundtrip_fallback_migration_and_checkpoint(
 
 
 def test_registered_parameter_tree_validates_nested_codec_role_and_typed_metadata():
-    from auxinax.finetune._checkpoint_tree import describe_tree, match_tree_schema
-    from auxinax.finetune.array_storage import _schema_without_scalar_values
+    from auxinax.training._checkpoint_tree import describe_tree, match_tree_schema
+    from auxinax.training.array_storage import _schema_without_scalar_values
 
     @jax.tree_util.register_dataclass
     @dataclass(frozen=True)

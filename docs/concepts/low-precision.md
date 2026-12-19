@@ -1,7 +1,7 @@
 # Low precision
 
 Storing parameters in BF16 (`bfloat16`) halves their memory, but a BF16 number carries only eight significant bits, so a
-small update can be rounded away. This page covers the core tools for training in BF16 without a fine-tuning plan:
+small update can be rounded away. This page covers the core tools for training in BF16 without a training plan:
 `ax.apply_updates` with stochastic rounding, and BF16 optimizer state through `mu_dtype`. For float32 master parameters,
 FP16 and loss scaling, use a [precision policy](../how-to/precision.md) instead.
 
@@ -351,15 +351,15 @@ tradeoffs.
 ## When to use a precision policy instead
 
 The functions on this page round BF16 parameters only, and leave the rounding key and its checkpointing to you. With a
-fine-tuning plan, `axft.PrecisionConfig` and its presets cover the rest: float32 master parameters (which keep small
-updates themselves, so their cast back to BF16 uses round-to-nearest), dynamic loss scaling for FP16, and, with
-`axft.bf16_master_free_precision()`, the same stochastic rounding driven by a stream that is checkpointed and advances
+training plan, `axt.PrecisionConfig` and its presets cover the rest: float32 master parameters (which keep small updates
+themselves, so their cast back to BF16 uses round-to-nearest), dynamic loss scaling for FP16, and, with
+`axt.bf16_master_free_precision()`, the same stochastic rounding driven by a stream that is checkpointed and advances
 only with applied updates, so a resumed run continues exactly. [Precision policies](../how-to/precision.md) describes
 the modes and the steps that honor them.
 
 ## Hyperball projection
 
-Dion3 accepts `polar_dtype="float16"` in both the direct constructor and the fine-tuning config. The reference Gram
+Dion3 accepts `polar_dtype="float16"` in both the direct constructor and the training config. The reference Gram
 iteration rounds between polynomial products. Auxinax retains FP32 accumulation, initial normalization, row scores,
 variance, feedback and parameter deltas. The default polynomial dtype is FP32.
 [Dion3 precision and backend selection](../reference/low-rank.md#dion3-orthogonalization)
@@ -445,30 +445,30 @@ assert jnp.isfinite(tier2_val) and jnp.isfinite(flips["global_flip_fraction"])
 assert float(health["nonfinite_scale_count"]) == 0.0
 ```
 
-### Meristax plans with `auxinax.finetune` (Tier 1)
+### Meristax plans with `auxinax.training` (Tier 1)
 
-On Meristax models, compile with `axft.qat_adamw` (ParetoQ zero latent decay, `eps=1e-8`, optional `caution=True`), bind
-`project_params_fn=lignax.clip_latent` with `project_params_takes_frozen=True`, and run `axft.make_finetune_update_step`
-so `plan.frozen` passes dynamically without embedding frozen blockwise scales as XLA constants. The QAT example below
-uses [LSQ](https://arxiv.org/abs/1902.08153) gradient scaling on an asymmetric weight grid. Its rounded zero points
-differ from the real activation offsets in [LSQ+](https://arxiv.org/abs/2004.09576).
+On Meristax models, compile with `axt.qat_adamw` (ParetoQ zero latent decay, `eps=1e-8`, optional `caution=True`), bind
+`project_params_fn=lignax.clip_latent` with `project_params_takes_frozen=True`, and run `axt.make_train_step` so
+`plan.frozen` passes dynamically without embedding frozen blockwise scales as XLA constants. The QAT example below uses
+[LSQ](https://arxiv.org/abs/1902.08153) gradient scaling on an asymmetric weight grid. Its rounded zero points differ
+from the real activation offsets in [LSQ+](https://arxiv.org/abs/2004.09576).
 
-Use `axft.lora_adamw(..., eps=1e-8)` for the frozen NF4 model below. To train adapters and learned grid parameters
+Use `axt.lora_adamw(..., eps=1e-8)` for the frozen NF4 model below. To train adapters and learned grid parameters
 together, attach LoRA to the prepared model before conversion. Set `train_quant_scales=True` and `train_head=False` on
 the PEFT spec. [Group rules](../how-to/optimizers.md#qat-cautious-adamw-and-e2e-qp-recipes) can then adjust the grid's
 rate or freeze it. They do not select trainable parameters.
 
 When moving from Stage-1 QAT to Stage-2 EfficientQAT `E2E-QP` (`meristax.quantize.prepare_fixed_codes` +
-`meristax.finetune.quant_scales_trainable_spec`), compile with `axft.qat_scale_only_adamw` and initialize fresh
-optimizer moments via `bundle.init`:
+`meristax.training.quant_scales_trainable_spec`), compile with `axt.qat_scale_only_adamw` and initialize fresh optimizer
+moments via `bundle.init`:
 
 ```python docs-test:requires=lignax,meristax,equinox
 import equinox as eqx
 import lignax
 import optax
 
-import auxinax.finetune as axft
-import meristax.finetune as mxft
+import auxinax.training as axt
+import meristax.training as mxt
 import meristax.quantize as mxq
 import meristax.vision.models as mxvm
 
@@ -506,10 +506,10 @@ asymmetric_w4 = lignax.QSpec(
     rounding="stochastic",
 )
 qat_vit = lignax.prepare(vit, mxq.weight_plan(vit, asymmetric_w4, min_in_features=16))
-qat_plan = mxft.prepare_finetune(qat_vit, trainable=mxft.TrainableSpec(mode="full"))
-qat_bundle = axft.compile_optimizer(
+qat_plan = mxt.prepare_training(qat_vit, trainable=mxt.TrainableSpec(mode="full"))
+qat_bundle = axt.compile_optimizer(
     qat_plan,
-    recipe=axft.qat_adamw(
+    recipe=axt.qat_adamw(
         total_steps=4, base_lr=1e-3, caution=True, scale_lr_multiplier=0.5
     ),
     project_params_fn=lignax.clip_latent,
@@ -530,9 +530,7 @@ def qat_loss(m, model_state, forward_key, x, y, *, quantization_key):
     )
 
 
-raw_qat_step = axft.make_finetune_update_step(
-    qat_loss, qat_bundle, pass_quantization_key=True
-)
+raw_qat_step = axt.make_train_step(qat_loss, qat_bundle, pass_quantization_key=True)
 frozen_arrays, frozen_static = eqx.partition(qat_plan.frozen, eqx.is_array)
 donated_qat_step = jax.jit(
     lambda tr, st, fr_arr, x, y: raw_qat_step(
@@ -540,7 +538,7 @@ donated_qat_step = jax.jit(
     ),
     donate_argnums=(0, 1),
 )
-qat_state = axft.init_finetune_step_state(qat_bundle, qat_plan.trainable, rng_seed=0)
+qat_state = axt.init_train_state(qat_bundle, qat_plan.trainable, rng_seed=0)
 qat_codes_before = lignax.quantized_codes(qat_plan.trainable, qat_plan.frozen)
 qat_trainable, qat_state, qat_info = donated_qat_step(
     qat_plan.trainable, qat_state, frozen_arrays, batch_x, batch_y
@@ -550,17 +548,17 @@ assert bool(qat_info.update_applied) and jnp.isfinite(qat_flips["global_flip_fra
 
 # Stage 2 (E2E-QP): convert to fixed codes and initialize fresh optimizer moments for scales.
 fixed_vit = mxq.prepare_fixed_codes(lignax.convert(qat_plan.combine(qat_trainable)))
-e2e_plan = mxft.prepare_finetune(
+e2e_plan = mxt.prepare_training(
     fixed_vit,
-    trainable=mxft.quant_scales_trainable_spec(train_norm=True, train_bias=True),
+    trainable=mxt.quant_scales_trainable_spec(train_norm=True, train_bias=True),
 )
-e2e_bundle = axft.compile_optimizer(
-    e2e_plan, recipe=axft.qat_scale_only_adamw(total_steps=4, base_lr=5e-4)
+e2e_bundle = axt.compile_optimizer(
+    e2e_plan, recipe=axt.qat_scale_only_adamw(total_steps=4, base_lr=5e-4)
 )
 e2e_step = eqx.filter_jit(
-    axft.make_finetune_update_step(qat_loss, e2e_bundle, pass_quantization_key=True)
+    axt.make_train_step(qat_loss, e2e_bundle, pass_quantization_key=True)
 )
-e2e_state = axft.init_finetune_step_state(e2e_bundle, e2e_plan.trainable, rng_seed=1)
+e2e_state = axt.init_train_state(e2e_bundle, e2e_plan.trainable, rng_seed=1)
 _, _, e2e_info = e2e_step(
     e2e_plan.trainable, e2e_state, e2e_plan.frozen, batch_x, batch_y
 )
@@ -569,32 +567,32 @@ assert bool(e2e_info.update_applied) and jnp.isfinite(e2e_info.value)
 # Freeze the converted NF4 backbone and the head. Only adapters receive optimizer state.
 nf4 = lignax.presets.make_nf4(block_size=16)
 qlora_base = _make_demo_vit()
-qlora_vit = mxft.apply_lora(
+qlora_vit = mxt.apply_lora(
     lignax.convert(
         lignax.prepare(qlora_base, mxq.weight_plan(qlora_base, nf4, min_in_features=16))
     ),
-    mxft.LoRAConfig(rank=4, alpha=8.0),
+    mxt.LoRAConfig(rank=4, alpha=8.0),
     key=jr.key(22),
 )
-qlora_plan = mxft.prepare_finetune(
+qlora_plan = mxt.prepare_training(
     qlora_vit,
-    trainable=mxft.TrainableSpec(mode="peft", method_name="lora", train_head=False),
+    trainable=mxt.TrainableSpec(mode="peft", method_name="lora", train_head=False),
 )
-qlora_recipe = axft.lora_adamw(total_steps=4, base_lr=1e-3, eps=1e-8)
-qlora_bundle = axft.compile_optimizer(qlora_plan, recipe=qlora_recipe)
+qlora_recipe = axt.lora_adamw(total_steps=4, base_lr=1e-3, eps=1e-8)
+qlora_bundle = axt.compile_optimizer(qlora_plan, recipe=qlora_recipe)
 assert qlora_bundle.optimizer_config.eps == 1e-8
 ```
 
 ### Switching from float training to QAT
 
 Finish the current accumulation window. Prepare learned ranges on the current weights and rebuild the plan. Use
-`axft.transfer_optimizer_state(..., counter_policy="continue_global_step")` between compatible plans. Check
+`axt.transfer_optimizer_state(..., counter_policy="continue_global_step")` between compatible plans. Check
 `report.preserved_ids`, `report.reset_ids`, `report.new_ids` and `report.warnings` before resuming. New quantizer
 moments need a fresh Adam bias correction even when the schedule continues. A shared counter can require resetting other
 leaves in the same group. Keep `state.counters` and the RNG streams when initializing the new step state. See the
 [migration and freeze test](../../tests/integrations/test_meristax_plan.py) for an executable example.
 
-The [observed step experiment](../../benchmarks/finetuning/observed.py) is for researchers testing delayed scaling. It
+The [observed step experiment](../../benchmarks/training/observed.py) is for researchers testing delayed scaling. It
 requires a transformation that observes actual backward operands. A forward-only state reducer cannot supply those
 observations. Its
 [acceptance rules](../designs/01-quantization-routing-and-steps.md#53-observing-both-sides-of-differentiation)
@@ -602,9 +600,9 @@ distinguish a finite range rejection from an overflow that should reduce the los
 
 ## Related pages
 
-- [Precision policies](../how-to/precision.md): `axft.PrecisionConfig`, BF16 and FP16 presets, diagnostics.
+- [Precision policies](../how-to/precision.md): `axt.PrecisionConfig`, BF16 and FP16 presets, diagnostics.
 - [Choosing an optimizer](optimizer-routing.md): `mu_dtype` and the other shared optimizer arguments.
 - [Memory](../how-to/memory.md): estimating optimizer state, 8-bit moments.
 - [Multi-device training](../how-to/distributed.md): rounding and sharded parameters.
-- [`examples/finetuning/low_precision.py`](../../examples/finetuning/low_precision.py): the BF16 modes compared on one
+- [`examples/training/low_precision.py`](../../examples/training/low_precision.py): the BF16 modes compared on one
   model.

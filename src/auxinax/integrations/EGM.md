@@ -2,15 +2,15 @@
 
 ## Overview
 
-Lazy PEP 562 optional third-party integration adapters connecting external fine-tuning plan objects (`meristax`) and
-arbitrary quantization specifications (`lignax`) to `auxinax.optim` and `auxinax.finetune` without adding hard
+Lazy PEP 562 optional third-party integration adapters connecting external training plan objects (`meristax`) and
+arbitrary quantization specifications (`lignax`) to `auxinax.optim` and `auxinax.training` without adding hard
 third-party dependencies to Auxinax's base import path.
 
 ## Interface
 
 - Lazy Submodules (`[__init__.py:__all__]`, `[__init__.py:__getattr__]`, `[__init__.py:__dir__]`):
   - `lignax` (`[__init__.py:lignax]`): Optional Lignax `QSpec`-backed optimizer-state codec adapter.
-  - `meristax` (`[__init__.py:meristax]`): Structural adapter helpers for Meristax-compatible fine-tuning plans.
+  - `meristax` (`[__init__.py:meristax]`): Structural adapter helpers for Meristax-compatible training plans.
 - Lignax State Codec (`[lignax.py:__all__]`):
   - `LignaxQSpecCodec(mu_spec, nu_spec=None, *, min_size=4096, fallback_dtype=None, packed=False)`
     (`[lignax.py:LignaxQSpecCodec]`): Immutable `StateCodec` (`codec_id="lignax_qspec"`, `ema_only=True`) wrapping
@@ -21,7 +21,7 @@ third-party dependencies to Auxinax's base import path.
     combines the current model, reads each adapter's forward scale and matches its factors to logical IDs in
     `plan.identities` (`[meristax.py:adapter_method_from_plan]`).
   - `from_meristax_plan(plan: Any, **kwargs: Any) -> OptimizerBundle` (`[meristax.py:from_meristax_plan]`): Validates
-    structural plan attributes and compiles an `auxinax.finetune.OptimizerBundle` via `compile_optimizer`.
+    structural plan attributes and compiles an `auxinax.training.OptimizerBundle` via `compile_optimizer`.
   - `adamw_from_meristax_plan(plan: Any, **kwargs: Any) -> OptimizerBundle` (`[meristax.py:adamw_from_meristax_plan]`):
     Validates structural plan attributes and compiles a grouped AdamW `OptimizerBundle` via `adamw_from_plan`.
   - `make_meristax_update_step(plan: Any, loss_fn: Any, optimizer: OptimizerBundle, **kwargs: Any)`
@@ -56,8 +56,7 @@ third-party dependencies to Auxinax's base import path.
   `combine` attribute (`hasattr(plan, "combine")`), raising `TypeError` if absent. Because it delegates to
   `make_plan_update_step`, it rejects `project_params_takes_frozen=True` bundles with `ValueError` (ahead of any
   warnings) and emits a quantized-closure `UserWarning` (attributed to the external caller) when `plan.frozen` holds
-  `lignax`-backed quantized arrays, directing callers to `auxinax.finetune.make_finetune_update_step` /
-  `make_finetune_sam_step`.
+  `lignax`-backed quantized arrays, directing callers to `auxinax.training.make_train_step` / `make_sam_train_step`.
 - Adapter discovery also calls `plan.combine(plan.trainable)`. For LoRA-FA it requires a common gradient correction
   policy and Gram ridge across the discovered modules. A module with a custom VJP and `gradient_mode="corrected_v3"`
   supplies corrected gradients. The raw-gradient path assigns the correction to the optimizer.
@@ -65,7 +64,7 @@ third-party dependencies to Auxinax's base import path.
 ## Side Effects
 
 - Lazy submodule loading (`[__init__.py:__getattr__]`): Accessing `auxinax.integrations.meristax` loads
-  `auxinax.finetune` (and calling `adapter_method_from_plan` imports `meristax.finetune`); accessing
+  `auxinax.training` (and calling `adapter_method_from_plan` imports `meristax.training`); accessing
   `auxinax.integrations.lignax` loads `auxinax.optim.codecs`, and instantiating `LignaxQSpecCodec` imports `lignax` and
   emits a `UserWarning` when a signed `mu_spec` is reused for `nu`.
 

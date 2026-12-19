@@ -196,7 +196,7 @@ limits the largest recoverable moment in that block. FP32 scales retain more ran
 `learning_rate`, `b1`, `b2`, `eps`, `eps_root`, `weight_decay`, `weight_decay_mask` and `nesterov` mean what they do on
 `ax.adamw`; `key` seeds the stochastic rounding. `adamw8` has no `mu_dtype`, rejects complex parameters, and raises
 `ValueError` for `use_magma=True` when `quantize=True` (Magma is incompatible with `StateCodec`; it works when
-`quantize=False`). For 8-bit and companded state on a fine-tuning plan and for measuring what they save, see
+`quantize=False`). For 8-bit and companded state on a training plan and for measuring what they save, see
 [memory](../how-to/memory.md).
 
 ## Adafactor
@@ -298,9 +298,9 @@ projection runs after it. The `soda_*` wrappers build their base optimizer with 
 `ValueError` for `use_magma=True` when `quantize=True` (supporting Magma only when `quantize=False`), and the remaining
 optimizers have no such argument ([argument support](../concepts/optimizer-routing.md#argument-support)).
 
-On a fine-tuning plan, grouped AdamW supports Magma and derives a distinct mask stream for each group; see
-[fine-tuning optimizers](../how-to/optimizers.md). The equations, the replayed reference trace and the compiled memory
-cost are in [research profiles](../research/profiles.md#magma).
+On a training plan, grouped AdamW supports Magma and derives a distinct mask stream for each group; see
+[training optimizers](../how-to/optimizers.md). The equations, the replayed reference trace and the compiled memory cost
+are in [research profiles](../research/profiles.md#magma).
 
 ## Cautious updates
 
@@ -349,6 +349,6 @@ that partition the tensor as `partition_axis_names` so the kept fraction is coun
 - [Choosing an optimizer](../concepts/optimizer-routing.md): comparison table and the conventions shared by all
   optimizers.
 - [Low precision](../concepts/low-precision.md): `mu_dtype`, stochastic rounding and `ax.apply_updates`.
-- [Fine-tuning optimizers](../how-to/optimizers.md): AdamW, 8-bit AdamW, Adafactor and Magma on a plan.
+- [Training optimizers](../how-to/optimizers.md): AdamW, 8-bit AdamW, Adafactor and Magma on a plan.
 - [Memory](../how-to/memory.md): estimating and measuring optimizer state.
 - [References](../research/references.md): papers for AdamW, Adafactor, Magma and cautious updates.

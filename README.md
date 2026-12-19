@@ -1,14 +1,14 @@
-# Auxinax: Research Optimizers and Fine-Tuning for JAX
+# Auxinax optimizers and training for JAX
 
 Auxinax is an optimization library for JAX. It provides recent research optimizers (Muon, SOAP, PSGD Kron, PRISM,
 Aurora, Dion, Schedule-Free and more) as drop-in [Optax](https://github.com/google-deepmind/optax) transformations, and
-a fine-tuning compiler that turns a description of *what* to train into a grouped optimizer, a training step and
-resumable checkpoints.
+a training compiler that turns a description of *what* to train into a grouped optimizer, a training step and resumable
+checkpoints.
 
 It is designed to work in tandem with [Meristax](https://github.com/RhizomeResearch/meristax), a library of JAX/Equinox
 models with pretrained weights. Meristax decides what trains: heads, blocks, LoRA and other adapters, layer-wise
 learning-rate decay. Auxinax decides how. Neither imports the other, so the optimizers also work on any PyTree and the
-fine-tuning tools on any Equinox model.
+training tools on any Equinox model.
 
 The name comes from auxin, the plant hormone that sets up concentration gradients across tissues and so decides where,
 and in which direction, a plant grows. Auxinax shapes gradients to decide how parameters move.
@@ -18,12 +18,12 @@ and in which direction, a plant grows. Auxinax shapes gradients to decide how pa
 - **Standard and research optimizers behind one interface.** AdamW, Adafactor and 8-bit AdamW next to Muon and its
   variants, PRISM, Aurora, Pion, PSGD Kron, SOAP, Shampoo and the Dion family. All are Optax transformations
   ([choosing an optimizer](docs/concepts/optimizer-routing.md)).
-- **Switch method with one argument.** Start from a standard AdamW recipe, then pass `method=axft.MuonConfig()` or
-  `axft.SOAPConfig()` to compare a research optimizer under the same schedule, clipping and per-layer rates
+- **Switch method with one argument.** Start from a standard AdamW recipe, then pass `method=axt.MuonConfig()` or
+  `axt.SOAPConfig()` to compare a research optimizer under the same schedule, clipping and per-layer rates
   ([switching optimizers](docs/how-to/optimizers.md)).
-- **Plan-aware fine-tuning with Meristax.** Linear probes, full fine-tuning with layer-wise decay, LoRA, LoRA+, LoRA-FA,
+- **Plan-aware training with Meristax.** Linear probes, full fine-tuning with layer-wise decay, LoRA, LoRA+, LoRA-FA,
   LoRA-Pro, AdaLoRA, SAM, EMA and SWA, compiled from a plan into one jittable step
-  ([fine-tuning](docs/concepts/fine-tuning.md)). For large frozen backbones,
+  ([training plans](docs/concepts/training.md)). For large frozen backbones,
   [pass frozen arrays through JIT](docs/how-to/training-steps.md#the-composite-step).
 - **See the run before it starts.** Every compiled optimizer reports each group's effective learning rate, weight decay
   and estimated state size, and exports a manifest for your experiment log.
@@ -56,9 +56,10 @@ package options.
 
 ## Quickstart
 
-### Fine-tune a Meristax model
+### Train a Meristax model from scratch
 
-Build a plan with Meristax, compile it with Auxinax, and train. The model here is a tiny randomly initialized ViT so the
+For a short run with validation, see the [regression example](examples/training/meristax_from_scratch.py). The image
+classifier below uses the same plan and optimizer interface. The model here is a tiny randomly initialized ViT so the
 example runs offline on CPU. Keep the same plan and optimizer workflow for a pretrained backbone.
 
 ```python docs-test:requires=meristax,equinox
@@ -68,8 +69,8 @@ import jax.numpy as jnp
 import jax.random as jr
 import optax
 
-import auxinax.finetune as axft
-import meristax.finetune as mxft
+import auxinax.training as axt
+import meristax.training as mxt
 import meristax.vision.models as mxvm
 
 model = mxvm.VisionTransformer(
@@ -92,27 +93,30 @@ def loss_fn(model, images, labels):
 
 
 # Meristax: what trains. Here, everything, with layer-wise learning-rate decay.
-plan = mxft.prepare_finetune(
+plan = mxt.prepare_training(
     model,
-    trainable=mxft.TrainableSpec(mode="full"),
-    labels=mxft.LLRDConfig(decay=0.75),
+    trainable=mxt.TrainableSpec(mode="full"),
+    labels=mxt.LLRDConfig(decay=0.75),
 )
 
 # Auxinax: how it trains. AdamW, warmup then cosine decay, gradient clipping, one group per plan label.
-recipe = axft.full_ft_adamw(total_steps=20, base_lr=3e-3)
-optim = axft.compile_optimizer(plan, recipe=recipe)
+recipe = axt.OptimizerRecipe(
+    optimizer=axt.OptimizerConfig(base_lr=3e-3),
+    schedule=axt.ScheduleConfig(total_steps=20),
+)
+optim = axt.compile_optimizer(plan, recipe=recipe)
 print(optim.report)  # every group's effective learning rate and weight decay
 
 
 def train(optim):
-    step = eqx.filter_jit(axft.make_plan_update_step(plan, loss_fn, optim))
+    step = eqx.filter_jit(axt.make_plan_update_step(plan, loss_fn, optim))
     trainable, opt_state = plan.trainable, optim.init(plan.trainable)
     for _ in range(20):
         trainable, opt_state, loss = step(trainable, opt_state, images, labels)
     return plan.combine(optim.eval_params(trainable, opt_state)), float(loss)
 
 
-finetuned, loss = train(optim)
+trained, loss = train(optim)
 assert bool(jnp.isfinite(loss))
 ```
 
@@ -121,17 +125,17 @@ assert bool(jnp.isfinite(loss))
 Pass the same plan and recipe to another method. Inspect each bundle's estimated state size before training.
 
 ```python docs-test:requires=meristax,equinox
-for method in (axft.MuonConfig(), axft.SOAPConfig(), axft.KronConfig()):
-    candidate = axft.compile_optimizer(plan, recipe=recipe, method=method)
+for method in (axt.MuonConfig(), axt.SOAPConfig(), axt.KronConfig()):
+    candidate = axt.compile_optimizer(plan, recipe=recipe, method=method)
     print(type(method).__name__, candidate.report.estimated_state_bytes)
 ```
 
 Call `train(candidate)` to run a selected configuration. The [controlled comparison](docs/research/index.md) measures
 held-out error and logical storage with a shared input fixture. Tune each method on your own workload.
 
-Adapters work the same way: wrap the model with `mxft.apply_lora`, compile with `axft.lora_adamw(...)`, then add
-`lora_plus=axft.LoRAPlusConfig()` for LoRA+ or a LoRA-Pro `method=`. The [tutorial](docs/tutorials/lora.md) runs that
-end to end, with checkpoints.
+Adapters work the same way: wrap the model with `mxt.apply_lora`, compile with `axt.lora_adamw(...)`, then add
+`lora_plus=axt.LoRAPlusConfig()` for LoRA+ or a LoRA-Pro `method=`. The [tutorial](docs/tutorials/lora.md) runs that end
+to end, with checkpoints.
 
 ### Use an optimizer on any PyTree
 
@@ -172,21 +176,21 @@ params = ax.apply_updates(params, updates, stochastic=False)
 
 In the short CIFAR-10 runs recorded in this repository (600 updates, three seeds, learning rate selected per method),
 Muon with Fourier kernel handling reached 72.2% held-out top-1 on a small residual network trained from scratch, against
-46.6% for AdamW. The [benchmark notes](benchmarks/finetuning/README.md#cifar-10-convolution-comparisons) give the setup,
+46.6% for AdamW. The [benchmark notes](benchmarks/training/README.md#cifar-10-convolution-comparisons) give the setup,
 the other methods and tasks, and the limits of that comparison.
 
-### Fine-tuning
+### Training
 
-| You want to                                            | Use                                                                            | Guide                                                                 |
-| ------------------------------------------------------ | ------------------------------------------------------------------------------ | --------------------------------------------------------------------- |
-| Compile a plan into an optimizer                       | `axft.compile_optimizer`, recipes such as `axft.lora_adamw`                    | [Choosing and switching optimizers](docs/how-to/optimizers.md)        |
-| Set per-group rates, schedules, clipping, accumulation | `axft.GroupRule`, `axft.ScheduleConfig`, `axft.GradientPolicy`                 | [Groups, schedules and gradient policy](docs/how-to/configuration.md) |
-| Train adapters                                         | LoRA+, LoRA-FA, LoRA-Pro, AdaLoRA rank allocation                              | [Adapter fine-tuning](docs/how-to/adapters.md)                        |
-| Get a jittable training step                           | `axft.make_plan_update_step`, `axft.make_finetune_update_step`                 | [Training steps](docs/how-to/training-steps.md)                       |
-| Improve generalization                                 | `axft.make_sam_step`, `axft.EMAConfig`, `axft.SWAConfig`                       | [SAM](docs/how-to/sam.md), [averaging](docs/how-to/averaging.md)      |
-| Train in BF16 or FP16                                  | `axft.bf16_split_master_precision()`, `axft.bf16_mixed_precision()`            | [Precision policies](docs/how-to/precision.md)                        |
-| Save, resume, change stage (LP-FT)                     | `axft.make_state_checkpoint`, `axft.reconfigure_optimizer`                     | [State and checkpoints](docs/how-to/state-and-checkpoints.md)         |
-| Measure and reduce optimizer memory                    | `axft.StateQuantizationConfig`, `ax.CompandedCodec`, `axft.codec_state_health` | [Memory and diagnostics](docs/how-to/memory.md)                       |
+| You want to                                            | Use                                                                          | Guide                                                                 |
+| ------------------------------------------------------ | ---------------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| Compile a plan into an optimizer                       | `axt.compile_optimizer`, recipes such as `axt.lora_adamw`                    | [Choosing and switching optimizers](docs/how-to/optimizers.md)        |
+| Set per-group rates, schedules, clipping, accumulation | `axt.GroupRule`, `axt.ScheduleConfig`, `axt.GradientPolicy`                  | [Groups, schedules and gradient policy](docs/how-to/configuration.md) |
+| Train adapters                                         | LoRA+, LoRA-FA, LoRA-Pro, AdaLoRA rank allocation                            | [Adapter fine-tuning](docs/how-to/adapters.md)                        |
+| Get a jittable training step                           | `axt.make_plan_update_step`, `axt.make_train_step`                           | [Training steps](docs/how-to/training-steps.md)                       |
+| Improve generalization                                 | `axt.make_sam_step`, `axt.EMAConfig`, `axt.SWAConfig`                        | [SAM](docs/how-to/sam.md), [averaging](docs/how-to/averaging.md)      |
+| Train in BF16 or FP16                                  | `axt.bf16_split_master_precision()`, `axt.bf16_mixed_precision()`            | [Precision policies](docs/how-to/precision.md)                        |
+| Save, resume, change stage (LP-FT)                     | `axt.make_state_checkpoint`, `axt.reconfigure_optimizer`                     | [State and checkpoints](docs/how-to/state-and-checkpoints.md)         |
+| Measure and reduce optimizer memory                    | `axt.StateQuantizationConfig`, `ax.CompandedCodec`, `axt.codec_state_health` | [Memory and diagnostics](docs/how-to/memory.md)                       |
 
 ## Documentation
 

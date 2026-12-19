@@ -112,7 +112,7 @@ test-multidevice-cpu:
     XLA_FLAGS: "--xla_force_host_platform_device_count=4"
   script:
     - uv run python -c "import jax; assert jax.local_device_count() >= 4, jax.devices()"
-    - uv run pytest tests/test_multidevice_cpu.py tests/finetune/test_array_storage.py --junitxml=report-multidevice.xml
+    - uv run pytest tests/test_multidevice_cpu.py tests/training/test_array_storage.py --junitxml=report-multidevice.xml
   artifacts:
     reports:
       junit: report-multidevice.xml
@@ -121,9 +121,9 @@ smoke:
   rules: [{when: on_success}]
   stage: test
   script:
-    - uv run python benchmarks/finetuning/memory.py
-    - uv run python benchmarks/finetuning/throughput.py
-    - uv run python benchmarks/finetuning/convergence.py
+    - uv run python benchmarks/training/memory.py
+    - uv run python benchmarks/training/throughput.py
+    - uv run python benchmarks/training/convergence.py
 
 package:
   rules: [{when: on_success}]
@@ -168,9 +168,14 @@ verify:release:
     # Job IDs and checksums become available only after the wheel has been checked.
     - |
       . dist/verified.env
+      peer_commit=
+      if [ -z "$CI_COMMIT_TAG" ] && [ "${#MERISTAX_REF}" -eq 40 ] && printf '%s' "$MERISTAX_REF" | grep -Eq '^[0-9a-f]{40}$'; then
+        peer_commit=$MERISTAX_REF
+      fi
       cat > dist/qualify.yml <<EOF
       starter:
         variables:
+          MERISTAX_REF: "$peer_commit"
           CANDIDATE_LIBRARY: "auxinax"
           CANDIDATE_COMMIT: "$CI_COMMIT_SHA"
           CANDIDATE_JOB: "$UPSTREAM_JOB_ID"

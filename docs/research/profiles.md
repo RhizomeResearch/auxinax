@@ -91,7 +91,7 @@ described in the [convolution guide](../how-to/convolutions.md). In flatten mode
 applies to each group matrix, and factorized optimizers such as Pion allocate state for their native matrix dimensions,
 so wide flattened kernels can carry substantial factor storage. The benchmark reports persistent state, XLA temporaries
 and measured device peaks separately; see the
-[convolution experiments](../../benchmarks/finetuning/README.md#cifar-10-convolution-comparisons).
+[convolution experiments](../../benchmarks/training/README.md#cifar-10-convolution-comparisons).
 
 ### Adafactor and the Dion family
 
@@ -114,8 +114,8 @@ zero. See the [Adafactor paper](https://proceedings.mlr.press/v80/shazeer18a.htm
 | Dion2            | Orthogonalize the largest L1 slices of accumulated momentum. Damp those slices and retain the other slices for later steps. | `fraction` defaults to 0.25. `ef_decay` controls feedback and `selection_axis` accepts `"shorter"`, `"rows"` and `"columns"`.                                                                  |
 | Dion3 (NorDion2) | Select output rows and use NorMuon normalization on those rows. This adds one FP32 variance value per row.                  | `mu` damps selected momentum. `muon_beta2` controls variance. `fraction` has the same meaning as in Dion2.                                                                                     |
 
-Use `axft.DionConfig`, `axft.Dion2Config`, `axft.Dion3Config` or `axft.AdafactorConfig` with `compile_optimizer`. Dion2
-and Dion3 treat leading dimensions as independent matrices. Dion3 defaults to five FP32 Polar Express iterations in the
+Use `axt.DionConfig`, `axt.Dion2Config`, `axt.Dion3Config` or `axt.AdafactorConfig` with `compile_optimizer`. Dion2 and
+Dion3 treat leading dimensions as independent matrices. Dion3 defaults to five FP32 Polar Express iterations in the
 restarted Gram formulation, with a triangular CUDA kernel for eligible local products. `polar_dtype="float16"` uses the
 authors' polynomial storage precision. `use_symmetric_kernels=False` measures dense products and
 `use_gram_newton_schulz=False` selects the standard Dion2 polynomial.
@@ -133,8 +133,7 @@ replicated weights, the direct `dion` constructor takes `replica_axis_name`. It 
 combined payload is smaller than the full gradient. Supply unreduced gradients when using this option. Dion2 and Dion3
 average the gradient over a supplied replica axis before selection. Fixed-input tall and wide traces cover all three
 methods. The authors' BF16 polar arithmetic has a separate direction comparison alongside the same equations run in
-FP32. [Trace settings](../../tests/reference/README.md) and
-[two-GPU measurements](../../benchmarks/finetuning/README.md).
+FP32. [Trace settings](../../tests/reference/README.md) and [two-GPU measurements](../../benchmarks/training/README.md).
 
 ### Flora accumulation
 
@@ -165,13 +164,13 @@ preconditioner.
 
 ## Adapter optimization and averaging
 
-| Method             | Selection and state                                                                                                                                                                                                                                                                                | Local reference evidence                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| LoRA+              | Pass `lora_plus=axft.LoRAPlusConfig(ratio_B_over_A=16, anchor="A")`. Choose `"B"` or `"geometric_mean"` to hold a different rate fixed. The multipliers compose with plan group rates. Explicit A/B decay applies to groups eligible for decay.                                                    | Tests check all three anchors and explicit recipe overrides. [LoRA+ paper](https://arxiv.org/abs/2402.12354).                                                                                                                                                                                                                                                                                                                                                                  |
-| LoRA-FA            | Freeze A and optimize B. Raw gradients receive the cached inverse-Gram correction and forward-scale adjustment once. For a producer that already corrects B gradients, select `gradient_input="corrected"`.                                                                                        | Four updates against Hugging Face PEFT cover raw and corrected inputs, non-unit scale and weight decay. [Paper](https://arxiv.org/abs/2308.03303) and [PEFT optimizer](https://github.com/huggingface/peft/blob/173dca9bd48a9252f56030a3e0e8763608b93b86/src/peft/optimizers/lorafa.py).                                                                                                                                                                                       |
-| LoRA-Pro           | Train both A and B. The full adjustment solves a rank-space Sylvester equation and keeps **two dense FP32 moments per adapted weight**, shaped output by input. Include that cost in the memory budget.                                                                                            | Four steps exercise the zero-B initialization and later coupled updates. The reference uses BF16 for a squared-gradient operand after the first step. Auxinax keeps it FP32. The fixture records this precision difference. [Paper](https://arxiv.org/abs/2407.18242) and [authors' implementation](https://github.com/mrflogs/LoRA-Pro/tree/fe2602725b21f6b1c689462d73553f3e50b3d565).                                                                                        |
-| AdaLoRA            | Initialize the controller with named `AdaLoRATriplet(P, singular, Q)` values. Pass the post-update factors and the gradients used for that update. Apply `rank_pattern` to the singular values when `mask_due` is true. Ties at the cutoff can leave fewer active ranks than the requested budget. | An eight-step author trace covers unequal ranks, cubic decay, masking and final allocation. An independent test checks the per-weight EMAs and skipped updates. The compact precomputed-score API remains available for custom policies. [Paper](https://arxiv.org/abs/2303.10512), [authors' allocator](https://github.com/QingruZhang/AdaLoRA/tree/d10f5ebee16c478fa2f41a44a237b38e8c9b0338) and [Meristax training example](../../examples/finetuning/meristax_adalora.py). |
-| Schedule-Free Adam | `ScheduleFreeConfig()` selects the constant-LR AdamW profile with learning rate 0.0025, outer momentum 0.9 and no inner first momentum. Use `bundle.eval_params(params, state)` for evaluation. Weighting, LR schedule and Schedule-Free+ are configurable.                                        | Six training and evaluation iterates match the authors' optimizer with nonzero decay. Schedule-Free+ has separate implementation tests. [Paper](https://arxiv.org/abs/2405.15682) and [authors' code](https://github.com/facebookresearch/schedule_free/tree/70785b53e778d0e872c0bbb75ff4ee54ee10c291).                                                                                                                                                                        |
+| Method             | Selection and state                                                                                                                                                                                                                                                                                | Local reference evidence                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| LoRA+              | Pass `lora_plus=axt.LoRAPlusConfig(ratio_B_over_A=16, anchor="A")`. Choose `"B"` or `"geometric_mean"` to hold a different rate fixed. The multipliers compose with plan group rates. Explicit A/B decay applies to groups eligible for decay.                                                     | Tests check all three anchors and explicit recipe overrides. [LoRA+ paper](https://arxiv.org/abs/2402.12354).                                                                                                                                                                                                                                                                                                                                                                |
+| LoRA-FA            | Freeze A and optimize B. Raw gradients receive the cached inverse-Gram correction and forward-scale adjustment once. For a producer that already corrects B gradients, select `gradient_input="corrected"`.                                                                                        | Four updates against Hugging Face PEFT cover raw and corrected inputs, non-unit scale and weight decay. [Paper](https://arxiv.org/abs/2308.03303) and [PEFT optimizer](https://github.com/huggingface/peft/blob/173dca9bd48a9252f56030a3e0e8763608b93b86/src/peft/optimizers/lorafa.py).                                                                                                                                                                                     |
+| LoRA-Pro           | Train both A and B. The full adjustment solves a rank-space Sylvester equation and keeps **two dense FP32 moments per adapted weight**, shaped output by input. Include that cost in the memory budget.                                                                                            | Four steps exercise the zero-B initialization and later coupled updates. The reference uses BF16 for a squared-gradient operand after the first step. Auxinax keeps it FP32. The fixture records this precision difference. [Paper](https://arxiv.org/abs/2407.18242) and [authors' implementation](https://github.com/mrflogs/LoRA-Pro/tree/fe2602725b21f6b1c689462d73553f3e50b3d565).                                                                                      |
+| AdaLoRA            | Initialize the controller with named `AdaLoRATriplet(P, singular, Q)` values. Pass the post-update factors and the gradients used for that update. Apply `rank_pattern` to the singular values when `mask_due` is true. Ties at the cutoff can leave fewer active ranks than the requested budget. | An eight-step author trace covers unequal ranks, cubic decay, masking and final allocation. An independent test checks the per-weight EMAs and skipped updates. The compact precomputed-score API remains available for custom policies. [Paper](https://arxiv.org/abs/2303.10512), [authors' allocator](https://github.com/QingruZhang/AdaLoRA/tree/d10f5ebee16c478fa2f41a44a237b38e8c9b0338) and [Meristax training example](../../examples/training/meristax_adalora.py). |
+| Schedule-Free Adam | `ScheduleFreeConfig()` selects the constant-LR AdamW profile with learning rate 0.0025, outer momentum 0.9 and no inner first momentum. Use `bundle.eval_params(params, state)` for evaluation. Weighting, LR schedule and Schedule-Free+ are configurable.                                        | Six training and evaluation iterates match the authors' optimizer with nonzero decay. Schedule-Free+ has separate implementation tests. [Paper](https://arxiv.org/abs/2405.15682) and [authors' code](https://github.com/facebookresearch/schedule_free/tree/70785b53e778d0e872c0bbb75ff4ee54ee10c291).                                                                                                                                                                      |
 
 Factor-level AdaLoRA uses successful updates as its clock. Importance stops changing at `total_steps - t_final`. The
 allocator applies its mask on the configured interval and on every successful update after that boundary. The terminal
@@ -179,7 +178,7 @@ budget and the number of active ranks can therefore differ. For example, with fi
 `t_final=0`, training ends before any mask is due. Set a positive final window or align the last update with the
 interval to apply the terminal allocation within training.
 
-Structural plans identify factors with `axft.AdapterPair(a=..., b=..., scale=...)`. The logical IDs must resolve
+Structural plans identify factors with `axt.AdapterPair(a=..., b=..., scale=...)`. The logical IDs must resolve
 uniquely. A has shape (rank, input), B has shape (output, rank), and scale is the multiplier in the forward pass.
 LoRA-Pro supports a weights-only warm start. When B already contains trained weights, the first update uses the coupled
 adjustment for both factors. A zero B uses the initialization formula. Meristax can supply these bindings, including its
@@ -196,14 +195,14 @@ plain AdamW group. These groups use their rates directly. For a plan whose only 
 points, this example uses 0.0025 before any per-group multipliers from the plan.
 
 ```python
-import auxinax.finetune as axft
+import auxinax.training as axt
 
 
 def schedule_free_plus(plan):
-    return axft.compile_optimizer(
+    return axt.compile_optimizer(
         plan,
-        method=axft.ScheduleFreeConfig(schedule_free_plus=True),
-        optimizer=axft.OptimizerConfig(
+        method=axt.ScheduleFreeConfig(schedule_free_plus=True),
+        optimizer=axt.OptimizerConfig(
             name="schedule_free_adam",
             base_lr=1.0,
             b2=0.95,
@@ -211,7 +210,7 @@ def schedule_free_plus(plan):
             weight_decay=0.0,
         ),
         group_rules=(
-            axft.GroupRule(
+            axt.GroupRule(
                 terms_any=("quant.scale", "quant.zero_point"),
                 lr_multiplier=0.0025,
             ),
@@ -323,10 +322,10 @@ allocator overhead.
   0.6.2 with EIGH, block size two, shape merging disabled, a two-step start and a two-step refresh. The tests specify
   the remaining settings, including LR and decay. The tests require only the normal Auxinax test dependencies.
 - For sharding, run
-  `XLA_FLAGS=--xla_force_host_platform_device_count=4 uv run pytest tests/test_multidevice_cpu.py tests/finetune/test_array_storage.py`.
+  `XLA_FLAGS=--xla_force_host_platform_device_count=4 uv run pytest tests/test_multidevice_cpu.py tests/training/test_array_storage.py`.
   The CPU mesh checks parameter and state placement, FP32 masters, finite updates and restore. Accelerator throughput,
   peak memory and task convergence require measurements on the target workload.
-  [Benchmark commands](../../benchmarks/finetuning/README.md).
+  [Benchmark commands](../../benchmarks/training/README.md).
 
 ### Comparing memory before training
 
@@ -339,10 +338,10 @@ For one rank-eight adapter on a 512 by 768 matrix, the CPU benchmark measured **
 bytes** for LoRA with AdamW and **3,186,702 bytes** for LoRA-Pro. These counts include optimizer state, the
 finite-gradient guard and FP32 masters for the trainable BF16 factors. The frozen base model, batch and activations are
 outside those totals. LoRA-Pro alone stores 3,145,728 bytes in its two dense moments.
-[Reproduce the measurement](../../benchmarks/finetuning/memory.py).
+[Reproduce the measurement](../../benchmarks/training/memory.py).
 
 For the same dimensions, XLA on CPU with JAX 0.10.2 reported 4,720,472 temporary bytes for the donated LoRA-Pro
 optimizer update with FP32 gradients and master weights. Combining the two low-rank contributions into a single matrix
 multiplication and reusing the rank-space eigendecompositions reduced that estimate by 25% from 6,293,592 bytes. The
 benchmark emits this figure in `compiled_optimizer_update_bytes.temporary`. Runtime peak memory also depends on the
-backend, model, batch and allocator. [Benchmark guide](../../benchmarks/finetuning/README.md).
+backend, model, batch and allocator. [Benchmark guide](../../benchmarks/training/README.md).

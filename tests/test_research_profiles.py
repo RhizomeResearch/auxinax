@@ -13,10 +13,10 @@ import optax
 import pytest
 
 import auxinax as ax
-import auxinax.finetune as ft
+import auxinax.training as axt
 from auxinax.optim.apollo import apollo_adamw
 from auxinax.optim.galore import galore_adamw
-from tests.finetune.helpers import TinyGroup, TinyPlan
+from tests.training.helpers import TinyGroup, TinyPlan
 
 
 def _payload(value):
@@ -234,16 +234,16 @@ def test_paired_updates_match_upstream_cpu_trace(name, corrected):
     b = jnp.zeros((3, 2))
     fa = name == "lora_fa"
     plan = adapter_plan(a, b, freeze_a=fa)
-    pairs = (ft.AdapterPair("a", "b", 2.0),)
+    pairs = (axt.AdapterPair("a", "b", 2.0),)
     method = (
-        ft.LoRAFAConfig(pairs, "corrected" if corrected else "raw")
+        axt.LoRAFAConfig(pairs, "corrected" if corrected else "raw")
         if fa
-        else ft.LoRAProConfig(pairs)
+        else axt.LoRAProConfig(pairs)
     )
-    bundle = ft.compile_optimizer(
+    bundle = axt.compile_optimizer(
         plan,
         method=method,
-        optimizer=ft.OptimizerConfig(
+        optimizer=axt.OptimizerConfig(
             base_lr=0.03, weight_decay=0.01 if fa else 0.0, eps=1e-6 if fa else 1e-8
         ),
     )
@@ -274,7 +274,7 @@ def test_paired_updates_match_upstream_cpu_trace(name, corrected):
 def test_adapter_optimizer_releases_unrelated_frozen_weights_and_keeps_small_deltas(
     name,
 ):
-    pair = ft.AdapterPair("a", "b", 1.0)
+    pair = axt.AdapterPair("a", "b", 1.0)
     fa = name == "lora_fa"
     plan = adapter_plan(jnp.eye(2), jnp.zeros((2, 2)), freeze_a=fa)
     backbone = jnp.ones((8, 8))
@@ -286,10 +286,10 @@ def test_adapter_optimizer_releases_unrelated_frozen_weights_and_keeps_small_del
         labels={**plan.labels, "base": None},
         identities={**plan.identities, "base": None},
     )
-    bundle = ft.compile_optimizer(
+    bundle = axt.compile_optimizer(
         plan,
-        method=ft.LoRAFAConfig((pair,)) if fa else ft.LoRAProConfig((pair,)),
-        optimizer=ft.OptimizerConfig(base_lr=1e-9, weight_decay=0.0),
+        method=axt.LoRAFAConfig((pair,)) if fa else axt.LoRAProConfig((pair,)),
+        optimizer=axt.OptimizerConfig(base_lr=1e-9, weight_decay=0.0),
     )
     p = plan.trainable
     del plan, backbone
@@ -309,14 +309,14 @@ def test_lora_pro_decays_the_adapter_product_once_and_preserves_tiny_updates():
     plan = adapter_plan(
         jnp.eye(2), jnp.array([[2.0, 0.5], [1.0, -1.0]]), freeze_a=False
     )
-    method = ft.LoRAProConfig((ft.AdapterPair("a", "b", 2.0),))
+    method = axt.LoRAProConfig((axt.AdapterPair("a", "b", 2.0),))
     params = plan.trainable
     zero = jax.tree.map(jnp.zeros_like, params)
     for decay in (0.25, 1e-8):
-        bundle = ft.compile_optimizer(
+        bundle = axt.compile_optimizer(
             plan,
             method=method,
-            optimizer=ft.OptimizerConfig(base_lr=0.5, weight_decay=decay),
+            optimizer=axt.OptimizerConfig(base_lr=0.5, weight_decay=decay),
         )
         delta, _ = jax.jit(bundle.update)(zero, bundle.init(params), params)
         shrink = np.sqrt(1 - 0.5 * decay) - 1
@@ -329,10 +329,10 @@ def test_lora_pro_decays_the_adapter_product_once_and_preserves_tiny_updates():
             result["b"] @ result["a"], (1 - 0.5 * decay) * params["b"], rtol=2e-6
         )
     with pytest.raises(ValueError, match=r"lr \* weight_decay"):
-        ft.compile_optimizer(
+        axt.compile_optimizer(
             plan,
             method=method,
-            optimizer=ft.OptimizerConfig(base_lr=0.5, weight_decay=3.0),
+            optimizer=axt.OptimizerConfig(base_lr=0.5, weight_decay=3.0),
         )
 
 
@@ -341,11 +341,11 @@ def test_lora_pro_warm_start_reproduces_dense_adam_on_a_full_output_basis():
     b = jnp.array([[2.0, 0.25], [-0.5, 1.0]])
     plan = adapter_plan(a, b, freeze_a=False)
     scale, lr = 2.0, 0.03
-    pair = ft.AdapterPair("a", "b", scale)
-    bundle = ft.compile_optimizer(
+    pair = axt.AdapterPair("a", "b", scale)
+    bundle = axt.compile_optimizer(
         plan,
-        method=ft.LoRAProConfig((pair,), ridge=0.0),
-        optimizer=ft.OptimizerConfig(base_lr=lr, weight_decay=0.0, eps=1e-8),
+        method=axt.LoRAProConfig((pair,), ridge=0.0),
+        optimizer=axt.OptimizerConfig(base_lr=lr, weight_decay=0.0, eps=1e-8),
     )
     grad = jnp.array([[1.0, -2.0, 3.0], [-4.0, 5.0, -0.5]])
     grads = {"a": scale * b.T @ grad, "b": scale * grad @ a.T}
@@ -470,10 +470,10 @@ def test_tensor_preconditioners_preserve_masked_and_scalar_leaves(factory):
 
 
 def test_adalora_uses_elementwise_uncertainty_before_rank_reduction():
-    controller = ft.make_adalora_controller(
+    controller = axt.make_adalora_controller(
         {"layer": 2},
         total_steps=6,
-        config=ft.AdaLoRAControllerConfig(
+        config=axt.AdaLoRAControllerConfig(
             target_budget=1,
             t_init=1,
             t_final=2,
@@ -482,14 +482,16 @@ def test_adalora_uses_elementwise_uncertainty_before_rank_reduction():
             beta_uncertainty=0.5,
         ),
     )
-    p = ft.AdaLoRATriplet(jnp.ones((2, 2)), jnp.ones(2), jnp.ones((2, 3)))
+    p = axt.AdaLoRATriplet(jnp.ones((2, 2)), jnp.ones(2), jnp.ones((2, 3)))
     factors = {"layer": p}
     state = controller.init(factors)
     expected_s = [np.zeros(x.shape) for x in p]
     expected_u = [x.copy() for x in expected_s]
     rng = np.random.default_rng(7)
     for step in range(1, 7):
-        grads = ft.AdaLoRATriplet(*(jnp.array(rng.standard_normal(x.shape)) for x in p))
+        grads = axt.AdaLoRATriplet(
+            *(jnp.array(rng.standard_normal(x.shape)) for x in p)
+        )
         state = jax.jit(controller.update)(state, factors, {"layer": grads})
         if step < 4:
             for i, g in enumerate(grads):
@@ -518,17 +520,17 @@ def test_adalora_uses_elementwise_uncertainty_before_rank_reduction():
 @pytest.mark.parametrize(
     "method",
     [
-        ft.KronConfig(),
-        ft.AuroraConfig(),
-        ft.PrismConfig(),
-        ft.MuonConfig(),
-        ft.ScheduleFreeConfig(),
+        axt.KronConfig(),
+        axt.AuroraConfig(),
+        axt.PrismConfig(),
+        axt.MuonConfig(),
+        axt.ScheduleFreeConfig(),
     ],
 )
 def test_named_methods_compile_and_export_a_serializable_manifest(method):
     a = jnp.eye(2)
     plan = adapter_plan(a, a, freeze_a=False)
-    bundle = ft.compile_optimizer(plan, method=method)
+    bundle = axt.compile_optimizer(plan, method=method)
     json.dumps(bundle.manifest(), allow_nan=False)
     delta, state = jax.jit(bundle.update)(
         plan.trainable, bundle.init(plan.trainable), plan.trainable
@@ -545,27 +547,27 @@ def test_schedule_free_training_and_evaluation_match_the_author_trace(source):
         {"w": p}, {"w": "head"}, {"head": TinyGroup("head", "head", None, 1.0, True)}
     )
     if source == "optimizer_config":
-        bundle = ft.compile_optimizer(
+        bundle = axt.compile_optimizer(
             plan,
-            method=ft.ScheduleFreeConfig(),
-            optimizer=ft.OptimizerConfig(
+            method=axt.ScheduleFreeConfig(),
+            optimizer=axt.OptimizerConfig(
                 base_lr=0.03, b1=0.0, b2=0.999, eps=1e-8, weight_decay=0.01
             ),
         )
     else:
         # An AdamW recipe with momentum and cosine decay: switching the method
         # must give the authors' optimizer, not Schedule-Free on top of both.
-        recipe = ft.FineTuneOptimizerRecipe(
-            optimizer=ft.OptimizerConfig(
+        recipe = axt.OptimizerRecipe(
+            optimizer=axt.OptimizerConfig(
                 base_lr=0.03, b1=0.9, b2=0.999, eps=1e-8, weight_decay=0.01
             ),
-            schedule=ft.ScheduleConfig(
+            schedule=axt.ScheduleConfig(
                 kind="warmup_cosine", total_steps=len(trace["steps"]), warmup_steps=0
             ),
-            gradient_policy=ft.GradientPolicy(clip_global_norm=None),
+            gradient_policy=axt.GradientPolicy(clip_global_norm=None),
         )
-        bundle = ft.compile_optimizer(
-            plan, recipe=recipe, method=ft.ScheduleFreeConfig()
+        bundle = axt.compile_optimizer(
+            plan, recipe=recipe, method=axt.ScheduleFreeConfig()
         )
     state = bundle.init(plan.trainable)
     params = plan.trainable
@@ -582,10 +584,10 @@ def test_schedule_free_training_and_evaluation_match_the_author_trace(source):
 def test_adalora_allocation_matches_author_over_a_complete_schedule():
     trace = _trace("adalora")
     ranks = {"left": 2, "right": 3}
-    controller = ft.make_adalora_controller(
+    controller = axt.make_adalora_controller(
         ranks,
         total_steps=8,
-        config=ft.AdaLoRAControllerConfig(
+        config=axt.AdaLoRAControllerConfig(
             target_budget=2,
             t_init=1,
             t_final=2,
@@ -597,7 +599,7 @@ def test_adalora_allocation_matches_author_over_a_complete_schedule():
 
     def triplets(values):
         return {
-            name: ft.AdaLoRATriplet(
+            name: axt.AdaLoRATriplet(
                 jnp.array(values[f"{name}.lora_B"]),
                 jnp.ravel(jnp.array(values[f"{name}.lora_E"])),
                 jnp.array(values[f"{name}.lora_A"]),
@@ -671,19 +673,19 @@ def test_research_state_memory_estimate_and_first_donated_update(name):
     a = jnp.array([[0.2, -0.4, 0.7], [1.2, 0.3, -1.0]])
     b = jnp.zeros((4, 2))
     plan = adapter_plan(a, b, freeze_a=name == "lora_fa")
-    pairs = (ft.AdapterPair("a", "b", 2.0),)
+    pairs = (axt.AdapterPair("a", "b", 2.0),)
     methods = {
-        "soap": ft.SOAPConfig(),
-        "shampoo": ft.ShampooConfig(profile="paper"),
-        "galore": ft.GaLoreConfig(rank=1, min_matrix_size=1),
-        "apollo": ft.APOLLOConfig(rank=1),
-        "lora_fa": ft.LoRAFAConfig(pairs),
-        "lora_pro": ft.LoRAProConfig(pairs),
+        "soap": axt.SOAPConfig(),
+        "shampoo": axt.ShampooConfig(profile="paper"),
+        "galore": axt.GaLoreConfig(rank=1, min_matrix_size=1),
+        "apollo": axt.APOLLOConfig(rank=1),
+        "lora_fa": axt.LoRAFAConfig(pairs),
+        "lora_pro": axt.LoRAProConfig(pairs),
     }
-    bundle = ft.compile_optimizer(plan, method=methods[name])
-    estimate = ft.estimate_optimizer_state_memory(plan, bundle)
+    bundle = axt.compile_optimizer(plan, method=methods[name])
+    estimate = axt.estimate_optimizer_state_memory(plan, bundle)
     state = bundle.init(plan.trainable)
-    measured = ft.optimizer_state_memory_summary(bundle, state)
+    measured = axt.optimizer_state_memory_summary(bundle, state)
     assert estimate.total_bytes == measured.total_bytes
     assert estimate.preconditioner_bytes == measured.preconditioner_bytes
     if name == "lora_pro":
@@ -702,51 +704,51 @@ def test_research_state_memory_estimate_and_first_donated_update(name):
 @pytest.mark.parametrize(
     "method",
     [
-        ft.AdafactorConfig(min_dim_size_to_factor=2),
-        ft.MuonConfig(),
-        ft.NorMuonConfig(),
-        ft.DionConfig(),
-        ft.Dion2Config(),
-        ft.Dion3Config(),
-        ft.AuroraConfig(),
-        ft.PrismConfig(),
-        ft.KronConfig(),
-        ft.SOAPConfig(),
-        ft.ShampooConfig(block_size=2),
-        ft.GaLoreConfig(rank=1, min_matrix_size=1),
-        ft.APOLLOConfig(rank=1),
-        ft.ScheduleFreeConfig(polyak=True),
+        axt.AdafactorConfig(min_dim_size_to_factor=2),
+        axt.MuonConfig(),
+        axt.NorMuonConfig(),
+        axt.DionConfig(),
+        axt.Dion2Config(),
+        axt.Dion3Config(),
+        axt.AuroraConfig(),
+        axt.PrismConfig(),
+        axt.KronConfig(),
+        axt.SOAPConfig(),
+        axt.ShampooConfig(block_size=2),
+        axt.GaLoreConfig(rank=1, min_matrix_size=1),
+        axt.APOLLOConfig(rank=1),
+        axt.ScheduleFreeConfig(polyak=True),
         "adamw8",
         "magma",
-        ft.LoRAFAConfig((ft.AdapterPair("a", "b", 2.0),)),
-        ft.LoRAProConfig((ft.AdapterPair("a", "b", 2.0),)),
+        axt.LoRAFAConfig((axt.AdapterPair("a", "b", 2.0),)),
+        axt.LoRAProConfig((axt.AdapterPair("a", "b", 2.0),)),
     ],
     ids=lambda m: m if isinstance(m, str) else type(m).__name__,
 )
 def test_dense_window_matches_one_update_on_summed_gradients(method):
     a = jnp.array([[0.5, -1.0, 2.0], [1.0, 0.5, -1.0]])
     b = jnp.array([[0.5, 1.0], [-1.0, 0.25], [2.0, -1.0], [1.0, 0.5]])
-    plan = adapter_plan(a, b, freeze_a=isinstance(method, ft.LoRAFAConfig))
+    plan = adapter_plan(a, b, freeze_a=isinstance(method, axt.LoRAFAConfig))
     params = plan.trainable
     settings = {
         "method": None if isinstance(method, str) else method,
-        "optimizer": ft.OptimizerConfig(
+        "optimizer": axt.OptimizerConfig(
             name="adamw8" if method == "adamw8" else "adamw",
             use_magma=method == "magma",
         ),
-        "state_quantization": ft.StateQuantizationConfig(
+        "state_quantization": axt.StateQuantizationConfig(
             enabled=method == "adamw8",
             codec=ax.Blockwise8Codec(min_size=1, block_size=4),
         ),
-        "schedule": ft.ScheduleConfig(kind="constant", total_steps=8),
+        "schedule": axt.ScheduleConfig(kind="constant", total_steps=8),
         "key": jax.random.PRNGKey(1),
     }
-    bundle = ft.compile_optimizer(
+    bundle = axt.compile_optimizer(
         plan,
-        accumulation=ft.AccumulationConfig(steps=2, normalization="none"),
+        accumulation=axt.AccumulationConfig(steps=2, normalization="none"),
         **settings,
     )
-    reference = ft.compile_optimizer(plan, **settings)
+    reference = axt.compile_optimizer(plan, **settings)
     state, ref_state = bundle.init(params), reference.init(params)
     update, ref_update = jax.jit(bundle.update_with_status), jax.jit(reference.update)
     for window in range(2):
@@ -756,7 +758,7 @@ def test_dense_window_matches_one_update_on_summed_gradients(method):
         )
         kwargs = (
             {"function_value": jnp.array(1.0)}
-            if isinstance(method, ft.ScheduleFreeConfig)
+            if isinstance(method, axt.ScheduleFreeConfig)
             else {}
         )
         zero, pending, status = update(grads, state, params, **kwargs)
@@ -942,11 +944,11 @@ def test_dion_local_selection_honors_each_shard_and_short_last_shard(method, axi
 @pytest.mark.parametrize(
     "method",
     (
-        ft.AdafactorConfig(momentum=0.9),
-        ft.DionConfig(),
-        ft.Dion2Config(),
-        ft.Dion3Config(),
-        ft.Dion3Config(
+        axt.AdafactorConfig(momentum=0.9),
+        axt.DionConfig(),
+        axt.Dion2Config(),
+        axt.Dion3Config(),
+        axt.Dion3Config(
             use_gram_newton_schulz=False,
             use_symmetric_kernels=False,
             polar_dtype="float16",
@@ -960,18 +962,18 @@ def test_plan_compiles_memory_efficient_method_and_reports_measured_state(method
         {"matrix": "g", "bias": "g"},
         {"g": TinyGroup("g", "weight", None, 1.0, False)},
     )
-    bundle = ft.compile_optimizer(
-        plan, method=method, schedule=ft.ScheduleConfig(kind="constant", total_steps=5)
+    bundle = axt.compile_optimizer(
+        plan, method=method, schedule=axt.ScheduleConfig(kind="constant", total_steps=5)
     )
     state = bundle.init(p)
-    estimate = ft.estimate_optimizer_state_memory(plan, bundle)
+    estimate = axt.estimate_optimizer_state_memory(plan, bundle)
     assert (
         estimate.total_bytes
-        == ft.optimizer_state_memory_summary(bundle, state).total_bytes
+        == axt.optimizer_state_memory_summary(bundle, state).total_bytes
     )
-    if isinstance(method, ft.AdafactorConfig):
+    if isinstance(method, axt.AdafactorConfig):
         assert estimate.by_category["first_moment"] == (8 * 4 + 8) * 4
-    if isinstance(method, ft.Dion3Config):
+    if isinstance(method, axt.Dion3Config):
         profile = bundle.manifest()["method_config"]
         assert profile["use_gram_newton_schulz"] == method.use_gram_newton_schulz
         assert profile["use_symmetric_kernels"] == method.use_symmetric_kernels
@@ -1008,7 +1010,7 @@ def test_decay_retains_updates_below_fp16_storage_range(factory, options):
 
 
 def test_flora_replays_authors_compressed_accumulator(monkeypatch):
-    from auxinax.finetune import flora
+    from auxinax.training import flora
 
     trace = _trace("flora")
     draws = [jnp.asarray(trace["normal_draws"][name]) for name in ("tall", "wide")]
@@ -1018,7 +1020,7 @@ def test_flora_replays_authors_compressed_accumulator(monkeypatch):
         return draws
 
     monkeypatch.setattr(flora, "normal_sketches", captured_draws)
-    config = ft.AccumulationConfig(
+    config = axt.AccumulationConfig(
         steps=3, flora_min_dim=2, flora_rank=2, flora_seed=trace["seed"]
     )
     tx = flora.flora_multisteps(optax.identity(), config)
@@ -1040,9 +1042,9 @@ def test_adafactor_paper_relative_steps_and_parameter_scale_floor():
     plan = TinyPlan(
         {"w": p}, {"w": "g"}, {"g": TinyGroup("g", "weight", None, 1.0, False)}
     )
-    bundle = ft.compile_optimizer(plan, method=ft.AdafactorConfig())
+    bundle = axt.compile_optimizer(plan, method=axt.AdafactorConfig())
     assert bundle.schedule_config.kind == "adafactor_relative"
-    values = ft.preview_schedule(
+    values = axt.preview_schedule(
         bundle.schedule_config, peak_lr=0.01, steps=(0, 9999, 39999)
     )
     np.testing.assert_allclose(
@@ -1054,15 +1056,15 @@ def test_adafactor_paper_relative_steps_and_parameter_scale_floor():
 def test_adalora_terminal_budget_follows_allocation_cadence(
     final_steps, mask_steps, monkeypatch
 ):
-    controller = ft.make_adalora_controller(
+    controller = axt.make_adalora_controller(
         {"layer": 4},
         total_steps=5,
-        config=ft.AdaLoRAControllerConfig(
+        config=axt.AdaLoRAControllerConfig(
             target_budget=1, t_init=0, t_final=final_steps, allocation_interval=10
         ),
     )
     factors = {
-        "layer": ft.AdaLoRATriplet(
+        "layer": axt.AdaLoRATriplet(
             jnp.ones((2, 4)), jnp.arange(1.0, 5.0), jnp.ones((4, 2))
         )
     }

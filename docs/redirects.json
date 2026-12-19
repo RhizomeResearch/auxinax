@@ -1,10 +1,11 @@
 {
+  "concepts/fine-tuning.md": "concepts/training.md",
   "distributed.md": "how-to/distributed.md",
   "finetuning/adapters.md": "how-to/adapters.md",
   "finetuning/averaging.md": "how-to/averaging.md",
   "finetuning/compatibility.md": "reference/compatibility.md",
   "finetuning/configuration.md": "how-to/configuration.md",
-  "finetuning/index.md": "concepts/fine-tuning.md",
+  "finetuning/index.md": "concepts/training.md",
   "finetuning/memory.md": "how-to/memory.md",
   "finetuning/optimizers.md": "how-to/optimizers.md",
   "finetuning/plans.md": "concepts/plans.md",

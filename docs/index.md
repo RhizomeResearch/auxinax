@@ -1,17 +1,18 @@
 # Auxinax
 
 Use [AdamW on a PyTree](getting-started.md) to start training with JAX and Optax. For a model with a frozen backbone,
-multiple parameter groups or a checkpoint to resume, start with a [fine-tuning plan](concepts/fine-tuning.md). Auxinax
-accepts Meristax plans and [custom plans](concepts/plans.md#writing-a-plan-by-hand).
+multiple parameter groups or a checkpoint to resume, start with a [training plan](concepts/training.md). Auxinax accepts
+Meristax plans and [custom plans](concepts/plans.md#writing-a-plan-by-hand).
 
 ## Start here
 
-| Your goal                   | Suggested path                                                                                                                                         |
-| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Ship a baseline             | [Install](getting-started.md#installation) → [Train with warmup and clipping](tutorials/adamw.md) → [Save and resume](how-to/state-and-checkpoints.md) |
-| Adapt a model               | [LoRA tutorial](tutorials/lora.md) → [Choose a recipe](how-to/optimizers.md) → [Select evaluation weights](how-to/averaging.md)                        |
-| Run a controlled comparison | [Understand matrix routing](concepts/optimizer-routing.md) → [Compare optimizers](research/index.md) → [Check the evidence](research/profiles.md)      |
-| Reduce training memory      | [Measure state](how-to/memory.md) → [Choose a precision policy](how-to/precision.md) → [Check placement](how-to/distributed.md)                        |
+| Your goal                   | Suggested path                                                                                                                                                                                     |
+| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Ship a baseline             | [Install](getting-started.md#installation) → [Train with warmup and clipping](tutorials/adamw.md) → [Save and resume](how-to/state-and-checkpoints.md)                                             |
+| Train from scratch          | [Prepare a full plan](concepts/training.md) → [Run the regression example](../examples/training/meristax_from_scratch.py) → [Inspect update counters](how-to/training-steps.md#the-composite-step) |
+| Adapt a model               | [LoRA tutorial](tutorials/lora.md) → [Choose a recipe](how-to/optimizers.md) → [Select evaluation weights](how-to/averaging.md)                                                                    |
+| Run a controlled comparison | [Understand matrix routing](concepts/optimizer-routing.md) → [Compare optimizers](research/index.md) → [Check the evidence](research/profiles.md)                                                  |
+| Reduce training memory      | [Measure state](how-to/memory.md) → [Choose a precision policy](how-to/precision.md) → [Check placement](how-to/distributed.md)                                                                    |
 
 ## Find a guide
 
@@ -29,7 +30,7 @@ Use the [optimizer comparison](concepts/optimizer-routing.md#comparison) to choo
 orthogonalization, low-rank projection and tensor preconditioning. A method can have a stable public API and still
 require an experiment to establish whether it works for your model.
 
-## Fine-tuning
+## Training
 
 The [plan](concepts/plans.md) defines which parameters train. Inspect the compiled group table before launching a run.
 Choose the [step](how-to/training-steps.md) that carries the required model state, precision policy and RNG streams.

@@ -232,9 +232,9 @@ convnext_muon = ax.muon(1e-3, muon_weight_dimension_numbers=convnext_layout)
 _ = run("ConvNeXt, Muon-C", convnext_muon, convnext_params, convnext_loss, steps=5)
 ```
 
-On a fine-tuning plan the same routing is one argument of the compiler:
-`axft.compile_optimizer(plan, recipe=recipe, method=axft.MuonConfig(), convolution_spec="fourier")`, with `"flatten"`
-and `"delegate"` as the alternatives, or an explicit layout tree. See [fine-tuning optimizers](optimizers.md).
+On a training plan the same routing is one argument of the compiler:
+`axt.compile_optimizer(plan, recipe=recipe, method=axt.MuonConfig(), convolution_spec="fourier")`, with `"flatten"` and
+`"delegate"` as the alternatives, or an explicit layout tree. See [training optimizers](optimizers.md).
 
 ## Any single-matrix optimizer, per group
 
@@ -324,7 +324,7 @@ per update: for a channel-sharded 256×64×3×3 kernel with four groups on four 
 Read these numbers with their scope. They cover short classification and transfer runs on two small architectures, with
 the learning rate chosen from four values on a validation split, and eleven of the 32 method, task and architecture
 combinations selected the largest rate tested. They are not evidence about long schedules or large models. The
-[benchmark README](../../benchmarks/finetuning/README.md#cifar-10-convolution-comparisons) has the protocol, the
+[benchmark README](../../benchmarks/training/README.md#cifar-10-convolution-comparisons) has the protocol, the
 padded-FFT baseline, the commands and the per-trial files.
 
 ## Related pages

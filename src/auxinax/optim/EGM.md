@@ -25,7 +25,7 @@ momentum-masked (`magma`) optimizers.
     (`codec_id`, `role`, `logical_shape`, sorted `metadata_items`, JSON-canonical `metadata()`, `nbytes`), registered
     via `jax.tree_util.register_pytree_with_keys` and deliberately omitting `.shape`/`.dtype` so array-assuming code
     never mistakes an encoded leaf for a plain tensor. `nbytes` and `tree_state_nbytes` use logical dtype itemsize. Use
-    the fine-tuning summary for device buffer sizes.
+    the training summary for device buffer sizes.
   - `CompandedCodec(group_size=32, scale_dtype=jnp.bfloat16, min_size=4096, fallback_dtype=None, forbidden_axes=())`
     stores 8-bit EMA moments (signed softsign `int8` `mu`, pre-absmax `sqrt` `uint8` `nu`) along the rightmost
     non-forbidden logical axis divisible by `group_size` using shape-cached `@jax.jit` inner kernels

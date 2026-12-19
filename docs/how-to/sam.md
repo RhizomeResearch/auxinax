@@ -3,12 +3,12 @@
 Sharpness-aware minimization (SAM) measures each gradient at a perturbed point: it moves the parameters a distance `rho`
 along the normalized gradient, takes the gradient there, and gives that gradient to the optimizer at the original
 parameters. ASAM, its adaptive variant, scales the move by each parameter's magnitude. Either way an update costs two
-forward-backward passes. `auxinax.finetune` provides both as step factories around any compiled bundle; this page shows
+forward-backward passes. `auxinax.training` provides both as step factories around any compiled bundle; this page shows
 the standard step, then ASAM, microbatches, models with mutable state and precision policies.
 
 ## A SAM step
 
-Compile the optimizer as usual, then build the step with `axft.make_sam_step` in place of `make_plan_update_step`:
+Compile the optimizer as usual, then build the step with `axt.make_sam_step` in place of `make_plan_update_step`:
 
 ```python docs-test:requires=meristax,equinox
 import equinox as eqx
@@ -17,8 +17,8 @@ import jax.numpy as jnp
 import jax.random as jr
 import optax
 
-import auxinax.finetune as axft
-import meristax.finetune as mxft
+import auxinax.training as axt
+import meristax.training as mxt
 import meristax.vision.models as mxvm
 
 model = mxvm.VisionTransformer(
@@ -40,14 +40,14 @@ def loss_fn(model, images, labels):
     return optax.softmax_cross_entropy_with_integer_labels(logits, labels).mean()
 
 
-plan = mxft.prepare_finetune(model, trainable=mxft.TrainableSpec(mode="full"))
-base = axft.compile_optimizer(
-    plan, recipe=axft.full_ft_adamw(total_steps=10, base_lr=3e-3)
+plan = mxt.prepare_training(model, trainable=mxt.TrainableSpec(mode="full"))
+base = axt.compile_optimizer(
+    plan, recipe=axt.full_ft_adamw(total_steps=10, base_lr=3e-3)
 )
 
-sam = axft.SAMConfig(rho=0.05)
+sam = axt.SAMConfig(rho=0.05)
 sam_step = eqx.filter_jit(
-    axft.make_sam_step(plan=plan, base_optimizer=base, config=sam, loss_fn=loss_fn)
+    axt.make_sam_step(plan=plan, base_optimizer=base, config=sam, loss_fn=loss_fn)
 )
 
 trainable, opt_state = plan.trainable, base.init(plan.trainable)
@@ -78,13 +78,13 @@ primitive itself, for loops that do not use a plan, is `ax.sam_perturbation` ([w
 
 ## Switch to ASAM
 
-Pass an `axft.ASAMConfig` instead. ASAM multiplies the ascent direction of each parameter `w` by `(abs(w) + eta) ** 2`
+Pass an `axt.ASAMConfig` instead. ASAM multiplies the ascent direction of each parameter `w` by `(abs(w) + eta) ** 2`
 and normalizes it by the norm of `(abs(w) + eta) * grad`, so the perturbation follows the scale of the weights:
 
 ```python docs-test:requires=meristax,equinox
-asam = axft.ASAMConfig(rho=0.5, eta=0.01)
+asam = axt.ASAMConfig(rho=0.5, eta=0.01)
 asam_step = eqx.filter_jit(
-    axft.make_sam_step(plan=plan, base_optimizer=base, config=asam, loss_fn=loss_fn)
+    axt.make_sam_step(plan=plan, base_optimizer=base, config=asam, loss_fn=loss_fn)
 )
 _, _, asam_info = asam_step(plan.trainable, base.init(plan.trainable), images, labels)
 assert float(asam_info.perturbed_loss) > float(asam_info.loss)
@@ -105,17 +105,17 @@ for ASAM, while `perturb_quant_params` defaults to `False` for both so ascent pe
 not per leaf: a group is left out when `"bias"` / `"norm"` appears in its label, its role or one of its tags, or when
 its exact lowercased role or tags match `"quant.scale"` or `"quant.zero_point"` (unless `perturb_quant_params=True`). On
 a Meristax plan the biases of a block share a `*_no_decay` group with its normalization parameters, and that group's
-role is `norm`, so `perturb_norm` decides for both. `axft.sam_cost_report(plan, config)` reports the bytes that are
+role is `norm`, so `perturb_norm` decides for both. `axt.sam_cost_report(plan, config)` reports the bytes that are
 included, which is the quickest way to see the effect:
 
 ```python docs-test:requires=meristax,equinox
 for config in (
     sam,
     asam,
-    axft.ASAMConfig(perturb_bias=True),
-    axft.ASAMConfig(perturb_bias=True, perturb_norm=True),
+    axt.ASAMConfig(perturb_bias=True),
+    axt.ASAMConfig(perturb_bias=True, perturb_norm=True),
 ):
-    report = axft.sam_cost_report(plan, config)
+    report = axt.sam_cost_report(plan, config)
     print(
         report["method"],
         report["forward_backward_evaluations"],
@@ -140,10 +140,10 @@ weights adaptively and biases plainly, include every group and mark only the wei
 ```python docs-test:requires=meristax,equinox
 weights = jax.tree.map(lambda leaf: leaf.ndim > 1, plan.trainable)
 authors_step = eqx.filter_jit(
-    axft.make_sam_step(
+    axt.make_sam_step(
         plan=plan,
         base_optimizer=base,
-        config=axft.ASAMConfig(rho=0.5, eta=0.01, perturb_bias=True, perturb_norm=True),
+        config=axt.ASAMConfig(rho=0.5, eta=0.01, perturb_bias=True, perturb_norm=True),
         adaptive_mask=weights,
         loss_fn=loss_fn,
     )
@@ -166,7 +166,7 @@ the single optimizer update:
 
 ```python docs-test:requires=meristax,equinox
 micro_step = eqx.filter_jit(
-    axft.make_sam_step(
+    axt.make_sam_step(
         plan=plan, base_optimizer=base, config=sam, loss_fn=loss_fn, microbatch_axis=0
     )
 )
@@ -189,10 +189,10 @@ Sums accumulate in the bundle's accumulation dtype ([precision policies](precisi
 
 ## Stateful models
 
-`axft.make_stateful_sam_step` handles models with mutable state, such as BatchNorm statistics in an `eqx.nn.State`, and
+`axt.make_stateful_sam_step` handles models with mutable state, such as BatchNorm statistics in an `eqx.nn.State`, and
 models that need a PRNG key. Its loss is `loss_fn(model, model_state, key, *args) -> (loss, new_model_state)` and its
 step is `step(trainable, opt_state, model_state, rng, *args) -> (trainable, opt_state, model_state, rng, info)`, with
-`rng` from `axft.init_rng_streams(seed)`:
+`rng` from `axt.init_rng_streams(seed)`:
 
 ```python docs-test:requires=meristax,equinox
 class BatchNormNet(eqx.Module):
@@ -212,11 +212,11 @@ class BatchNormNet(eqx.Module):
 
 
 net, net_state = eqx.nn.make_with_state(BatchNormNet)(jr.key(2))
-state_plan = mxft.prepare_finetune(
+state_plan = mxt.prepare_training(
     net,
-    trainable=mxft.TrainableSpec(mode="full"),
+    trainable=mxt.TrainableSpec(mode="full"),
     model_state=net_state,
-    state_policy=mxft.StatePolicy(
+    state_policy=mxt.StatePolicy(
         training="microbatch_sequential", sam_second_pass="discard"
     ),
 )
@@ -229,9 +229,9 @@ def stateful_loss(model, state, key, features, labels):
     return optax.softmax_cross_entropy_with_integer_labels(logits, labels).mean(), state
 
 
-state_base = axft.adamw_from_plan(state_plan, total_steps=10, base_lr=1e-2)
+state_base = axt.adamw_from_plan(state_plan, total_steps=10, base_lr=1e-2)
 stateful_step = eqx.filter_jit(
-    axft.make_stateful_sam_step(
+    axt.make_stateful_sam_step(
         plan=state_plan,
         base_optimizer=state_base,
         config=sam,
@@ -242,7 +242,7 @@ stateful_step = eqx.filter_jit(
 
 features = jr.normal(jr.key(3), (16, 8))
 st_trainable, st_opt_state = state_plan.trainable, state_base.init(state_plan.trainable)
-model_state, rng = state_plan.model_state, axft.init_rng_streams(0)
+model_state, rng = state_plan.model_state, axt.init_rng_streams(0)
 for _ in range(3):
     st_trainable, st_opt_state, model_state, rng, st_info = stateful_step(
         st_trainable, st_opt_state, model_state, rng, features, labels
@@ -262,12 +262,11 @@ How the two passes treat state and randomness:
 - `info` is a `StatefulSAMStepInfo`: the `SAMStepInfo` fields plus `proposed_model_state`, `perturbed_model_state`,
   `all_finite`, `failed_pass` (0 for none, 1 or 2 for the pass that was nonfinite), `sam_key`, `update_applied` and
   `quantization_key` (`None` unless `pass_quantization_key=True`).
-- A nonfinite pass leaves parameters, optimizer state, model state and RNG streams unchanged. On
-  `make_finetune_sam_step`, pass `freeze_model_state_after_steps=T` to keep `model_state` frozen once
-  `counters.successful_update >= T`.
+- A nonfinite pass leaves parameters, optimizer state, model state and RNG streams unchanged. On `make_sam_train_step`,
+  pass `freeze_model_state_after_steps=T` to keep `model_state` frozen once `counters.successful_update >= T`.
 
-`state_policy` names what happens to the first-pass state. Meristax records the intended semantics in
-`mxft.StatePolicy`, stored as `plan.state_policy`; Auxinax does not read it, so pass its `training` field as above.
+`state_policy` names what happens to the first-pass state. Meristax records the intended semantics in `mxt.StatePolicy`,
+stored as `plan.state_policy`; Auxinax does not read it, so pass its `training` field as above.
 
 | `state_policy`                      | Committed model state                                                                                                                                                               |
 | ----------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -282,8 +281,8 @@ With `has_aux=True` the loss returns `((loss, aux), new_model_state)`.
 `make_sam_step` and `make_stateful_sam_step` update the parameters you pass. When the bundle's
 [precision policy](precision.md) keeps FP32 master parameters or scales the loss, they warn, because they neither
 maintain masters nor scale the loss; `make_sam_step` also rejects stochastic parameter rounding, which
-`make_stateful_sam_step` supports through `rng.stochastic_rounding`. `axft.make_finetune_sam_step` honors the whole
-policy. It takes the stateful loss signature and carries everything else in a `FineTuneStepState`
+`make_stateful_sam_step` supports through `rng.stochastic_rounding`. `axt.make_sam_train_step` honors the whole policy.
+It takes the stateful loss signature and carries everything else in a `TrainState`
 ([training steps](training-steps.md)):
 
 ```python docs-test:requires=meristax,equinox
@@ -291,17 +290,17 @@ def keyed_loss(model, model_state, key, images, labels):
     return loss_fn(model, images, labels), model_state
 
 
-finetune_sam_step = eqx.filter_jit(
-    axft.make_finetune_sam_step(
+sam_train_step = eqx.filter_jit(
+    axt.make_sam_train_step(
         plan=plan, base_optimizer=base, config=sam, loss_fn=keyed_loss
     )
 )
 visible, step_state = (
     plan.trainable,
-    axft.init_finetune_step_state(base, plan.trainable),
+    axt.init_train_state(base, plan.trainable),
 )
 for _ in range(3):
-    visible, step_state, ft_info = finetune_sam_step(
+    visible, step_state, train_info = sam_train_step(
         visible, step_state, plan.frozen, images, labels
     )
 print(int(step_state.counters.successful_update))  # 3
@@ -322,16 +321,16 @@ the visible dtype and share one loss scale, and a nonfinite pass rejects the upd
 | `perturb_quant_params`                                       | `False`       | `False`       | Include groups matching `"quant.scale"` / `"quant.zero_point"` in SAM/ASAM ascent perturbations  |
 | `axis_name`, `partition_axis_names`, `replicated_axis_names` | `None`        | `None`        | Mapped axes over which parameter shards are summed into the norm ([distributed](distributed.md)) |
 
-| Factory                       | Loss signature                                                       | Step signature                                                                                          |
-| ----------------------------- | -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| `axft.make_sam_step`          | `loss_fn(model, *args) -> loss`                                      | `step(trainable, opt_state, *args) -> (trainable, opt_state, info)`                                     |
-| `axft.make_stateful_sam_step` | `loss_fn(model, model_state, key, *args) -> (loss, new_model_state)` | `step(trainable, opt_state, model_state, rng, *args) -> (trainable, opt_state, model_state, rng, info)` |
-| `axft.make_finetune_sam_step` | Same as stateful                                                     | `step(visible_params, step_state, frozen, *args) -> (visible_params, step_state, info)`                 |
+| Factory                      | Loss signature                                                       | Step signature                                                                                          |
+| ---------------------------- | -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| `axt.make_sam_step`          | `loss_fn(model, *args) -> loss`                                      | `step(trainable, opt_state, *args) -> (trainable, opt_state, info)`                                     |
+| `axt.make_stateful_sam_step` | `loss_fn(model, model_state, key, *args) -> (loss, new_model_state)` | `step(trainable, opt_state, model_state, rng, *args) -> (trainable, opt_state, model_state, rng, info)` |
+| `axt.make_sam_train_step`    | Same as stateful                                                     | `step(visible_params, step_state, frozen, *args) -> (visible_params, step_state, info)`                 |
 
 All three take `plan=`, `base_optimizer=`, `config=` (default: SAM with `rho=0.05`), `adaptive_mask=`, `loss_fn=` and
 `has_aux=False` as keywords. The microbatch arguments belong to `make_sam_step`; `state_policy=`,
 `model_state_aggregator=` and `pass_quantization_key=` to the other two, and `freeze_model_state_after_steps=` to
-`make_finetune_sam_step`.
+`make_sam_train_step`.
 
 ## Pitfalls
 
@@ -340,8 +339,8 @@ All three take `plan=`, `base_optimizer=`, `config=` (default: SAM with `rho=0.0
 
 ## Related pages
 
-- [Training steps](training-steps.md): the other step factories, `FineTuneStepState` and stateful models without SAM.
+- [Training steps](training-steps.md): the other step factories, `TrainState` and stateful models without SAM.
 - [Precision policies](precision.md): master parameters, loss scaling and which step honors what.
 - [Wrappers](wrappers.md): `ax.sam_perturbation` for hand-written loops.
-- Scripts: [`meristax_sam.py`](../../examples/finetuning/meristax_sam.py) and
-  [`meristax_asam.py`](../../examples/finetuning/meristax_asam.py).
+- Scripts: [`meristax_sam.py`](../../examples/training/meristax_sam.py) and
+  [`meristax_asam.py`](../../examples/training/meristax_asam.py).

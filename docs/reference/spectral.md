@@ -310,4 +310,4 @@ _ = run(
 - [Muon family](muon.md): the Newton-Schulz coefficient presets that `mode="original"` accepts.
 - [Wrappers](../how-to/wrappers.md) and [schedules](../how-to/schedules.md): Hyperball, SODA and Schedule-Free variants
   of PRISM and Aurora.
-- [Fine-tuning optimizers](../how-to/optimizers.md): `axft.PrismConfig` and `axft.AuroraConfig` on a plan.
+- [Training optimizers](../how-to/optimizers.md): `axt.PrismConfig` and `axt.AuroraConfig` on a plan.

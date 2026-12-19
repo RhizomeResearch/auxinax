@@ -300,10 +300,10 @@ assert fit(ax.rmnp(1e-2, rmnp_weight_dimension_numbers=layouts)) < start
 tree and callable forms. For convolution kernels, [convolutions](../how-to/convolutions.md) covers `ax.ConvLayout` and
 the layouts derived from an Equinox model, including the Fourier treatment that `ax.muon` and `ax.normuon` support.
 
-## On a fine-tuning plan
+## On a training plan
 
-`axft.MuonConfig` and `axft.NorMuonConfig` select these optimizers for the matrix groups of a plan; see
-[fine-tuning optimizers](../how-to/optimizers.md).
+`axt.MuonConfig` and `axt.NorMuonConfig` select these optimizers for the matrix groups of a plan; see
+[training optimizers](../how-to/optimizers.md).
 
 ## Evidence
 

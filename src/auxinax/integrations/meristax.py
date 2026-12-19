@@ -1,10 +1,10 @@
-"""Optional Meristax fine-tuning plan conveniences."""
+"""Optional Meristax training plan conveniences."""
 
 from __future__ import annotations
 
 from typing import Any, Literal
 
-from auxinax.finetune import (
+from auxinax.training import (
     AdapterPair,
     LoRAFAConfig,
     LoRAProConfig,
@@ -16,14 +16,14 @@ from auxinax.finetune import (
 
 
 def from_meristax_plan(plan: Any, **kwargs: Any) -> OptimizerBundle:
-    """Compile a Meristax ``FineTunePlan`` using structural plan fields."""
+    """Compile a Meristax ``TrainingPlan`` using structural plan fields."""
 
     _validate_meristax_like_plan(plan)
     return compile_optimizer(plan, **kwargs)
 
 
 def adamw_from_meristax_plan(plan: Any, **kwargs: Any) -> OptimizerBundle:
-    """Build grouped AdamW from a Meristax ``FineTunePlan``."""
+    """Build grouped AdamW from a Meristax ``TrainingPlan``."""
 
     _validate_meristax_like_plan(plan)
     return adamw_from_plan(plan, **kwargs)
@@ -34,26 +34,26 @@ def adapter_method_from_plan(
     method: Literal["lora_fa", "lora_pro"],
 ) -> LoRAFAConfig | LoRAProConfig:
     """Bind Meristax adapter IDs, forward scales and gradient correction ownership."""
-    import meristax.finetune as mxft
+    import meristax.training as mxt
 
     _validate_meristax_like_plan(plan)
     if method not in ("lora_fa", "lora_pro"):
         raise ValueError(f"Unknown paired adapter method {method!r}.")
     model = plan.combine(plan.trainable)
     if method == "lora_pro":
-        ids: dict[Any, Any] = dict(mxft.iter_lora_modules(plan.identities))
+        ids: dict[Any, Any] = dict(mxt.iter_lora_modules(plan.identities))
         pairs = tuple(
             AdapterPair(
                 ids[path].lora_A.logical_id, ids[path].lora_B.logical_id, module.scaling
             )
-            for path, module in mxft.iter_lora_modules(model)
+            for path, module in mxt.iter_lora_modules(model)
         )
         return LoRAProConfig(pairs)
 
-    fa_ids: dict[Any, Any] = dict(mxft.iter_lora_fa_modules(plan.identities))
+    fa_ids: dict[Any, Any] = dict(mxt.iter_lora_fa_modules(plan.identities))
     fa_pairs = []
     correction_policies: set[tuple[Literal["corrected", "raw"], float]] = set()
-    for path, module in mxft.iter_lora_fa_modules(model):
+    for path, module in mxt.iter_lora_fa_modules(model):
         ident = fa_ids[path]
         fa_pairs.append(
             AdapterPair(
@@ -96,7 +96,7 @@ def _validate_meristax_like_plan(plan: Any) -> None:
     ]
     if missing:
         raise TypeError(
-            "expected a Meristax-like FineTunePlan with attributes "
+            "expected a Meristax-like TrainingPlan with attributes "
             "trainable, frozen, labels, group_specs, and identities; "
             f"missing {missing!r}."
         )
@@ -105,7 +105,7 @@ def _validate_meristax_like_plan(plan: Any) -> None:
 def _require_combine(plan: Any) -> None:
     if not hasattr(plan, "combine"):
         raise TypeError(
-            "expected a Meristax-like FineTunePlan with a combine method for "
+            "expected a Meristax-like TrainingPlan with a combine method for "
             "plan-aware update steps."
         )
 

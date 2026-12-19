@@ -252,8 +252,8 @@ transform ([wrappers](../how-to/wrappers.md), [spectral optimizers](../reference
 
 For a real loss,
 [JAX returns the conjugate of the steepest ascent direction](https://docs.jax.dev/en/latest/301/cookbook.html#complex-numbers-and-differentiation)
-on complex leaves. [Fine-tuning steps](../how-to/training-steps.md) handle this conversion. If you call
-`optimizer.update` yourself, conjugate the result of `jax.grad` once. Conjugation leaves real gradients unchanged.
+on complex leaves. [Training steps](../how-to/training-steps.md) handle this conversion. If you call `optimizer.update`
+yourself, conjugate the result of `jax.grad` once. Conjugation leaves real gradients unchanged.
 
 ```python
 z = jnp.full((2, 2), 1j, dtype=jnp.complex64)
@@ -278,7 +278,7 @@ Choose the transform according to the leaves it will receive.
 | Muon family, `ax.prism`, `ax.aurora`, `ax.riemannian_aurora`, `ax.pion` wrappers                | Complex leaves route to the AdamW fallback      |
 | Direct transforms for the Muon family, PRISM, Aurora and Pion                                   | Rejected                                        |
 | SAM / ASAM and global-norm clipping                                                             | Supported with Hermitian magnitude              |
-| Plain fine-tuning AdamW (`caution=False`, without `StateQuantizationConfig`), including masters | Supported; complex leaves keep complex masters  |
+| Plain training AdamW (`caution=False`, without `StateQuantizationConfig`), including masters    | Supported; complex leaves keep complex masters  |
 | Any optimizer or plan with a `StateCodec` (`CompandedCodec`, `SplitCodec`, `Blockwise8Codec`)   | Rejected (`ValueError`)                         |
 | `ax.adamw8`, APOLLO, GaLore, SODA, Schedule-Free and Hyperball                                  | Rejected before real-only state or update casts |
 | `ax.adafactor`, `ax.soap`, `ax.shampoo`, `ax.adamw(caution=True)`, `ax.cautious_preconditioner` | Rejected at `init` (and `update` for cautious)  |
@@ -302,8 +302,8 @@ step in permissive mode only while the refit probability is `1.0`. On PRISM and 
 disables output clipping, which otherwise runs before weight decay.
 
 The Adam family, the Muon family, `ax.pion`, `ax.soap`, `ax.shampoo`, the Dion family, GaLore and APOLLO take none of
-these arguments. Chain `optax.clip_by_global_norm` in front of them, or on a fine-tuning plan set the clipping in the
-builder or with `axft.GradientPolicy` ([gradient policy](../how-to/configuration.md#gradient-policy)).
+these arguments. Chain `optax.clip_by_global_norm` in front of them, or on a training plan set the clipping in the
+builder or with `axt.GradientPolicy` ([gradient policy](../how-to/configuration.md#gradient-policy)).
 
 ## Argument support
 
@@ -372,5 +372,5 @@ master parameters, and stochastic rounding of BF16 parameters.
 
 - [Getting started](../getting-started.md): the training loop these optimizers plug into.
 - [Convolutions](../how-to/convolutions.md): layouts for convolution kernels.
-- [Fine-tuning optimizers](../how-to/optimizers.md): selecting any of these on a plan with `method=`.
+- [Training optimizers](../how-to/optimizers.md): selecting any of these on a plan with `method=`.
 - [References](../research/references.md): papers and upstream implementations.

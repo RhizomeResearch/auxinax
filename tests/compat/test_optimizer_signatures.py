@@ -6,8 +6,6 @@ import numpy as np
 import pytest
 
 import auxinax
-import auxinax.finetune as axft
-import auxinax.finetune.builders as builders_module
 import auxinax.optim.adam as adam_module
 import auxinax.optim.adam8 as adam8_module
 import auxinax.optim.aurora as aurora_module
@@ -21,6 +19,8 @@ import auxinax.optim.rmnp as rmnp_module
 import auxinax.optim.soda as soda_module
 import auxinax.optim.trasmuon as trasmuon_module
 import auxinax.schedules.schedulefree as schedulefree_module
+import auxinax.training as axt
+import auxinax.training.builders as builders_module
 
 HYBRID_PLAN_PARAMETERS = (
     "plan",
@@ -138,7 +138,7 @@ def test_key_defaults_are_not_jax_arrays():
             id="auxinax.scale_by_adam",
         ),
         pytest.param(
-            axft.adamw_from_plan,
+            axt.adamw_from_plan,
             (
                 "plan",
                 "total_steps",
@@ -153,10 +153,10 @@ def test_key_defaults_are_not_jax_arrays():
                 "ema",
                 "swa",
             ),
-            id="axft.adamw_from_plan",
+            id="axt.adamw_from_plan",
         ),
         pytest.param(
-            axft.adamw8_from_plan,
+            axt.adamw8_from_plan,
             (
                 "plan",
                 "total_steps",
@@ -171,10 +171,10 @@ def test_key_defaults_are_not_jax_arrays():
                 "ema",
                 "swa",
             ),
-            id="axft.adamw8_from_plan",
+            id="axt.adamw8_from_plan",
         ),
         pytest.param(
-            axft.schedule_free_adam_from_plan,
+            axt.schedule_free_adam_from_plan,
             (
                 "plan",
                 "total_steps",
@@ -193,25 +193,25 @@ def test_key_defaults_are_not_jax_arrays():
                 "ema",
                 "swa",
             ),
-            id="axft.schedule_free_adam_from_plan",
+            id="axt.schedule_free_adam_from_plan",
         ),
         pytest.param(
-            axft.hybrid_aurora_adam_from_plan,
+            axt.hybrid_aurora_adam_from_plan,
             HYBRID_PLAN_PARAMETERS,
-            id="axft.hybrid_aurora_adam_from_plan",
+            id="axt.hybrid_aurora_adam_from_plan",
         ),
         pytest.param(
-            axft.hybrid_prism_adam_from_plan,
+            axt.hybrid_prism_adam_from_plan,
             HYBRID_PLAN_PARAMETERS,
-            id="axft.hybrid_prism_adam_from_plan",
+            id="axt.hybrid_prism_adam_from_plan",
         ),
         pytest.param(
-            axft.hybrid_kron_adam_from_plan,
+            axt.hybrid_kron_adam_from_plan,
             HYBRID_PLAN_PARAMETERS,
-            id="axft.hybrid_kron_adam_from_plan",
+            id="axt.hybrid_kron_adam_from_plan",
         ),
         pytest.param(
-            axft.make_sam_step,
+            axt.make_sam_step,
             (
                 "plan",
                 "base_optimizer",
@@ -222,15 +222,15 @@ def test_key_defaults_are_not_jax_arrays():
                 "microbatch_count",
                 "microbatch_reduction",
             ),
-            id="axft.make_sam_step",
+            id="axt.make_sam_step",
         ),
         pytest.param(
-            axft.make_adalora_controller,
+            axt.make_adalora_controller,
             ("rank_groups", "total_steps", "config"),
-            id="axft.make_adalora_controller",
+            id="axt.make_adalora_controller",
         ),
         pytest.param(
-            axft.reconfigure_optimizer,
+            axt.reconfigure_optimizer,
             (
                 "old_plan",
                 "old_bundle",
@@ -241,17 +241,17 @@ def test_key_defaults_are_not_jax_arrays():
                 "state_policy",
                 "counter_policy",
             ),
-            id="axft.reconfigure_optimizer",
+            id="axt.reconfigure_optimizer",
         ),
         pytest.param(
-            axft.optimizer_state_memory_summary,
+            axt.optimizer_state_memory_summary,
             ("bundle", "state"),
-            id="axft.optimizer_state_memory_summary",
+            id="axt.optimizer_state_memory_summary",
         ),
         pytest.param(
-            axft.estimate_optimizer_state_memory,
+            axt.estimate_optimizer_state_memory,
             ("plan", "bundle", "preconditioner_dtype"),
-            id="axft.estimate_optimizer_state_memory",
+            id="axt.estimate_optimizer_state_memory",
         ),
     ],
 )

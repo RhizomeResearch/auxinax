@@ -11,7 +11,7 @@ ______________________________________________________________________
 Auxinax `3.0.0` needs zero-optional-dependency support for Quantization-Aware Training (QAT), QLoRA fine-tuning, and
 running model-state observers produced by pure-JAX quantization libraries such as Lignax and model frameworks such as
 Meristax `3.0.0`. This specification (`01-quantization-routing-and-steps.md`, referred to as Spec `01`) defines the core
-layer: how `auxinax.optim` and `auxinax.finetune` route quantization-tagged parameter groups, protect wrapped Equinox
+layer: how `auxinax.optim` and `auxinax.training` route quantization-tagged parameter groups, protect wrapped Equinox
 weights and standalone Optax loops from silent corruption, thread a dedicated quantization PRNG stream and window-atomic
 model-state aggregation through training steps, and enforce idempotent parameter feasibility projections across training
 updates and evaluation views (`EMA`, `SWA`, and `Schedule-Free`).
@@ -28,7 +28,7 @@ companion Spec `03` ([03-low-precision-storage-and-codecs.md](03-low-precision-s
 
 ## The Problem
 
-The design addresses six failure modes in plan-driven fine-tuning (`auxinax.finetune`) and standalone optimizer usage
+The design addresses six failure modes in plan-driven training (`auxinax.training`) and standalone optimizer usage
 (`auxinax.optim`). The following cases describe the behavior of an unprotected optimizer.
 
 1. **Rank- and size-based heuristics corrupt learned quantizer scales and zero points.** Quantizers that preserve
@@ -48,10 +48,10 @@ The design addresses six failure modes in plan-driven fine-tuning (`auxinax.fine
    - `StateQuantizationConfig.keep_fp32_tags` only gates 8-bit `adamw8` and falls back to `fallback_dtype`, so
      `PrecisionConfig(moment_dtype=jnp.bfloat16)` silently stores quantizer scale moments in BF16 across
      `_adamw_for_group` and `_build_factorized_adamw_transform`.
-   - `flora._eligible` (`src/auxinax/finetune/flora.py`) sketches every real 2D tensor with `min(shape) >= 128` and
+   - `flora._eligible` (`src/auxinax/training/flora.py`) sketches every real 2D tensor with `min(shape) >= 128` and
      `max(shape) <= 16 * min(shape)`, matching 2D blockwise scale tensors and corrupting scale gradients with rank-$r$
      Gaussian sketches.
-   - `_sam_perturb_mask` (`src/auxinax/finetune/step.py`) excludes only `"bias"` and `"norm"`, so Sharpness-Aware
+   - `_sam_perturb_mask` (`src/auxinax/training/step.py`) excludes only `"bias"` and `"norm"`, so Sharpness-Aware
      Minimization (`SAM`) and Adaptive SAM (`ASAM`) ascent perturbations push `raw_scale` below `eps` or
      `raw_zero_point` outside `[0, 1]` on Pass 2.
 
@@ -59,10 +59,10 @@ The design addresses six failure modes in plan-driven fine-tuning (`auxinax.fine
 
    - `GroupRule` and `CompiledGroup` have no per-group freeze horizon, preventing zero-state scale freezing during QAT
      cooldown while latent weights finish settling.
-   - `encode_static` (`src/auxinax/finetune/_fingerprint.py`) rejects `enum.Enum` static metadata carried by third-party
+   - `encode_static` (`src/auxinax/training/_fingerprint.py`) rejects `enum.Enum` static metadata carried by third-party
      PyTrees, raising `TypeError` in `plan_fingerprint`.
-   - `compile_optimizer` (`src/auxinax/finetune/builders.py`) and `estimate_optimizer_state_memory`
-     (`src/auxinax/finetune/diagnostics.py`) diverge on traced vs. analytic state estimation for mixed-optimizer,
+   - `compile_optimizer` (`src/auxinax/training/builders.py`) and `estimate_optimizer_state_memory`
+     (`src/auxinax/training/diagnostics.py`) diverge on traced vs. analytic state estimation for mixed-optimizer,
      forced-FP32-scale, `kron_adam`, and research-family bundles, causing `bundle.report.estimated_state_bytes` to
      disagree with `estimate_optimizer_state_memory` and actual initialized state bytes.
 
@@ -86,9 +86,9 @@ The design addresses six failure modes in plan-driven fine-tuning (`auxinax.fine
    representable bounds (for example via `lignax.clip_latent`), and learned scales/zero points must stay within
    `[eps, +inf)` and `[0, 1]`. Today:
 
-   - `OptimizerBundle` and the 14 parameter-updating step builders in `src/auxinax/finetune/step.py` have no built-in
+   - `OptimizerBundle` and the 14 parameter-updating step builders in `src/auxinax/training/step.py` have no built-in
      feasibility projection path, forcing custom loops and step builders to wire duplicate post-update callbacks.
-   - `wrap_with_averaging` (`src/auxinax/finetune/averaging.py`) updates `ema_params` and `swa_params` *inside*
+   - `wrap_with_averaging` (`src/auxinax/training/averaging.py`) updates `ema_params` and `swa_params` *inside*
      `bundle.tx.update` before outer step code runs, so an outer projection lets unclipped spikes enter Exponential
      Moving Average (`EMA`) and Stochastic Weight Averaging (`SWA`) buffers and fails when `bundle.eval_params` runs
      without `plan.frozen`.
@@ -105,7 +105,7 @@ The design addresses six failure modes in plan-driven fine-tuning (`auxinax.fine
    `jax.lax.axis_index` or shifting user batch `*args` in `loss_fn`.
 
 1. **Running model-state aggregation is neither two-stage per-leaf nor window-atomic across accumulated microbatches.**
-   `ModelStateAggregator` (`src/auxinax/finetune/step.py`) applies one binary function to the entire `model_state`
+   `ModelStateAggregator` (`src/auxinax/training/step.py`) applies one binary function to the entire `model_state`
    PyTree, so a model carrying both running averages and peak `amax` tensors cannot dispatch different intra-window and
    inter-step reductions per leaf. Passing `model_state_aggregator` with default `state_policy="frozen"` silently
    discards updates, observer updates have no scheduled freeze horizon, and `_make_stateful_master_step` mutates
@@ -132,8 +132,8 @@ The design addresses six failure modes in plan-driven fine-tuning (`auxinax.fine
   `_run_if` graph splits and zero FP32 master HBM double-buffering.
 - **Checkpointed quantization PRNG and window-atomic per-leaf `model_state`:** `RNGStreams.quantization` delivers
   checkpointed, SAM-replayed per-microbatch quantization keys without altering existing streams, while two-stage
-  `make_leaf_state_aggregator` and `freeze_model_state_after_steps` reuse `FineTuneStepState.accumulation` for
-  window-atomic rollback and unbiased intra-window/inter-step reductions.
+  `make_leaf_state_aggregator` and `freeze_model_state_after_steps` reuse `TrainState.accumulation` for window-atomic
+  rollback and unbiased intra-window/inter-step reductions.
 
 ## Non-Goals
 
@@ -182,7 +182,7 @@ None. All five design questions are resolved in the Technical Plan below:
 
 ### CUJ 1: Hybrid Matrix or Research Optimizer QAT with Automatic Scale Protection, SAM, and Scale Freezing
 
-- **Given**: A `FineTunePlan` for a quantized Vision Transformer whose `group_specs` separate `"quant.latent"` (2D/4D
+- **Given**: A `TrainingPlan` for a quantized Vision Transformer whose `group_specs` separate `"quant.latent"` (2D/4D
   latent weights), `"quant.scale"` (2D `(out, 1)` and `(out, in // 32)` step sizes), `"quant.zero_point"`, and
   unquantized float head/embedding weights—plus static PyTree metadata containing an `enum.Enum` field—configured with:
   - `PrecisionConfig(moment_dtype=jnp.bfloat16)` for BF16-moment-capable builders (`MuonConfig`, `KronConfig`, `AdamW`),
@@ -190,7 +190,7 @@ None. All five design questions are resolved in the Technical Plan below:
   - Flora gradient accumulation (`accumulation.flora_rank = 64`), `SAMConfig()` (default `perturb_quant_params=False`),
     and a scale-freeze rule at `freeze_after_fraction=0.75` resolved against `schedule.total_updates`.
 - **When**: The user calls `compile_optimizer(plan, ...)` (or `muon_adam_from_plan` / `hybrid_*_from_plan`) and runs
-  training steps via `make_finetune_update_step` or `make_finetune_sam_step`.
+  training steps via `make_train_step` or `make_sam_train_step`.
 - **Then**:
   - `plan_fingerprint` succeeds on the `enum.Enum` static metadata.
   - `"quant.scale"` and `"quant.zero_point"` groups automatically route to zero-decay FP32-moment AdamW using `adam_b1`
@@ -206,13 +206,13 @@ None. All five design questions are resolved in the Technical Plan below:
 
 ### CUJ 2: Feasibility-Projected QAT Across Custom Loops, `EMA`, `SWA`, and `Schedule-Free` on a Single CUDA Graph
 
-- **Given**: A QAT `FineTunePlan` paired with an idempotent `project_params_fn: Callable[[Trainable], Trainable]` bound
+- **Given**: A QAT `TrainingPlan` paired with an idempotent `project_params_fn: Callable[[Trainable], Trainable]` bound
   on `compile_optimizer` (capturing only lightweight static quantizer scale metadata, never `plan.frozen`, to clamp
   latent weights to `[lo, hi]` and `raw_scale >= eps`), with `EMAConfig(enabled=True)`, `SWAConfig(enabled=True)`, or
   `ScheduleFreeConfig()` (where `"quant.scale"` / `"quant.zero_point"` groups use non-averaging AdamW with
   `adam_b1=0.9`), and `accumulation.steps == 1`.
-- **When**: The user runs either `jax.jit(make_finetune_update_step(...))` or a custom JAX loop calling
-  `bundle.update(...)` followed by `bundle.apply_updates(params, updates)` for $N$ steps, then evaluates using
+- **When**: The user runs either `jax.jit(make_train_step(...))` or a custom JAX loop calling `bundle.update(...)`
+  followed by `bundle.apply_updates(params, updates)` for $N$ steps, then evaluates using
   `bundle.eval_params(trainable, state, view="ema" | "swa" | "schedule_free")` or `bind_evaluation_view`.
 - **Then**:
   - Traced HLO contains zero top-level `jax.lax.cond` primitives and zero `_run_if` `while_loop` CUDA-graph splits.
@@ -228,9 +228,9 @@ None. All five design questions are resolved in the Technical Plan below:
 
 ### CUJ 3: Checkpointed Stochastic Quantization PRNG Across Microbatch Accumulation and Two-Pass SAM
 
-- **Given**: A stateful fine-tuning step (`make_finetune_update_step` or `make_finetune_sam_step`) built with
+- **Given**: A stateful training step (`make_train_step` or `make_sam_train_step`) built with
   `pass_quantization_key=True`, a `loss_fn(model, model_state, forward_key, *batch, quantization_key=None)` accepting
-  `quantization_key` by keyword, and `step_state = init_finetune_step_state(bundle, trainable, rng_seed=42)`.
+  `quantization_key` by keyword, and `step_state = init_train_state(bundle, trainable, rng_seed=42)`.
 - **When**: The user trains across `accumulation.steps > 1` microbatches (including an injected non-finite microbatch),
   runs two-pass SAM, saves an array checkpoint (`save_array_state_checkpoint`), reloads on a 4-device CPU mesh, and
   resumes training.
@@ -246,8 +246,8 @@ None. All five design questions are resolved in the Technical Plan below:
 ### CUJ 4: Window-Atomic Two-Stage Per-Leaf `model_state` Aggregation with Scheduled Freeze
 
 - **Given**: A model carrying mixed `model_state` (running EMA tensors and peak `amax` tensors), initialized with
-  `step_state = init_finetune_step_state(bundle, plan.trainable, model_state=model_state)` and trained with
-  `make_finetune_update_step(..., state_policy="optimizer_step_aggregate", model_state_aggregator=make_leaf_state_aggregator(rules={"**.amax": "window_max", "**.running_*": ("ema", 0.99)}), freeze_model_state_after_steps=T)`
+  `step_state = init_train_state(bundle, plan.trainable, model_state=model_state)` and trained with
+  `make_train_step(..., state_policy="optimizer_step_aggregate", model_state_aggregator=make_leaf_state_aggregator(rules={"**.amax": "window_max", "**.running_*": ("ema", 0.99)}), freeze_model_state_after_steps=T)`
   and `accumulation.steps == 4` (or `make_accumulating_loss_bundle_update_step` with intra-window `"window_max"` /
   `"mean"` rules).
 - **When**: Microbatches 1–3 are finite and microbatch 4 overflows (`NaN` loss/gradient, or observer-only `NaN`
@@ -257,9 +257,9 @@ None. All five design questions are resolved in the Technical Plan below:
     `state_policy="optimizer_step_aggregate"` on unpacked `make_stateful_loss_scaled_master_update_step`, or passing an
     inter-step `step_update != "replace"` aggregator to `make_accumulating_loss_bundle_update_step` fails fast at step
     build time with `ValueError`.
-  - `FineTuneStepState` keeps an invariant PyTreeDef from step 0 inside `jax.lax.scan` and `donate_argnums` without
-    repeating `state_policy` on `init_finetune_step_state` (while callers with large frozen `model_state` can pass
-    `state_policy="frozen"` to `init_finetune_step_state` to keep `pending_model_state=None`).
+  - `TrainState` keeps an invariant PyTreeDef from step 0 inside `jax.lax.scan` and `donate_argnums` without repeating
+    `state_policy` on `init_train_state` (while callers with large frozen `model_state` can pass `state_policy="frozen"`
+    to `init_train_state` to keep `pending_model_state=None`).
   - Both gradient overflows and observer-only `NaN` `proposed_model_state` roll back pending microbatch updates so
     `step_state.model_state` remains unchanged (without injecting synthetic `NaN`s into finite gradients or falsely
     halving dynamic loss scale); the clean window commits unbiased intra-window mean / window max followed by one
@@ -267,7 +267,7 @@ None. All five design questions are resolved in the Technical Plan below:
 
 ### CUJ 5: Standalone Researcher Safety and Wrapped Equinox Layer Discovery
 
-- **Given**: A researcher using standalone `auxinax.optim` (without `auxinax.finetune`) on an Equinox model (`Linear`,
+- **Given**: A researcher using standalone `auxinax.optim` (without `auxinax.training`) on an Equinox model (`Linear`,
   `Conv2d`, `LoRALinear`, or custom module holding `.weight`-wrapping PyTree containers under `.weight` or arbitrary
   attribute names such as `.w1`, including scale-only `weight=None` wrappers), or a model still containing unpartitioned
   integer quantized payloads or active `"quant.frozen"` Lignax buffers.
@@ -300,7 +300,7 @@ implementing this specification; this document focuses on cross-cutting architec
   `schedule_free(..., averaging_mask=..., project_params_fn=...)` and
   `schedule_free_eval_params(..., project_params_fn=...)` (renamed from unreleased `project_fn` and extended with
   `project_params_takes_frozen=False` in Spec `02`).
-- [src/auxinax/finetune/EGM.md](../../src/auxinax/finetune/EGM.md): quantization group routing, `freeze_groups`,
+- [src/auxinax/training/EGM.md](../../src/auxinax/training/EGM.md): quantization group routing, `freeze_groups`,
   forced-FP32 scale moments, Flora exclusion, SAM protection, shared traced state estimation,
   `OptimizerBundle.project_params_fn` / `apply_updates`, `EMA`/`SWA` averaging projection, `RNGStreams.quantization`,
   window-atomic `make_leaf_state_aggregator` + `freeze_model_state_after_steps`, manifest compatibility, and
@@ -313,11 +313,11 @@ string role/tag conventions (`"quant.scale"`, `"quant.zero_point"`, `"quant.late
 `.weight`-wrapping PyTree containers, a single bundle-bound `project_params_fn` / `OptimizerBundle.apply_updates`
 surface backed by a shared overflow-preserving validator in `utils.py`, centralized `_require_trainable_tree` checks at
 transform `init` boundaries, a checkpointed `RNGStreams.quantization` stream, and window-atomic two-stage aggregation
-reusing `FineTuneStepState.accumulation`.
+reusing `TrainState.accumulation`.
 
 ```text
 +------------------------------------------------------------------------------+
-| FineTunePlan (trainable, frozen, labels, group_specs, identities)            |
+| TrainingPlan (trainable, frozen, labels, group_specs, identities)            |
 +--------------------------------------+---------------------------------------+
                                        |
                                        v
@@ -352,11 +352,11 @@ reusing `FineTuneStepState.accumulation`.
 |     -> bundle.apply_updates (utils._apply_validated_projection: shape/dtype  |
 |        validation + fused elementwise jnp.isfinite preservation)             |
 |     -> _cast_tree_like (masters -> visible) + _tree_all_finite (guarded)     |
-|     -> _commit_update + FineTuneStepState.accumulation rollback /            |
+|     -> _commit_update + TrainState.accumulation rollback /            |
 |        two-stage _LeafStateAggregator commit + RNG commit                    |
 +--------------------------------------+---------------------------------------+
 
-Standalone auxinax.optim path (no FineTunePlan):
+Standalone auxinax.optim path (no TrainingPlan):
   Model -> _map_default_matrix_leaf / _unwrap_weight_path (dimension_numbers,
            convolution, hyperball, dion: unwrap .weight, exclude wrapper siblings)
         -> _require_trainable_tree (once at transform init: reject non-inexact
@@ -365,7 +365,7 @@ Standalone auxinax.optim path (no FineTunePlan):
 
 ### 1. Plan Validation, Specificity-Gated Group Compilation, and Freeze Horizons
 
-See [src/auxinax/finetune/EGM.md](../../src/auxinax/finetune/EGM.md) for module-level validation, rule-compilation,
+See [src/auxinax/training/EGM.md](../../src/auxinax/training/EGM.md) for module-level validation, rule-compilation,
 freeze-transform, and migration contracts.
 
 #### 1.1 Semantic Term Matching and `encode_static`
@@ -373,7 +373,7 @@ freeze-transform, and migration contracts.
 - Canonical term sets (`QUANT_PARAM_TERMS = {"quant.scale", "quant.zero_point"}` and
   `QUANT_LATENT_TERMS = {"quant.latent", "latent_weight"}`) match exact lowercased strings against `group.role` and
   `group.tags` (never substring matching).
-- `axft.DEFAULT_NO_DECAY_TAGS` intentionally omits `"quant.scale"` and `"quant.zero_point"` (differing from
+- `axt.DEFAULT_NO_DECAY_TAGS` intentionally omits `"quant.scale"` and `"quant.zero_point"` (differing from
   `meristax.core.parameters.DEFAULT_NO_DECAY_TAGS`, with `tests/integrations/test_meristax_plan.py` verifying parity on
   all non-quantization tags) because quantizer parameters default to zero decay via specificity-gated routing in
   `compile_groups` rather than `no_decay_rules(priority=1)`, leaving `priority=0` quantizer-specific user overrides
@@ -428,11 +428,11 @@ freeze-transform, and migration contracts.
 When changing trainable leaves or wrapping the optimizer with averaging, preserve the current Schedule-Free `b1` and
 rounding key with the shared `z` leaves. At fixed training weights `y`, changing this coefficient changes the evaluation
 point `x = y + ((1 - b1) / b1) * (y - z)`. The Polyak norm statistic follows its bias-correction counter. Test
-[stage migration](../../tests/finetune/test_state_migration.py) with annealing active and a new trainable leaf.
+[stage migration](../../tests/training/test_state_migration.py) with annealing active and a new trainable leaf.
 
 ### 2. Forced FP32 Scale Moments, All-Builder Routing, Flora/SAM Protection, and State Size Estimation
 
-See [src/auxinax/finetune/EGM.md](../../src/auxinax/finetune/EGM.md) for builder invariants, `state_policies`, and
+See [src/auxinax/training/EGM.md](../../src/auxinax/training/EGM.md) for builder invariants, `state_policies`, and
 diagnostics contracts.
 
 #### 2.1 Quantizer moments and codec exemptions
@@ -443,7 +443,7 @@ diagnostics contracts.
   `keep_fp32_tags` also receive FP32. Other leaves that are too small or have incompatible shapes use the codec's
   `fallback_dtype`, which defaults to `precision.moment_dtype`.
 - The factorized AdamW path requires at least one group, an AdamW or AdamW8 optimizer in every group and in the plan, no
-  Magma and no group freeze. A [mixed storage test](../../tests/finetune/test_quant_routing.py) checks that a single
+  Magma and no group freeze. A [mixed storage test](../../tests/training/test_quant_routing.py) checks that a single
   state tree can contain encoded moments, BF16 fallback leaves and dense FP32 exemptions together.
 
 #### 2.2 Uniform Builder Routing Across All Five Builder Families
@@ -538,7 +538,7 @@ exact helper signatures and error messages.
 ### 4. Feasibility Projection Across Custom Loops, Steps, `EMA`/`SWA`, and `Schedule-Free`
 
 See [src/auxinax/EGM.md](../../src/auxinax/EGM.md), [src/auxinax/schedules/EGM.md](../../src/auxinax/schedules/EGM.md),
-and [src/auxinax/finetune/EGM.md](../../src/auxinax/finetune/EGM.md) for detailed projection and view invariants.
+and [src/auxinax/training/EGM.md](../../src/auxinax/training/EGM.md) for detailed projection and view invariants.
 
 #### 4.1 Shared `_apply_validated_projection`, `project_params_fn`, and `OptimizerBundle.apply_updates`
 
@@ -619,7 +619,7 @@ mid-window restore.
 
 ### 5. `RNGStreams.quantization` and Window-Atomic `model_state` Aggregation
 
-See [src/auxinax/finetune/EGM.md](../../src/auxinax/finetune/EGM.md) for step-builder signatures, counter lockstep, and
+See [src/auxinax/training/EGM.md](../../src/auxinax/training/EGM.md) for step-builder signatures, counter lockstep, and
 checkpoint schema contracts.
 
 #### 5.1 `RNGStreams.quantization`
@@ -628,8 +628,8 @@ checkpoint schema contracts.
   `jax.random.fold_in(root, 0x5155414E)` (`"QUAN"`) so existing `forward`, `sam`, and `stochastic_rounding` streams
   remain bit-identical.
 - `StatefulStepInfo` and `StatefulSAMStepInfo` append `quantization_key: Any | None = None`.
-- The four stateful step builders (`make_stateful_loss_scaled_master_update_step`, `make_finetune_update_step`,
-  `make_stateful_sam_step`, `make_finetune_sam_step`) accept `pass_quantization_key: bool = False`:
+- The four stateful step builders (`make_stateful_loss_scaled_master_update_step`, `make_train_step`,
+  `make_stateful_sam_step`, `make_sam_train_step`) accept `pass_quantization_key: bool = False`:
   - No `inspect.signature` reflection is used (preserving `jax.checkpoint` / C-wrapped callables); unsupported losses
     raise Python's native `TypeError` on the first traced call. Runtime guards raise `ValueError` if `rng is None` and
     `TypeError` if the caller also passes `"quantization_key"` in `**kwargs`.
@@ -639,12 +639,12 @@ checkpoint schema contracts.
 
 #### 5.2 Window-Atomic `model_state` Aggregation and `make_leaf_state_aggregator`
 
-- **Reusing `FineTuneStepState.accumulation` with `donate_argnums` safety:**
-  - `init_finetune_step_state` accepts optional
+- **Reusing `TrainState.accumulation` with `donate_argnums` safety:**
+  - `init_train_state` accepts optional
     `state_policy: Literal["frozen", "microbatch_sequential", "optimizer_step_aggregate", "external"] | None = None`.
     When `accumulation.steps > 1`, `model_state is not None`, and `state_policy in (None, "optimizer_step_aggregate")`,
     `AccumulationState.pending_model_state` is initialized as a distinct zeroed template (`_zero_model_state_template`,
-    not buffer-shared with `model_state`) with `pending_model_state_valid = False` so `FineTuneStepState` stays safely
+    not buffer-shared with `model_state`) with `pending_model_state_valid = False` so `TrainState` stays safely
     donatable under `donate_argnums` while avoiding duplicate `state_policy` arguments on the idiomatic path; callers
     with large frozen `model_state` may pass `state_policy="frozen"` (or `"microbatch_sequential"` / `"external"`) to
     keep `pending_model_state = None`.
@@ -658,18 +658,17 @@ checkpoint schema contracts.
     reset.
   - Unpacked `make_stateful_loss_scaled_master_update_step` keeps its 6-input / 7-output signature and rejects
     `accumulation.steps > 1` + `state_policy="optimizer_step_aggregate"` at build time (`ValueError`), directing callers
-    to `make_finetune_update_step`.
-  - `make_finetune_update_step` and `make_finetune_sam_step` add `freeze_model_state_after_steps: int | None = None`
-    (non-negative `Integral`, rejecting `bool`), freezing committed `model_state` updates once
+    to `make_train_step`.
+  - `make_train_step` and `make_sam_train_step` add `freeze_model_state_after_steps: int | None = None` (non-negative
+    `Integral`, rejecting `bool`), freezing committed `model_state` updates once
     `successful_update >= freeze_model_state_after_steps` under both `"optimizer_step_aggregate"` and
     `"microbatch_sequential"`.
 - **Window-atomic commit and non-destructive finiteness:**
   - Passing `model_state_aggregator` with `state_policy != "optimizer_step_aggregate"` raises `ValueError` across all
     four stateful step builders.
-  - `make_finetune_update_step` and `make_finetune_sam_step` share one internal model-state commit helper (checking
-    Pass-1 `proposed_model_state` finiteness on SAM and separating `grad_committed` from `info.all_finite` so
-    observer-only `NaN` never halves dynamic loss scale, desynchronizes `counters.loss_scale_growth_step`, or replays
-    RNG streams).
+  - `make_train_step` and `make_sam_train_step` share one internal model-state commit helper (checking Pass-1
+    `proposed_model_state` finiteness on SAM and separating `grad_committed` from `info.all_finite` so observer-only
+    `NaN` never halves dynamic loss scale, desynchronizes `counters.loss_scale_growth_step`, or replays RNG streams).
   - Both gradient overflows and observer-only non-finite `proposed_model_state` roll back pending microbatch state
     without mutating committed `model_state`. Window-boundary reset (`pending_model_state_valid = False`,
     `all_finite = True`, `microsteps_in_window = 0`) fires only when the window actually closes
@@ -691,7 +690,7 @@ checkpoint schema contracts.
 
 #### 5.3 Observing both sides of differentiation
 
-The [experimental step](../../benchmarks/finetuning/observed.py) accepts a transformation of the scaled loss. It returns
+The [experimental step](../../benchmarks/training/observed.py) accepts a transformation of the scaled loss. It returns
 the ordinary value, auxiliary data and gradients plus per-site triples for inputs, weights and incoming output
 cotangents. Use unscaled absolute maxima, seen masks and range-failure masks. The differentiated program must observe
 the actual cotangent and divide it by the current loss scale. A forward state aggregator cannot recover this value. FP16
@@ -732,28 +731,28 @@ check the sketch key and accumulators. On H100 with JAX 0.11.2 and B200 with 0.1
 replayed both checkpoints exactly in one process with each accumulator. Flora reduced the accumulator from 263,680 to
 34,312 bytes at width 128. Compiler temporary storage increased by about 0.5 MB per GPU.
 
-The [controls](../../tests/finetune/test_observed_step.py) exercise a last-replica spike, ring wrap, early and late
+The [controls](../../tests/training/test_observed_step.py) exercise a last-replica spike, ring wrap, early and late
 failure, overflow in merged state, genuine gradient overflow and restart. This experiment remains outside the wheel.
 
 ### 6. Public API and Checkpoint Schema Summary
 
-| Surface                                                                     | Change in Spec `01`                                                                                                                                                                                                                                                                          | `SCHEMA_VERSION` / `3.0.0` Baseline                                                                                                                 |
-| :-------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `auxinax.finetune.__all__` (`tests/compat/public_api_v3.json`)              | Add 2 sorted exports: `LeafStateReduction`, `make_leaf_state_aggregator`                                                                                                                                                                                                                     | Additive `3.0.0` surface (`public_api_v2.json` kept for API diffing)                                                                                |
-| `OptimizerBundle` (`config.py`)                                             | Add `project_params_fn`, `flora_exclude_mask`, `apply_updates(params, updates, *, key=None, stochastic=None)`, manifest `"has_project_params_fn": bool`                                                                                                                                      | `SCHEMA_VERSION = 1`; `"has_project_params_fn"` is strictly validated in `_compatibility_view` (pre-PyPI `2.x` backfill shims removed in Spec `03`) |
-| `GroupRule` / `CompiledGroup` (`config.py`)                                 | Add `freeze_after_steps`, `freeze_after_fraction` (`GroupRule`); `freeze_after_steps` (`CompiledGroup`, emitted uniformly in `group_table`)                                                                                                                                                  | `SCHEMA_VERSION = 1`; `"freeze_after_steps"` emitted uniformly in `3.0.0` `group_table` rows                                                        |
-| `SAMConfig` / `ASAMConfig` (`config.py`)                                    | Add `perturb_quant_params: bool = False`                                                                                                                                                                                                                                                     | Defaults to `False` in `from_dict()` when absent                                                                                                    |
-| `RNGStreams` (`config.py`)                                                  | Add required 4th field `quantization: Any` (`fold_in(root, 0x5155414E)`)                                                                                                                                                                                                                     | Strict `match_tree_schema` rejects legacy 3-field `RNGStreams` payloads; `forward`/`sam`/`stochastic_rounding` bit-identical                        |
-| `StatefulStepInfo` / `StatefulSAMStepInfo` (`step.py`)                      | Append `quantization_key` (optional, default `None`)                                                                                                                                                                                                                                         | Defaulted final field                                                                                                                               |
-| `schedule_free` / `schedule_free_eval_params` (`schedules/schedulefree.py`) | Add optional `averaging_mask`, `project_params_fn` (initially `project_fn` in Spec `01`, unified to `project_params_fn` + `project_params_takes_frozen` in Spec `02`)                                                                                                                        | Default-preserving when omitted                                                                                                                     |
-| `transforms.__all__` (`finetune/transforms.py`)                             | Add `FreezeGroupsState`, `freeze_groups` (internal to `finetune.transforms`)                                                                                                                                                                                                                 | Only inserted into `opt_state` when a group sets `freeze_after_steps`                                                                               |
-| Step builders (`step.py`)                                                   | Add `pass_quantization_key: bool = False` (4 stateful builders), `freeze_model_state_after_steps` (optional `int` on `make_finetune_update_step`, `make_finetune_sam_step`), `state_policy` (optional on `init_finetune_step_state`), `bundle` / `exclude_mask` on `init_accumulation_state` | All existing positional signatures unchanged                                                                                                        |
+| Surface                                                                     | Change in Spec `01`                                                                                                                                                                                                                                                     | `SCHEMA_VERSION` / `3.0.0` Baseline                                                                                                                 |
+| :-------------------------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `auxinax.training.__all__` (`tests/compat/public_api_v3.json`)              | Add 2 sorted exports: `LeafStateReduction`, `make_leaf_state_aggregator`                                                                                                                                                                                                | Additive `3.0.0` surface (`public_api_v2.json` kept for API diffing)                                                                                |
+| `OptimizerBundle` (`config.py`)                                             | Add `project_params_fn`, `flora_exclude_mask`, `apply_updates(params, updates, *, key=None, stochastic=None)`, manifest `"has_project_params_fn": bool`                                                                                                                 | `SCHEMA_VERSION = 1`; `"has_project_params_fn"` is strictly validated in `_compatibility_view` (pre-PyPI `2.x` backfill shims removed in Spec `03`) |
+| `GroupRule` / `CompiledGroup` (`config.py`)                                 | Add `freeze_after_steps`, `freeze_after_fraction` (`GroupRule`); `freeze_after_steps` (`CompiledGroup`, emitted uniformly in `group_table`)                                                                                                                             | `SCHEMA_VERSION = 1`; `"freeze_after_steps"` emitted uniformly in `3.0.0` `group_table` rows                                                        |
+| `SAMConfig` / `ASAMConfig` (`config.py`)                                    | Add `perturb_quant_params: bool = False`                                                                                                                                                                                                                                | Defaults to `False` in `from_dict()` when absent                                                                                                    |
+| `RNGStreams` (`config.py`)                                                  | Add required 4th field `quantization: Any` (`fold_in(root, 0x5155414E)`)                                                                                                                                                                                                | Strict `match_tree_schema` rejects legacy 3-field `RNGStreams` payloads; `forward`/`sam`/`stochastic_rounding` bit-identical                        |
+| `StatefulStepInfo` / `StatefulSAMStepInfo` (`step.py`)                      | Append `quantization_key` (optional, default `None`)                                                                                                                                                                                                                    | Defaulted final field                                                                                                                               |
+| `schedule_free` / `schedule_free_eval_params` (`schedules/schedulefree.py`) | Add optional `averaging_mask`, `project_params_fn` (initially `project_fn` in Spec `01`, unified to `project_params_fn` + `project_params_takes_frozen` in Spec `02`)                                                                                                   | Default-preserving when omitted                                                                                                                     |
+| `transforms.__all__` (`training/transforms.py`)                             | Add `FreezeGroupsState`, `freeze_groups` (internal to `training.transforms`)                                                                                                                                                                                            | Only inserted into `opt_state` when a group sets `freeze_after_steps`                                                                               |
+| Step builders (`step.py`)                                                   | Add `pass_quantization_key: bool = False` (4 stateful builders), `freeze_model_state_after_steps` (optional `int` on `make_train_step`, `make_sam_train_step`), `state_policy` (optional on `init_train_state`), `bundle` / `exclude_mask` on `init_accumulation_state` | All existing positional signatures unchanged                                                                                                        |
 
 ## Alternatives Considered
 
 ### Alternative A: Monolithic Spec Combining Core Plumbing (`01`), User-Facing QAT Controls (`02`), and Storage Codecs (`03`)
 
-- **Pros**: Places every quantization and low-precision change across `auxinax.optim`, `auxinax.finetune`, and
+- **Pros**: Places every quantization and low-precision change across `auxinax.optim`, `auxinax.training`, and
   `auxinax.integrations` in one document and avoids cross-spec coordination.
 - **Cons**: Couples deterministic CPU-verifiable compiler and step fixes to target-GPU-gated storage codecs (`Companded`
   and `Split`), stalling Meristax QAT and QLoRA integration on unrelated kernel work.
@@ -810,13 +809,13 @@ failure, overflow in merged state, genuine gradient overflow and restart. This e
 ### Alternative F: Adding a Separate `PendingModelState` Type and Widening Unpacked Step Signatures
 
 - **Pros**: Lets direct callers of unpacked `make_stateful_loss_scaled_master_update_step` accumulate `model_state`
-  without switching to `make_finetune_update_step`.
-- **Cons**: Duplicates fields that already exist on `FineTuneStepState.accumulation` and `counters.successful_update`,
-  adds two new public symbols, and widens `make_stateful_loss_scaled_master_update_step` from a 6-input / 7-output
-  positional tuple to 7-input / 8-output, breaking callers passing positional batch `*args`.
-- **Reason for Rejection**: Reusing `FineTuneStepState.accumulation` avoids duplicate public state types, preserves
-  unpacked 6-input / 7-output step arity, and fails fast only when `accumulation.steps > 1` is combined with
-  `state_policy="optimizer_step_aggregate"`, directing callers to `make_finetune_update_step`.
+  without switching to `make_train_step`.
+- **Cons**: Duplicates fields that already exist on `TrainState.accumulation` and `counters.successful_update`, adds two
+  new public symbols, and widens `make_stateful_loss_scaled_master_update_step` from a 6-input / 7-output positional
+  tuple to 7-input / 8-output, breaking callers passing positional batch `*args`.
+- **Reason for Rejection**: Reusing `TrainState.accumulation` avoids duplicate public state types, preserves unpacked
+  6-input / 7-output step arity, and fails fast only when `accumulation.steps > 1` is combined with
+  `state_policy="optimizer_step_aggregate"`, directing callers to `make_train_step`.
 
 ### Alternative G: Stateful Nagel et al. (ICML 2022) Iterative Weight Freezing or CEWT Empirical Distribution Sorting
 
@@ -832,7 +831,7 @@ failure, overflow in merged state, genuine gradient overflow and restart. This e
   delivered in companion Spec `02`
   ([02-qat-recipes-cautious-adamw-and-dynamic-projection.md](02-qat-recipes-cautious-adamw-and-dynamic-projection.md)).
 
-### Alternative H: Importing `lignax` Directly Inside Base `auxinax.optim` and `auxinax.finetune`
+### Alternative H: Importing `lignax` Directly Inside Base `auxinax.optim` and `auxinax.training`
 
 - **Pros**: Allows direct `isinstance(node, lignax.FakeQuantized)` and `lignax.roles(params)` checks without duck typing
   or passive `sys.modules` lookups.
@@ -862,7 +861,7 @@ failure, overflow in merged state, genuine gradient overflow and restart. This e
   third-party wrappers using different attribute names (e.g., `.data` + `.scale`) must provide explicit
   `weight_dimension_numbers` or `convolution_spec`. Single-optimizer preconditioners (`soap`, `shampoo`, `kron`,
   `adafactor`) precondition all leaves passed to them unless partitioned via `optax.multi_transform` or
-  `auxinax.finetune`.
+  `auxinax.training`.
 - **Non-serializable `project_params_fn` closures:** Recording `"has_project_params_fn": bool` in `bundle.manifest()`
   catches omitting `project_params_fn` on strict restore, but callers remain responsible for passing an equivalent
   projection function on resume.
@@ -889,7 +888,7 @@ ______________________________________________________________________
   use `jnp.where` with zero `while_loop` graph splits (`_run_if` remains limited to existing `LossBundle` / Flora
   accumulation boundaries).
 - **Import Firewall & Minimal Runtime Surface:** Fresh-process `import auxinax` with `lignax`, `equinox`, and `meristax`
-  installed leaves `"lignax"`, `"equinox"`, `"meristax"`, `"auxinax.finetune"`, and `"auxinax.integrations"` absent from
+  installed leaves `"lignax"`, `"equinox"`, `"meristax"`, `"auxinax.training"`, and `"auxinax.integrations"` absent from
   `sys.modules`. All code and `ty` annotations pass across both `test-minimum` (`jax==0.11.2`, `optax==0.2.8`) and
   current CI resolutions.
 - **Multi-Device Sharding & Checkpoint Integrity:** `FreezeGroupsState`, `averaging_mask`-partitioned
@@ -911,7 +910,7 @@ ______________________________________________________________________
 
 - [src/auxinax/EGM.md](../../src/auxinax/EGM.md), [src/auxinax/optim/EGM.md](../../src/auxinax/optim/EGM.md),
   [src/auxinax/schedules/EGM.md](../../src/auxinax/schedules/EGM.md), and
-  [src/auxinax/finetune/EGM.md](../../src/auxinax/finetune/EGM.md) — Package contracts and verification suites.
+  [src/auxinax/training/EGM.md](../../src/auxinax/training/EGM.md) — Package contracts and verification suites.
 - [stability policy](../reference/stability.md) and [checkpoint compatibility](../reference/compatibility.md) — Auxinax
   `3.x` public API surface, checkpoint contract, and supported runtime matrix.
 - Upstream Lignax core design (`lignax` `docs/designs/01-core-spine.md`) — `FakeQuantized`, `LearnedQuantizer`,

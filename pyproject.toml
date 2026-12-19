@@ -1,7 +1,7 @@
 [project]
 name = "auxinax"
 version = "3.0.0"
-description = "Optax-compatible research optimizers, schedules and plan-aware fine-tuning for JAX."
+description = "Optax-compatible research optimizers, schedules and plan-aware training for JAX."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
@@ -17,7 +17,7 @@ keywords = [
     "deep-learning",
     "second-order-optimization",
     "preconditioning",
-    "fine-tuning",
+    "training",
     "lora",
     "muon",
     "mixed-precision"
@@ -73,8 +73,8 @@ dev = [
 ]
 
 [tool.ruff]
-# Benchmark helpers (`_common`) are imported as top-level modules from benchmarks/finetuning/.
-src = [".", "src", "benchmarks/finetuning"]
+# Benchmark helpers (`_common`) are imported as top-level modules from benchmarks/training/.
+src = [".", "src", "benchmarks/training"]
 
 [tool.ruff.lint]
 extend-select = ["I"]

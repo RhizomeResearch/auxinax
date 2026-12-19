@@ -136,11 +136,11 @@ On NVIDIA GPUs with compute capability 8.0 or later, the symmetric kernel schedu
 accumulates in FP32 and writes both halves. It is eligible when both dimensions of the selected matrix are at least 256.
 Global multi-device meshes use partitionable XLA contractions. With explicit mesh axes, run init and update inside
 `with jax.set_mesh(mesh)`. Independent matrices in a manual `jax.shard_map` can use the triangular kernel per device.
-The same controls are available on `axft.Dion3Config`. The Pallas Triton backend is
+The same controls are available on `axt.Dion3Config`. The Pallas Triton backend is
 [deprecated](https://docs.jax.dev/en/latest/pallas/CHANGELOG.html). Installations without
 `jax.experimental.pallas.triton` use dense XLA contractions. Set `use_symmetric_kernels=False` to select this path
 explicitly. Compare the [Dion3 paper, sections 4–6](https://arxiv.org/html/2608.11612v1) with the
-[H100 timing and memory measurements](../../benchmarks/finetuning/README.md#dion3-fractional-updates-and-gram-newtonschulz).
+[H100 timing and memory measurements](../../benchmarks/training/README.md#dion3-fractional-updates-and-gram-newtonschulz).
 
 ### Sharded and replicated training
 
@@ -160,8 +160,8 @@ arguments control [multi-device training](../how-to/distributed.md).
 
 Each variant retains one dense FP32 buffer per matrix. The savings come from the reduced orthogonalization work and, for
 `ax.dion` on replicated weights, a smaller communication payload. The original standard Newton–Schulz
-[two-L40S benchmark](../../benchmarks/finetuning/README.md#two-l40s-gpus) used one replicated 512-by-512 matrix, rank
-and selection fraction 1/8 and a shared learning rate on a quadratic.
+[two-L40S benchmark](../../benchmarks/training/README.md#two-l40s-gpus) used one replicated 512-by-512 matrix, rank and
+selection fraction 1/8 and a shared learning rate on a quadratic.
 
 | Method      | Persistent optimizer KiB per replica | XLA temporary KiB | All-reduce operands per step |
 | ----------- | -----------------------------------: | ----------------: | ---------------------------- |
@@ -246,7 +246,7 @@ The basis grows as the projected side grows. Compare total bytes for the chosen 
 For experiments with basis changes, set `state_on_basis_refresh="reset"` to clear projected moments and restart their
 Adam bias correction at each refresh. The learning-rate schedule and dense fallback keep their global clocks. With
 `"transport"`, the first moment passes through the overlap between bases. The second moment uses squared overlaps, a
-diagonal approximation that drops correlations between coordinates. The fine-tuning manifest marks both policies as
+diagonal approximation that drops correlations between coordinates. The training manifest marks both policies as
 experimental and records the reset rule as update equation version 3. Sign canonicalization cannot make the basis of a
 repeated singular value unique.
 
@@ -299,12 +299,11 @@ refresh steps as well as ordinary steps. Between refreshes GaLore confines its a
 APOLLO scales the raw gradient and avoids an SVD. See [Memory](../how-to/memory.md) for whole-plan estimates and
 measurement.
 
-## On a fine-tuning plan
+## On a training plan
 
-`axft.DionConfig`, `axft.Dion2Config`, `axft.Dion3Config`, `axft.GaLoreConfig` and `axft.APOLLOConfig` select these
-methods with [`axft.compile_optimizer(plan, method=...)`](../how-to/optimizers.md). Read about the upstream comparison
-traces and intentional differences in
-[Adafactor and the Dion family](../research/profiles.md#adafactor-and-the-dion-family) and
+`axt.DionConfig`, `axt.Dion2Config`, `axt.Dion3Config`, `axt.GaLoreConfig` and `axt.APOLLOConfig` select these methods
+with [`axt.compile_optimizer(plan, method=...)`](../how-to/optimizers.md). Read about the upstream comparison traces and
+intentional differences in [Adafactor and the Dion family](../research/profiles.md#adafactor-and-the-dion-family) and
 [tensor and projected optimizers](../research/profiles.md#tensor-and-projected-optimizers).
 
 ## Related pages

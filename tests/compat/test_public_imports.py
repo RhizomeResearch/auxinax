@@ -1,3 +1,4 @@
+import importlib
 import json
 import subprocess
 import sys
@@ -7,7 +8,7 @@ from typing import Literal, get_args, get_origin
 import pytest
 
 import auxinax
-import auxinax.finetune as axft
+import auxinax.training as axt
 from auxinax import integrations, optim, schedules
 
 V3_PUBLIC_API = json.loads(Path(__file__).with_name("public_api_v3.json").read_text())
@@ -22,16 +23,22 @@ def test_base_import_leaves_optional_modules_unloaded():
         "equinox",
         "lignax",
         "meristax",
-        "auxinax.finetune",
+        "auxinax.training",
         "auxinax.integrations",
     }
     assert not optional.intersection(loaded)
 
 
+def test_retired_finetune_namespace_is_unavailable():
+    with pytest.raises(ModuleNotFoundError) as error:
+        importlib.import_module("auxinax.finetune")
+    assert error.value.name == "auxinax.finetune"
+
+
 def test_lazy_integrations_import_firewall():
     for snippet, forbidden in (
         (
-            "import auxinax.finetune, sys\nprint(*sys.modules, sep='\\n')",
+            "import auxinax.training, sys\nprint(*sys.modules, sep='\\n')",
             {"equinox", "lignax", "meristax", "auxinax.integrations"},
         ),
         (
@@ -40,7 +47,7 @@ def test_lazy_integrations_import_firewall():
                 "equinox",
                 "lignax",
                 "meristax",
-                "auxinax.finetune",
+                "auxinax.training",
                 "auxinax.integrations.lignax",
                 "auxinax.integrations.meristax",
             },
@@ -51,7 +58,7 @@ def test_lazy_integrations_import_firewall():
                 "equinox",
                 "lignax",
                 "meristax",
-                "auxinax.finetune",
+                "auxinax.training",
                 "auxinax.integrations.meristax",
             },
         ),
@@ -78,7 +85,7 @@ def test_public_typing_aliases_preserve_runtime_introspection():
 
 @pytest.mark.parametrize(
     "module",
-    (auxinax, optim, schedules, axft, integrations),
+    (auxinax, optim, schedules, axt, integrations),
     ids=lambda module: module.__name__,
 )
 def test_v3_public_api(module):

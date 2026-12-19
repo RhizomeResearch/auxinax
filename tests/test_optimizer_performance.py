@@ -98,21 +98,21 @@ def test_optimizer_updates_keep_conds_out_of_cuda_graphs(name):
     assert not _conds_outside_loops(graph)
 
 
-def test_finetune_update_paths_keep_conds_out_of_cuda_graphs():
-    import auxinax.finetune as axft
-    from tests.finetune.helpers import tiny_plan
+def test_training_update_paths_keep_conds_out_of_cuda_graphs():
+    import auxinax.training as axt
+    from tests.training.helpers import tiny_plan
 
     plan = tiny_plan()
-    averaged = axft.adamw_from_plan(
+    averaged = axt.adamw_from_plan(
         plan,
         total_steps=10,
-        ema=axft.EMAConfig(enabled=True),
-        swa=axft.SWAConfig(enabled=True, start_step=0),
+        ema=axt.EMAConfig(enabled=True),
+        swa=axt.SWAConfig(enabled=True, start_step=0),
     )
 
     def bundle_loss(params, value):
         loss = sum(jnp.sum((leaf - value) ** 2) for leaf in jax.tree.leaves(params))
-        return axft.LossBundle(
+        return axt.LossBundle(
             loss_sum=loss,
             normalizer=jnp.asarray(1.0),
             metrics_sums={},
@@ -120,11 +120,11 @@ def test_finetune_update_paths_keep_conds_out_of_cuda_graphs():
             new_model_state=None,
         )
 
-    accumulation = axft.AccumulationConfig(steps=2)
-    accumulate = axft.make_accumulating_loss_bundle_update_step(
+    accumulation = axt.AccumulationConfig(steps=2)
+    accumulate = axt.make_accumulating_loss_bundle_update_step(
         bundle_loss, averaged, accumulation=accumulation
     )
-    controller = axft.make_adalora_controller({"a": 4, "b": 4}, total_steps=10)
+    controller = axt.make_adalora_controller({"a": 4, "b": 4}, total_steps=10)
     params = plan.trainable
 
     graphs = [
@@ -132,7 +132,7 @@ def test_finetune_update_paths_keep_conds_out_of_cuda_graphs():
         jax.make_jaxpr(accumulate)(
             params,
             averaged.init(params),
-            axft.init_accumulation_state(params, accumulation),
+            axt.init_accumulation_state(params, accumulation),
             jnp.asarray(0.5),
         ),
         jax.make_jaxpr(controller.update)(controller.init(), jnp.ones((2, 4))),
@@ -143,8 +143,8 @@ def test_finetune_update_paths_keep_conds_out_of_cuda_graphs():
 
 
 def test_quant_routing_projection_and_leaf_aggregator_keep_cuda_graphs_unsplit():
-    import auxinax.finetune as axft
-    from tests.finetune.helpers import TinyGroup, TinyPlan
+    import auxinax.training as axt
+    from tests.training.helpers import TinyGroup, TinyPlan
 
     plan = TinyPlan(
         trainable={
@@ -161,20 +161,20 @@ def test_quant_routing_projection_and_leaf_aggregator_keep_cuda_graphs_unsplit()
     )
     project = lambda p: jax.tree.map(lambda x: jnp.clip(x, -1.0, 1.0), p)
 
-    frozen_bundle = axft.compile_optimizer(
+    frozen_bundle = axt.compile_optimizer(
         plan,
-        schedule=axft.ScheduleConfig(kind="constant", total_steps=6),
-        group_rules=(axft.GroupRule(tag="quant.scale", freeze_after_steps=2),),
+        schedule=axt.ScheduleConfig(kind="constant", total_steps=6),
+        group_rules=(axt.GroupRule(tag="quant.scale", freeze_after_steps=2),),
         project_params_fn=project,
     )
-    sf_bundle = axft.compile_optimizer(
+    sf_bundle = axt.compile_optimizer(
         plan,
-        method=axft.ScheduleFreeConfig(),
-        schedule=axft.ScheduleConfig(kind="constant", total_steps=6),
-        group_rules=(axft.GroupRule(tag="quant.scale", freeze_after_steps=2),),
+        method=axt.ScheduleFreeConfig(),
+        schedule=axt.ScheduleConfig(kind="constant", total_steps=6),
+        group_rules=(axt.GroupRule(tag="quant.scale", freeze_after_steps=2),),
         project_params_fn=project,
     )
-    agg = axft.make_leaf_state_aggregator(
+    agg = axt.make_leaf_state_aggregator(
         default="latest",
         rules={"amax": "window_max", "running": ("ema", 0.9)},
     )
@@ -187,7 +187,7 @@ def test_quant_routing_projection_and_leaf_aggregator_keep_cuda_graphs_unsplit()
             "running": model_state["running"] + 0.1,
         }
 
-    step_single = axft.make_finetune_update_step(
+    step_single = axt.make_train_step(
         stateful_loss,
         frozen_bundle,
         state_policy="optimizer_step_aggregate",
@@ -197,9 +197,7 @@ def test_quant_routing_projection_and_leaf_aggregator_keep_cuda_graphs_unsplit()
     )
     params = plan.trainable
     model_state = {"amax": jnp.asarray(1.0), "running": jnp.asarray(0.5)}
-    step_state = axft.init_finetune_step_state(
-        frozen_bundle, params, model_state=model_state
-    )
+    step_state = axt.init_train_state(frozen_bundle, params, model_state=model_state)
 
     def _has_while(jaxpr):
         for eqn in jaxpr.eqns:
@@ -225,14 +223,14 @@ def test_quant_routing_projection_and_leaf_aggregator_keep_cuda_graphs_unsplit()
         assert not _has_while(graph.jaxpr)
 
     # Multi-microbatch window aggregation also keeps zero top-level conds.
-    acc_bundle = axft.compile_optimizer(
+    acc_bundle = axt.compile_optimizer(
         plan,
-        schedule=axft.ScheduleConfig(kind="constant", total_steps=6),
-        accumulation=axft.AccumulationConfig(steps=2),
-        group_rules=(axft.GroupRule(tag="quant.scale", freeze_after_steps=2),),
+        schedule=axt.ScheduleConfig(kind="constant", total_steps=6),
+        accumulation=axt.AccumulationConfig(steps=2),
+        group_rules=(axt.GroupRule(tag="quant.scale", freeze_after_steps=2),),
         project_params_fn=project,
     )
-    step_acc = axft.make_finetune_update_step(
+    step_acc = axt.make_train_step(
         stateful_loss,
         acc_bundle,
         state_policy="optimizer_step_aggregate",
@@ -240,9 +238,7 @@ def test_quant_routing_projection_and_leaf_aggregator_keep_cuda_graphs_unsplit()
         pass_quantization_key=True,
         freeze_model_state_after_steps=3,
     )
-    acc_step_state = axft.init_finetune_step_state(
-        acc_bundle, params, model_state=model_state
-    )
+    acc_step_state = axt.init_train_state(acc_bundle, params, model_state=model_state)
     acc_graph = jax.make_jaxpr(step_acc)(params, acc_step_state, plan.frozen)
     assert not _conds_outside_loops(acc_graph.jaxpr)
 
@@ -251,43 +247,41 @@ def test_quant_routing_projection_and_leaf_aggregator_keep_cuda_graphs_unsplit()
     dyn_frozen = {"w": None, "scale": None}
     dyn_project = lambda p, f: jax.tree.map(lambda x: jnp.clip(x, -1.0, 1.0), p)
     for cfg_kwargs in (
-        {"recipe": axft.qat_adamw(total_steps=6, caution=True)},
+        {"recipe": axt.qat_adamw(total_steps=6, caution=True)},
         {
-            "method": axft.ScheduleFreeConfig(),
-            "ema": axft.EMAConfig(enabled=True, decay=0.9),
-            "swa": axft.SWAConfig(enabled=True, start_step=0),
+            "method": axt.ScheduleFreeConfig(),
+            "ema": axt.EMAConfig(enabled=True, decay=0.9),
+            "swa": axt.SWAConfig(enabled=True, start_step=0),
         },
-        {"accumulation": axft.AccumulationConfig(steps=2)},
+        {"accumulation": axt.AccumulationConfig(steps=2)},
     ):
-        dyn_bundle = axft.compile_optimizer(
+        dyn_bundle = axt.compile_optimizer(
             plan,
-            schedule=axft.ScheduleConfig(kind="constant", total_steps=6),
+            schedule=axt.ScheduleConfig(kind="constant", total_steps=6),
             project_params_fn=dyn_project,
             project_params_takes_frozen=True,
             **cfg_kwargs,
         )
-        dyn_step = axft.make_finetune_update_step(
+        dyn_step = axt.make_train_step(
             stateful_loss, dyn_bundle, pass_quantization_key=True
         )
-        dyn_ss = axft.init_finetune_step_state(
-            dyn_bundle, params, model_state=model_state
-        )
+        dyn_ss = axt.init_train_state(dyn_bundle, params, model_state=model_state)
         dyn_graph = jax.make_jaxpr(dyn_step)(params, dyn_ss, dyn_frozen)
         assert not _conds_outside_loops(dyn_graph.jaxpr)
 
-    sam_bundle = axft.compile_optimizer(
+    sam_bundle = axt.compile_optimizer(
         plan,
-        recipe=axft.qat_adamw(total_steps=6, caution=True),
+        recipe=axt.qat_adamw(total_steps=6, caution=True),
         project_params_fn=dyn_project,
         project_params_takes_frozen=True,
     )
-    sam_step = axft.make_finetune_sam_step(
+    sam_step = axt.make_sam_train_step(
         plan=plan,
         base_optimizer=sam_bundle,
         loss_fn=stateful_loss,
         pass_quantization_key=True,
     )
-    sam_ss = axft.init_finetune_step_state(sam_bundle, params, model_state=model_state)
+    sam_ss = axt.init_train_state(sam_bundle, params, model_state=model_state)
     sam_graph = jax.make_jaxpr(sam_step)(params, sam_ss, dyn_frozen)
     assert not _conds_outside_loops(sam_graph.jaxpr)
 
@@ -707,25 +701,25 @@ def _count_primitive(jaxpr, primitive: str) -> int:
     [
         (
             "master_free_sr_bf16",
-            lambda axft: (
-                axft.bf16_master_free_precision(),
-                axft.StateQuantizationConfig(enabled=False),
+            lambda axt: (
+                axt.bf16_master_free_precision(),
+                axt.StateQuantizationConfig(enabled=False),
             ),
         ),
         (
             "split_sr_companded",
-            lambda axft: (
-                axft.bf16_split_master_precision(stochastic_rounding=True),
-                axft.StateQuantizationConfig(
+            lambda axt: (
+                axt.bf16_split_master_precision(stochastic_rounding=True),
+                axt.StateQuantizationConfig(
                     enabled=True, codec=CompandedCodec(min_size=128)
                 ),
             ),
         ),
         (
             "split_sr_split_sr",
-            lambda axft: (
-                axft.bf16_split_master_precision(stochastic_rounding=True),
-                axft.StateQuantizationConfig(
+            lambda axt: (
+                axt.bf16_split_master_precision(stochastic_rounding=True),
+                axt.StateQuantizationConfig(
                     enabled=True,
                     codec=SplitCodec(stochastic_rounding=True, min_size=128),
                 ),
@@ -733,9 +727,9 @@ def _count_primitive(jaxpr, primitive: str) -> int:
         ),
         (
             "split_sr_bw8_dyn_sr",
-            lambda axft: (
-                axft.bf16_split_master_precision(stochastic_rounding=True),
-                axft.StateQuantizationConfig(
+            lambda axt: (
+                axt.bf16_split_master_precision(stochastic_rounding=True),
+                axt.StateQuantizationConfig(
                     enabled=True,
                     codec=Blockwise8Codec(
                         block_size=128,
@@ -758,8 +752,8 @@ def test_repeated_block_step_jaxpr_caches_leaf_codec_and_rounding_kernels(
     mode, build_cfg
 ):
     del mode
-    import auxinax.finetune as axft
-    from tests.finetune.helpers import TinyGroup, TinyPlan
+    import auxinax.training as axt
+    from tests.training.helpers import TinyGroup, TinyPlan
 
     def _trace_blocks(n_blocks: int):
         trainable = {
@@ -796,10 +790,10 @@ def test_repeated_block_step_jaxpr_caches_leaf_codec_and_rounding_kernels(
                 ),
             },
         )
-        precision, state_quantization = build_cfg(axft)
-        bundle = axft.compile_optimizer(
+        precision, state_quantization = build_cfg(axt)
+        bundle = axt.compile_optimizer(
             plan,
-            schedule=axft.ScheduleConfig(kind="constant", total_steps=10),
+            schedule=axt.ScheduleConfig(kind="constant", total_steps=10),
             precision=precision,
             state_quantization=state_quantization,
         )
@@ -812,8 +806,8 @@ def test_repeated_block_step_jaxpr_caches_leaf_codec_and_rounding_kernels(
             )
             return loss, None
 
-        step = axft.make_finetune_update_step(loss_fn, bundle)
-        step_state = axft.init_finetune_step_state(bundle, plan.trainable)
+        step = axt.make_train_step(loss_fn, bundle)
+        step_state = axt.init_train_state(bundle, plan.trainable)
         return jax.make_jaxpr(step)(plan.trainable, step_state, plan.frozen).jaxpr
 
     jaxpr_4 = _trace_blocks(4)

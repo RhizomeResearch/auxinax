@@ -3,8 +3,7 @@
 A learning-rate schedule is a function from the update count to a learning rate. Auxinax builds four kinds, all plain
 `optax.Schedule` functions that you pass as `learning_rate=` to any Auxinax or Optax optimizer. It also provides
 [Schedule-Free optimizers](#schedule-free-optimizers), which average iterates instead of relying on a tuned decay. This
-page covers the core API; fine-tuning plans configure the same schedules through
-[`axft.ScheduleConfig`](configuration.md).
+page covers the core API; training plans configure the same schedules through [`axt.ScheduleConfig`](configuration.md).
 
 ## Use a schedule
 
@@ -425,9 +424,8 @@ has the citations.
 
 ## Related pages
 
-- [Fine-tuning optimizers](optimizers.md): `axft.ScheduleFreeConfig` applies Schedule-Free AdamW to the groups of a
-  plan.
-- [Fine-tuning configuration](configuration.md): `axft.ScheduleConfig` wraps these schedules per plan, with schedule
-  clocks and `steps_per_interval`.
+- [Training optimizers](optimizers.md): `axt.ScheduleFreeConfig` applies Schedule-Free AdamW to the groups of a plan.
+- [Training configuration](configuration.md): `axt.ScheduleConfig` wraps these schedules per plan, with schedule clocks
+  and `steps_per_interval`.
 - [Choosing an optimizer](../concepts/optimizer-routing.md) and [getting started](../getting-started.md).
 - [`examples/schedule_free_eval.py`](../../examples/schedule_free_eval.py): a minimal Schedule-Free script.

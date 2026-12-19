@@ -1,11 +1,11 @@
 # AGENTS.md
 
-Repository-specific reference for `auxinax` (Python 3.12+ JAX/Optax optimizers, schedules, and fine-tuning utilities).
+Repository-specific reference for `auxinax` (Python 3.12+ JAX/Optax optimizers, schedules, and training utilities).
 
 ## Blueprints, Specs, And Docs
 
 - **Codebase map & invariants:** Read [src/auxinax/EGM.md](src/auxinax/EGM.md) (and [src/EGM.md](src/EGM.md)) for
-  package topology (`optim`, `schedules`, `finetune`, `integrations`), global invariants, and links to every
+  package topology (`optim`, `schedules`, `training`, `integrations`), global invariants, and links to every
   per-directory `EGM.md`. Read the target directory's `EGM.md` (including its `## Verification` command) before
   modifying code in it.
 - **Public stability & release gates:** See [docs/reference/stability.md](docs/reference/stability.md) for the 3.x
@@ -27,12 +27,15 @@ Repository-specific reference for `auxinax` (Python 3.12+ JAX/Optax optimizers, 
 ## Cross-Cutting Code Conventions
 
 - **Base import firewall & public API snapshot:** Base `import auxinax` depends only on `jax` and `optax`—never pull
-  `equinox`, `meristax`, `auxinax.finetune`, or `auxinax.integrations` into the base import path. To detect eager
+  `equinox`, `meristax`, `auxinax.training`, or `auxinax.integrations` into the base import path. To detect eager
   optional imports, inspect `sys.modules` immediately after `import auxinax` in a fresh process with the extras
   installed. Intentional `__all__` changes across public packages
   ([docs/reference/stability.md](docs/reference/stability.md)) must update `tests/compat/public_api_v3.json`. Keep the
   released 2.x snapshot for historical comparisons. Keep `version` in `pyproject.toml` and `src/auxinax/__init__.py`
   identical (CI asserts equality).
+- Use `auxinax.training` (`axt`) and `meristax.training` (`mxt`) for plans. Keep the specialized full and partial
+  fine-tuning recipes and Meristax bundle APIs distinct. Format identifiers and registered PyTree type paths affect
+  checkpoint compatibility. Exercise both logical and array restore tests when moving symbols.
 - **Optax PyTree, sharding, precision, and `apply_updates`:** Keep `init`/`update` pure over JAX PyTrees (`None` and
   `optax.MaskedNode` preserved, static args validated at construction, input shardings preserved via helpers in
   `src/auxinax/utils.py` and `src/auxinax/optim/_matrix_runtime.py`). Run sensitive reductions, norms, moments, bias
@@ -58,7 +61,7 @@ Use `uv` (or `devenv shell -- <cmd>` on NixOS) from the repository root:
 uv run pytest tests/path/to/test_file.py -q                                 # focused test
 uv run pytest                                                               # full suite
 XLA_FLAGS=--xla_force_host_platform_device_count=4 uv run pytest \
-    tests/test_multidevice_cpu.py tests/finetune/test_array_storage.py      # 4-device sharding & checkpoint suite
+    tests/test_multidevice_cpu.py tests/training/test_array_storage.py      # 4-device sharding & checkpoint suite
 uv run --no-project --isolated --with-editable . python -c "import auxinax" # minimal base-dependency import check
 uv run ruff check . && uv run ruff format --check . && uv run ty check      # lint, format, type check
 uv run mdformat --check --wrap 120 ./*.md benchmarks docs examples src tests

@@ -1,9 +1,9 @@
-# Low-Precision Fine-Tuning
+# Low-precision training
 
 Training with BF16 or FP16 parameters halves the memory of the model, but a low-precision weight cannot absorb an update
-much smaller than its own spacing: with round-to-nearest the update is lost. `axft.PrecisionConfig` decides where
-updates accumulate so that they are not. This page covers the three presets, the step that honors them, loss scaling for
-FP16, and how to diagnose a run that stalls. For stochastic rounding outside a fine-tuning plan, see
+much smaller than its own spacing: with round-to-nearest the update is lost. `axt.PrecisionConfig` decides where updates
+accumulate so that they are not. This page covers the three presets, the step that honors them, loss scaling for FP16,
+and how to diagnose a run that stalls. For stochastic rounding outside a training plan, see
 [low precision](../concepts/low-precision.md).
 
 ## BF16 parameters with float32 masters
@@ -20,8 +20,8 @@ import jax.numpy as jnp
 import jax.random as jr
 import optax
 
-import auxinax.finetune as axft
-import meristax.finetune as mxft
+import auxinax.training as axt
+import meristax.training as mxt
 import meristax.vision.models as mxvm
 
 model = mxvm.VisionTransformer(
@@ -45,9 +45,9 @@ def to_bf16(tree):
     )
 
 
-spec = mxft.TrainableSpec(mode="full")
-fp32_plan = mxft.prepare_finetune(model, trainable=spec)
-plan = mxft.prepare_finetune(to_bf16(model), trainable=spec)
+spec = mxt.TrainableSpec(mode="full")
+fp32_plan = mxt.prepare_training(model, trainable=spec)
+plan = mxt.prepare_training(to_bf16(model), trainable=spec)
 
 
 def loss_fn(model, model_state, key, images, labels):
@@ -66,8 +66,8 @@ def train(optim, steps=20):
         if optim.report.precision.master_params
         else {}
     )
-    state = axft.init_finetune_step_state(optim, plan.trainable, rng_seed=0, **masters)
-    step = eqx.filter_jit(axft.make_finetune_update_step(loss_fn, optim))
+    state = axt.init_train_state(optim, plan.trainable, rng_seed=0, **masters)
+    step = eqx.filter_jit(axt.make_train_step(loss_fn, optim))
     trainable, losses = plan.trainable, []
     for _ in range(steps):
         trainable, state, info = step(trainable, state, plan.frozen, images, labels)
@@ -75,8 +75,8 @@ def train(optim, steps=20):
     return trainable, state, losses
 
 
-optim = axft.adamw_from_plan(
-    plan, total_steps=20, base_lr=3e-3, precision=axft.bf16_mixed_precision()
+optim = axt.adamw_from_plan(
+    plan, total_steps=20, base_lr=3e-3, precision=axt.bf16_mixed_precision()
 )
 print(optim.report.precision)
 
@@ -92,13 +92,13 @@ assert losses[-1] < losses[0]
 master_mixed_precision: params=bfloat16 masters=float32 cast_back=nearest moments=float32 loss_scale=none
 ```
 
-`make_finetune_update_step` is the step to use with any precision policy. It carries the masters, loss scale, RNG
-streams and counters in one `axft.FineTuneStepState`, and its loss function takes and returns the model state and a
-forward key: `loss_fn(model, model_state, key, *args) -> (loss, new_model_state)`. [Training steps](training-steps.md)
-describes it in full.
+`make_train_step` is the step to use with any precision policy. It carries the masters, loss scale, RNG streams and
+counters in one `axt.TrainState`, and its loss function takes and returns the model state and a forward key:
+`loss_fn(model, model_state, key, *args) -> (loss, new_model_state)`. [Training steps](training-steps.md) describes it
+in full.
 
 Every compiled bundle resolves the policy against the plan and reports the result in `optim.report.precision` (an
-`axft.PrecisionReport`), which the manifest records as `resolved_precision`. Read it before training: it names the mode
+`axt.PrecisionReport`), which the manifest records as `resolved_precision`. Read it before training: it names the mode
 you actually got.
 
 ## Switch to master-free stochastic rounding
@@ -107,8 +107,8 @@ When the four bytes per parameter of the masters matter, drop them and round eac
 only change is the preset:
 
 ```python docs-test:requires=meristax,equinox
-master_free = axft.adamw_from_plan(
-    plan, total_steps=20, base_lr=3e-3, precision=axft.bf16_master_free_precision()
+master_free = axt.adamw_from_plan(
+    plan, total_steps=20, base_lr=3e-3, precision=axt.bf16_master_free_precision()
 )
 print(master_free.report.precision)
 
@@ -124,15 +124,15 @@ master_free_stochastic: params=bfloat16 masters=none parameter_rounding=stochast
 ```
 
 The rounding keys come from a checkpointed RNG stream in the step state that advances only with applied updates, so a
-resumed run continues exactly. `axft.fp16_mixed_precision()` is the third preset: FP16 parameters with float32 masters
+resumed run continues exactly. `axt.fp16_mixed_precision()` is the third preset: FP16 parameters with float32 masters
 and dynamic [loss scaling](#loss-scaling).
 
 ## BF16 parameters with 24-bit split masters and companded moments
 
-Use `axft.bf16_split_master_precision()` to keep updates smaller than one BF16 spacing while storing three bytes per
+Use `axt.bf16_split_master_precision()` to keep updates smaller than one BF16 spacing while storing three bytes per
 parameter. During training, the forward pass reads BF16. The optimizer reconstructs each weight in FP32 using a one-byte
-signed residual from `FineTuneStepState.master_params`. FP32 and wider leaves have no residual. The 24 bits describe
-storage. The residual is quantized, so an arbitrary FP32 weight can change on an encode/decode round trip.
+signed residual from `TrainState.master_params`. FP32 and wider leaves have no residual. The 24 bits describe storage.
+The residual is quantized, so an arbitrary FP32 weight can change on an encode/decode round trip.
 
 At ordinary magnitudes, one residual code spans about `1/254` of a BF16 spacing. Nearest rounding loses updates below
 half a code. For a long low-learning-rate tail, consider `stochastic_rounding=True` and checkpoint the RNG state. Use
@@ -140,7 +140,7 @@ full masters when you need the exact FP32 value between steps. A zero update pre
 group freeze. A projection supplied to the optimizer still applies to every accepted candidate and may change an
 otherwise frozen coordinate.
 
-With `axft.StateQuantizationConfig(enabled=True, codec="companded")`, each eligible AdamW moment costs roughly 1.0625
+With `axt.StateQuantizationConfig(enabled=True, codec="companded")`, each eligible AdamW moment costs roughly 1.0625
 bytes per element. A fully eligible BF16 parameter and its two moments then occupy **5.125 bytes** versus 14 with
 separate FP32 masters and FP32 moments. Budget separately for ineligible leaves, scales on partial blocks, counters,
 averages and transient buffers.
@@ -149,28 +149,28 @@ averages and transient buffers.
 import auxinax as ax
 
 # Preserve the information in the initial FP32 weights up to residual rounding.
-split_visible, split_residuals = axft.split_bf16_params(
+split_visible, split_residuals = axt.split_bf16_params(
     fp32_plan.trainable, template=plan.trainable
 )
-split_optim = axft.adamw_from_plan(
+split_optim = axt.adamw_from_plan(
     plan,
     total_steps=20,
     base_lr=3e-3,
-    precision=axft.bf16_split_master_precision(stochastic_rounding=False),
-    state_quantization=axft.StateQuantizationConfig(
+    precision=axt.bf16_split_master_precision(stochastic_rounding=False),
+    state_quantization=axt.StateQuantizationConfig(
         enabled=True,
         codec=ax.CompandedCodec(group_size=32, min_size=256),
     ),
 )
 print(split_optim.report.precision)
 
-split_state = axft.init_finetune_step_state(
+split_state = axt.init_train_state(
     split_optim,
     split_visible,
     master_params=split_residuals,
     rng_seed=0,
 )
-split_step = eqx.filter_jit(axft.make_finetune_update_step(loss_fn, split_optim))
+split_step = eqx.filter_jit(axt.make_train_step(loss_fn, split_optim))
 trainable_s = split_visible
 split_losses = []
 for _ in range(20):
@@ -180,8 +180,8 @@ for _ in range(20):
     split_losses.append(float(info_s.value))
 
 # Reconstruct 24-bit weights for export/eval and inspect codec + split residual health.
-weights_24 = axft.reconstruct_split_params(trainable_s, split_state.master_params)
-health = axft.codec_state_health(
+weights_24 = axt.reconstruct_split_params(trainable_s, split_state.master_params)
+health = axt.codec_state_health(
     split_state.optimizer_state, master_residuals=split_state.master_params
 )
 print(
@@ -253,8 +253,8 @@ assert bool(info_s.update_applied)
 With Hugging Face `datasets`, use `with_transform` on a batch of decoded RGB records. Stack the image arrays before
 normalization. In Grain, use a seeded `IndexSampler`, apply a per-example map transform, then batch records with
 `drop_remainder=True`. Keep the sampler position alongside your checkpoint. The
-[benchmark notes](../../benchmarks/finetuning/README.md#cifar-10-convolution-comparisons) describe the local CIFAR-10
-and Fashion-MNIST setup.
+[benchmark notes](../../benchmarks/training/README.md#cifar-10-convolution-comparisons) describe the local CIFAR-10 and
+Fashion-MNIST setup.
 
 ## Modes
 
@@ -288,22 +288,20 @@ element if the training step materializes it separately.
 
 ## Steps that honor the policy
 
-Use the composite steps, which carry masters, loss scale, RNG streams, and counters in one `FineTuneStepState` PyTree
-and therefore run under `jax.jit` and `jax.lax.scan`. Auxinax never casts the model: partition the float32 model as
+Use the composite steps, which carry masters, loss scale, RNG streams, and counters in one `TrainState` PyTree and
+therefore run under `jax.jit` and `jax.lax.scan`. Auxinax never casts the model: partition the float32 model as
 `fp32_plan`, then its BF16 copy as `plan`. Compile the bundle on `plan`, because `master_params="auto"` resolves against
 the dtypes of the plan it compiles, and pass the float32 partition as the masters:
 
 ```python docs-test:requires=meristax,equinox
-optim = axft.adamw_from_plan(
-    plan, total_steps=20, precision=axft.bf16_mixed_precision()
-)
-state = axft.init_finetune_step_state(
+optim = axt.adamw_from_plan(plan, total_steps=20, precision=axt.bf16_mixed_precision())
+state = axt.init_train_state(
     optim,
     plan.trainable,
     master_params=fp32_plan.trainable,  # The original float32 weights, before the cast.
     rng_seed=0,
 )
-step = eqx.filter_jit(axft.make_finetune_update_step(loss_fn, optim))
+step = eqx.filter_jit(axt.make_train_step(loss_fn, optim))
 trainable, state, info = step(plan.trainable, state, plan.frozen, images, labels)
 print(bool(info.update_applied), bool(info.grads_finite))
 ```
@@ -316,8 +314,8 @@ them.
 
 | Helper                                                                           | Masters | Loss scaling | Stochastic parameter rounding | Notes                                                 |
 | -------------------------------------------------------------------------------- | ------- | ------------ | ----------------------------- | ----------------------------------------------------- |
-| `make_finetune_update_step`                                                      | Yes     | Yes          | Yes                           | Supports gradient accumulation                        |
-| `make_finetune_sam_step`                                                         | Yes     | Yes          | Yes                           | Requires `accumulation_steps=1`                       |
+| `make_train_step`                                                                | Yes     | Yes          | Yes                           | Supports gradient accumulation                        |
+| `make_sam_train_step`                                                            | Yes     | Yes          | Yes                           | Requires `accumulation_steps=1`                       |
 | `make_stateful_loss_scaled_master_update_step`                                   | Yes     | Yes          | Yes                           | Separate state arguments                              |
 | `make_loss_scaled_master_update_step`                                            | Yes     | Yes          | Rejected: carries no RNG      | Pure-loss variant                                     |
 | `make_master_update_step`, `make_plan_master_update_step`                        | Yes     | No           | Rejected: carries no RNG      | Uses the configured finite guard                      |
@@ -327,8 +325,8 @@ them.
 The helpers that take masters and loss-scale state as separate arguments return `None` for masters when the policy keeps
 none. When the policy keeps masters or scales the loss, pass those states from the first call: a `None` argument is
 filled in on that call, which changes the argument structure, retraces a jitted step, and no longer matches a checkpoint
-template built before training. `init_finetune_step_state` creates every component up front, so the composite steps keep
-one structure from the start.
+template built before training. `init_train_state` creates every component up front, so the composite steps keep one
+structure from the start.
 
 A rejected parameter update preserves the parameters, masters and optimizer moments. A failed optimizer attempt can
 still advance an attempt-based schedule. A finite microbatch may advance the forward stream before its window closes.
@@ -347,9 +345,9 @@ allows the optimizer to commit, so the scale can still grow on schedule.
 
 ## Gradient accumulation
 
-With `accumulation_steps > 1`, call `make_finetune_update_step` once per microbatch. The optimizer state owns the
-gradients. `FineTuneStepState.accumulation` tracks the position and any pending observer state. A nonfinite loss or
-gradient discards its whole window at the boundary; this relies on the bundle's finite guard, so accumulation requires
+With `accumulation_steps > 1`, call `make_train_step` once per microbatch. The optimizer state owns the gradients.
+`TrainState.accumulation` tracks the position and any pending observer state. A nonfinite loss or gradient discards its
+whole window at the boundary; this relies on the bundle's finite guard, so accumulation requires
 `GradientPolicy(nonfinite="skip")`, the default. Use `info.update_applied` to identify a successful update and
 `counters.successful_update` to count them. `counters.schedule_step` follows the selected clock and `counters.microstep`
 counts calls.
@@ -415,25 +413,25 @@ shorthands for the same fields and must agree with `precision` when both are giv
   zero/floor-clamped scale fractions, all-zero group fraction, and `split_residual_saturation_fraction` (`|r| == 127`)
   when `master_residuals` is supplied.
 
-[`examples/finetuning/low_precision.py`](../../examples/finetuning/low_precision.py) compares the BF16 modes on a small
+[`examples/training/low_precision.py`](../../examples/training/low_precision.py) compares the BF16 modes on a small
 problem and resumes a run from a step-state checkpoint.
 
 ## Troubleshooting
 
-| Symptom                                                                   | Cause and fix                                                                                                                   |
-| ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| BF16 loss plateaus early                                                  | The report says `master_free_nearest`. Keep masters or use `bf16_master_free_precision()`; check `below_half_spacing_fraction`. |
-| `parameter_rounding='stochastic' ... carries no RNG`                      | The helper has no RNG streams. Use `make_finetune_update_step` or another RNG-aware step.                                       |
-| `FineTuneStepState.master_params is None but ... keeps master parameters` | Build the state with `init_finetune_step_state` instead of replacing its masters with `None`.                                   |
-| `the precision policy keeps no master parameters`                         | The policy updates the parameters directly. Pass masters only when `report.precision.master_params` is true.                    |
-| Warning that the checkpoint omits master parameters                       | Use `make_step_state_checkpoint`, pass `master_params`, or set `master_params="never"` for direct loops.                        |
-| `accumulation requires GradientPolicy(nonfinite='skip')`                  | The composite steps discard nonfinite windows through the finite guard.                                                         |
-| `PrecisionConfig.accumulation_dtype must match`                           | Set the accumulation dtype on `AccumulationConfig`, and the same value on `PrecisionConfig`.                                    |
-| FP16 loss scale stays at `min_loss_scale`                                 | Gradients overflow even unscaled. Lower the learning rate, clip gradients, or train in BF16.                                    |
+| Symptom                                                            | Cause and fix                                                                                                                   |
+| ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------- |
+| BF16 loss plateaus early                                           | The report says `master_free_nearest`. Keep masters or use `bf16_master_free_precision()`; check `below_half_spacing_fraction`. |
+| `parameter_rounding='stochastic' ... carries no RNG`               | The helper has no RNG streams. Use `make_train_step` or another RNG-aware step.                                                 |
+| `TrainState.master_params is None but ... keeps master parameters` | Build the state with `init_train_state` instead of replacing its masters with `None`.                                           |
+| `the precision policy keeps no master parameters`                  | The policy updates the parameters directly. Pass masters only when `report.precision.master_params` is true.                    |
+| Warning that the checkpoint omits master parameters                | Use `make_step_state_checkpoint`, pass `master_params`, or set `master_params="never"` for direct loops.                        |
+| `accumulation requires GradientPolicy(nonfinite='skip')`           | The composite steps discard nonfinite windows through the finite guard.                                                         |
+| `PrecisionConfig.accumulation_dtype must match`                    | Set the accumulation dtype on `AccumulationConfig`, and the same value on `PrecisionConfig`.                                    |
+| FP16 loss scale stays at `min_loss_scale`                          | Gradients overflow even unscaled. Lower the learning rate, clip gradients, or train in BF16.                                    |
 
 ## Related pages
 
 - [Low precision](../concepts/low-precision.md): stochastic rounding with the core `ax.apply_updates`, outside a plan.
-- [Training steps](training-steps.md): every step factory and the `FineTuneStepState` fields.
+- [Training steps](training-steps.md): every step factory and the `TrainState` fields.
 - [Memory and diagnostics](memory.md): measuring masters, moments and preconditioners.
 - [Optimizer state and checkpoints](state-and-checkpoints.md#composite-step-state): saving the whole step state.

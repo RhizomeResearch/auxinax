@@ -189,16 +189,16 @@ gradients.
 
 ## Plan-level controls
 
-A compiled fine-tuning optimizer clips and guards the whole trainable tree, so its axes are set once, on
-`axft.GradientPolicy(axis_name=..., partition_axis_names=..., replicated_axis_names=...)`. The fields resolve as above
+A compiled training optimizer clips and guards the whole trainable tree, so its axes are set once, on
+`axt.GradientPolicy(axis_name=..., partition_axis_names=..., replicated_axis_names=...)`. The fields resolve as above
 for global-norm clipping, the finite-update guard and
 [stochastic parameter rounding](precision.md#distributed-training). A nonfinite value on one shard rejects the update
 across its partition axes. Each parameter shard draws independent rounding noise. Replicas share the draw. Declare
 replica axes even if you have already averaged their gradients. Group optimizers that take an `axis_name` also receive
-that argument. `axft.SAMConfig` and `axft.ASAMConfig` carry the same three fields for the perturbation norm
+that argument. `axt.SAMConfig` and `axt.ASAMConfig` carry the same three fields for the perturbation norm
 ([SAM](sam.md)).
 
-`axft.ShardingPolicy` describes the mesh to the compiler. It is a declaration: it does not create a mesh, move arrays or
+`axt.ShardingPolicy` describes the mesh to the compiler. It is a declaration: it does not create a mesh, move arrays or
 change where `optim.init` puts state, which always follows the parameters you pass (next section).
 
 | Field                        | Default          | Meaning                                                                                                 |
@@ -214,7 +214,7 @@ What the policy does:
 
 - **Derives the clipping axes.** With `mesh_axes` set and a gradient policy that has an `axis_name` but neither explicit
   field, the compiler fills `partition_axis_names` from `parameter_axes` and `replicated_axis_names` from `data_axes`.
-- **Labels the memory estimate.** `axft.estimate_optimizer_state_memory(plan, optim).by_placement` reports bytes as
+- **Labels the memory estimate.** `axt.estimate_optimizer_state_memory(plan, optim).by_placement` reports bytes as
   `unsharded`, `replicated` or `globally_sharded` ([memory](memory.md)).
 - **Flags GaLore refreshes.** With `parameter_axes` set, every projected matrix counts as partitioned, as a matrix that
   is already placed on several devices does without a policy. Compiling then raises unless
@@ -223,8 +223,8 @@ What the policy does:
   with a different policy raises `OptimizerStateRestoreError`.
 
 ```python docs-test:requires=meristax,equinox
-import auxinax.finetune as axft
-import meristax.finetune as mxft
+import auxinax.training as axt
+import meristax.training as mxt
 import meristax.vision.models as mxvm
 
 model = mxvm.VisionTransformer(
@@ -237,14 +237,12 @@ model = mxvm.VisionTransformer(
     num_classes=4,
     key=jr.key(0),
 )
-plan = mxft.prepare_finetune(model, trainable=mxft.TrainableSpec(mode="full"))
-optim = axft.adamw_from_plan(
+plan = mxt.prepare_training(model, trainable=mxt.TrainableSpec(mode="full"))
+optim = axt.adamw_from_plan(
     plan,
     total_steps=10,
-    gradient_policy=axft.GradientPolicy(axis_name=("data", "model")),
-    sharding=axft.ShardingPolicy(
-        mesh_axes=("data", "model"), parameter_axes=("model",)
-    ),
+    gradient_policy=axt.GradientPolicy(axis_name=("data", "model")),
+    sharding=axt.ShardingPolicy(mesh_axes=("data", "model"), parameter_axes=("model",)),
 )
 policy = optim.gradient_policy
 print(
@@ -252,7 +250,7 @@ print(
     policy.replicated_axis_names,
     policy.resolve_partition_axes(),
 )
-print(sorted(axft.estimate_optimizer_state_memory(plan, optim).by_placement))
+print(sorted(axt.estimate_optimizer_state_memory(plan, optim).by_placement))
 assert policy.resolve_partition_axes() == "model"
 ```
 
@@ -338,9 +336,9 @@ assert layouts[(8,)] == P("data") and layouts[(4,)] == P("model")
 ```
 
 On eight H100 GPUs, placing an Adafactor statistic this way at initialization kept it at 32 KiB per GPU instead of 256
-KiB before the first update ([benchmarks](../../benchmarks/finetuning/README.md)).
+KiB before the first update ([benchmarks](../../benchmarks/training/README.md)).
 
-To resume a sharded run, use the array checkpoints of `auxinax.finetune`: each restored array takes the placement of its
+To resume a sharded run, use the array checkpoints of `auxinax.training`: each restored array takes the placement of its
 template leaf, so a checkpoint can be loaded onto another mesh, partition or a single device. Eager `init` leaves scalar
 counters uncommitted on one device so that `jax.jit` can move them next to sharded weights, and the loader keeps that
 property. After changing a mesh or a restore path, run the next compiled update before trusting the state.
@@ -353,7 +351,7 @@ taking accelerator time:
 
 ```bash
 XLA_FLAGS=--xla_force_host_platform_device_count=4 uv run pytest \
-    tests/test_multidevice_cpu.py tests/finetune/test_array_storage.py
+    tests/test_multidevice_cpu.py tests/training/test_array_storage.py
 ```
 
 In your own script, compare a few steps of loss with a single-device run, print `leaf.sharding` for parameters and state
@@ -361,8 +359,8 @@ after `init` and after the first compiled update, then save, restore and take on
 
 A CPU mesh checks parameter and state placement, float32 masters, finite updates and restore. It says nothing about
 throughput, peak memory or convergence: accelerator performance and sharding behavior are workload-dependent and must be
-verified on the target hardware. [`benchmarks/finetuning/README.md`](../../benchmarks/finetuning/README.md) has the
-commands and reference measurements on two L40S and eight H100 GPUs.
+verified on the target hardware. [`benchmarks/training/README.md`](../../benchmarks/training/README.md) has the commands
+and reference measurements on two L40S and eight H100 GPUs.
 
 ## Pitfalls
 
@@ -380,7 +378,7 @@ commands and reference measurements on two L40S and eight H100 GPUs.
 
 ## Related pages
 
-- [Fine-tuning configuration](configuration.md#gradient-policy): every `GradientPolicy` field.
+- [Training configuration](configuration.md#gradient-policy): every `GradientPolicy` field.
 - [State and checkpoints](state-and-checkpoints.md): array checkpoints and sharded resume.
 - [Precision policies](precision.md#distributed-training): rounding and masters on several devices.
 - [Research profiles](../research/profiles.md): sharding notes for SOAP, Shampoo and GaLore.

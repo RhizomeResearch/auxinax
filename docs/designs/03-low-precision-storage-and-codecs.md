@@ -23,31 +23,31 @@ shims (updating the [stability policy](../reference/stability.md#checkpoints),
 `tests/compat/public_api_v2.json` for historical API diffing), and unifying low-precision state and master-weight
 storage across two audiences:
 
-- **Tier 1 (Engineers using `auxinax.finetune`):** One-line low-memory parameter and moment policies—3-byte `bf16+int8`
+- **Tier 1 (Engineers using `auxinax.training`):** One-line low-memory parameter and moment policies—3-byte `bf16+int8`
   split master weights (`PrecisionConfig(master_params="split")` / `bf16_split_master_precision()`) and 1.0625-byte
   companded 8-bit EMA moments (`StateQuantizationConfig(enabled=True)`)—integrated across step builders, `SAM`/`ASAM`,
   `EMA`/`SWA`, array checkpoints, memory diagnostics, and atomic host offload without rewriting optimizer names or
   fragmenting configuration.
 - **Tier 2 (Researchers using `auxinax.optim` and optional `auxinax.integrations.lignax`):** An immutable `StateCodec`
   and flat-buffer `EncodedStateLeaf` interface accepted via `mu_dtype` across standalone optimizers and wrappers (and
-  via `StateQuantizationConfig(codec=...)` in fine-tuning plans), supporting `CompandedCodec` (1.0625 B/elem),
+  via `StateQuantizationConfig(codec=...)` in training plans), supporting `CompandedCodec` (1.0625 B/elem),
   HeavyBall-style 24-bit elementwise `SplitCodec` (3 B/elem), `Blockwise8Codec` (replacing `QuantizedBlocks`), custom
   user codecs, and lazy `LignaxQSpecCodec` (`FP8`/`MXFP8`/`NVFP4`/`NF4`) without modifying `lignax v0.3.0` or adding
   `lignax` to Auxinax's base import path.
 
 ### Cross-Library Ownership and Glossary
 
-| Term / Symbol                                                                                                | Owner                           | Role                                                                                                                                                                                                                                             |
-| :----------------------------------------------------------------------------------------------------------- | :------------------------------ | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `Format` / `Encoding` / `QSpec` / `QArray` / `FakeQuantized` / `quantize` / `tree_nbytes` / `roles`          | `lignax` (`>=0.3.0`, unchanged) | Shared quantization grids, sub-byte packing, QAT `FakeQuantized(weight, quantizer)` latent wrappers, and model hygiene consumed by both `meristax` and `auxinax`. Zero changes required in `lignax v0.3.0` for Spec `03`.                        |
-| `meristax` / `FineTunePlan` tags (`"quant.latent"`, `"quant.scale"`, `"quant.zero_point"`, `"quant.frozen"`) | `meristax`                      | Sibling Equinox model and fine-tuning plan library emitting parameter tags that separate QAT latent weights (which reject split masters) and learned quantizer scales/zero-points (forced FP32) from unquantized BF16 weights and LoRA adapters. |
-| `_storage.py` (`_stochastic_round_bf16`, `_store_float_leaf`, `split_bf16_int8_*`)                           | `auxinax` (private)             | Shared leaf-level BF16 stochastic rounding, float-leaf storage, and FTZ/DAZ-safe integer-ALU `uint32` `bf16+int8` ULP split encode/decode primitives (ECC: error-compensation code residuals). Zero `lignax` imports.                            |
-| `StateCodec` / `PairedStateCodec` / `EncodedStateLeaf` / `tree_state_nbytes`                                 | `auxinax.optim.codecs`          | Public immutable codec interface and flat-buffer PyTree container (`buffers: tuple[jax.Array, ...]`, `codec_id`, `role`, `logical_shape`, `metadata_items`, `nbytes`, JSON-canonical `metadata()`) with no mutable global registry.              |
-| `CompandedCodec` / `SplitCodec` / `Blockwise8Codec`                                                          | `auxinax.optim.codecs`          | First-party codecs: FlashOptim `G = 32` companded 8-bit EMA moments, HeavyBall/FlashOptim 24-bit `bf16+int8` elementwise ECC moments, and BitsAndBytes `G = 2048` blockwise 8-bit moments (`adamw8`).                                            |
-| `_FactorizedAdamWState` / `use_magma`                                                                        | `auxinax.finetune` / `optim`    | `_FactorizedAdamWState` is Auxinax's single-tree per-leaf-masked AdamW compiler fast path avoiding `MultiTransformState`. `use_magma` enables momentum-gradient cosine-agreement damping, which requires unencoded FP32 `mu`.                    |
-| `_MasterStoragePolicy` / `bf16_split_master_precision` / `split_bf16_params` / `reconstruct_split_params`    | `auxinax.finetune`              | Unified master-weight storage policy covering `none`, `full_fp32`, and `split_bf16_int8` (2 B visible BF16 + 1 B `int8` residual in `FineTuneStepState.master_params`) with FP32 split/reconstruct utilities.                                    |
-| `LignaxQSpecCodec`                                                                                           | `auxinax.integrations.lignax`   | Sole lazy PEP 562 `lignax`-importing bridge wrapping `lignax.quantize` / `QArray.dequantize` / `QSpec.to_dict()` into `StateCodec` + flat `EncodedStateLeaf.buffers` for researcher `FP8`/`MXFP8`/`NVFP4`/`NF4` moments.                         |
-| `FlashOptim` / `HeavyBall` / `8-bit Optimizers`                                                              | References                      | FlashOptim (`arXiv:2602.23349`, `databricks/flashoptim@43548cee`: companded `G = 32` moments & 24-bit ULP split); HeavyBall (`HomebrewML/HeavyBall@44b4bb46`: `bf16+8` ECC); Dettmers et al. (`arXiv:2110.02861`).                               |
+| Term / Symbol                                                                                                | Owner                           | Role                                                                                                                                                                                                                                          |
+| :----------------------------------------------------------------------------------------------------------- | :------------------------------ | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Format` / `Encoding` / `QSpec` / `QArray` / `FakeQuantized` / `quantize` / `tree_nbytes` / `roles`          | `lignax` (`>=0.3.0`, unchanged) | Shared quantization grids, sub-byte packing, QAT `FakeQuantized(weight, quantizer)` latent wrappers, and model hygiene consumed by both `meristax` and `auxinax`. Zero changes required in `lignax v0.3.0` for Spec `03`.                     |
+| `meristax` / `TrainingPlan` tags (`"quant.latent"`, `"quant.scale"`, `"quant.zero_point"`, `"quant.frozen"`) | `meristax`                      | Sibling Equinox model and training plan library emitting parameter tags that separate QAT latent weights (which reject split masters) and learned quantizer scales/zero-points (forced FP32) from unquantized BF16 weights and LoRA adapters. |
+| `_storage.py` (`_stochastic_round_bf16`, `_store_float_leaf`, `split_bf16_int8_*`)                           | `auxinax` (private)             | Shared leaf-level BF16 stochastic rounding, float-leaf storage, and FTZ/DAZ-safe integer-ALU `uint32` `bf16+int8` ULP split encode/decode primitives (ECC: error-compensation code residuals). Zero `lignax` imports.                         |
+| `StateCodec` / `PairedStateCodec` / `EncodedStateLeaf` / `tree_state_nbytes`                                 | `auxinax.optim.codecs`          | Public immutable codec interface and flat-buffer PyTree container (`buffers: tuple[jax.Array, ...]`, `codec_id`, `role`, `logical_shape`, `metadata_items`, `nbytes`, JSON-canonical `metadata()`) with no mutable global registry.           |
+| `CompandedCodec` / `SplitCodec` / `Blockwise8Codec`                                                          | `auxinax.optim.codecs`          | First-party codecs: FlashOptim `G = 32` companded 8-bit EMA moments, HeavyBall/FlashOptim 24-bit `bf16+int8` elementwise ECC moments, and BitsAndBytes `G = 2048` blockwise 8-bit moments (`adamw8`).                                         |
+| `_FactorizedAdamWState` / `use_magma`                                                                        | `auxinax.training` / `optim`    | `_FactorizedAdamWState` is Auxinax's single-tree per-leaf-masked AdamW compiler fast path avoiding `MultiTransformState`. `use_magma` enables momentum-gradient cosine-agreement damping, which requires unencoded FP32 `mu`.                 |
+| `_MasterStoragePolicy` / `bf16_split_master_precision` / `split_bf16_params` / `reconstruct_split_params`    | `auxinax.training`              | Unified master-weight storage policy covering `none`, `full_fp32`, and `split_bf16_int8` (2 B visible BF16 + 1 B `int8` residual in `TrainState.master_params`) with FP32 split/reconstruct utilities.                                        |
+| `LignaxQSpecCodec`                                                                                           | `auxinax.integrations.lignax`   | Sole lazy PEP 562 `lignax`-importing bridge wrapping `lignax.quantize` / `QArray.dequantize` / `QSpec.to_dict()` into `StateCodec` + flat `EncodedStateLeaf.buffers` for researcher `FP8`/`MXFP8`/`NVFP4`/`NF4` moments.                      |
+| `FlashOptim` / `HeavyBall` / `8-bit Optimizers`                                                              | References                      | FlashOptim (`arXiv:2602.23349`, `databricks/flashoptim@43548cee`: companded `G = 32` moments & 24-bit ULP split); HeavyBall (`HomebrewML/HeavyBall@44b4bb46`: `bf16+8` ECC); Dettmers et al. (`arXiv:2110.02861`).                            |
 
 ## The Problem
 
@@ -71,9 +71,9 @@ implementation. The [implementation contracts](#implementation-contracts) descri
      `_select_tree` rollback in `_commit_update` which holds both old and candidate encoded state live across all leaves
      regardless of `gradient_policy.nonfinite`) inflate peak HBM and make raw `temp_size_in_bytes` impossible to
      interpret without a paired baseline delta or an unguarded step check.
-   - Storing 1 B `int8` residuals (`None` on `>= float32` leaves) directly inside `FineTuneStepState.master_params`
-     breaks `init_finetune_step_state` (which passes `master_params` to `bundle.init`), `_check_master_params`, both
-     composite (`make_finetune_update_step`, `make_finetune_sam_step`) and standalone (`make_master_update_step`,
+   - Storing 1 B `int8` residuals (`None` on `>= float32` leaves) directly inside `TrainState.master_params` breaks
+     `init_train_state` (which passes `master_params` to `bundle.init`), `_check_master_params`, both composite
+     (`make_train_step`, `make_sam_train_step`) and standalone (`make_master_update_step`,
      `make_loss_scaled_master_update_step`, `make_stateful_loss_scaled_master_update_step`, `make_stateful_sam_step`)
      master step builders, `serialization.py` (which only enforces `master_params` for `master_params="always"`),
      `PrecisionReport` / `diagnostics.py` byte counts (4x over-report), and decoupled weight decay / `EMA` / `SWA`
@@ -119,7 +119,7 @@ implementation. The [implementation contracts](#implementation-contracts) descri
 ## Goals
 
 - **Zero base-dependency regression and zero `lignax v0.3.0` edits:** Keep `import auxinax` and
-  `import auxinax.finetune` dependent strictly on `jax` and `optax`, require zero modifications to `../lignax`, and
+  `import auxinax.training` dependent strictly on `jax` and `optax`, require zero modifications to `../lignax`, and
   isolate all `lignax` imports behind lazy PEP 562 `auxinax.integrations.lignax`.
 - **Reset `SCHEMA_VERSION = 1` baseline for `3.0.0`:** Retain `SCHEMA_VERSION = 1` (`array_storage._VERSION = 1`),
   remove pre-PyPI `1.x`/`2.x` manifest/checkpoint backfill shims and duplicate alias keys while preserving active `3.0`
@@ -139,7 +139,7 @@ implementation. The [implementation contracts](#implementation-contracts) descri
 - **3-byte `bf16+int8` split master parameters with universal 24-bit decay and `EMA`/`SWA`:** Ship
   `PrecisionConfig(master_params="split")` (supporting both deterministic `"nearest"` FlashOptim and `"stochastic"`
   HeavyBall residual rounding), `bf16_split_master_precision`, `split_bf16_params`, `reconstruct_split_params`, and
-  `OptimizerBundle.apply_split_updates`, providing 24-bit parameter reconstruction across all supported fine-tuning
+  `OptimizerBundle.apply_split_updates`, providing 24-bit parameter reconstruction across all supported training
   optimizer families, `EMA`/`SWA`, and `SAM`/`ASAM` while failing fast on unsupported transforms and BF16 QAT latents.
 - **Lazy `LignaxQSpecCodec` for researcher quantization experiments:** Package `QSpec` validation, `NF4` zero-code
   initialization, `zero_point` and E8M0 scale initialization, non-finite scale poisoning, PRNG forwarding, optional
@@ -183,16 +183,16 @@ and [Alternatives Considered](#alternatives-considered).
   `compile_optimizer(plan, recipe=full_ft_adamw(total_steps=1000), optimizer=OptimizerConfig(name="adamw", caution=True), precision=bf16_split_master_precision(), state_quantization=StateQuantizationConfig(enabled=True), ema=EMAConfig(enabled=True, state_dtype=jnp.bfloat16))`
   (or initializes from FP32 pretrained weights via
   `visible, residuals = split_bf16_params(fp32_trainable, template=plan.trainable)` passed into
-  `init_finetune_step_state(bundle, visible, master_params=residuals)`).
-- **When**: The engineer runs `make_finetune_update_step(loss_fn, bundle)` (or `make_finetune_sam_step`) under
+  `init_train_state(bundle, visible, master_params=residuals)`).
+- **When**: The engineer runs `make_train_step(loss_fn, bundle)` (or `make_sam_train_step`) under
   `jax.jit(..., donate_argnums=(0, 1))` on a 4-device mesh, saves an array checkpoint with
   `save_array_state_checkpoint`, restores it onto a 2-device mesh template, offloads and restores optimizer state with
   `offload_optimizer_state` / `restore_offloaded_optimizer_state`, and calls
   `reconstruct_split_params(visible, step_state.master_params)` at the end of training.
 - **Then**:
   - `bundle.init(visible)` initializes single-tree `_FactorizedAdamWState` with `CompandedCodec` (`G = 32`, BF16 scales)
-    on eligible leaves and FP32 on biases/norms/`< 4096` leaves; `FineTuneStepState.master_params` holds 1 B `int8`
-    residuals on BF16 leaves and `None` on `>= float32` leaves (`PrecisionReport.mode == "master_split_bf16"`). Total
+    on eligible leaves and FP32 on biases/norms/`< 4096` leaves; `TrainState.master_params` holds 1 B `int8` residuals
+    on BF16 leaves and `None` on `>= float32` leaves (`PrecisionReport.mode == "master_split_bf16"`). Total
     parameter-plus-moment storage is **~5.125 B/param** (plus `+2 B/param` = **~7.125 B/param** with BF16 `EMA`, or
     `+4 B/param` = **~9.125 B/param** with default FP32 `EMA`).
   - `lora_B = 0` accumulates sub-BF16 initial updates without FTZ/DAZ `NaN`s, step-0 and per-step `EMA` average 24-bit
@@ -221,7 +221,7 @@ and [Alternatives Considered](#alternatives-considered).
     `canonicalize_dtype` or `jit`.
   - Configuration (c) keeps `"quant.scale"` and `"quant.zero_point"` moments in `jnp.float32` even with a BF16 fallback.
     Inspect the group policy in `OptimizerReport.state_policies` and each leaf's `StateLeafSummary.fallback_reason` in
-    the [memory report](../../tests/finetune/test_state_memory_diagnostics.py).
+    the [memory report](../../tests/training/test_state_memory_diagnostics.py).
 
 ### CUJ 3: Tier-2 Standalone Researcher Composing `CompandedCodec`, `SplitCodec`, and `Blockwise8Codec` Across Optimizers and ConvNets
 
@@ -248,10 +248,10 @@ and [Alternatives Considered](#alternatives-considered).
   (with default `packed=False`, or opt-in `packed=True` for explicit packing in byte lanes) and passes it either to
   `auxinax.adamw(lr, mu_dtype=codec)` or to
   `compile_optimizer(plan, state_quantization=StateQuantizationConfig(enabled=True, codec=codec))`.
-- **When**: The researcher imports `auxinax` (and `auxinax.finetune`), initializes and steps the optimizer, inspects
+- **When**: The researcher imports `auxinax` (and `auxinax.training`), initializes and steps the optimizer, inspects
   `optimizer_state_memory_summary` and `bundle.report`, and round-trips an array checkpoint.
 - **Then**:
-  - In a fresh process, `import auxinax`, `import auxinax.finetune`, `import auxinax.integrations`, and
+  - In a fresh process, `import auxinax`, `import auxinax.training`, `import auxinax.integrations`, and
     `import auxinax.integrations.lignax` keep `"lignax"`, `"meristax"`, and `"equinox"` absent from `sys.modules`;
     calling `LignaxQSpecCodec(...)` without `lignax` installed raises an `ImportError` naming `lignax>=0.3.0,<0.4.0`.
   - `LignaxQSpecCodec.__init__` validates dynamic `AbsMax`/`MinMax` ranges and `QSpec.to_dict()` eagerly; `tx.init`
@@ -277,7 +277,7 @@ and behavioral contracts:
   across all standalone optimizers.
 - [src/auxinax/schedules/EGM.md](../../src/auxinax/schedules/EGM.md): `mu_dtype: MomentStorage` forwarding on
   `schedule_free_{adam,aurora,prism}` and float-only storage for `ScheduleFreeState.z`.
-- [src/auxinax/finetune/EGM.md](../../src/auxinax/finetune/EGM.md): clean `3.0.0` `SCHEMA_VERSION = 1` baseline,
+- [src/auxinax/training/EGM.md](../../src/auxinax/training/EGM.md): clean `3.0.0` `SCHEMA_VERSION = 1` baseline,
   `master_params="split"` / `_MasterStoragePolicy` / `_with_split_master_params`, codec-first `StateQuantizationConfig`,
   `"encoded_state_leaf"` checkpoints, `codec_state_health`, traced state estimation, atomic host offload, and stage
   migration.
@@ -286,12 +286,12 @@ and behavioral contracts:
 
 All components introduced or modified by Spec `03` obey six hard cross-cutting contracts:
 
-1. **Import firewall and zero `lignax v0.3.0` edits:** `import auxinax`, `import auxinax.finetune`,
+1. **Import firewall and zero `lignax v0.3.0` edits:** `import auxinax`, `import auxinax.training`,
    `import auxinax.integrations`, and `import auxinax.integrations.lignax` load neither `lignax`, `meristax`, nor
    `equinox` into `sys.modules`. Only instantiating `LignaxQSpecCodec(...)` imports `lignax` at call time. Zero files in
    `../lignax` are modified.
-1. **Pre-PyPI `3.0.0` `SCHEMA_VERSION = 1` baseline:** `SCHEMA_VERSION = 1` (`src/auxinax/finetune/config.py`) and
-   `_VERSION = 1` (`src/auxinax/finetune/array_storage.py`) stay at `1`, while internal Rollfast `1.x` and pre-PyPI
+1. **Pre-PyPI `3.0.0` `SCHEMA_VERSION = 1` baseline:** `SCHEMA_VERSION = 1` (`src/auxinax/training/config.py`) and
+   `_VERSION = 1` (`src/auxinax/training/array_storage.py`) stay at `1`, while internal Rollfast `1.x` and pre-PyPI
    `2.x` manifest backfill shims and duplicate manifest alias keys are removed in one sweep (preserving active `3.0`
    named-field dataclass schemas).
 1. **CUDA-graph-safe control flow and per-leaf PRNG fusion:** No top-level `jax.lax.cond` appears in any codec,
@@ -314,7 +314,7 @@ All components introduced or modified by Spec `03` obey six hard cross-cutting c
 ### System Overview and Data Flow
 
 ```text
-  visible_params (BF16 / FP32)         FineTuneStepState.master_params (int8 residuals | None)
+  visible_params (BF16 / FP32)         TrainState.master_params (int8 residuals | None)
              │                                                │
              ├───────► forward/backward (2 B BF16 only)       │
              │                │                               │
@@ -478,7 +478,7 @@ before adopting a codec.
 
 See [src/auxinax/optim/EGM.md](../../src/auxinax/optim/EGM.md),
 [src/auxinax/schedules/EGM.md](../../src/auxinax/schedules/EGM.md), and
-[src/auxinax/finetune/EGM.md](../../src/auxinax/finetune/EGM.md) for validation rules and serialization details.
+[src/auxinax/training/EGM.md](../../src/auxinax/training/EGM.md) for validation rules and serialization details.
 
 - **Centralized validator (`_resolve_moment_storage`):** Routes all standalone `mu_dtype` (and `soda` / `schedule_free`
   `state_dtype`) parameters through one validator enforcing bare-tuple rejection (`TypeError` -> `PairedStateCodec`),
@@ -497,11 +497,11 @@ Use `adamw(lr, mu_dtype=codec)` for a standalone optimizer or pass
 `state_quantization=StateQuantizationConfig(enabled=True, codec=codec)` to `adamw_from_plan` or `compile_optimizer`. The
 [standalone `adamw8`](../../src/auxinax/optim/adam8.py) constructs `Blockwise8Codec` from its block and quantizer
 settings. It has no `mu_dtype` argument. With `quantize=False` it stores both moments in `fallback_dtype` (FP32 by
-default). The [`adamw8_from_plan` builder](../../src/auxinax/finetune/builders.py) enables `Blockwise8Codec` by default
+default). The [`adamw8_from_plan` builder](../../src/auxinax/training/builders.py) enables `Blockwise8Codec` by default
 and requires that same enabled codec when supplied explicitly. For a manually configured `"adamw8"` group,
 `compile_optimizer` requires enabled state quantization and takes the codec from that configuration.
 
-| Optimizer / Method                                                              | Surface (`optim` / `finetune`)            | 8-Bit EMA Codecs (`Companded`, `Blockwise8`, `LignaxQSpec`) | `SplitCodec` (24-Bit Elementwise)                               | `master_params="split"`                                    | Notes / Buffers Kept FP32                                                                                                                                                                                                                                       |
+| Optimizer / Method                                                              | Surface (`optim` / `training`)            | 8-Bit EMA Codecs (`Companded`, `Blockwise8`, `LignaxQSpec`) | `SplitCodec` (24-Bit Elementwise)                               | `master_params="split"`                                    | Notes / Buffers Kept FP32                                                                                                                                                                                                                                       |
 | :------------------------------------------------------------------------------ | :---------------------------------------- | :---------------------------------------------------------- | :-------------------------------------------------------------- | :--------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `adamw`                                                                         | Both                                      | Supported                                                   | Supported                                                       | Supported                                                  | Plans keep `QUANT_PARAM_TERMS` and matching codec exemptions in FP32. `use_magma=True` rejects a `StateCodec`.                                                                                                                                                  |
 | `adamw8`, `adamw8_from_plan`                                                    | Both                                      | `Blockwise8Codec` only                                      | Use `adamw` or `adamw_from_plan`                                | Supported                                                  | The same plan exemptions and Magma restriction apply.                                                                                                                                                                                                           |
@@ -522,7 +522,7 @@ Compare a resumed update at a refresh boundary using a template initialized with
 
 ### 4. Unified `_MasterStoragePolicy`, Stateless 24-Bit Split-Master Intermediary, and Split Parameter Helpers
 
-See [src/auxinax/finetune/EGM.md](../../src/auxinax/finetune/EGM.md) for full helper signatures, step-builder guards,
+See [src/auxinax/training/EGM.md](../../src/auxinax/training/EGM.md) for full helper signatures, step-builder guards,
 and validation errors.
 
 - **Policy & public utilities:** `PrecisionConfig.master_params` adds `"split"` (`bf16_split_master_precision`,
@@ -533,11 +533,11 @@ and validation errors.
   decode -> add -> optional FP32 projection -> re-encode. Stochastic parameter rounding uses
   `GradientPolicy.resolve_partition_axes()` just like the finite vote. Explicit partitions take precedence. Otherwise,
   exclude replicated axes from `axis_name`. Split residuals fold in each partition index in order. Master-free BF16 uses
-  the combined index. In each mode, [check the rounding draws](../../tests/finetune/test_precision_modes.py) on
+  the combined index. In each mode, [check the rounding draws](../../tests/training/test_precision_modes.py) on
   identical inputs across replicas and shards, with explicit and inferred partitions. Forward and backward passes use
   the visible parameters. For [SAM or ASAM with split masters](../../tests/test_split_storage.py), use
-  `make_finetune_sam_step` with `accumulation.steps=1`. Perturb the visible BF16 weights, evaluate the second loss at
-  the visible dtype, then commit its gradient to the split weights.
+  `make_sam_train_step` with `accumulation.steps=1`. Perturb the visible BF16 weights, evaluate the second loss at the
+  visible dtype, then commit its gradient to the split weights.
 - **Standalone weight decay.** When chaining Optax decay, supply a strong FP32 coefficient, including each scheduled
   value. Otherwise a weak scalar can multiply in FP16 or BF16 before the FP32 addition. Keep Optax's mask and schedule
   state intact. Check zero gradients with both [full and compressed Adam moments](../../tests/test_adam.py) in eager and
@@ -555,7 +555,7 @@ and validation errors.
 
 ### 5. Pre-PyPI `3.0.0` Schema Reset, Checkpoint Metadata, Atomic Offload, Diagnostics, and Migration
 
-See [src/auxinax/finetune/EGM.md](../../src/auxinax/finetune/EGM.md) for manifest fields, schema validation, and
+See [src/auxinax/training/EGM.md](../../src/auxinax/training/EGM.md) for manifest fields, schema validation, and
 diagnostic/migration contracts.
 
 - **Pre-PyPI `3.0.0` `SCHEMA_VERSION = 1` baseline:** Retains `SCHEMA_VERSION = 1` and `array_storage._VERSION = 1`
@@ -630,7 +630,7 @@ success or failure after reading and again after restoration so a rank-local err
 | :--------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `auxinax.optim.codecs` & `auxinax.optim` | `auxinax.optim.codecs` exports `StateCodec`, `PairedStateCodec`, `EncodedStateLeaf`, `CompandedCodec`, `SplitCodec`, `Blockwise8Codec`, `MomentStorage`, `tree_state_nbytes` (`auxinax.optim.__all__` remains submodule-only, adding `"codecs"`; top-level `auxinax` re-exports user-constructed codec types `StateCodec`, `PairedStateCodec`, `CompandedCodec`, `SplitCodec`, `Blockwise8Codec`; `_is_encoded_state_leaf` stays internal to `optim.codecs`) | Replaces `QuantizedBlocks`, `BlockLayout`, `CodebookQuantizer`, `quantize_blocks`, `dequantize_blocks`, `quantized_nbytes`, `estimate_quantized_moment_bytes` (`adam8.py`)             |
 | `auxinax.optim.adam` / `adam8`           | `scale_by_adam(..., leaf_storage=None)` and `adamw` accept `mu_dtype: MomentStorage`. Both `adamw` and the blockwise wrapper `adamw8` accept `caution=False` and `partition_axis_names=None`. `adam8.py` keeps codebook constants and re-exports `tree_state_nbytes`.                                                                                                                                                                                        | Both use `ScaleByAdamState`. `scale_by_adam8` delegates to `scale_by_adam`.                                                                                                            |
-| `auxinax.finetune`                       | `PrecisionConfig(master_params="split")`, `PrecisionMode` (`"master_split_bf16"`), `bf16_split_master_precision`, `split_bf16_params`, `reconstruct_split_params`, `OptimizerBundle.apply_split_updates`, codec-first `StateQuantizationConfig(enabled, codec, keep_fp32_tags)`, `codec_state_health`, `StateLeafSummary.{codec_id, group_axis, fallback_reason}`                                                                                            | Strips pre-PyPI `1.x`/`2.x` manifest/schema backfills, duplicate manifest alias keys, `_LEGACY_CHECKPOINT_ERROR`, and analytic `adamw8` estimators (keeps `_FIELD_SCHEMA_DATACLASSES`) |
+| `auxinax.training`                       | `PrecisionConfig(master_params="split")`, `PrecisionMode` (`"master_split_bf16"`), `bf16_split_master_precision`, `split_bf16_params`, `reconstruct_split_params`, `OptimizerBundle.apply_split_updates`, codec-first `StateQuantizationConfig(enabled, codec, keep_fp32_tags)`, `codec_state_health`, `StateLeafSummary.{codec_id, group_axis, fallback_reason}`                                                                                            | Strips pre-PyPI `1.x`/`2.x` manifest/schema backfills, duplicate manifest alias keys, `_LEGACY_CHECKPOINT_ERROR`, and analytic `adamw8` estimators (keeps `_FIELD_SCHEMA_DATACLASSES`) |
 | `auxinax.integrations`                   | Lazy PEP 562 `auxinax.integrations.{meristax, lignax}`, `LignaxQSpecCodec`                                                                                                                                                                                                                                                                                                                                                                                   | Replaces eager `meristax` import in `integrations/__init__.py`                                                                                                                         |
 
 #### 7.2 Hardware Ship Gates
@@ -642,12 +642,12 @@ measured.
 1. **Transient HBM Gate (`CompandedCodec`, `SplitCodec`, `Blockwise8Codec`, `master_params="split"`):** On a synthetic
    gradient-only ViT-Base/Large parameter tree (eliminating forward/backward activation noise) with
    `gradient_dtype=bfloat16` and `float32`:
-   - *Paired-delta gate (`make_finetune_update_step`, `donate_argnums=(0, 1)`, `nonfinite="skip"`):*
+   - *Paired-delta gate (`make_train_step`, `donate_argnums=(0, 1)`, `nonfinite="skip"`):*
      `temp_size_in_bytes(codec_or_split_step) - temp_size_in_bytes(matched_baseline_step) <= 2.0 * max_leaf_fp32_bytes`,
      where `matched_baseline_step` uses `moment_dtype=jnp.bfloat16, state_quantization.enabled=False` when evaluating
-     moment codecs and `master_params="never"` when evaluating `master_params="split"`. (Because
-     `make_finetune_update_step` runs post-candidate `_tree_all_finite` rollback unconditionally regardless of
-     `gradient_policy.nonfinite`, paired delta cancels baseline rollback double-buffering.)
+     moment codecs and `master_params="never"` when evaluating `master_params="split"`. (Because `make_train_step` runs
+     post-candidate `_tree_all_finite` rollback unconditionally regardless of `gradient_policy.nonfinite`, paired delta
+     cancels baseline rollback double-buffering.)
    - *Unguarded single-pass absolute gate (`make_master_update_step`, `donate_argnums=(0, 1, 2)` when
      `master_params is not None` or `(0, 2)` when `None`, and gradient-only donated `opt_step`, `nonfinite="none"`):*
      `temp_size_in_bytes <= 2.0 * max_leaf_fp32_bytes` above donated I/O aliasing, confirming zero whole-model FP32
@@ -682,7 +682,7 @@ The following historical measurements used the then-current 0.11.1 minimum. Curr
 
 - **Gate 1 (Transient HBM, Compile Scaling, & CUDA-Graph Safety on H100 SXM 80 GB and RTX 4080 16 GB):** Every tested
   mode emitted zero top-level `jax.lax.cond` (`has_top_level_cond=False`). On ViT-Base (`86.4M` params, `9 MiB` max FP32
-  leaf), 50-step `make_finetune_update_step` median timings with default XLA flags vs.
+  leaf), 50-step `make_train_step` median timings with default XLA flags vs.
   `--xla_gpu_enable_command_buffer=FUSION,CUBLAS,CUBLASLT,CUSTOM_CALL,CUDNN` showed zero ~390 ms CUDA-graph capture
   stall (`fp32_master_fp32_moments`: `4.42` / `4.51 ms`; `master_free_sr_bf16`: `7.39` / `5.50 ms`;
   `split_nearest_bf16`: `4.94` / `4.87 ms`; `split_nearest_companded_bf16`: `5.63` / `5.75 ms`;
@@ -698,7 +698,7 @@ The following historical measurements used the then-current 0.11.1 minimum. Curr
   `vit_base/bf16` \[`9 MiB`\], `vit_base/f32` \[`9 MiB`\]) and four trees on RTX 4080 (`mlp_16x1024/bf16`,
   `mlp_16x2048/bf16`, `vit_base/bf16`, and `vit_large/bf16` \[`16 MiB`\]):
 
-  | Storage / Codec Mode                                         |                H100 Paired-Delta (`make_finetune_update_step`) |    H100 `opt_step` (`none` / `skip`) | H100 `make_master_update_step` | RTX 4080 (`16 GB`, incl. `vit_large`) Paired-Delta / `opt_step` |
+  | Storage / Codec Mode                                         |                          H100 Paired-Delta (`make_train_step`) |    H100 `opt_step` (`none` / `skip`) | H100 `make_master_update_step` | RTX 4080 (`16 GB`, incl. `vit_large`) Paired-Delta / `opt_step` |
   | :----------------------------------------------------------- | -------------------------------------------------------------: | -----------------------------------: | -----------------------------: | --------------------------------------------------------------: |
   | `master_params="split"` + BF16 (`nearest` / `sr`)            |                                                       `+0.00x` |          `0.00–0.01x` / `0.00–0.01x` |                   `0.00–0.01x` |                                    `+0.00–0.01x` / `0.00–0.05x` |
   | `CompandedCodec` (`bf16`/`fp16` scale, `nearest`/`sr` split) |                                                  `+0.03–0.63x` |          `0.07–1.05x` / `0.08–1.78x` |                   `0.09–1.05x` |                                    `+0.03–1.10x` / `0.06–0.13x` |
@@ -715,8 +715,8 @@ The following historical measurements used the then-current 0.11.1 minimum. Curr
   `make_master_update_step` on `mlp_16x2048/bf16`). `SplitCodec` achieves `0.00–0.02x` across all trees (including
   `vit_large` at `0.01x`) on unguarded `opt_step` and `make_master_update_step` (confirming leaf-local fusion with zero
   algorithmic whole-model barrier), while XLA GPU's instruction scheduler overlaps multi-leaf FP32 intermediates across
-  `make_finetune_update_step`'s post-candidate `_tree_all_finite` rollback (`+32.00–144.86x`).
-  `Blockwise8Codec(dynamic)` similarly overlaps `2048`-block reductions under unpressured HBM scheduling.
+  `make_train_step`'s post-candidate `_tree_all_finite` rollback (`+32.00–144.86x`). `Blockwise8Codec(dynamic)`
+  similarly overlaps `2048`-block reductions under unpressured HBM scheduling.
 
 - **Gate 2 (5-Seed Meristax 12-Block ViT Transfer Fine-Tuning on H100):** 35 isolated fresh-process trials (`5` paired
   seeds `0..4` × `7` arms) on a 12-block Meristax `VisionTransformer` (`img_size=64`, `patch_size=8`, `dim=256`,
@@ -761,11 +761,11 @@ The following historical measurements used the then-current 0.11.1 minimum. Curr
 
 ### Alternative B: Retaining `QuantizedBlocks`, Duplicated `scale_by_adam8`, Flat `StateQuantizationConfig` Fields, and Pre-PyPI `1.x`/`2.x` Shims
 
-- **Pros**: Produces a smaller diff in `src/auxinax/optim/adam8.py`, `src/auxinax/finetune/config.py`, and
-  `src/auxinax/finetune/serialization.py` while keeping internal Rollfast `1.x` and pre-PyPI `2.x` checkpoint
+- **Pros**: Produces a smaller diff in `src/auxinax/optim/adam8.py`, `src/auxinax/training/config.py`, and
+  `src/auxinax/training/serialization.py` while keeping internal Rollfast `1.x` and pre-PyPI `2.x` checkpoint
   normalization helpers intact.
 - **Cons**: Keeps ~150 lines of duplicated AdamW update logic lacking `caution=True` and `partition_axis_names`,
-  preserves `QuantizedBlocks` special cases across five `finetune` modules, keeps flat `bits=8` / `block_size=2048`
+  preserves `QuantizedBlocks` special cases across five `training` modules, keeps flat `bits=8` / `block_size=2048`
   fields that contradict 24-bit elementwise `SplitCodec` and 4-bit/8-bit `LignaxQSpecCodec`, retains
   `compile_optimizer`'s `optimizer.name = "adamw8"` rewrite (blocking non-AdamW families and `_FactorizedAdamWState`),
   and locks pre-PyPI `1.x`/`2.x` backfill shims into `3.0.0`.
@@ -902,14 +902,13 @@ The following historical measurements used the then-current 0.11.1 minimum. Curr
   `SplitCodec`, `Blockwise8Codec`, and `_with_split_master_params` stays fused in registers/SRAM depends on XLA GPU
   backend fusion and latency-hiding heuristics. Mitigated by eliminating tree-wide FP32 barriers (`keep_mu_f32=False`
   when raw `mu` is unused, rejecting `use_magma=True` with codecs, keeping `_with_split_master_params` strictly after
-  `clip_by_global_norm` and inside `accumulate_gradients`) and qualifying both paired-delta
-  (`make_finetune_update_step`) and unguarded single-pass (`opt_step` / `make_master_update_step`) HBM on RTX 4080 (16
-  GB) and H100 SXM (80 GB) (Section 7.3). Default `CompandedCodec` and `master_params="split"` stay strictly within
-  `<= 2.0 * max_leaf_fp32_bytes` across every tested tree and step form; on unpressured 80 GB H100 HBM (where working
-  memory is `< 1.3%` of device memory), XLA's latency-hiding scheduler may overlap multi-leaf intermediates across
-  `make_finetune_update_step`'s post-candidate rollback for `SplitCodec` (despite `0.00–0.01x` on unguarded `opt_step`
-  and `make_master_update_step` and `+0.00x` on 16 GB RTX 4080) and across `2048`-block reductions for
-  `Blockwise8Codec(quantizer="dynamic")`.
+  `clip_by_global_norm` and inside `accumulate_gradients`) and qualifying both paired-delta (`make_train_step`) and
+  unguarded single-pass (`opt_step` / `make_master_update_step`) HBM on RTX 4080 (16 GB) and H100 SXM (80 GB) (Section
+  7.3). Default `CompandedCodec` and `master_params="split"` stay strictly within `<= 2.0 * max_leaf_fp32_bytes` across
+  every tested tree and step form; on unpressured 80 GB H100 HBM (where working memory is `< 1.3%` of device memory),
+  XLA's latency-hiding scheduler may overlap multi-leaf intermediates across `make_train_step`'s post-candidate rollback
+  for `SplitCodec` (despite `0.00–0.01x` on unguarded `opt_step` and `make_master_update_step` and `+0.00x` on 16 GB RTX
+  4080\) and across `2048`-block reductions for `Blockwise8Codec(quantizer="dynamic")`.
 - **Updates smaller than the residual grid under deterministic `"nearest"` `Split` rounding:** With
   `parameter_rounding="nearest"` (FlashOptim default), parameter updates smaller than
   $0.5 \text{ ULP}_{\text{bf16+int8}} \approx 2^{-16} |p|$ round to zero at extreme learning-rate tails. Mitigated by
@@ -951,7 +950,7 @@ ______________________________________________________________________
 
 ## Non-Functional Requirements
 
-- **Zero Base-Import & Lazy Integration Firewall:** Fresh-process `import auxinax`, `import auxinax.finetune`,
+- **Zero Base-Import & Lazy Integration Firewall:** Fresh-process `import auxinax`, `import auxinax.training`,
   `import auxinax.integrations`, and `import auxinax.integrations.lignax` with `lignax`, `meristax`, and `equinox`
   installed must leave `"lignax"`, `"meristax"`, and `"equinox"` absent from `sys.modules`. Isolated base installs
   (`uv run --no-project --isolated --with-editable . python -c "import auxinax"`) must succeed with `jax` and `optax`
@@ -959,8 +958,8 @@ ______________________________________________________________________
 - **CUDA-Graph Safety, Transient HBM, & Batched PRNG:** Zero top-level `jax.lax.cond` primitives may be introduced in
   any codec, split-master, or step-commit path (`tests/test_optimizer_performance.py`). Default `CompandedCodec`,
   `master_params="split"`, and `Blockwise8Codec(quantizer="symmetric_int8", stochastic_rounding=False)` stay within
-  `<= 2.0 * max_leaf_fp32_bytes` across both paired-delta (`make_finetune_update_step`) and unguarded single-pass
-  (`opt_step` / `make_master_update_step`) executables on RTX 4080 and H100 SXM, and `SplitCodec` stays within
+  `<= 2.0 * max_leaf_fp32_bytes` across both paired-delta (`make_train_step`) and unguarded single-pass (`opt_step` /
+  `make_master_update_step`) executables on RTX 4080 and H100 SXM, and `SplitCodec` stays within
   `<= 2.0 * max_leaf_fp32_bytes` on unguarded `opt_step` / `make_master_update_step` (Section 7.3). Stochastic codecs
   (`SplitCodec(stochastic_rounding=True)`, stochastic `LignaxQSpecCodec`) must batch/pre-split PRNG keys once across the
   leaf list per update rather than calling `jax.random.split` per leaf.
@@ -986,7 +985,7 @@ ______________________________________________________________________
 - Package contracts and verification suites: [src/auxinax/EGM.md](../../src/auxinax/EGM.md),
   [src/auxinax/optim/EGM.md](../../src/auxinax/optim/EGM.md),
   [src/auxinax/schedules/EGM.md](../../src/auxinax/schedules/EGM.md),
-  [src/auxinax/finetune/EGM.md](../../src/auxinax/finetune/EGM.md), and
+  [src/auxinax/training/EGM.md](../../src/auxinax/training/EGM.md), and
   [src/auxinax/integrations/EGM.md](../../src/auxinax/integrations/EGM.md)
 - [Public Stability Policy](../reference/stability.md), [Checkpoint Compatibility Guide](../reference/compatibility.md),
   and [Reference Trace Methodology](../../tests/reference/README.md)
@@ -1036,7 +1035,7 @@ ______________________________________________________________________
 - **Fused bit-packed Pallas CUDA kernels for 4-bit moments:** Extend `LignaxQSpecCodec(packed=True)`'s pure-JAX storage
   bit-packing with fused Pallas CUDA unpack/update/pack kernels if researchers need sub-byte transient HBM ceilings on
   `NF4` and `NVFP4` optimizer states.
-- **Standalone Lignax fine-tuning.** Evaluate a `lignax_finetune_plan` helper in `auxinax.integrations.lignax` for
+- **Standalone Lignax fine-tuning.** Evaluate a `lignax_training_plan` helper in `auxinax.integrations.lignax` for
   pure-JAX/Lignax fine-tuning without Meristax.
 - **Distributed FP8/FP4 gradient compression and delayed scaling.** Evaluate communication codecs separately. Before
   promoting delayed FP8, verify checkpoint recovery of the observer state and stable projection labels across Auxinax,

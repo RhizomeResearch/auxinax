@@ -2,7 +2,7 @@
 
 Auxinax has two layers. The base package, `auxinax`, is a set of [Optax](https://github.com/google-deepmind/optax)
 gradient transformations: you call `init` and `update` exactly as you would with `optax.adamw`. On top of it,
-`auxinax.finetune` compiles a fine-tuning plan (which parameters train, in which groups, at which learning rates) into a
+`auxinax.training` compiles a training plan (which parameters train, in which groups, at which learning rates) into a
 grouped optimizer with schedules, clipping, checkpoints and reports. This page gets a training step running with each.
 
 ## Installation
@@ -14,25 +14,25 @@ Auxinax directory. Set `JAX_PLATFORMS=cpu` for the CPU paths.
 
 For published releases, use these version constraints.
 
-| You want                                                                                 | Install                                              |
-| ---------------------------------------------------------------------------------------- | ---------------------------------------------------- |
-| Optimizers and schedules on your own PyTrees                                             | `pip install "auxinax>=3,<4"`                        |
-| Convolution layouts and matrix specs derived from an Equinox model                       | `pip install "auxinax[equinox]>=3,<4"`               |
-| Plan-aware fine-tuning of [Meristax](https://github.com/RhizomeResearch/meristax) models | `pip install "auxinax>=3,<4" "meristax>=3,<4"`       |
-| Lignax optimizer slots on your own PyTrees                                               | `pip install "auxinax>=3,<4" "lignax>=0.3.0,<0.4.0"` |
+| You want                                                                              | Install                                              |
+| ------------------------------------------------------------------------------------- | ---------------------------------------------------- |
+| Optimizers and schedules on your own PyTrees                                          | `pip install "auxinax>=3,<4"`                        |
+| Convolution layouts and matrix specs derived from an Equinox model                    | `pip install "auxinax[equinox]>=3,<4"`               |
+| Plan-aware training of [Meristax](https://github.com/RhizomeResearch/meristax) models | `pip install "auxinax>=3,<4" "meristax>=3,<4"`       |
+| Lignax optimizer slots on your own PyTrees                                            | `pip install "auxinax>=3,<4" "lignax>=0.3.0,<0.4.0"` |
 
-Auxinax never imports Meristax at import time, and Meristax never imports Auxinax. `auxinax.finetune` reads a plan
+Auxinax never imports Meristax at import time, and Meristax never imports Auxinax. `auxinax.training` reads a plan
 through a small structural contract, so the two libraries only have to agree on that contract
-([fine-tuning plans](concepts/plans.md)).
+([training plans](concepts/plans.md)).
 
 The guides use these aliases throughout:
 
 ```python
 import auxinax as ax
-import auxinax.finetune as axft
+import auxinax.training as axt
 ```
 
-and, for the model side, `import meristax.finetune as mxft` and `import meristax.vision.models as mxvm`.
+and, for the model side, `import meristax.training as mxt` and `import meristax.vision.models as mxvm`.
 
 ## Train a PyTree
 
@@ -112,7 +112,7 @@ each one stores and where to start tuning. Schedule-Free optimizers train one se
 ## Train an Equinox or Meristax model
 
 Models in [Meristax](https://github.com/RhizomeResearch/meristax) are Equinox modules that take one unbatched example.
-Without a fine-tuning plan, select the trainable leaves with Meristax's parameter masks and use the optimizer directly.
+Without a training plan, select the trainable leaves with Meristax's parameter masks and use the optimizer directly.
 `ax.apply_updates_prefix` applies an update tree that covers only part of the model and leaves the rest untouched:
 
 ```python docs-test:requires=meristax,equinox
@@ -168,44 +168,47 @@ print(f"loss {losses[0]:.3f} -> {losses[-1]:.3f}")
 embeddings from decay. The model above is tiny and randomly initialized so the example runs offline on CPU. A pretrained
 backbone such as `mxvm.dinov2_vits14_reg(pretrained=True)` trains the same way.
 
-## Fine-tune with a plan
+## Train with a plan
 
-For anything beyond "train every parameter at one rate", describe the fine-tuning on the model side with a Meristax plan
-and let Auxinax compile it. The plan decides what trains and how leaves are grouped; Auxinax turns each group into an
-optimizer branch with the right learning rate and weight decay:
+For anything beyond "train every parameter at one rate", describe the trainable groups with a Meristax plan and let
+Auxinax compile it. The plan decides what trains and how leaves are grouped; Auxinax turns each group into an optimizer
+branch with the right learning rate and weight decay:
 
 ```python docs-test:requires=meristax,equinox
-import auxinax.finetune as axft
-import meristax.finetune as mxft
+import auxinax.training as axt
+import meristax.training as mxt
 
-plan = mxft.prepare_finetune(
+plan = mxt.prepare_training(
     model,
-    trainable=mxft.TrainableSpec(mode="full"),
-    labels=mxft.LLRDConfig(decay=0.75),  # layer-wise learning-rate decay
+    trainable=mxt.TrainableSpec(mode="full"),
+    labels=mxt.LLRDConfig(decay=0.75),  # layer-wise learning-rate decay
 )
 
-recipe = axft.full_ft_adamw(total_steps=20, base_lr=3e-3)
-optim = axft.compile_optimizer(plan, recipe=recipe)
+recipe = axt.OptimizerRecipe(
+    optimizer=axt.OptimizerConfig(base_lr=3e-3),
+    schedule=axt.ScheduleConfig(total_steps=20),
+)
+optim = axt.compile_optimizer(plan, recipe=recipe)
 print(optim.report)
 
-step = eqx.filter_jit(axft.make_plan_update_step(plan, classification_loss, optim))
+step = eqx.filter_jit(axt.make_plan_update_step(plan, classification_loss, optim))
 trainable, opt_state = plan.trainable, optim.init(plan.trainable)
 for _ in range(20):
     trainable, opt_state, loss = step(trainable, opt_state, images, labels)
-finetuned = plan.combine(trainable)
+trained = plan.combine(trainable)
 ```
 
 Moving that run to another method is one more argument. The recipe keeps its schedule, clipping and group rates:
 
 ```python docs-test:requires=meristax,equinox
-muon = axft.compile_optimizer(plan, recipe=recipe, method=axft.MuonConfig())
-soap = axft.compile_optimizer(plan, recipe=recipe, method=axft.SOAPConfig())
-kron = axft.compile_optimizer(plan, recipe=recipe, method=axft.KronConfig())
+muon = axt.compile_optimizer(plan, recipe=recipe, method=axt.MuonConfig())
+soap = axt.compile_optimizer(plan, recipe=recipe, method=axt.SOAPConfig())
+kron = axt.compile_optimizer(plan, recipe=recipe, method=axt.KronConfig())
 print({row["label"]: row["optimizer"] for row in muon.report.group_table()})
 ```
 
-The [fine-tuning overview](concepts/fine-tuning.md) explains the pieces, and the [tutorial](tutorials/lora.md) runs a
-LoRA fine-tune from plan to resumed checkpoint.
+The [training overview](concepts/training.md) explains the pieces, and the [tutorial](tutorials/lora.md) runs a LoRA
+fine-tune from plan to resumed checkpoint.
 
 ## Where to go next
 
@@ -215,7 +218,7 @@ LoRA fine-tune from plan to resumed checkpoint.
 | Use learning-rate schedules or Schedule-Free training    | [Schedules](how-to/schedules.md)                                                      |
 | Train in BF16 or FP16                                    | [Low precision](concepts/low-precision.md), [precision policies](how-to/precision.md) |
 | Train on several devices                                 | [Multi-device training](how-to/distributed.md)                                        |
-| Fine-tune a pretrained model with LoRA, LLRD, EMA or SAM | [Fine-tuning](concepts/fine-tuning.md)                                                |
+| Fine-tune a pretrained model with LoRA, LLRD, EMA or SAM | [Training plans](concepts/training.md)                                                |
 | Save and resume optimizer state                          | [State and checkpoints](how-to/state-and-checkpoints.md)                              |
 | Know what is stable across 3.x releases                  | [Stability policy](reference/stability.md)                                            |
 

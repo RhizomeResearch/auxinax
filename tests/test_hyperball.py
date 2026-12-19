@@ -618,7 +618,7 @@ def test_scanned_muon_keeps_layer_sharded_radii_and_matches_separate_layers():
 
 
 def test_row_gain_experiment_preserves_initial_model_and_takes_tangent_step():
-    from benchmarks.finetuning.hyperball import initialize, row_sphere
+    from benchmarks.training.hyperball import initialize, row_sphere
 
     weights = initialize(13, 8, False)
     factored = initialize(13, 8, True)

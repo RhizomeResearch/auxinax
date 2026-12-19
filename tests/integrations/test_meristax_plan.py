@@ -3,15 +3,15 @@ from types import SimpleNamespace
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-import meristax.finetune as mxft
-import meristax.finetune.vision as mxftv
+import meristax.training as mxt
+import meristax.training.vision as mxtv
 import numpy as np
 import pytest
 
-import auxinax.finetune as axft
+import auxinax.training as axt
 from auxinax import apply_updates
 from auxinax.integrations import meristax
-from tests.finetune.helpers import ARRAY_LIMITS, fingerprint_process, tiny_plan
+from tests.training.helpers import ARRAY_LIMITS, fingerprint_process, tiny_plan
 
 
 @pytest.mark.integration
@@ -21,17 +21,17 @@ def test_float_to_qat_starts_fresh_adam_and_replays_overflow(tmp_path, nesterov)
     import meristax.quantize as mxq
 
     model = eqx.nn.Linear(16, 3, key=jax.random.key(42), dtype=jnp.float16)
-    full = mxft.TrainableSpec(mode="full")
-    floating = mxft.prepare_finetune(model, trainable=full)
-    warm = axft.adamw_from_plan(
+    full = mxt.TrainableSpec(mode="full")
+    floating = mxt.prepare_training(model, trainable=full)
+    warm = axt.adamw_from_plan(
         floating, total_steps=8, schedule="constant", clip_global_norm=None
     )
-    initial = axft.init_finetune_step_state(warm, floating.trainable)
+    initial = axt.init_train_state(warm, floating.trainable)
 
     def warm_loss(m, state, key):
         return jnp.sum(m(jnp.ones(16, jnp.float16)).astype(jnp.float32)), state
 
-    train = eqx.filter_jit(axft.make_finetune_update_step(warm_loss, warm))
+    train = eqx.filter_jit(axt.make_train_step(warm_loss, warm))
     params, state, _ = train(floating.trainable, initial, floating.frozen)
     params, state, _ = train(params, state, floating.frozen)
     assert int(state.counters.successful_update) == 2
@@ -47,9 +47,9 @@ def test_float_to_qat_starts_fresh_adam_and_replays_overflow(tmp_path, nesterov)
     prepared = lignax.prepare(
         current, mxq.weight_plan(current, spec, min_in_features=16)
     )
-    qat = mxft.prepare_finetune(prepared, trainable=full)
+    qat = mxt.prepare_training(prepared, trainable=full)
     settings = {
-        "optimizer": axft.OptimizerConfig(
+        "optimizer": axt.OptimizerConfig(
             name="adamw",
             base_lr=1e-3,
             weight_decay=0.1,
@@ -58,30 +58,30 @@ def test_float_to_qat_starts_fresh_adam_and_replays_overflow(tmp_path, nesterov)
             b2=0.999,
             nesterov=nesterov,
         ),
-        "schedule": axft.ScheduleConfig(kind="constant", total_steps=8),
-        "precision": axft.fp16_mixed_precision(static_loss_scale=8.0),
-        "gradient_policy": axft.GradientPolicy(clip_global_norm=None),
-        "accumulation": axft.AccumulationConfig(steps=2),
+        "schedule": axt.ScheduleConfig(kind="constant", total_steps=8),
+        "precision": axt.fp16_mixed_precision(static_loss_scale=8.0),
+        "gradient_policy": axt.GradientPolicy(clip_global_norm=None),
+        "accumulation": axt.AccumulationConfig(steps=2),
     }
 
     def transfer(rules):
-        return axft.transfer_optimizer_state(
+        return axt.transfer_optimizer_state(
             old_plan=floating,
             old_bundle=warm,
             old_state=state.optimizer_state,
             new_plan=qat,
-            new_bundle=axft.compile_optimizer(qat, group_rules=rules, **settings),
+            new_bundle=axt.compile_optimizer(qat, group_rules=rules, **settings),
             counter_policy="continue_global_step",
         )
 
     # Factorized AdamW shares its bias correction with the existing bias.
-    _, _, shared = transfer(axft.qat_group_rules())
+    _, _, shared = transfer(axt.qat_group_rules())
     assert shared.reset_ids == ("logical/bias",)
     assert any("bias-correction" in warning for warning in shared.warnings)
 
     # Independent quantizer groups can start fresh and retain the bias history.
     bundle, opt_state, report = transfer(
-        axft.qat_group_rules(freeze_scales_after_steps=4)
+        axt.qat_group_rules(freeze_scales_after_steps=4)
     )
     assert report.preserved_ids == ("logical/bias",)
     assert set(report.new_ids) == {
@@ -90,7 +90,7 @@ def test_float_to_qat_starts_fresh_adam_and_replays_overflow(tmp_path, nesterov)
         "logical/weight.quantizer.raw_zero_point",
     }
     assert all(row["weight_decay"] == 0 for row in bundle.report.group_table())
-    start = axft.init_finetune_step_state(
+    start = axt.init_train_state(
         bundle,
         qat.trainable,
         optimizer_state=opt_state,
@@ -105,7 +105,7 @@ def test_float_to_qat_starts_fresh_adam_and_replays_overflow(tmp_path, nesterov)
         loss = jnp.sum(q.raw_scale) + 1e-7 * jnp.sum(q.raw_zero_point)
         return loss + factor * jnp.sum(m.weight.weight.astype(jnp.float32)), model_state
 
-    step = eqx.filter_jit(axft.make_finetune_update_step(controlled_loss, bundle))
+    step = eqx.filter_jit(axt.make_train_step(controlled_loss, bundle))
     params, partial, _ = step(qat.trainable, start, qat.frozen, jnp.float32(0))
     params, saved, info = step(params, partial, qat.frozen, jnp.float32(0))
     assert bool(info.update_applied)
@@ -121,18 +121,18 @@ def test_float_to_qat_starts_fresh_adam_and_replays_overflow(tmp_path, nesterov)
         )
 
     path = tmp_path / "qat.axarr"
-    checkpoint = axft.make_step_state_checkpoint(
+    checkpoint = axt.make_step_state_checkpoint(
         bundle, saved, model_checkpoint_id="qat"
     )
-    axft.save_array_state_checkpoint(path, checkpoint, limits=ARRAY_LIMITS)
-    restored = axft.step_state_from_checkpoint(
-        axft.load_array_state_checkpoint(
+    axt.save_array_state_checkpoint(path, checkpoint, limits=ARRAY_LIMITS)
+    restored = axt.step_state_from_checkpoint(
+        axt.load_array_state_checkpoint(
             path,
             bundle,
             model_checkpoint_id="qat",
             applied_updates=3,
             limits=ARRAY_LIMITS,
-            template=axft.make_step_state_checkpoint(
+            template=axt.make_step_state_checkpoint(
                 bundle, start, model_checkpoint_id="qat"
             ),
         )
@@ -162,7 +162,7 @@ def test_float_to_qat_starts_fresh_adam_and_replays_overflow(tmp_path, nesterov)
 
 @pytest.mark.integration
 def test_default_no_decay_tags_mirror_meristax():
-    from auxinax.finetune.groups import QUANT_PARAM_TERMS
+    from auxinax.training.groups import QUANT_PARAM_TERMS
 
     parameters = pytest.importorskip("meristax.core.parameters")
 
@@ -172,16 +172,16 @@ def test_default_no_decay_tags_mirror_meristax():
     meristax_non_quant = tuple(
         tag for tag in parameters.DEFAULT_NO_DECAY_TAGS if tag not in QUANT_PARAM_TERMS
     )
-    assert axft.DEFAULT_NO_DECAY_TAGS == meristax_non_quant
+    assert axt.DEFAULT_NO_DECAY_TAGS == meristax_non_quant
 
 
 @pytest.mark.integration
 def test_real_meristax_plan_compiles_and_updates_finitely():
     key = jax.random.PRNGKey(0)
     model = eqx.nn.MLP(4, 2, 8, 2, key=key)
-    plan = mxft.prepare_finetune(
+    plan = mxt.prepare_training(
         model,
-        trainable=mxft.TrainableSpec(mode="full"),
+        trainable=mxt.TrainableSpec(mode="full"),
     )
     optimizer = meristax.adamw_from_meristax_plan(
         plan,
@@ -279,7 +279,7 @@ class _TinyVision(eqx.Module):
 def test_safe_checkpoint_resumes_meristax_probe_plans(tmp_path, task, trainability):
     backbone = _TinyVision(jnp.ones((2, 3), dtype=jnp.float32))
     key = jax.random.key(0)
-    spec = mxft.FeatureSpec(
+    spec = mxt.FeatureSpec(
         endpoint="features",
         output_layout="BNC",
         token_selection="patches",
@@ -287,15 +287,15 @@ def test_safe_checkpoint_resumes_meristax_probe_plans(tmp_path, task, trainabili
         return_metadata=True,
     )
     if task == "classification":
-        model = mxft.make_linear_probe(
+        model = mxt.make_linear_probe(
             backbone, in_features=3, out_features=2, key=key, feature_spec=spec
         )
     else:
-        model = mxftv.make_dense_probe(
+        model = mxtv.make_dense_probe(
             backbone, in_features=3, out_features=3, key=key, feature_spec=spec
         )
-    plan = mxft.prepare_finetune(model, trainable=mxft.TrainableSpec(mode=trainability))
-    bundle = axft.adamw_from_plan(
+    plan = mxt.prepare_training(model, trainable=mxt.TrainableSpec(mode=trainability))
+    bundle = axt.adamw_from_plan(
         plan, total_steps=4, schedule="constant", clip_global_norm=None
     )
     image = jnp.ones((4, 2), dtype=jnp.float32)
@@ -312,21 +312,21 @@ def test_safe_checkpoint_resumes_meristax_probe_plans(tmp_path, task, trainabili
         (2,) if task == "classification" else (3, 2, 2)
     )
 
-    checkpoint = axft.make_state_checkpoint(
+    checkpoint = axt.make_state_checkpoint(
         bundle,
         state,
         model_checkpoint_id="training-model-1",
         counters={"successful_update": 1},
     )
-    template = axft.make_state_checkpoint(
+    template = axt.make_state_checkpoint(
         bundle,
         bundle.init(plan.trainable),
         model_checkpoint_id="training-model-1",
         counters={"successful_update": 0},
     )
     path = tmp_path / "optimizer.axarr"
-    axft.save_array_state_checkpoint(path, checkpoint, limits=ARRAY_LIMITS)
-    restored = axft.load_array_state_checkpoint(
+    axt.save_array_state_checkpoint(path, checkpoint, limits=ARRAY_LIMITS)
+    restored = axt.load_array_state_checkpoint(
         path,
         bundle,
         template=template,
@@ -360,11 +360,11 @@ def test_meristax_fingerprints_survive_restart(tmp_path):
 @jax.default_matmul_precision("highest")
 def test_adapter_method_binds_real_factors_and_gradient_ownership(kind, custom_vjp):
     model = eqx.nn.MLP(4, 2, 4, 0, key=jax.random.key(42))
-    target = mxft.TargetSpec(predicate=mxft.is_linear)
+    target = mxt.TargetSpec(predicate=mxt.is_linear)
     if kind == "lora_fa":
-        model = mxft.apply_lora_fa(
+        model = mxt.apply_lora_fa(
             model,
-            mxft.LoRAFAConfig(
+            mxt.LoRAFAConfig(
                 target=target,
                 rank=2,
                 alpha=4.0,
@@ -374,12 +374,12 @@ def test_adapter_method_binds_real_factors_and_gradient_ownership(kind, custom_v
             key=jax.random.key(0),
         )
     else:
-        model = mxft.apply_lora(
-            model, mxft.LoRAConfig(target=target, rank=2), key=jax.random.key(0)
+        model = mxt.apply_lora(
+            model, mxt.LoRAConfig(target=target, rank=2), key=jax.random.key(0)
         )
-    plan = mxft.prepare_finetune(
+    plan = mxt.prepare_training(
         model,
-        trainable=mxft.TrainableSpec(
+        trainable=mxt.TrainableSpec(
             mode="peft", method_name="lora_fa" if kind == "lora_fa" else "lora"
         ),
     )
@@ -387,7 +387,7 @@ def test_adapter_method_binds_real_factors_and_gradient_ownership(kind, custom_v
     if kind == "lora_fa":
         assert method.gradient_input == ("corrected" if custom_vjp else "raw")
     # Non-negligible epsilon makes a missed or doubled correction visible on the first update.
-    config = axft.OptimizerConfig(base_lr=0.03, weight_decay=0.0, eps=0.01)
+    config = axt.OptimizerConfig(base_lr=0.03, weight_decay=0.0, eps=0.01)
     bundle = meristax.from_meristax_plan(plan, method=method, optimizer=config)
     grad = eqx.filter_grad(lambda p: jnp.sum(plan.combine(p)(jnp.arange(4.0))))(
         plan.trainable
@@ -454,11 +454,11 @@ def _qlora_plan(model, seed):
     q_model = lignax.convert(
         lignax.prepare(model, mxq.weight_plan(model, nf4, min_in_features=16))
     )
-    qlora = mxft.apply_lora(
-        q_model, mxft.LoRAConfig(rank=4, alpha=8.0), key=jax.random.key(seed)
+    qlora = mxt.apply_lora(
+        q_model, mxt.LoRAConfig(rank=4, alpha=8.0), key=jax.random.key(seed)
     )
-    return mxft.prepare_finetune(
-        qlora, trainable=mxft.TrainableSpec(mode="peft", method_name="lora")
+    return mxt.prepare_training(
+        qlora, trainable=mxt.TrainableSpec(mode="peft", method_name="lora")
     )
 
 
@@ -494,25 +494,25 @@ def _assert_frozen_inputs_dynamic(step, trainable, state, frozen, images, target
 def test_learned_vit_routes_quantizers_to_adam_and_exposes_schedule_free_scales():
     model, images, targets = _vit_batch()
     qat_model = _learned_vit(model)
-    qat_plan = mxft.prepare_finetune(
+    qat_plan = mxt.prepare_training(
         qat_model,
-        trainable=mxft.TrainableSpec(mode="full"),
-        labels=mxft.LLRDConfig(decay=0.8),
+        trainable=mxt.TrainableSpec(mode="full"),
+        labels=mxt.LLRDConfig(decay=0.8),
     )
 
     freeze_rules = (
-        axft.GroupRule(
+        axt.GroupRule(
             tag="quant.scale", freeze_after_fraction=0.75, name="freeze_scale"
         ),
-        axft.GroupRule(
+        axt.GroupRule(
             tag="quant.zero_point", freeze_after_fraction=0.75, name="freeze_zp"
         ),
     )
-    muon_bundle = axft.compile_optimizer(
+    muon_bundle = axt.compile_optimizer(
         qat_plan,
-        recipe=axft.full_ft_adamw(total_steps=8, base_lr=1e-3),
-        method=axft.MuonConfig(),
-        precision=axft.PrecisionConfig(moment_dtype=jnp.bfloat16),
+        recipe=axt.full_ft_adamw(total_steps=8, base_lr=1e-3),
+        method=axt.MuonConfig(),
+        precision=axt.PrecisionConfig(moment_dtype=jnp.bfloat16),
         group_rules=freeze_rules,
     )
     scale_rows = [
@@ -528,13 +528,11 @@ def test_learned_vit_routes_quantizers_to_adam_and_exposes_schedule_free_scales(
         assert row["freeze_after_steps"] == 6
 
     step = eqx.filter_jit(
-        axft.make_finetune_update_step(
+        axt.make_train_step(
             _quantized_vit_loss, muon_bundle, pass_quantization_key=True
         )
     )
-    step_state = axft.init_finetune_step_state(
-        muon_bundle, qat_plan.trainable, rng_seed=7
-    )
+    step_state = axt.init_train_state(muon_bundle, qat_plan.trainable, rng_seed=7)
     trainable, step_state, info = step(
         qat_plan.trainable, step_state, qat_plan.frozen, images, targets
     )
@@ -544,13 +542,13 @@ def test_learned_vit_routes_quantizers_to_adam_and_exposes_schedule_free_scales(
     assert all(bool(jnp.all(jnp.isfinite(leaf))) for leaf in jax.tree.leaves(trainable))
 
     # Learned quantizer parameters work with Schedule-Free.
-    e2e_plan = mxft.prepare_finetune(
-        qat_model, trainable=mxft.quant_scales_trainable_spec()
+    e2e_plan = mxt.prepare_training(
+        qat_model, trainable=mxt.quant_scales_trainable_spec()
     )
-    sf_bundle = axft.compile_optimizer(
+    sf_bundle = axt.compile_optimizer(
         e2e_plan,
-        recipe=axft.full_ft_adamw(total_steps=4, base_lr=1e-3),
-        method=axft.ScheduleFreeConfig(),
+        recipe=axt.full_ft_adamw(total_steps=4, base_lr=1e-3),
+        method=axt.ScheduleFreeConfig(),
     )
     sf_state = sf_bundle.init(e2e_plan.trainable)
     eval_scales = sf_bundle.eval_params(
@@ -569,10 +567,10 @@ def test_qlora_pro_step_matches_explicit_frozen_base_gradients():
     assert lp_bundle.report.estimated_state_bytes > 0
     assert lp_state is not None
 
-    state = axft.init_finetune_step_state(lp_bundle, qlora_plan.trainable)
+    state = axt.init_train_state(lp_bundle, qlora_plan.trainable)
     frozen = qlora_plan.frozen
     dynamic_inputs = (qlora_plan.trainable, state, frozen, images, targets)
-    dynamic = axft.make_finetune_update_step(
+    dynamic = axt.make_train_step(
         _quantized_vit_loss, lp_bundle, pass_quantization_key=True
     )
     _assert_frozen_inputs_dynamic(dynamic, *dynamic_inputs)
@@ -606,12 +604,10 @@ def test_donated_qat_step_reports_grid_flips_without_retaining_frozen_arrays():
     lignax = pytest.importorskip("lignax")
     model, images, targets = _vit_batch()
     qat_model = _learned_vit(model)
-    qat_plan = mxft.prepare_finetune(
-        qat_model, trainable=mxft.TrainableSpec(mode="full")
-    )
-    qat_bundle = axft.compile_optimizer(
+    qat_plan = mxt.prepare_training(qat_model, trainable=mxt.TrainableSpec(mode="full"))
+    qat_bundle = axt.compile_optimizer(
         qat_plan,
-        recipe=axft.qat_adamw(
+        recipe=axt.qat_adamw(
             total_steps=6,
             base_lr=1e-2,
             caution=True,
@@ -623,12 +619,10 @@ def test_donated_qat_step_reports_grid_flips_without_retaining_frozen_arrays():
     )
     assert qat_bundle.report.warnings == ()
 
-    raw_step = axft.make_finetune_update_step(
+    raw_step = axt.make_train_step(
         _quantized_vit_loss, qat_bundle, pass_quantization_key=True
     )
-    step_state = axft.init_finetune_step_state(
-        qat_bundle, qat_plan.trainable, rng_seed=3
-    )
+    step_state = axt.init_train_state(qat_bundle, qat_plan.trainable, rng_seed=3)
     frozen_arrays, frozen_static = eqx.partition(qat_plan.frozen, eqx.is_array)
 
     _assert_frozen_inputs_dynamic(
@@ -672,35 +666,31 @@ def test_scale_only_recipe_rejects_latent_weights_and_accepts_fixed_codes():
     mxq = pytest.importorskip("meristax.quantize")
     model, images, targets = _vit_batch()
     qat_model = _learned_vit(model)
-    qat_plan_full = mxft.prepare_finetune(
-        qat_model, trainable=mxft.TrainableSpec(mode="full")
+    qat_plan_full = mxt.prepare_training(
+        qat_model, trainable=mxt.TrainableSpec(mode="full")
     )
     with pytest.raises(ValueError, match="qat_scale_only:forbid_latent"):
-        axft.compile_optimizer(
-            qat_plan_full, recipe=axft.qat_scale_only_adamw(total_steps=4)
+        axt.compile_optimizer(
+            qat_plan_full, recipe=axt.qat_scale_only_adamw(total_steps=4)
         )
 
     fixed_model = mxq.prepare_fixed_codes(
         lignax.convert(qat_model), train_zero_points=True
     )
-    e2e_plan = mxft.prepare_finetune(
+    e2e_plan = mxt.prepare_training(
         fixed_model,
-        trainable=mxft.quant_scales_trainable_spec(train_norm=True, train_bias=True),
+        trainable=mxt.quant_scales_trainable_spec(train_norm=True, train_bias=True),
     )
-    e2e_bundle = axft.compile_optimizer(
+    e2e_bundle = axt.compile_optimizer(
         e2e_plan,
-        recipe=axft.qat_scale_only_adamw(
+        recipe=axt.qat_scale_only_adamw(
             total_steps=4, base_lr=1e-3, zero_point_lr_multiplier=0.5
         ),
     )
     e2e_step = eqx.filter_jit(
-        axft.make_finetune_update_step(
-            _quantized_vit_loss, e2e_bundle, pass_quantization_key=True
-        )
+        axt.make_train_step(_quantized_vit_loss, e2e_bundle, pass_quantization_key=True)
     )
-    e2e_state = axft.init_finetune_step_state(
-        e2e_bundle, e2e_plan.trainable, rng_seed=5
-    )
+    e2e_state = axt.init_train_state(e2e_bundle, e2e_plan.trainable, rng_seed=5)
     e2e_params, e2e_state, e2e_info = e2e_step(
         e2e_plan.trainable, e2e_state, e2e_plan.frozen, images, targets
     )
@@ -715,20 +705,20 @@ def test_qlora_step_keeps_frozen_inputs_dynamic_and_warns_on_closure_capture():
 
     model, images, targets = _vit_batch()
     qlora_plan = _qlora_plan(model, seed=9)
-    qlora_recipe = axft.lora_adamw(total_steps=4, base_lr=1e-3, eps=1e-8)
-    qlora_bundle = axft.compile_optimizer(
+    qlora_recipe = axt.lora_adamw(total_steps=4, base_lr=1e-3, eps=1e-8)
+    qlora_bundle = axt.compile_optimizer(
         qlora_plan,
         recipe=qlora_recipe,
         group_rules=(
             *qlora_recipe.group_rules,
-            *axft.qat_group_rules(latent_weight_decay=None),
+            *axt.qat_group_rules(latent_weight_decay=None),
         ),
     )
     assert qlora_bundle.optimizer_config.eps == 1e-8
-    qlora_dyn = axft.make_finetune_update_step(
+    qlora_dyn = axt.make_train_step(
         _quantized_vit_loss, qlora_bundle, pass_quantization_key=True
     )
-    qlora_ss = axft.init_finetune_step_state(qlora_bundle, qlora_plan.trainable)
+    qlora_ss = axt.init_train_state(qlora_bundle, qlora_plan.trainable)
     _assert_frozen_inputs_dynamic(
         qlora_dyn, qlora_plan.trainable, qlora_ss, qlora_plan.frozen, images, targets
     )
@@ -741,9 +731,9 @@ def test_qlora_step_keeps_frozen_inputs_dynamic_and_warns_on_closure_capture():
     assert len(caught) == 1
     assert caught[0].category is UserWarning
     assert caught[0].filename == __file__
-    assert "make_finetune_update_step" in str(caught[0].message)
+    assert "make_train_step" in str(caught[0].message)
 
-    qlora_dyn_bundle = axft.compile_optimizer(
+    qlora_dyn_bundle = axt.compile_optimizer(
         qlora_plan,
         recipe=qlora_recipe,
         project_params_fn=lambda p, f: p,
@@ -751,7 +741,7 @@ def test_qlora_step_keeps_frozen_inputs_dynamic_and_warns_on_closure_capture():
     )
     with warnings.catch_warnings(record=True) as caught_err:
         warnings.simplefilter("always")
-        with pytest.raises(ValueError, match="make_finetune_update_step"):
+        with pytest.raises(ValueError, match="make_train_step"):
             meristax.make_meristax_update_step(
                 qlora_plan, lambda m: jnp.asarray(0.0), qlora_dyn_bundle
             )
@@ -784,7 +774,7 @@ def test_calibrated_meristax_models_train_with_generic_recipes(source):
         return jax.vmap(lambda image: m(image, inference=True))(batch)
 
     w4, w8 = lignax.presets.w4_per_channel, lignax.presets.w8_per_channel
-    lora = mxft.LoRAConfig(rank=4, alpha=8.0)
+    lora = mxt.LoRAConfig(rank=4, alpha=8.0)
     if source == "mixed_precision_qat":
         candidates = {"w4": w4, "w8": w8}
         table = mxq.score_sensitivity(
@@ -796,8 +786,8 @@ def test_calibrated_meristax_models_train_with_generic_recipes(source):
         prepared = lignax.prepare(
             model, mxq.allocation_to_quant_plan(model, choice, table, candidates)
         )
-        trainable = mxft.TrainableSpec(mode="full")
-        recipe = axft.full_ft_adamw(total_steps=8, base_lr=1e-3)
+        trainable = mxt.TrainableSpec(mode="full")
+        recipe = axt.full_ft_adamw(total_steps=8, base_lr=1e-3)
     else:
         if source == "ptq_qlora":
             quantized, _ = mxq.quantize_ptq(
@@ -806,7 +796,7 @@ def test_calibrated_meristax_models_train_with_generic_recipes(source):
                 [images],
                 weights=mxq.WeightPTQConfig(w4, min_in_features=16),
             )
-            prepared = mxft.apply_lora(quantized, lora, key=jax.random.key(2))
+            prepared = mxt.apply_lora(quantized, lora, key=jax.random.key(2))
         else:
             prepared, _ = mxq.apply_cloq(
                 model,
@@ -816,15 +806,15 @@ def test_calibrated_meristax_models_train_with_generic_recipes(source):
                 batches=[images],
                 key=jax.random.key(2),
             )
-        trainable = mxft.TrainableSpec(mode="peft", method_name="lora")
-        recipe = axft.lora_adamw(total_steps=8, base_lr=1e-3)
-    plan = mxft.prepare_finetune(prepared, trainable=trainable)
-    bundle = axft.compile_optimizer(
+        trainable = mxt.TrainableSpec(mode="peft", method_name="lora")
+        recipe = axt.lora_adamw(total_steps=8, base_lr=1e-3)
+    plan = mxt.prepare_training(prepared, trainable=trainable)
+    bundle = axt.compile_optimizer(
         plan,
         recipe=recipe,
         group_rules=(
             *recipe.group_rules,
-            *axft.qat_group_rules(latent_weight_decay=None),
+            *axt.qat_group_rules(latent_weight_decay=None),
         ),
     )
 
@@ -837,10 +827,10 @@ def test_calibrated_meristax_models_train_with_generic_recipes(source):
         return loss.mean(), model_state
 
     step = eqx.filter_jit(
-        axft.make_finetune_update_step(loss_fn, bundle, pass_quantization_key=True)
+        axt.make_train_step(loss_fn, bundle, pass_quantization_key=True)
     )
     params = plan.trainable
-    state = axft.init_finetune_step_state(bundle, params)
+    state = axt.init_train_state(bundle, params)
     losses = []
     for _ in range(8):
         params, state, info = step(params, state, plan.frozen, images, targets)
@@ -875,14 +865,14 @@ def test_meristax_compute_linear_muon_prism_and_rng_quantization_stream(mode):
     )
     comp_model = mxq.prepare_compute(model, plan_c, backend="emulated")
     if mode == "lora_muon":
-        comp_model = mxft.apply_lora(
-            comp_model, mxft.LoRAConfig(rank=4, alpha=8.0), key=jax.random.key(9)
+        comp_model = mxt.apply_lora(
+            comp_model, mxt.LoRAConfig(rank=4, alpha=8.0), key=jax.random.key(9)
         )
-        trainable_spec = mxft.TrainableSpec(mode="peft", method_name="lora")
+        trainable_spec = mxt.TrainableSpec(mode="peft", method_name="lora")
     else:
-        trainable_spec = mxft.TrainableSpec(mode="full")
+        trainable_spec = mxt.TrainableSpec(mode="full")
 
-    plan = mxft.prepare_finetune(comp_model, trainable=trainable_spec)
+    plan = mxt.prepare_training(comp_model, trainable=trainable_spec)
 
     # Structural _auxinax_layer_kind routes ComputeLinear weights cleanly.
     conv_spec = ax.equinox_convolution_spec(plan.trainable, mode="fourier")
@@ -900,13 +890,13 @@ def test_meristax_compute_linear_muon_prism_and_rng_quantization_stream(mode):
             0
         ].mlp.fc1.weight == ax.MatrixDimensionNumbers(1, 0)
 
-    method = axft.PrismConfig() if mode == "full_prism" else axft.MuonConfig()
+    method = axt.PrismConfig() if mode == "full_prism" else axt.MuonConfig()
     recipe = (
-        axft.lora_adamw(total_steps=6, base_lr=1e-3)
+        axt.lora_adamw(total_steps=6, base_lr=1e-3)
         if mode == "lora_muon"
-        else axft.full_ft_adamw(total_steps=6, base_lr=1e-3)
+        else axt.full_ft_adamw(total_steps=6, base_lr=1e-3)
     )
-    bundle = axft.compile_optimizer(
+    bundle = axt.compile_optimizer(
         plan,
         recipe=recipe,
         method=method,
@@ -924,10 +914,10 @@ def test_meristax_compute_linear_muon_prism_and_rng_quantization_stream(mode):
         return loss.mean(), model_state
 
     step = eqx.filter_jit(
-        axft.make_finetune_update_step(loss_fn, bundle, pass_quantization_key=True)
+        axt.make_train_step(loss_fn, bundle, pass_quantization_key=True)
     )
     params = plan.trainable
-    state = axft.init_finetune_step_state(bundle, params)
+    state = axt.init_train_state(bundle, params)
     for _ in range(4):
         params, state, info = step(params, state, plan.frozen, images, targets)
         assert bool(info.update_applied)

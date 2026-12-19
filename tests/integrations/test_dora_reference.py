@@ -6,7 +6,7 @@ from pathlib import Path
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-import meristax.finetune as mxft
+import meristax.training as mxt
 import numpy as np
 import pytest
 from jax.sharding import Mesh, NamedSharding
@@ -36,14 +36,14 @@ def test_dora_replays_forward_gradients_optimizer_step_and_merge(
     base = eqx.tree_at(
         lambda m: (m.weight, m.bias), base, (load("weight", rows), load("bias", rows))
     )
-    layer = mxft.apply_dora(
+    layer = mxt.apply_dora(
         base,
-        mxft.DoRAConfig(
+        mxt.DoRAConfig(
             rank=2,
             alpha=3.0,
             norm_gradient=mode,
             norm_impl=norm_impl,
-            target=mxft.TargetSpec(include=("weight",)),
+            target=mxt.TargetSpec(include=("weight",)),
         ),
         key=key,
     )
@@ -53,8 +53,8 @@ def test_dora_replays_forward_gradients_optimizer_step_and_merge(
         layer,
         (load("A", replicated), load("B", rows), load("magnitude", rows)),
     )
-    plan = mxft.prepare_finetune(
-        layer, trainable=mxft.TrainableSpec(mode="peft", method_name="dora")
+    plan = mxt.prepare_training(
+        layer, trainable=mxt.TrainableSpec(mode="peft", method_name="dora")
     )
     x = load("x", replicated)
     cotangent = load("cotangent", replicated)
@@ -67,7 +67,7 @@ def test_dora_replays_forward_gradients_optimizer_step_and_merge(
     tx = ax.adamw(0.03, weight_decay=0.01)
     updates, _ = jax.jit(tx.update)(grads, tx.init(plan.trainable), plan.trainable)
     updated = ax.apply_updates(plan.trainable, updates, stochastic=False)
-    folded = mxft.merge_dora(plan.combine(updated))
+    folded = mxt.merge_dora(plan.combine(updated))
     atol = 0.012 if dtype == jnp.bfloat16 else 1e-6
 
     def compare(value, reference):
@@ -111,17 +111,17 @@ def test_dora_compute_linear_and_qdora_optimizer_step(use_qarray):
             base, lc.presets.fp8_rowwise, backend="emulated"
         )
 
-    layer = mxft.apply_dora(
+    layer = mxt.apply_dora(
         comp,
-        mxft.DoRAConfig(
+        mxt.DoRAConfig(
             rank=4,
             alpha=8.0,
-            target=mxft.TargetSpec(include=("weight",)),
+            target=mxt.TargetSpec(include=("weight",)),
         ),
         key=jax.random.PRNGKey(11),
     )
-    plan = mxft.prepare_finetune(
-        layer, trainable=mxft.TrainableSpec(mode="peft", method_name="dora")
+    plan = mxt.prepare_training(
+        layer, trainable=mxt.TrainableSpec(mode="peft", method_name="dora")
     )
     x = jax.random.normal(jax.random.PRNGKey(12), (4, 32), dtype=jnp.bfloat16)
 

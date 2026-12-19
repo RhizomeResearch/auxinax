@@ -22,9 +22,10 @@ export UV_FIND_LINKS="$wheels"
 ```
 
 Non-tag pipelines build the sibling wheels in `sibling-wheels` before resolving the dev group. Set `LIGNAX_REF` and
-`MERISTAX_REF` to the commits under test. Both default to `main` and the job records their resolved SHAs. Tag pipelines
-resolve from the index only. The development lock is ignored by version control. Repeat the gates on a fresh checkout
-without local wheel sources to verify index resolution.
+`MERISTAX_REF` to the commits under test. Both default to `main` and the job records their resolved SHAs. A full commit
+SHA for `MERISTAX_REF` also pins that peer for non-tag starter qualification. Tag pipelines resolve from the index only.
+The development lock is ignored by version control. Repeat the gates on a fresh checkout without local wheel sources to
+verify index resolution.
 
 ## Required Gates
 
@@ -36,11 +37,11 @@ uv run mdformat --check --wrap 120 ./*.md benchmarks docs examples src tests
 uv run ty check
 uv run pytest
 XLA_FLAGS=--xla_force_host_platform_device_count=4 uv run pytest \
-    tests/test_multidevice_cpu.py tests/finetune/test_array_storage.py
+    tests/test_multidevice_cpu.py tests/training/test_array_storage.py
 JAX_PLATFORMS=cpu uv run pytest tests/test_docs_snippets.py tests/test_examples.py
-uv run python benchmarks/finetuning/memory.py
-uv run python benchmarks/finetuning/throughput.py
-uv run python benchmarks/finetuning/convergence.py
+uv run python benchmarks/training/memory.py
+uv run python benchmarks/training/throughput.py
+uv run python benchmarks/training/convergence.py
 uv build --no-sources
 uv run python tests/doctor/verify_release.py
 ```
@@ -60,7 +61,7 @@ uv pip install --python "$stage/base/bin/python" dist/*.whl
 uv pip check --python "$stage/base/bin/python"
 cp tests/typing/public.py "$stage/base/"
 uv run ty check --no-project --python "$stage/base/bin/python" "$stage/base/public.py"
-"$stage/base/bin/python" -I -c 'import sys, auxinax, auxinax.finetune
+"$stage/base/bin/python" -I -c 'import sys, auxinax, auxinax.training
 assert {"lignax", "meristax", "equinox"}.isdisjoint(sys.modules)'
 ```
 

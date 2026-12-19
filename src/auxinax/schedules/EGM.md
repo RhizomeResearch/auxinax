@@ -105,4 +105,4 @@ built around Optax schedules and `GradientTransformationExtraArgs`.
 
 ## Verification
 
-- `uv run pytest tests/test_schedulefree.py tests/test_wsd.py tests/finetune/test_schedules.py tests/finetune/test_schedule_free_from_plan.py`
+- `uv run pytest tests/test_schedulefree.py tests/test_wsd.py tests/training/test_schedules.py tests/training/test_schedule_free_from_plan.py`

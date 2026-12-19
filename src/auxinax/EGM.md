@@ -4,7 +4,7 @@
 
 Top-level Python package (`auxinax`) re-exporting experimental JAX/Optax gradient transformations, full optimizer
 wrappers, learning-rate schedules, Schedule-Free wrappers, and shared low-precision/sharding/PyTree runtime helpers,
-while organizing plan-based fine-tuning and third-party adapters into dedicated subpackages. The
+while organizing plan-based training and third-party adapters into dedicated subpackages. The
 [3.x public API snapshot](../../tests/compat/public_api_v3.json) lists the exports for each package.
 
 ## Interface
@@ -58,7 +58,7 @@ while organizing plan-based fine-tuning and third-party adapters into dedicated 
 
 - Subpackages:
 
-  - [`finetune`](./finetune/EGM.md): Plan validation, parameter-group rules, recipes, optimizer/step compilation, paired
+  - [`training`](./training/EGM.md): Plan validation, parameter-group rules, recipes, optimizer/step compilation, paired
     adapter methods, AdaLoRA, Flora microbatch accumulation, split-master precision, state codecs, evaluation views,
     diagnostics, host offload, state migration, and checkpoints.
   - [`integrations`](./integrations/EGM.md): Lazy PEP 562 adapters for optional third-party libraries (`meristax` plans,
@@ -73,8 +73,8 @@ while organizing plan-based fine-tuning and third-party adapters into dedicated 
 
 - Base dependencies (`[__init__.py:__all__]`): JAX and Optax are the two direct runtime requirements. The root imports
   `.optim`, `.schedules` and `.utils`. Equinox loads when a caller requests an Equinox layer spec. Optional third-party
-  packages (`lignax`, `equinox`, `meristax`, `auxinax.finetune`, `auxinax.integrations`) remain absent from
-  `sys.modules` after `import auxinax`. Fine-tuning and Meristax integrations have separate entry points.
+  packages (`lignax`, `equinox`, `meristax`, `auxinax.training`, `auxinax.integrations`) remain absent from
+  `sys.modules` after `import auxinax`. Training and Meristax integrations have separate entry points.
 - Trainable-tree validation, passive `"quant.frozen"` guard, and overflow-preserving projection
   (`[utils.py:_require_trainable_tree]`, `[utils.py:_check_lignax_frozen_leaves]`,
   `[utils.py:_validate_projection_mode]`, `[utils.py:_apply_validated_projection]`,
@@ -92,7 +92,7 @@ while organizing plan-based fine-tuning and third-party adapters into dedicated 
   invariants (`ValueError`), and preserves pre-projection non-finite values elementwise
   (`jnp.where(jnp.isfinite(raw), projected, raw)`) so saturating projections never mask `+/-inf` or `NaN` overflows.
   `_AUXINAX_SKIP_FILE_PREFIXES` provides package-root path prefixes for Python 3.12+
-  `warnings.warn(..., skip_file_prefixes=...)` external-frame attribution across `auxinax.finetune` and
+  `warnings.warn(..., skip_file_prefixes=...)` external-frame attribution across `auxinax.training` and
   `auxinax.integrations`.
 - Explicit stochastic-rounding PRNG ownership and DAZ/FTZ-safe split storage (`[utils.py:apply_updates]`,
   `[utils.py:apply_updates_prefix]`, `[_storage.py:_key_to_words]`, `[_storage.py:_elementwise_threefry_u32]`,

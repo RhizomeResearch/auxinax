@@ -14,18 +14,18 @@ import pytest
 lignax = pytest.importorskip("lignax")
 
 import auxinax
-import auxinax.finetune as axft
+import auxinax.training as axt
 from auxinax.integrations.lignax import LignaxQSpecCodec
 from auxinax.optim.codecs import EncodedStateLeaf, tree_state_nbytes
 
-from ..finetune.helpers import TinyGroup, TinyPlan, find_adam_mu, ones_like_trainable
+from ..training.helpers import TinyGroup, TinyPlan, find_adam_mu, ones_like_trainable
 
 
 def test_import_firewall_keeps_optional_packages_out_of_sys_modules():
     code = (
         "import sys\n"
         "import auxinax\n"
-        "import auxinax.finetune\n"
+        "import auxinax.training\n"
         "import auxinax.integrations\n"
         "import auxinax.integrations.lignax\n"
         "leaked = [m for m in ('lignax', 'meristax', 'equinox') if m in sys.modules]\n"
@@ -100,9 +100,7 @@ def test_lignax_codec_validation_and_signed_nu_warning():
         assert codec.to_dict()[role]["encoding"]
     # Hashable as frozen dataclass and inside StateQuantizationConfig.
     assert isinstance(hash(codec), int)
-    assert isinstance(
-        hash(axft.StateQuantizationConfig(enabled=True, codec=codec)), int
-    )
+    assert isinstance(hash(axt.StateQuantizationConfig(enabled=True, codec=codec)), int)
 
 
 @pytest.mark.parametrize("packed", [False, True])
@@ -152,19 +150,19 @@ def test_lignax_codec_presets_init_roundtrip_nonfinite_and_checkpoint(
         },
         frozen={"w": None, "bias": None},
     )
-    bundle = axft.adamw_from_plan(
+    bundle = axt.adamw_from_plan(
         plan,
         total_steps=4,
-        state_quantization=axft.StateQuantizationConfig(enabled=True, codec=codec),
+        state_quantization=axt.StateQuantizationConfig(enabled=True, codec=codec),
     )
     state = bundle.init(plan.trainable)
-    est = axft.estimate_optimizer_state_memory(plan, bundle)
+    est = axt.estimate_optimizer_state_memory(plan, bundle)
     assert (
         bundle.report.estimated_state_bytes
         == est.total_bytes
         == tree_state_nbytes(state)
     )
-    measured = axft.optimizer_state_memory_summary(bundle, state)
+    measured = axt.optimizer_state_memory_summary(bundle, state)
     assert measured.total_bytes == est.total_bytes
     assert measured.bytes_by_addressable_device == {
         str(param.device): sum(
@@ -177,18 +175,18 @@ def test_lignax_codec_presets_init_roundtrip_nonfinite_and_checkpoint(
     assert jnp.all(jnp.isfinite(updates["w"]))
 
     ckpt_dir = tmp_path / f"lignax_{preset_name}_{packed}"
-    ckpt = axft.make_state_checkpoint(
+    ckpt = axt.make_state_checkpoint(
         bundle, state, model_checkpoint_id=f"lignax-{preset_name}"
     )
-    limits = axft.ArrayCheckpointLimits(
+    limits = axt.ArrayCheckpointLimits(
         max_manifest_bytes=1024 * 1024,
         max_arrays=128,
         max_shards=128,
         max_array_bytes=16 * 1024 * 1024,
         max_total_bytes=64 * 1024 * 1024,
     )
-    axft.save_array_state_checkpoint(ckpt_dir, ckpt, limits=limits)
-    restored = axft.load_array_state_checkpoint(
+    axt.save_array_state_checkpoint(ckpt_dir, ckpt, limits=limits)
+    restored = axt.load_array_state_checkpoint(
         ckpt_dir,
         bundle,
         template=ckpt,
@@ -274,7 +272,7 @@ def test_lignax_codec_asymmetric_zero_point_stochastic_and_odd_packed_tail():
 
     # codec_state_health: packed odd NF4 zero-initialized leaf reports 1.0 all-zero groups,
     # and Block(-2, 32) column-split leaf reports exact per-axis 0.75 all-zero groups.
-    h_odd = jax.jit(axft.codec_state_health)({"m": odd_init})
+    h_odd = jax.jit(axt.codec_state_health)({"m": odd_init})
     assert float(h_odd["all_zero_group_fraction"]) == 1.0
 
     b_col_spec = lignax.QSpec(
@@ -289,7 +287,7 @@ def test_lignax_codec_asymmetric_zero_point_stochastic_and_odd_packed_tail():
         c_col = LignaxQSpecCodec(b_col_spec, min_size=0)
     x_col = jnp.zeros((64, 64), dtype=jnp.float32).at[:, :16].set(1.0)
     enc_col = c_col.encode_leaf(x_col, c_col.init_leaf(x_col, role="mu"), role="mu")
-    h_col = jax.jit(axft.codec_state_health)({"m": enc_col})
+    h_col = jax.jit(axt.codec_state_health)({"m": enc_col})
     np.testing.assert_allclose(float(h_col["all_zero_group_fraction"]), 0.75)
 
 
@@ -327,7 +325,7 @@ def test_lignax_codec_explicit_multidevice_halo_and_packed_sharding():
             u, st2 = jax.jit(tx.update)({"w": jnp.ones_like(x) * 0.1}, st, {"w": x})
             assert jnp.all(jnp.isfinite(u["w"]))
             assert u["w"].sharding == x.sharding
-            health = jax.jit(axft.codec_state_health)(st2)
+            health = jax.jit(axt.codec_state_health)(st2)
             assert int(health["nonfinite_scale_count"]) == 0
 
 
@@ -336,24 +334,24 @@ def test_lignax_codec_explicit_multidevice_halo_and_packed_sharding():
 @pytest.mark.parametrize("storage", ["fp32", "companded", "nf4"])
 def test_adapter_moments_resume_on_different_mesh(tmp_path, storage):
     import equinox as eqx
-    import meristax.finetune as mxft
+    import meristax.training as mxt
     from jax.sharding import Mesh, NamedSharding
     from jax.sharding import PartitionSpec as P
 
-    from ..finetune.helpers import ARRAY_LIMITS
+    from ..training.helpers import ARRAY_LIMITS
 
     model = eqx.nn.MLP(256, 64, 256, 0, key=jax.random.key(42))
-    target = mxft.TargetSpec(predicate=mxft.is_linear)
-    model = mxft.apply_lora(
-        model, mxft.LoRAConfig(target=target, rank=32), key=jax.random.key(0)
+    target = mxt.TargetSpec(predicate=mxt.is_linear)
+    model = mxt.apply_lora(
+        model, mxt.LoRAConfig(target=target, rank=32), key=jax.random.key(0)
     )
-    plan = mxft.prepare_finetune(
-        model, trainable=mxft.TrainableSpec(mode="peft", method_name="lora")
+    plan = mxt.prepare_training(
+        model, trainable=mxt.TrainableSpec(mode="peft", method_name="lora")
     )
     nf4 = lignax.presets.make_nf4(block_size=64)
     codec = LignaxQSpecCodec(nf4, nf4, packed=True) if storage == "nf4" else "companded"
-    policy = axft.StateQuantizationConfig(enabled=storage != "fp32", codec=codec)
-    bundle = axft.adamw_from_plan(
+    policy = axt.StateQuantizationConfig(enabled=storage != "fp32", codec=codec)
+    bundle = axt.adamw_from_plan(
         plan, total_steps=6, schedule="constant", state_quantization=policy
     )
 
@@ -362,7 +360,7 @@ def test_adapter_moments_resume_on_different_mesh(tmp_path, storage):
         layer = model.layers[0]
         return factor * (jnp.sum(layer.lora_A) - jnp.sum(layer.lora_B)), model_state
 
-    step = eqx.filter_jit(axft.make_finetune_update_step(loss, bundle))
+    step = eqx.filter_jit(axt.make_train_step(loss, bundle))
 
     def place(params, count):
         mesh = Mesh(np.array(jax.local_devices()[:count]), ("x",))
@@ -372,7 +370,7 @@ def test_adapter_moments_resume_on_different_mesh(tmp_path, storage):
         )
 
     params = place(plan.trainable, 2)
-    state = axft.init_finetune_step_state(bundle, params)
+    state = axt.init_train_state(bundle, params)
     a_bytes = {
         "fp32": 32 * 256 * 4,
         "companded": 32 * 256 + 32 * 8 * 2,
@@ -388,17 +386,15 @@ def test_adapter_moments_resume_on_different_mesh(tmp_path, storage):
         assert info.update_applied
 
     def checkpoint(state):
-        return axft.make_step_state_checkpoint(
-            bundle, state, model_checkpoint_id="lora"
-        )
+        return axt.make_step_state_checkpoint(bundle, state, model_checkpoint_id="lora")
 
     path = tmp_path / "adapter.axarr"
-    axft.save_array_state_checkpoint(path, checkpoint(state), limits=ARRAY_LIMITS)
+    axt.save_array_state_checkpoint(path, checkpoint(state), limits=ARRAY_LIMITS)
     expected, expected_state, _ = step(params, state, plan.frozen, jnp.float32(0.5))
     for count in (2, 4):
         target = place(params, count)
-        template = checkpoint(axft.init_finetune_step_state(bundle, target))
-        loaded = axft.load_array_state_checkpoint(
+        template = checkpoint(axt.init_train_state(bundle, target))
+        loaded = axt.load_array_state_checkpoint(
             path,
             bundle,
             template=template,
@@ -406,7 +402,7 @@ def test_adapter_moments_resume_on_different_mesh(tmp_path, storage):
             applied_updates=4,
             limits=ARRAY_LIMITS,
         )
-        restored = axft.step_state_from_checkpoint(loaded)
+        restored = axt.step_state_from_checkpoint(loaded)
         # A compiled update can silently repartition a misplaced moment.
         for value, saved, expected_leaf in zip(
             jax.tree.leaves(restored.optimizer_state),
@@ -426,17 +422,17 @@ def test_adapter_moments_resume_on_different_mesh(tmp_path, storage):
 
     if storage == "nf4":
         with pytest.raises(ValueError, match="lignax_qspec"):
-            axft.StateQuantizationConfig.from_dict(policy.to_dict())
-        mismatch = axft.adamw_from_plan(
+            axt.StateQuantizationConfig.from_dict(policy.to_dict())
+        mismatch = axt.adamw_from_plan(
             plan,
             total_steps=6,
             schedule="constant",
-            state_quantization=axft.StateQuantizationConfig(
+            state_quantization=axt.StateQuantizationConfig(
                 enabled=True, codec=LignaxQSpecCodec(nf4, nf4, packed=False)
             ),
         )
-        with pytest.raises(axft.OptimizerStateRestoreError, match="mismatch"):
-            axft.load_array_state_checkpoint(
+        with pytest.raises(axt.OptimizerStateRestoreError, match="mismatch"):
+            axt.load_array_state_checkpoint(
                 path,
                 mismatch,
                 template=template,

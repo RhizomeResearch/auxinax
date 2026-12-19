@@ -11,11 +11,11 @@ import pytest
 from jax.sharding import AxisType, Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
-import auxinax.finetune as axft
+import auxinax.training as axt
 from auxinax import adamw, apply_updates
-from auxinax.finetune.transforms import always_skip_nonfinite, clip_by_global_norm
 from auxinax.optim.sam import global_l2_norm, sam_perturbation
-from tests.finetune.helpers import TinyGroup, TinyPlan, find_adam_mu
+from auxinax.training.transforms import always_skip_nonfinite, clip_by_global_norm
+from tests.training.helpers import TinyGroup, TinyPlan, find_adam_mu
 
 pytestmark = pytest.mark.skipif(
     jax.local_device_count() < 2,
@@ -182,7 +182,7 @@ def test_discarded_accumulation_preserves_sharding_and_recovers():
         labels={"w": "head"},
         group_specs={"head": TinyGroup("head", "head", None, 1.0, False)},
     )
-    bundle = axft.adamw_from_plan(
+    bundle = axt.adamw_from_plan(
         plan,
         total_steps=8,
         schedule="constant",
@@ -267,7 +267,7 @@ def test_companded_and_split_multidevice_spmd_and_cross_mesh_restore(
     w_div_f32, w_halo_f32 = matrix(0.5, 32), matrix(0.4, 16)
     g_div, g_halo = matrix(0.1, 32), matrix(0.1, 16)
 
-    vis1, res1 = axft.split_bf16_params({"div": w_div_f32, "halo": w_halo_f32})
+    vis1, res1 = axt.split_bf16_params({"div": w_div_f32, "halo": w_halo_f32})
     sh_col = NamedSharding(mesh, P(None, "devices"))
     vis_sh = {k: jax.device_put(v, sh_col) for k, v in vis1.items()}
     res_sh = {k: jax.device_put(v, sh_col) for k, v in res1.items()}
@@ -286,11 +286,11 @@ def test_companded_and_split_multidevice_spmd_and_cross_mesh_restore(
             frozen={"div": None, "halo": None},
         )
 
-    sq = axft.StateQuantizationConfig(
+    sq = axt.StateQuantizationConfig(
         enabled=True, codec=CompandedCodec(group_size=32, min_size=64)
     )
-    prec = axft.bf16_split_master_precision(stochastic_rounding=False)
-    b1 = axft.adamw_from_plan(
+    prec = axt.bf16_split_master_precision(stochastic_rounding=False)
+    b1 = axt.adamw_from_plan(
         _make_plan(vis1),
         total_steps=4,
         schedule="constant",
@@ -298,7 +298,7 @@ def test_companded_and_split_multidevice_spmd_and_cross_mesh_restore(
         precision=prec,
         state_quantization=sq,
     )
-    b_sh = axft.adamw_from_plan(
+    b_sh = axt.adamw_from_plan(
         _make_plan(vis_sh),
         total_steps=4,
         schedule="constant",
@@ -311,13 +311,13 @@ def test_companded_and_split_multidevice_spmd_and_cross_mesh_restore(
     assert any("halo" in w for w in b_sh.report.warnings)
     from auxinax import PairedStateCodec, SplitCodec
 
-    b_sh_paired = axft.adamw_from_plan(
+    b_sh_paired = axt.adamw_from_plan(
         _make_plan(vis_sh),
         total_steps=4,
         schedule="constant",
         clip_global_norm=None,
         precision=prec,
-        state_quantization=axft.StateQuantizationConfig(
+        state_quantization=axt.StateQuantizationConfig(
             enabled=True,
             codec=PairedStateCodec(
                 SplitCodec(min_size=0), CompandedCodec(group_size=32, min_size=64)
@@ -350,7 +350,7 @@ def test_companded_and_split_multidevice_spmd_and_cross_mesh_restore(
         NamedSharding(mesh, P(None, None)), 2
     )
     # Diagnostics distinguishes mixed_placement and conserves bytes across buckets.
-    summary_sh = axft.optimizer_state_memory_summary(b_sh, s_sh)
+    summary_sh = axt.optimizer_state_memory_summary(b_sh, s_sh)
     assert (
         summary_sh.replicated_bytes
         + summary_sh.globally_sharded_bytes
@@ -375,13 +375,13 @@ def test_companded_and_split_multidevice_spmd_and_cross_mesh_restore(
         )
         v_sh_next, r_sh_next = jax.jit(b_sh.apply_split_updates)(vis_sh, res_sh, u_sh)
         # codec_state_health works under jit even on Explicit halo leaves.
-        health_sh = jax.jit(axft.codec_state_health)(s_sh, master_residuals=r_sh_next)
+        health_sh = jax.jit(axt.codec_state_health)(s_sh, master_residuals=r_sh_next)
         assert int(health_sh["nonfinite_scale_count"]) == 0
         assert int(health_sh["nonfinite_value_count"]) == 0
     # Atomic host offload preserves mixed per-child shardings on halo EncodedStateLeaf.
-    offload_policy = axft.StateOffloadPolicy(enabled=True, target="host", min_bytes=64)
-    offloaded_sh = axft.offload_optimizer_state(s_sh, policy=offload_policy)
-    restored_off_sh = axft.restore_offloaded_optimizer_state(
+    offload_policy = axt.StateOffloadPolicy(enabled=True, target="host", min_bytes=64)
+    offloaded_sh = axt.offload_optimizer_state(s_sh, policy=offload_policy)
+    restored_off_sh = axt.restore_offloaded_optimizer_state(
         offloaded_sh, policy=offload_policy, reference=s_sh
     )
     halo_restored = find_adam_mu(restored_off_sh)["halo"]
@@ -392,33 +392,33 @@ def test_companded_and_split_multidevice_spmd_and_cross_mesh_restore(
     )
     for key_name in ("div", "halo"):
         np.testing.assert_allclose(
-            np.asarray(axft.reconstruct_split_params(v_sh_next, r_sh_next)[key_name]),
-            np.asarray(axft.reconstruct_split_params(v1_next, r1_next)[key_name]),
+            np.asarray(axt.reconstruct_split_params(v_sh_next, r_sh_next)[key_name]),
+            np.asarray(axt.reconstruct_split_params(v1_next, r1_next)[key_name]),
             rtol=1e-5,
             atol=1e-6,
         )
 
     # Restore the sharded checkpoint on a single device.
     ckpt_dir = tmp_path / f"cross_mesh_companded_split_{axis_type.name}"
-    limits = axft.ArrayCheckpointLimits(
+    limits = axt.ArrayCheckpointLimits(
         max_manifest_bytes=1024 * 1024,
         max_arrays=128,
         max_shards=128,
         max_array_bytes=16 * 1024 * 1024,
         max_total_bytes=64 * 1024 * 1024,
     )
-    ckpt_sh = axft.make_state_checkpoint(
+    ckpt_sh = axt.make_state_checkpoint(
         b_sh, s_sh, model_checkpoint_id="cross-mesh", master_params=r_sh_next
     )
-    axft.save_array_state_checkpoint(ckpt_dir, ckpt_sh, limits=limits)
+    axt.save_array_state_checkpoint(ckpt_dir, ckpt_sh, limits=limits)
     sh_1 = NamedSharding(mesh_1, P(None, None))
     vis1_tpl = {k: jax.device_put(v, sh_1) for k, v in vis1.items()}
     res1_tpl = {k: jax.device_put(v, sh_1) for k, v in res1.items()}
     s1_tpl = b1.init(vis1_tpl)
-    ckpt1_tpl = axft.make_state_checkpoint(
+    ckpt1_tpl = axt.make_state_checkpoint(
         b1, s1_tpl, model_checkpoint_id="cross-mesh", master_params=res1_tpl
     )
-    restored = axft.load_array_state_checkpoint(
+    restored = axt.load_array_state_checkpoint(
         ckpt_dir,
         b1,
         template=ckpt1_tpl,
@@ -444,19 +444,19 @@ def test_companded_and_split_multidevice_spmd_and_cross_mesh_restore(
 
 @pytest.mark.parametrize("declared_axis", [False, True])
 def test_rejected_master_steps_keep_collective_participation(declared_axis):
-    import auxinax.finetune as axft
-    from auxinax.finetune.step import _commit_update, _unscale_gradients
-    from tests.finetune.helpers import tiny_plan
+    import auxinax.training as axt
+    from auxinax.training.step import _commit_update, _unscale_gradients
+    from tests.training.helpers import tiny_plan
 
     def update(grads, state, params=None):
         total = jax.lax.psum(grads["w"], "devices")
         return {"w": -0.1 * total}, state + 1
 
-    bundle = axft.adamw_from_plan(tiny_plan(), total_steps=10)
+    bundle = axt.adamw_from_plan(tiny_plan(), total_steps=10)
     bundle = replace(
         bundle,
         tx=optax.GradientTransformation(lambda _: jnp.array(0), update),
-        gradient_policy=axft.GradientPolicy(
+        gradient_policy=axt.GradientPolicy(
             axis_name="devices" if declared_axis else None, nonfinite="none"
         ),
     )
@@ -499,16 +499,16 @@ def test_accumulated_loss_bundle_window_is_skipped_on_every_partition():
         labels={"w": "head"},
         group_specs={"head": TinyGroup("head", "head", None, 1.0, False)},
     )
-    bundle = axft.adamw_from_plan(
+    bundle = axt.adamw_from_plan(
         plan, total_steps=8, schedule="constant", clip_global_norm=None
     )
     bundle = replace(
         bundle, gradient_policy=replace(bundle.gradient_policy, axis_name="devices")
     )
-    accumulation = axft.AccumulationConfig(steps=2)
+    accumulation = axt.AccumulationConfig(steps=2)
 
     def loss(params, value):
-        return axft.LossBundle(
+        return axt.LossBundle(
             loss_sum=jnp.sum((params["w"] - value) ** 2),
             normalizer=jnp.asarray(1.0),
             metrics_sums={},
@@ -517,7 +517,7 @@ def test_accumulated_loss_bundle_window_is_skipped_on_every_partition():
         )
 
     step = jax.pmap(
-        axft.make_accumulating_loss_bundle_update_step(
+        axt.make_accumulating_loss_bundle_update_step(
             loss, bundle, accumulation=accumulation
         ),
         axis_name="devices",
@@ -529,7 +529,7 @@ def test_accumulated_loss_bundle_window_is_skipped_on_every_partition():
 
     params = replicate(plan.trainable)
     state = replicate(bundle.init(plan.trainable))
-    window = replicate(axft.init_accumulation_state(plan.trainable, accumulation))
+    window = replicate(axt.init_accumulation_state(plan.trainable, accumulation))
     # Only the first partition sees a nonfinite microbatch.
     values = jnp.zeros(count).at[0].set(jnp.nan)
     for microbatch in (values, jnp.zeros(count)):
@@ -567,12 +567,12 @@ def test_eager_bundle_init_places_parameter_state_like_parameters():
         labels={"w": "head"},
         group_specs={"head": TinyGroup("head", "head", None, 1.0, True)},
     )
-    bundle = axft.adamw_from_plan(
+    bundle = axt.adamw_from_plan(
         plan,
         total_steps=4,
         schedule="constant",
         accumulation_steps=2,
-        ema=axft.EMAConfig(enabled=True),
+        ema=axt.EMAConfig(enabled=True),
     )
 
     state = bundle.init(params)
@@ -588,10 +588,10 @@ def test_eager_bundle_init_places_parameter_state_like_parameters():
 
 @pytest.mark.parametrize(
     "precision",
-    [axft.bf16_mixed_precision(), axft.bf16_master_free_precision()],
+    [axt.bf16_mixed_precision(), axt.bf16_master_free_precision()],
     ids=["masters", "master_free_stochastic"],
 )
-def test_low_precision_finetune_step_preserves_parameter_sharding(precision):
+def test_low_precision_train_step_preserves_parameter_sharding(precision):
     mesh = Mesh(np.asarray(jax.devices()), ("data",))
     sharding = NamedSharding(mesh, P("data", None))
     shape = (jax.local_device_count() * 2, 4)
@@ -601,19 +601,19 @@ def test_low_precision_finetune_step_preserves_parameter_sharding(precision):
         labels={"w": "head"},
         group_specs={"head": TinyGroup("head", "head", None, 1.0, False)},
     )
-    bundle = axft.compile_optimizer(
+    bundle = axt.compile_optimizer(
         plan,
-        optimizer=axft.OptimizerConfig(base_lr=1e-2, weight_decay=0.0),
-        schedule=axft.ScheduleConfig(kind="constant", total_steps=4),
+        optimizer=axt.OptimizerConfig(base_lr=1e-2, weight_decay=0.0),
+        schedule=axt.ScheduleConfig(kind="constant", total_steps=4),
         precision=precision,
     )
-    state = axft.init_finetune_step_state(bundle, params, rng_seed=0)
+    state = axt.init_train_state(bundle, params, rng_seed=0)
 
     def loss(model, model_state, key):
         del key
         return jnp.sum(model["w"].astype(jnp.float32) ** 2), model_state
 
-    step = jax.jit(axft.make_finetune_update_step(loss, bundle))
+    step = jax.jit(axt.make_train_step(loss, bundle))
     updated, state, info = step(params, state, plan.frozen)
 
     assert bool(info.update_applied)
@@ -628,7 +628,7 @@ def test_low_precision_finetune_step_preserves_parameter_sharding(precision):
 )
 @pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float16])
 @pytest.mark.parametrize("axis_type", [AxisType.Auto, AxisType.Explicit])
-def test_preconditioned_finetuning_matches_single_device_on_a_mesh(
+def test_preconditioned_training_matches_single_device_on_a_mesh(
     name, dtype, axis_type
 ):
     from tests.test_research_profiles import adapter_plan
@@ -638,38 +638,38 @@ def test_preconditioned_finetuning_matches_single_device_on_a_mesh(
     rng = np.random.default_rng(42)
     a = jnp.asarray(rng.normal(size=(4, 4)), dtype=dtype)
     b = jnp.asarray(rng.normal(size=(4, 4)), dtype=dtype)
-    pairs = (axft.AdapterPair("a", "b", 2.0),)
+    pairs = (axt.AdapterPair("a", "b", 2.0),)
     methods = {
-        "soap": axft.SOAPConfig(precondition_frequency=2),
-        "shampoo": axft.ShampooConfig(
+        "soap": axt.SOAPConfig(precondition_frequency=2),
+        "shampoo": axt.ShampooConfig(
             block_size=2, merge_dims=False, start_preconditioning_step=1
         ),
-        "galore": axft.GaLoreConfig(
+        "galore": axt.GaLoreConfig(
             rank=2, min_matrix_size=1, update_interval=2, canonicalize_basis=True
         ),
-        "apollo": axft.APOLLOConfig(rank=2, projection_refresh_interval=2),
-        "lora_fa": axft.LoRAFAConfig(pairs),
-        "lora_pro": axft.LoRAProConfig(pairs),
+        "apollo": axt.APOLLOConfig(rank=2, projection_refresh_interval=2),
+        "lora_fa": axt.LoRAFAConfig(pairs),
+        "lora_pro": axt.LoRAProConfig(pairs),
     }
     precision = (
-        axft.fp16_mixed_precision(static_loss_scale=16.0)
+        axt.fp16_mixed_precision(static_loss_scale=16.0)
         if dtype == jnp.float16
-        else axft.bf16_mixed_precision()
+        else axt.bf16_mixed_precision()
     )
 
     def run(a, b, *, explicit=False):
         plan = adapter_plan(a, b, freeze_a=name == "lora_fa")
-        bundle = axft.compile_optimizer(
+        bundle = axt.compile_optimizer(
             plan,
             method=methods[name],
             precision=precision,
-            gradient_policy=axft.GradientPolicy(clip_global_norm=1.0),
-            sharding=axft.ShardingPolicy(
+            gradient_policy=axt.GradientPolicy(clip_global_norm=1.0),
+            sharding=axt.ShardingPolicy(
                 mesh_axes=("data", "model"), parameter_axes=("model",)
             ),
         )
         p = plan.trainable
-        init = partial(axft.init_finetune_step_state, bundle)
+        init = partial(axt.init_train_state, bundle)
         state = jax.jit(init)(p) if explicit else init(p)
 
         def loss(params, model_state, key, target):
@@ -681,7 +681,7 @@ def test_preconditioned_finetuning_matches_single_device_on_a_mesh(
             )
             return jnp.mean((product - target) ** 2), model_state
 
-        step = jax.jit(axft.make_finetune_update_step(loss, bundle))
+        step = jax.jit(axt.make_train_step(loss, bundle))
         for target in (
             np.random.default_rng(16).normal(size=(4, 4, 4)).astype(np.float32)
         ):
@@ -913,9 +913,9 @@ def test_compiled_adapter_step_preserves_factor_layouts(frozen):
         a = jax.device_put(jnp.eye(4, 8), NamedSharding(mesh, P(None, "model")))
         b = jax.device_put(jnp.ones((8, 4)), NamedSharding(mesh, P("data", None)))
         plan = adapter_plan(a, b, freeze_a=frozen)
-        pairs = (axft.AdapterPair("a", "b", 2.0),)
-        method = axft.LoRAFAConfig(pairs) if frozen else axft.LoRAProConfig(pairs)
-        bundle = axft.compile_optimizer(plan, method=method)
+        pairs = (axt.AdapterPair("a", "b", 2.0),)
+        method = axt.LoRAFAConfig(pairs) if frozen else axt.LoRAProConfig(pairs)
+        bundle = axt.compile_optimizer(plan, method=method)
         state = jax.jit(bundle.init)(plan.trainable)
         delta, next_state = jax.jit(bundle.update)(
             plan.trainable, state, plan.trainable
@@ -941,10 +941,10 @@ def test_galore_gather_policy_uses_actual_matrix_placement():
     plan = TinyPlan(
         {"w": p}, {"w": "head"}, {"head": TinyGroup("head", "head", None, 1.0, False)}
     )
-    method = axft.GaLoreConfig(rank=1, min_matrix_size=1)
+    method = axt.GaLoreConfig(rank=1, min_matrix_size=1)
     with pytest.raises(ValueError, match="device all-gather"):
-        axft.compile_optimizer(plan, method=replace(method, allow_gathered_svd=False))
-    bundle = axft.compile_optimizer(plan, method=method)
+        axt.compile_optimizer(plan, method=replace(method, allow_gathered_svd=False))
+    bundle = axt.compile_optimizer(plan, method=method)
     assert bundle.method_config["basis_refresh_communication_bytes"] == p.size * 4
 
 
@@ -1017,10 +1017,10 @@ def test_bundle_finite_guard_agrees_only_across_partition_axes():
         {"w": "head"},
         {"head": TinyGroup("head", "head", None, 1.0, False)},
     )
-    bundle = axft.compile_optimizer(
+    bundle = axt.compile_optimizer(
         plan,
-        schedule=axft.ScheduleConfig(kind="constant"),
-        gradient_policy=axft.GradientPolicy(
+        schedule=axt.ScheduleConfig(kind="constant"),
+        gradient_policy=axt.GradientPolicy(
             clip_global_norm=None,
             partition_axis_names="model",
             replicated_axis_names="data",
@@ -1047,9 +1047,9 @@ def test_bundle_finite_guard_agrees_only_across_partition_axes():
 
 @pytest.mark.skipif(jax.local_device_count() < 4, reason="requires a 2-by-2 mesh")
 def test_flora_restores_both_explicit_matrix_axes_at_the_window_boundary():
-    from auxinax.finetune.flora import flora_multisteps
+    from auxinax.training.flora import flora_multisteps
 
-    config = axft.AccumulationConfig(
+    config = axt.AccumulationConfig(
         steps=2, flora_rank=2, flora_min_dim=2, flora_seed=7
     )
     tx = flora_multisteps(optax.identity(), config)
@@ -1162,11 +1162,11 @@ def test_explicit_mesh_jit_init_places_freeze_groups_schedule_free_and_leaf_aggr
                 ),
             },
         )
-        bundle = axft.compile_optimizer(
+        bundle = axt.compile_optimizer(
             plan,
-            method=axft.ScheduleFreeConfig(),
-            schedule=axft.ScheduleConfig(kind="constant", total_steps=6),
-            group_rules=(axft.GroupRule(tag="quant.scale", freeze_after_steps=2),),
+            method=axt.ScheduleFreeConfig(),
+            schedule=axt.ScheduleConfig(kind="constant", total_steps=6),
+            group_rules=(axt.GroupRule(tag="quant.scale", freeze_after_steps=2),),
             project_params_fn=lambda p: jax.tree.map(
                 lambda x: jnp.clip(x, -2.0, 2.0), p
             ),
@@ -1186,7 +1186,7 @@ def test_explicit_mesh_jit_init_places_freeze_groups_schedule_free_and_leaf_aggr
         assert sf_state.z["scale"] is None
 
         # Verify _LeafStateAggregator preserves explicit sharding across reduce_window and commit_step.
-        agg = axft.make_leaf_state_aggregator(
+        agg = axt.make_leaf_state_aggregator(
             rules={"mean_s": "mean", "amax": "window_max", "ema_s": ("ema", 0.5)}
         )
         old_ms = {
@@ -1215,7 +1215,7 @@ def test_explicit_mesh_jit_init_places_freeze_groups_schedule_free_and_leaf_aggr
 
 
 @pytest.mark.skipif(jax.local_device_count() < 4, reason="requires a 4-device mesh")
-def test_sharded_donated_finetune_step_rolls_back_boundary_overflow_preserving_sharding():
+def test_sharded_donated_train_step_rolls_back_boundary_overflow_preserving_sharding():
     mesh = Mesh(np.array(jax.devices()[:4]), ("data",))
     w_sharding = NamedSharding(mesh, P("data", None))
     ms_sharding = NamedSharding(mesh, P("data"))
@@ -1237,17 +1237,17 @@ def test_sharded_donated_finetune_step_rolls_back_boundary_overflow_preserving_s
                 ),
             },
         )
-        bundle = axft.compile_optimizer(
+        bundle = axt.compile_optimizer(
             plan,
-            optimizer=axft.OptimizerConfig(base_lr=2.0, weight_decay=0.0),
-            schedule=axft.ScheduleConfig(kind="constant", total_steps=10),
-            accumulation=axft.AccumulationConfig(steps=2),
+            optimizer=axt.OptimizerConfig(base_lr=2.0, weight_decay=0.0),
+            schedule=axt.ScheduleConfig(kind="constant", total_steps=10),
+            accumulation=axt.AccumulationConfig(steps=2),
             project_params_fn=lambda tree: {
                 "w": jnp.where(tree["w"] > 1.5, jnp.nan, tree["w"]),
                 "scale": tree["scale"],
             },
         )
-        agg = axft.make_leaf_state_aggregator(rules={"running": ("mean", ("ema", 0.5))})
+        agg = axt.make_leaf_state_aggregator(rules={"running": ("mean", ("ema", 0.5))})
 
         def loss_fn(model, model_state, forward_key, mult, obs):
             del model_state, forward_key
@@ -1258,7 +1258,7 @@ def test_sharded_donated_finetune_step_rolls_back_boundary_overflow_preserving_s
             }
 
         step = jax.jit(
-            axft.make_finetune_update_step(
+            axt.make_train_step(
                 loss_fn,
                 bundle,
                 state_policy="optimizer_step_aggregate",
@@ -1266,7 +1266,7 @@ def test_sharded_donated_finetune_step_rolls_back_boundary_overflow_preserving_s
             ),
             donate_argnums=(0, 1),
         )
-        st = axft.init_finetune_step_state(
+        st = axt.init_train_state(
             bundle,
             params,
             model_state={
@@ -1410,21 +1410,21 @@ def test_plan_compiled_qat_cautious_adamw_shard_map_matches_dense(
             },
         )
 
-    recipe = axft.qat_adamw(
+    recipe = axt.qat_adamw(
         total_steps=100,
         base_lr=0.05,
         caution=True,
         freeze_scales_after_steps=100 if force_multi_transform else None,
     )
-    schedule = axft.ScheduleConfig(kind="constant", total_steps=100)
+    schedule = axt.ScheduleConfig(kind="constant", total_steps=100)
 
     # Single-device dense reference.
     dense_plan = _make_plan(w0, s0)
-    dense_bundle = axft.compile_optimizer(
+    dense_bundle = axt.compile_optimizer(
         dense_plan,
         recipe=recipe,
         schedule=schedule,
-        gradient_policy=axft.GradientPolicy(clip_global_norm=None),
+        gradient_policy=axt.GradientPolicy(clip_global_norm=None),
     )
     p_dense = dense_plan.trainable
     st_dense = dense_bundle.init(p_dense)
@@ -1436,14 +1436,14 @@ def test_plan_compiled_qat_cautious_adamw_shard_map_matches_dense(
 
     # Sharded bundle using either TP partition axis or DP replicated axis.
     sharded_policy = (
-        axft.GradientPolicy(clip_global_norm=None, axis_name="tp")
+        axt.GradientPolicy(clip_global_norm=None, axis_name="tp")
         if policy_mode == "tp"
-        else axft.GradientPolicy(
+        else axt.GradientPolicy(
             clip_global_norm=None, axis_name="dp", replicated_axis_names="dp"
         )
     )
     local_w_shape = (2, 6) if policy_mode == "tp" else (8, 6)
-    sharded_bundle = axft.compile_optimizer(
+    sharded_bundle = axt.compile_optimizer(
         _make_plan(jnp.zeros(local_w_shape, dtype=jnp.float32), s0),
         recipe=recipe,
         schedule=schedule,
@@ -1525,16 +1525,16 @@ def test_dynamic_frozen_projection_matches_dense_across_gspmd_and_shard_map():
 
     # 1. Single-device dense reference.
     dense_plan = _make_plan(w0, frozen_bound)
-    dense_bundle = axft.compile_optimizer(
+    dense_bundle = axt.compile_optimizer(
         dense_plan,
-        optimizer=axft.OptimizerConfig(base_lr=0.2, weight_decay=0.0),
-        schedule=axft.ScheduleConfig(kind="constant", total_steps=10),
-        gradient_policy=axft.GradientPolicy(clip_global_norm=None),
+        optimizer=axt.OptimizerConfig(base_lr=0.2, weight_decay=0.0),
+        schedule=axt.ScheduleConfig(kind="constant", total_steps=10),
+        gradient_policy=axt.GradientPolicy(clip_global_norm=None),
         project_params_fn=dynamic_clip,
         project_params_takes_frozen=True,
     )
-    dense_step = jax.jit(axft.make_finetune_update_step(loss_fn, dense_bundle))
-    dense_ss = axft.init_finetune_step_state(dense_bundle, dense_plan.trainable)
+    dense_step = jax.jit(axt.make_train_step(loss_fn, dense_bundle))
+    dense_ss = axt.init_train_state(dense_bundle, dense_plan.trainable)
     p_dense, dense_ss, _ = dense_step(dense_plan.trainable, dense_ss, dense_plan.frozen)
     p_dense, dense_ss, _ = dense_step(p_dense, dense_ss, dense_plan.frozen)
 
@@ -1544,7 +1544,7 @@ def test_dynamic_frozen_projection_matches_dense_across_gspmd_and_shard_map():
     w_gspmd = jax.device_put(w0, w_sharding)
     b_gspmd = jax.device_put(frozen_bound, b_sharding)
     gspmd_plan = _make_plan(w_gspmd, b_gspmd)
-    gspmd_ss = axft.init_finetune_step_state(dense_bundle, gspmd_plan.trainable)
+    gspmd_ss = axt.init_train_state(dense_bundle, gspmd_plan.trainable)
     p_gspmd, gspmd_ss, _ = dense_step(gspmd_plan.trainable, gspmd_ss, gspmd_plan.frozen)
     p_gspmd, gspmd_ss, _ = dense_step(p_gspmd, gspmd_ss, gspmd_plan.frozen)
     np.testing.assert_allclose(p_gspmd["w"], p_dense["w"], atol=1e-6, rtol=1e-6)
@@ -1554,15 +1554,15 @@ def test_dynamic_frozen_projection_matches_dense_across_gspmd_and_shard_map():
     local_plan = _make_plan(
         jnp.zeros((2, 6), dtype=jnp.float32), jnp.ones((2, 1), dtype=jnp.float32)
     )
-    sharded_bundle = axft.compile_optimizer(
+    sharded_bundle = axt.compile_optimizer(
         local_plan,
-        optimizer=axft.OptimizerConfig(base_lr=0.2, weight_decay=0.0),
-        schedule=axft.ScheduleConfig(kind="constant", total_steps=10),
-        gradient_policy=axft.GradientPolicy(clip_global_norm=None, axis_name="tp"),
+        optimizer=axt.OptimizerConfig(base_lr=0.2, weight_decay=0.0),
+        schedule=axt.ScheduleConfig(kind="constant", total_steps=10),
+        gradient_policy=axt.GradientPolicy(clip_global_norm=None, axis_name="tp"),
         project_params_fn=dynamic_clip,
         project_params_takes_frozen=True,
     )
-    sharded_step = axft.make_finetune_update_step(loss_fn, sharded_bundle)
+    sharded_step = axt.make_train_step(loss_fn, sharded_bundle)
 
     @jax.shard_map(
         mesh=mesh,
@@ -1572,7 +1572,7 @@ def test_dynamic_frozen_projection_matches_dense_across_gspmd_and_shard_map():
     def run_sharded(w_loc, b_loc):
         p = {"w": w_loc, "bound": None}
         fr = {"w": None, "bound": b_loc}
-        ss = axft.init_finetune_step_state(sharded_bundle, p)
+        ss = axt.init_train_state(sharded_bundle, p)
         p, ss, _ = sharded_step(p, ss, fr)
         p, ss, _ = sharded_step(p, ss, fr)
         return p["w"]

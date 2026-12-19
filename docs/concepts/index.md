@@ -6,7 +6,7 @@ model weights are identical.
 1. **Which leaves train?** A [plan](plans.md) pairs each trainable leaf with an identity and group. Separate trainable
    arrays from frozen arrays before initializing the optimizer. A stopped gradient alone does not prevent weight decay.
 1. **How does a gradient become a delta?** [Matrix routing](optimizer-routing.md) determines the transformation for each
-   leaf. The [fine-tuning compiler](fine-tuning.md) adds group policies, schedules and accumulation.
+   leaf. The [training compiler](training.md) adds group policies, schedules and accumulation.
 1. **Which values survive the step?** [Low precision](low-precision.md) changes the representation of parameters and
    moments. A small update can change a master weight while the visible BF16 weight stays unchanged.
 

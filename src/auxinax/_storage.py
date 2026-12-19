@@ -447,7 +447,7 @@ def split_bf16_int8_decode(bf16_hi: jax.Array, int8_lo: jax.Array) -> jax.Array:
     Operates purely on IEEE-754 sign-magnitude bit patterns so subnormal values
     (down to ``2^-149``) never flush under CPU/GPU DAZ/FTZ and the op count stays
     small enough for XLA GPU to rematerialize ``SplitCodec`` moments across
-    ``make_finetune_update_step``'s finite-update barrier without FP32 HBM spills.
+    ``make_train_step``'s finite-update barrier without FP32 HBM spills.
     """
     return _with_sharding(_split_bf16_int8_decode_kernel(bf16_hi, int8_lo), bf16_hi)
 

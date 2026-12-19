@@ -17,8 +17,8 @@ import jax.numpy as jnp
 import jax.random as jr
 import optax
 
-import auxinax.finetune as axft
-import meristax.finetune as mxft
+import auxinax.training as axt
+import meristax.training as mxt
 import meristax.vision.models as mxvm
 
 model = mxvm.VisionTransformer(
@@ -40,11 +40,11 @@ def loss_fn(model, images, labels):
     return optax.softmax_cross_entropy_with_integer_labels(logits, labels).mean()
 
 
-plan = mxft.prepare_finetune(model, trainable=mxft.TrainableSpec(mode="full"))
-recipe = axft.full_ft_adamw(total_steps=20, base_lr=3e-3)
-optim = axft.compile_optimizer(plan, recipe=recipe)
+plan = mxt.prepare_training(model, trainable=mxt.TrainableSpec(mode="full"))
+recipe = axt.full_ft_adamw(total_steps=20, base_lr=3e-3)
+optim = axt.compile_optimizer(plan, recipe=recipe)
 
-estimate = axft.estimate_optimizer_state_memory(plan, optim)
+estimate = axt.estimate_optimizer_state_memory(plan, optim)
 print(
     optim.report.trainable_bytes,
     optim.report.estimated_state_bytes,
@@ -72,7 +72,7 @@ There are two estimates, and they answer different questions:
   bundle using accumulation, Flora, convolution routes, mixed group optimizers, `freeze_after_steps`, or forced-FP32
   quantizer-scale moments over non-FP32 `moment_dtype`—it traces the final wrapped initializer with `jax.eval_shape`,
   counting every state leaf including outer guards and counters.
-- `axft.estimate_optimizer_state_memory(plan, optim)` shares that exact analytic-vs-traced rule and returns an
+- `axt.estimate_optimizer_state_memory(plan, optim)` shares that exact analytic-vs-traced rule and returns an
   `OptimizerStateMemoryEstimate` with a breakdown by category, by plan group and by placement, and one row per state
   leaf. It raises `ValueError` when `plan` is not the plan the bundle was compiled from.
 
@@ -84,11 +84,11 @@ counter once. A model field named `projection` or `v` keeps the category of the 
 
 ## Measure an initialized state
 
-`axft.optimizer_state_memory_summary(optim, opt_state)` walks a real state and returns an `OptimizerStateMemorySummary`:
+`axt.optimizer_state_memory_summary(optim, opt_state)` walks a real state and returns an `OptimizerStateMemorySummary`:
 
 ```python docs-test:requires=meristax,equinox
 opt_state = optim.init(plan.trainable)
-summary = axft.optimizer_state_memory_summary(optim, opt_state)
+summary = axt.optimizer_state_memory_summary(optim, opt_state)
 print(summary.total_bytes, summary.estimated_state_bytes)
 print(summary.by_category)
 ```
@@ -116,33 +116,33 @@ Because the estimate needs only a plan and a bundle, comparing candidates costs 
 ```python docs-test:requires=meristax,equinox
 import auxinax as ax
 
-companded = axft.StateQuantizationConfig(
+companded = axt.StateQuantizationConfig(
     enabled=True,
     codec=ax.CompandedCodec(group_size=32, min_size=256),
 )
-blockwise = axft.StateQuantizationConfig(
+blockwise = axt.StateQuantizationConfig(
     enabled=True,
     codec=ax.Blockwise8Codec(block_size=256, min_size=256),
 )
 bundles = {
     "AdamW": optim,
-    "AdamW, BF16 moments": axft.adamw_from_plan(
+    "AdamW, BF16 moments": axt.adamw_from_plan(
         plan, total_steps=20, base_lr=3e-3, moment_dtype=jnp.bfloat16
     ),
-    "AdamW, Companded": axft.adamw_from_plan(
+    "AdamW, Companded": axt.adamw_from_plan(
         plan, total_steps=20, base_lr=3e-3, state_quantization=companded
     ),
-    "AdamW, 8-bit blocks": axft.adamw8_from_plan(
+    "AdamW, 8-bit blocks": axt.adamw8_from_plan(
         plan, total_steps=20, base_lr=3e-3, state_quantization=blockwise
     ),
-    "Kron": axft.compile_optimizer(plan, recipe=recipe, method=axft.KronConfig()),
-    "GaLore, rank 4": axft.compile_optimizer(
-        plan, recipe=recipe, method=axft.GaLoreConfig(rank=4)
+    "Kron": axt.compile_optimizer(plan, recipe=recipe, method=axt.KronConfig()),
+    "GaLore, rank 4": axt.compile_optimizer(
+        plan, recipe=recipe, method=axt.GaLoreConfig(rank=4)
     ),
 }
 for name, bundle in bundles.items():
-    static = axft.estimate_optimizer_state_memory(plan, bundle)
-    measured = axft.optimizer_state_memory_summary(bundle, bundle.init(plan.trainable))
+    static = axt.estimate_optimizer_state_memory(plan, bundle)
+    measured = axt.optimizer_state_memory_summary(bundle, bundle.init(plan.trainable))
     print(
         f"{name:21}{bundle.report.estimated_state_bytes:8}{static.total_bytes:8}{measured.total_bytes:8}"
     )
@@ -179,7 +179,7 @@ The per-leaf model also leaves out what wrappers add: an EMA or SWA average ([av
 copy of the trainable parameters, and gradient accumulation stores one gradient-sized buffer. A traced estimate counts
 them. Where the estimate and the measurement disagree, the measurement is the fact.
 
-`axft.estimate_optimizer_state(groups, precision=None, state_quantization=None)` computes the Adam-style figure from
+`axt.estimate_optimizer_state(groups, precision=None, state_quantization=None)` computes the Adam-style figure from
 compiled groups alone for real parameters. Pass `trainable=` for a plan with complex leaves to count the complex first
 moments and real squared magnitudes; `estimate_optimizer_state(optim.report.groups)` returns 256,800 here. With an
 enabled `state_quantization` it also needs `trainable=` and `labels=`.
@@ -187,15 +187,15 @@ enabled `state_quantization` it also needs `trainable=` and `labels=`.
 For reference figures on a larger layer, [research profiles](../research/profiles.md) compares a rank-8 adapter on a
 512-by-768 layer: 49,422 bytes for LoRA-FA, 122,910 for LoRA with AdamW and 3,186,702 for LoRA-Pro, counting optimizer
 state, the finite-gradient guard and FP32 masters for BF16 factors.
-[`benchmarks/finetuning/memory.py`](../../benchmarks/finetuning/memory.py) produces those numbers, and compiled
-temporaries are reported separately ([benchmark notes](../../benchmarks/finetuning/README.md)).
+[`benchmarks/training/memory.py`](../../benchmarks/training/memory.py) produces those numbers, and compiled temporaries
+are reported separately ([benchmark notes](../../benchmarks/training/README.md)).
 
 ## Store moments in 8 bits
 
-`axft.StateQuantizationConfig` compresses optimizer moments with any `ax.StateCodec` across AdamW, Muon/NorMuon, Aurora,
+`axt.StateQuantizationConfig` compresses optimizer moments with any `ax.StateCodec` across AdamW, Muon/NorMuon, Aurora,
 PRISM, Kron, Schedule-Free, GaLore, and APOLLO plans (keeping `optimizer.name` intact, so `caution=True` and factorized
 AdamW state work directly with codecs). The default codec is `"companded"` (`ax.CompandedCodec`, 1.0625 B/elem with ND
-GSPMD sharding); `"split"` selects 24-bit `ax.SplitCodec`, and `"blockwise"` (or `axft.adamw8_from_plan`) selects
+GSPMD sharding); `"split"` selects 24-bit `ax.SplitCodec`, and `"blockwise"` (or `axt.adamw8_from_plan`) selects
 `ax.Blockwise8Codec` ([how the codecs work](../reference/adam.md#adamw-with-8-bit-moments)). The `state_policy` column
 of the group table shows which groups are eligible:
 
@@ -205,7 +205,7 @@ for row in adamw8.report.group_table()[:5]:
     print(row["label"], row["state_policy"])
 
 comp_state = bundles["AdamW, Companded"].init(plan.trainable)
-health = axft.codec_state_health(comp_state)
+health = axt.codec_state_health(comp_state)
 print("nonfinite scales:", int(health["nonfinite_scale_count"]))
 ```
 
@@ -229,7 +229,7 @@ reference sharding.
 
 ## Check that updates survive low precision
 
-Memory saved by BF16 or FP16 parameters is wasted when updates round away. `axft.low_precision_update_metrics` reports,
+Memory saved by BF16 or FP16 parameters is wasted when updates round away. `axt.low_precision_update_metrics` reports,
 for one update, how much of it a round-to-nearest store would discard:
 
 ```python docs-test:requires=meristax,equinox
@@ -238,13 +238,13 @@ grads = eqx.filter_grad(
 )(plan.trainable)
 updates, _ = optim.update(grads, opt_state, plan.trainable)
 
-metrics = axft.low_precision_update_metrics(
+metrics = axt.low_precision_update_metrics(
     plan.trainable, updates, storage_dtype=jnp.bfloat16
 )
 print(sorted(metrics))
 assert (
     float(
-        axft.low_precision_update_metrics(plan.trainable, updates)[
+        axt.low_precision_update_metrics(plan.trainable, updates)[
             "below_half_spacing_fraction"
         ]
     )
@@ -264,8 +264,8 @@ covers the local shard only. With master parameters, pass the masters and the vi
 update only the masters retain. A high fraction calls for masters or stochastic rounding
 ([precision policies](precision.md)).
 
-For the cost of a sharpness-aware step, `axft.sam_cost_report(plan, config)` reports two forward-backward evaluations
-and the bytes of the perturbation ([SAM and ASAM](sam.md)).
+For the cost of a sharpness-aware step, `axt.sam_cost_report(plan, config)` reports two forward-backward evaluations and
+the bytes of the perturbation ([SAM and ASAM](sam.md)).
 
 ## Move state to host memory
 
@@ -273,16 +273,16 @@ While nothing updates the optimizer, such as during a long evaluation, you can m
 move is explicit: no training step offloads or restores anything.
 
 ```python docs-test:requires=meristax,equinox
-policy = axft.StateOffloadPolicy(enabled=True, min_bytes=1024)
-print(axft.state_offload_manifest(policy, opt_state))
+policy = axt.StateOffloadPolicy(enabled=True, min_bytes=1024)
+print(axt.state_offload_manifest(policy, opt_state))
 
-opt_state = axft.offload_optimizer_state(
+opt_state = axt.offload_optimizer_state(
     opt_state, policy=policy
 )  # eligible leaves are now NumPy arrays
 # ... evaluate, or run anything else that needs the device memory ...
-opt_state = axft.restore_offloaded_optimizer_state(opt_state, policy=policy)
+opt_state = axt.restore_offloaded_optimizer_state(opt_state, policy=policy)
 
-step = eqx.filter_jit(axft.make_plan_update_step(plan, loss_fn, optim))
+step = eqx.filter_jit(axt.make_plan_update_step(plan, loss_fn, optim))
 trainable, opt_state, loss = step(plan.trainable, opt_state, images, labels)
 ```
 
@@ -350,5 +350,5 @@ A `StateLeafSummary` has `path`, `category`, `shape`, `dtype`, `bytes`, `group` 
 - [Precision policies](precision.md): BF16 parameters, masters and moment dtypes.
 - [Adapter fine-tuning](adapters.md): LoRA-FA and LoRA-Pro, whose state differs most from AdamW's.
 - [Distributed training](distributed.md): shardings and placements.
-- Scripts: [`meristax_adamw8.py`](../../examples/finetuning/meristax_adamw8.py) and
-  [`state_memory_report.py`](../../examples/finetuning/state_memory_report.py).
+- Scripts: [`meristax_adamw8.py`](../../examples/training/meristax_adamw8.py) and
+  [`state_memory_report.py`](../../examples/training/state_memory_report.py).

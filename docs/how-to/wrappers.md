@@ -194,7 +194,7 @@ radii, including individual layers in a stack.
 
 The matched-token decoder benchmark compares these three recipes with an experimental model that learns an independent
 gain per output row. It records held-out loss, tokens per second, optimizer-state bytes and peak memory per device.
-[Benchmark setup and measurements](../../benchmarks/finetuning/README.md#hyperball-and-learned-row-gains)
+[Benchmark setup and measurements](../../benchmarks/training/README.md#hyperball-and-learned-row-gains)
 
 ## SODA
 
@@ -292,8 +292,8 @@ print(
 
 `ax.global_l2_norm(tree)` is the norm used here: the L2 norm over every leaf, accumulated in FP32, with `None` leaves
 skipped. Both functions take `axis_name`, `partition_axis_names` and `replicated_axis_names` for
-[multi-device training](distributed.md). On a fine-tuning plan, use the [plan-aware SAM step](sam.md) instead: it
-selects the leaves to perturb from the plan and has variants for stateful models and precision policies.
+[multi-device training](distributed.md). On a training plan, use the [plan-aware SAM step](sam.md) instead: it selects
+the leaves to perturb from the plan and has variants for stateful models and precision policies.
 
 ## Composing with `optax.chain`
 
@@ -335,4 +335,4 @@ Schedule-Free wrappers (`ax.schedule_free`, `ax.schedule_free_adam` and others) 
 - [Choosing an optimizer](../concepts/optimizer-routing.md): the comparison table, fallback routing and the
   complex-parameter policy.
 - [Adam family](../reference/adam.md): `ax.cautious_preconditioner` and Magma, two further ways to mask an update.
-- [SAM and ASAM on a plan](sam.md) and [fine-tuning optimizers](optimizers.md).
+- [SAM and ASAM on a plan](sam.md) and [training optimizers](optimizers.md).

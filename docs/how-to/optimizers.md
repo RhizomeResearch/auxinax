@@ -4,7 +4,7 @@ This page covers how a plan becomes an optimizer: the recipes for standard fine-
 swaps the update rule, and what each method needs or forbids. Read it when you want to pick defaults for a run or
 compare a research optimizer against AdamW on the same plan.
 
-The examples share this setup, the tiny model from the [overview](../concepts/fine-tuning.md):
+The examples share this setup, the tiny model from the [overview](../concepts/training.md):
 
 ```python docs-test:requires=meristax,equinox
 import dataclasses
@@ -15,8 +15,8 @@ import jax.numpy as jnp
 import jax.random as jr
 import optax
 
-import auxinax.finetune as axft
-import meristax.finetune as mxft
+import auxinax.training as axt
+import meristax.training as mxt
 import meristax.vision.models as mxvm
 
 model = mxvm.VisionTransformer(
@@ -39,7 +39,7 @@ def loss_fn(model, images, labels):
 
 
 def train(plan, optim, steps=10):
-    step = eqx.filter_jit(axft.make_plan_update_step(plan, loss_fn, optim))
+    step = eqx.filter_jit(axt.make_plan_update_step(plan, loss_fn, optim))
     trainable, opt_state = plan.trainable, optim.init(plan.trainable)
     losses = []
     for _ in range(steps):
@@ -48,18 +48,18 @@ def train(plan, optim, steps=10):
     return losses
 
 
-plan = mxft.prepare_finetune(
+plan = mxt.prepare_training(
     model,
-    trainable=mxft.TrainableSpec(mode="full"),
-    labels=mxft.LLRDConfig(decay=0.75),
+    trainable=mxt.TrainableSpec(mode="full"),
+    labels=mxt.LLRDConfig(decay=0.75),
 )
 ```
 
 ## Start from a recipe
 
-A recipe (`axft.FineTuneOptimizerRecipe`) bundles an optimizer config, a schedule, a gradient policy and group rules.
-Every built-in recipe uses AdamW with linear warmup then cosine decay and clips gradients at a global norm of 1.0; they
-differ in learning rate and weight decay:
+A recipe (`axt.OptimizerRecipe`) bundles an optimizer config, a schedule, a gradient policy and group rules. Every
+built-in recipe uses AdamW with linear warmup then cosine decay and clips gradients at a global norm of 1.0; they differ
+in learning rate and weight decay:
 
 | Recipe                                                               | `base_lr`     | `weight_decay`       | Use for                                            |
 | -------------------------------------------------------------------- | ------------- | -------------------- | -------------------------------------------------- |
@@ -78,19 +78,19 @@ Each takes `base_lr=` and `weight_decay=` to change those two. `compile_optimize
 want to replace; an explicit argument always wins over the recipe's:
 
 ```python docs-test:requires=meristax,equinox
-recipe = axft.full_ft_adamw(total_steps=10, base_lr=3e-3)
+recipe = axt.full_ft_adamw(total_steps=10, base_lr=3e-3)
 
-optim = axft.compile_optimizer(plan, recipe=recipe)
+optim = axt.compile_optimizer(plan, recipe=recipe)
 print(
     optim.optimizer_config.name,
     optim.schedule_config.kind,
     optim.gradient_policy.clip_global_norm,
 )
 
-no_clip = axft.compile_optimizer(
+no_clip = axt.compile_optimizer(
     plan,
     recipe=recipe,
-    gradient_policy=axft.GradientPolicy(clip_global_norm=None),
+    gradient_policy=axt.GradientPolicy(clip_global_norm=None),
     optimizer=dataclasses.replace(recipe.optimizer, b2=0.95),
 )
 ```
@@ -105,7 +105,7 @@ The `*_from_plan` builders are the same compiler with the options spelled out as
 that set a handful of values and never reuse them:
 
 ```python docs-test:requires=meristax,equinox
-optim = axft.adamw_from_plan(
+optim = axt.adamw_from_plan(
     plan,
     total_steps=10,
     base_lr=3e-3,
@@ -122,14 +122,14 @@ Shared arguments:
 | ------------------------------ | ----------------- | ------------------------------------------------------------------------------------ |
 | `total_steps`                  | `None`            | Schedule length in updates; required by every schedule except `"constant"`           |
 | `base_lr`                      | `5e-4`            | Peak learning rate before group multipliers                                          |
-| `schedule`                     | `"warmup_cosine"` | A kind name or an `axft.ScheduleConfig`                                              |
+| `schedule`                     | `"warmup_cosine"` | A kind name or an `axt.ScheduleConfig`                                               |
 | `weight_decay`                 | `0.05`            | Decoupled decay for groups the plan decays; no-decay groups always get 0             |
 | `clip_global_norm`             | `1.0`             | Global-norm clipping; `None` disables it                                             |
 | `accumulation_steps`           | `1`               | Microbatches per applied update                                                      |
-| `accumulation`                 | `None`            | A full `axft.AccumulationConfig`; `accumulation_steps` is shorthand for its `steps`  |
+| `accumulation`                 | `None`            | A full `axt.AccumulationConfig`; `accumulation_steps` is shorthand for its `steps`   |
 | `moment_dtype`                 | `None` (float32)  | Storage dtype of the moments (inherited by codecs with `fallback_dtype=None`)        |
-| `state_quantization`           | `None`            | `axft.StateQuantizationConfig(enabled=True, codec=...)` for codec moment compression |
-| `group_rules`                  | `()`              | `axft.GroupRule` overrides                                                           |
+| `state_quantization`           | `None`            | `axt.StateQuantizationConfig(enabled=True, codec=...)` for codec moment compression  |
+| `group_rules`                  | `()`              | `axt.GroupRule` overrides                                                            |
 | `ema`, `swa`                   | `None`            | Averaged evaluation views ([averaging](averaging.md))                                |
 | `gradient_policy`, `precision` | `None`            | Nonfinite handling and collective axes; BF16/FP16 policy ([precision](precision.md)) |
 | `axis_name`                    | `None`            | Mesh axis for partitioned parameters ([multi-device training](distributed.md))       |
@@ -139,14 +139,14 @@ Shared arguments:
 | `adamw_from_plan`              | none                 | `b1`, `b2`, `eps=1e-6`, `caution=False`, `lora_b_lr_ratio`, `sharding`, any `OptimizerConfig` field |
 | `adamw8_from_plan`             | none (8-bit state)   | `state_quantization` (`Blockwise8Codec`, `caution=False`, [memory](memory.md))                      |
 | `schedule_free_adam_from_plan` | `ScheduleFreeConfig` | requires `total_steps`; `schedule="wsd"`, `weight_decay=0.0`, the `sf_*` options                    |
-| `muon_adam_from_plan`          | `MuonConfig`         | `muon=axft.MuonConfig(...)`, `adam_b1`, `adam_b2`, `adam_eps`                                       |
+| `muon_adam_from_plan`          | `MuonConfig`         | `muon=axt.MuonConfig(...)`, `adam_b1`, `adam_b2`, `adam_eps`                                        |
 | `hybrid_aurora_adam_from_plan` | `AuroraConfig`       | `b1`, `polar_ns_iters`                                                                              |
 | `hybrid_prism_adam_from_plan`  | `PrismConfig`        | `b1`, `ns_iters`                                                                                    |
 | `hybrid_kron_adam_from_plan`   | `KronConfig`         | `b1`, `preconditioner_mode`, `preconditioner_update_probability`, `preconditioner_dtype`            |
-| `galore_adamw_from_plan`       | `GaLoreConfig`       | `galore=axft.GaLoreConfig(rank=...)` (required)                                                     |
-| `apollo_adamw_from_plan`       | `APOLLOConfig`       | `apollo=axft.APOLLOConfig(...)`                                                                     |
+| `galore_adamw_from_plan`       | `GaLoreConfig`       | `galore=axt.GaLoreConfig(rank=...)` (required)                                                      |
+| `apollo_adamw_from_plan`       | `APOLLOConfig`       | `apollo=axt.APOLLOConfig(...)`                                                                      |
 
-`axft.optimizer_from_plan` is an alias of `compile_optimizer`.
+`axt.optimizer_from_plan` is an alias of `compile_optimizer`.
 
 AdamW on a plan defaults to `eps=1e-6`. Optax and PyTorch default to `1e-8`; pass `eps=1e-8` when you are reproducing a
 run from either.
@@ -158,28 +158,28 @@ learning rate, schedule, clipping, accumulation, and the per-group multipliers f
 
 ```python docs-test:requires=meristax,equinox
 methods = {
-    "Muon": axft.MuonConfig(),
-    "NorMuon": axft.NorMuonConfig(),
-    "Aurora": axft.AuroraConfig(),
-    "PRISM": axft.PrismConfig(),
-    "PSGD Kron": axft.KronConfig(),
-    "SOAP": axft.SOAPConfig(),
-    "Shampoo": axft.ShampooConfig(),
-    "Dion": axft.DionConfig(),
-    "Dion2": axft.Dion2Config(),
-    "Dion3": axft.Dion3Config(),
-    "Adafactor": axft.AdafactorConfig(),
-    "GaLore": axft.GaLoreConfig(rank=4, min_matrix_size=64),
-    "APOLLO": axft.APOLLOConfig(rank=4),
-    "Schedule-Free": axft.ScheduleFreeConfig(),
+    "Muon": axt.MuonConfig(),
+    "NorMuon": axt.NorMuonConfig(),
+    "Aurora": axt.AuroraConfig(),
+    "PRISM": axt.PrismConfig(),
+    "PSGD Kron": axt.KronConfig(),
+    "SOAP": axt.SOAPConfig(),
+    "Shampoo": axt.ShampooConfig(),
+    "Dion": axt.DionConfig(),
+    "Dion2": axt.Dion2Config(),
+    "Dion3": axt.Dion3Config(),
+    "Adafactor": axt.AdafactorConfig(),
+    "GaLore": axt.GaLoreConfig(rank=4, min_matrix_size=64),
+    "APOLLO": axt.APOLLOConfig(rank=4),
+    "Schedule-Free": axt.ScheduleFreeConfig(),
 }
 compiled = {
-    name: axft.compile_optimizer(plan, recipe=recipe, method=method)
+    name: axt.compile_optimizer(plan, recipe=recipe, method=method)
     for name, method in methods.items()
 }
 print({name: candidate.optimizer_config.name for name, candidate in compiled.items()})
 
-baseline = train(plan, axft.compile_optimizer(plan, recipe=recipe))
+baseline = train(plan, axt.compile_optimizer(plan, recipe=recipe))
 print(f"{'AdamW':14s} loss {baseline[0]:.3f} -> {baseline[-1]:.3f}")
 for name in ("Muon", "NorMuon", "SOAP", "Schedule-Free"):
     losses = train(plan, compiled[name])
@@ -209,7 +209,7 @@ What each config selects:
 | `LoRAProConfig`      | LoRA with gradients corrected toward the full fine-tuning step                   | Adapter pairs                      | [Adapter fine-tuning](adapters.md)                          |
 
 Each config's fields mirror the arguments of the core optimizer with the same name; the core guide explains them. Set
-them on the config: `axft.MuonConfig(ns_iters=6, nesterov=False)`, `axft.SOAPConfig(precondition_frequency=20)`.
+them on the config: `axt.MuonConfig(ns_iters=6, nesterov=False)`, `axt.SOAPConfig(precondition_frequency=20)`.
 
 With Schedule-Free, evaluate `optim.eval_params(trainable, opt_state)`, not the trainable tree. The other methods return
 the trained parameters from the same call, so evaluation code written this way survives a method change.
@@ -231,10 +231,10 @@ clipping is off. Adafactor uses a relative step size. The other methods use a co
 
 For the hybrid optimizers (Muon, NorMuon, Aurora, Prism and Kron), the table's `b1`, `b2` and `eps` apply to AdamW
 groups. Set the main method's momentum on its config, even when supplying a recipe. Muon and NorMuon default to
-`beta1=0.95`, Aurora and Prism to `beta=0.95`, and Kron to `beta=0.9`. For example, `axft.MuonConfig(beta1=0.9)` changes
+`beta1=0.95`, Aurora and Prism to `beta=0.95`, and Kron to `beta=0.9`. For example, `axt.MuonConfig(beta1=0.9)` changes
 Muon's momentum and leaves the AdamW groups alone.
 
-`axft.KronConfig()` uses `"Q0.5EQ1.5"` and requests a refit on each update. Set `preconditioner_update_probability` to
+`axt.KronConfig()` uses `"Q0.5EQ1.5"` and requests a refit on each update. Set `preconditioner_update_probability` to
 use a fixed lower probability. The [standalone Kron optimizer](../reference/preconditioned.md#psgd-kron) defaults to a
 schedule that starts at 1 and decays towards 0.03 after 500 updates.
 
@@ -244,8 +244,8 @@ comparison from the same parameters with fresh optimizer state.
 
 ```python
 for mode in ("Q0.5EQ1.5", "EQ", "QUAD"):
-    method = axft.KronConfig(preconditioner_mode=mode)
-    bundle = axft.compile_optimizer(plan, recipe=recipe, method=method)
+    method = axt.KronConfig(preconditioner_mode=mode)
+    bundle = axt.compile_optimizer(plan, recipe=recipe, method=method)
     assert bundle.manifest()["method_config"]["preconditioner_mode"] == mode
 ```
 
@@ -262,25 +262,25 @@ A recipe overrides the settings in the table. Schedule-Free adapts two of the re
 
 The recipe's learning rate, `b2`, `eps`, weight decay and clipping still apply. The authors report that learning rates
 1x to 10x larger than with a schedule work well, so tune it again. To choose these settings yourself, pass
-`schedule=axft.ScheduleConfig(...)`, which is used as given, or
-`optimizer=axft.OptimizerConfig(name="schedule_free_adam", b1=...)`, whose `b1` is the inner momentum.
+`schedule=axt.ScheduleConfig(...)`, which is used as given, or
+`optimizer=axt.OptimizerConfig(name="schedule_free_adam", b1=...)`, whose `b1` is the inner momentum.
 
 ```python docs-test:requires=meristax,equinox
-bare = axft.compile_optimizer(plan, method=axft.SOAPConfig(), total_steps=10)
+bare = axt.compile_optimizer(plan, method=axt.SOAPConfig(), total_steps=10)
 print(
     bare.optimizer_config.base_lr,
     bare.schedule_config.kind,
     bare.gradient_policy.clip_global_norm,
 )
 
-controlled = axft.compile_optimizer(
+controlled = axt.compile_optimizer(
     plan,
-    method=axft.SOAPConfig(),
-    optimizer=axft.OptimizerConfig(
+    method=axt.SOAPConfig(),
+    optimizer=axt.OptimizerConfig(
         base_lr=3e-3, b1=0.95, b2=0.95, eps=1e-8, weight_decay=0.01
     ),
-    schedule=axft.ScheduleConfig(kind="warmup_cosine", total_steps=10),
-    gradient_policy=axft.GradientPolicy(clip_global_norm=1.0),
+    schedule=axt.ScheduleConfig(kind="warmup_cosine", total_steps=10),
+    gradient_policy=axt.GradientPolicy(clip_global_norm=1.0),
 )
 ```
 
@@ -308,11 +308,11 @@ adapter factors cannot be routed to `"adamw"`). Assign any other group you want 
 result in the report:
 
 ```python docs-test:requires=meristax,equinox
-mixed = axft.compile_optimizer(
+mixed = axt.compile_optimizer(
     plan,
     recipe=recipe,
-    method=axft.GaLoreConfig(rank=4, min_matrix_size=64),
-    group_rules=(axft.GroupRule(role="head", optimizer="adamw", name="head_on_adamw"),),
+    method=axt.GaLoreConfig(rank=4, min_matrix_size=64),
+    group_rules=(axt.GroupRule(role="head", optimizer="adamw", name="head_on_adamw"),),
 )
 print({row["label"]: row["optimizer"] for row in mixed.report.group_table()})
 ```
@@ -322,7 +322,7 @@ print({row["label"]: row["optimizer"] for row in mixed.report.group_table()})
 Three places describe the compiled optimizer:
 
 ```python docs-test:requires=meristax,equinox
-muon = axft.compile_optimizer(plan, recipe=recipe, method=axft.MuonConfig())
+muon = axt.compile_optimizer(plan, recipe=recipe, method=axt.MuonConfig())
 
 print(muon.report.warnings)  # maturity notes and unmatched group rules
 print(muon.method_config["profile_fidelity"], muon.method_config["reference_validated"])
@@ -345,17 +345,17 @@ Matrix methods need to know how to read a convolution kernel as matrices. On a p
 conv_model = mxvm.ConvNeXt(
     depths=[1, 1, 1, 1], dims=[8, 16, 32, 64], num_classes=4, key=jr.key(3)
 )
-conv_plan = mxft.prepare_finetune(conv_model, trainable=mxft.TrainableSpec(mode="full"))
+conv_plan = mxt.prepare_training(conv_model, trainable=mxt.TrainableSpec(mode="full"))
 conv_images = jr.normal(jr.key(4), (4, 3, 64, 64))
 conv_labels = jnp.arange(4)
 
-muon_c = axft.compile_optimizer(
+muon_c = axt.compile_optimizer(
     conv_plan,
-    recipe=axft.full_ft_adamw(total_steps=5, base_lr=3e-3),
-    method=axft.MuonConfig(),
+    recipe=axt.full_ft_adamw(total_steps=5, base_lr=3e-3),
+    method=axt.MuonConfig(),
     convolution_spec="fourier",
 )
-conv_step = eqx.filter_jit(axft.make_plan_update_step(conv_plan, loss_fn, muon_c))
+conv_step = eqx.filter_jit(axt.make_plan_update_step(conv_plan, loss_fn, muon_c))
 conv_trainable, conv_state, conv_loss = conv_step(
     conv_plan.trainable, muon_c.init(conv_plan.trainable), conv_images, conv_labels
 )
@@ -378,7 +378,7 @@ Magma masks whole-tensor updates at random and scales the kept ones by how well 
 it applies to AdamW groups. Turn it on through the optimizer config:
 
 ```python docs-test:requires=meristax,equinox
-magma = axft.adamw_from_plan(
+magma = axt.adamw_from_plan(
     plan, total_steps=10, base_lr=3e-3, use_magma=True, magma_p=0.5, magma_tau=2.0
 )
 print(f"Magma: loss {train(plan, magma)[-1]:.3f}")
@@ -393,26 +393,26 @@ their own update. The compiler derives a separate random stream for each group f
 For Quantization-Aware Training (QAT), QLoRA with learned scales, and EfficientQAT `E2E-QP` fixed-code scale tuning,
 Auxinax provides three zero-optional-dependency recipe helpers and plan-compiled Cautious AdamW (`C-AdamW`):
 
-- **`axft.qat_group_rules(...)`** emits composable `GroupRule` tuples:
+- **`axt.qat_group_rules(...)`** emits composable `GroupRule` tuples:
   - A ParetoQ latent-weight decay rule (`terms_any=("quant.latent", "latent_weight")`, `weight_decay_value=0.0`, default
     `priority=1`) so latent weights stay undecayed while unquantized float heads and embeddings keep their configured
     weight decay—without conflicting with `head_backbone_adamw`'s `priority=0` head rule. Pass
     `latent_weight_decay=None` to omit the rule when latent weights are frozen. With the other arguments at their
     defaults this returns an empty tuple. For example,
-    `axft.qat_group_rules(latent_weight_decay=None, scale_lr_multiplier=0.5)` halves the rate for already trainable grid
+    `axt.qat_group_rules(latent_weight_decay=None, scale_lr_multiplier=0.5)` halves the rate for already trainable grid
     parameters.
   - A joint `terms_any=("quant.scale", "quant.zero_point")` rule for shared `scale_lr_multiplier` and cooldown freeze
     horizons (`freeze_scales_after_steps` / `freeze_scales_after_fraction`), producing zero unmatched-rule warnings on
     symmetric QAT plans that have no `"quant.zero_point"` group (or split rules when `zero_point_lr_multiplier`
     differs).
   - Compose with `head_backbone_adamw(..., eps=1e-8)` or `lora_adamw(..., eps=1e-8)` by concatenating
-    `group_rules=(*recipe.group_rules, *axft.qat_group_rules(...))`.
-- **`axft.qat_adamw(...)`** pairs `OptimizerConfig(base_lr=1e-4, weight_decay=0.05, eps=1e-8, caution=caution)` with
+    `group_rules=(*recipe.group_rules, *axt.qat_group_rules(...))`.
+- **`axt.qat_adamw(...)`** pairs `OptimizerConfig(base_lr=1e-4, weight_decay=0.05, eps=1e-8, caution=caution)` with
   `qat_group_rules(...)`. Defaulting `eps=1e-8` prevents Adam's denominator from damping LSQ-scaled `raw_scale`
   gradients. Enabling `caution=True` (also accepted on `adamw_from_plan` and `OptimizerConfig`) activates `C-AdamW` on
   non-quantizer leaves while automatically excluding `"quant.scale"` / `"quant.zero_point"` groups from cautious masking
   and preserving single-tree factorized AdamW state on FP32-moment plans.
-- **`axft.qat_scale_only_adamw(...)`** configures FP32-moment, zero-decay, non-cautious AdamW (`eps=1e-8`) for
+- **`axt.qat_scale_only_adamw(...)`** configures FP32-moment, zero-decay, non-cautious AdamW (`eps=1e-8`) for
   EfficientQAT Stage-2 `E2E-QP` runs. Its rules require an active `"quant.scale"` group and include a compile-time
   `GroupRule(terms_any=("quant.latent", "latent_weight"), forbidden=True)` guard that rejects accidentally trainable
   `FakeQuantized` latent weights before allocating optimizer state. Because Stage-2 `E2E-QP` changes scale
@@ -438,10 +438,10 @@ lsq_spec = lignax.QSpec(
     rounding="nearest",
 )
 qat_model = lignax.prepare(model, mxq.weight_plan(model, lsq_spec, min_in_features=16))
-qat_plan = mxft.prepare_finetune(qat_model, trainable=mxft.TrainableSpec(mode="full"))
-qat_optim = axft.compile_optimizer(
+qat_plan = mxt.prepare_training(qat_model, trainable=mxt.TrainableSpec(mode="full"))
+qat_optim = axt.compile_optimizer(
     qat_plan,
-    recipe=axft.qat_adamw(
+    recipe=axt.qat_adamw(
         total_steps=6,
         base_lr=1e-3,
         caution=True,
@@ -456,12 +456,12 @@ assert qat_optim.optimizer_config.eps == 1e-8
 
 # Stage-2 E2E-QP: convert QAT weights to fixed integer codes and tune only scales (+ optional norms/biases).
 e2e_model = mxq.prepare_fixed_codes(lignax.convert(qat_model))
-e2e_plan = mxft.prepare_finetune(
+e2e_plan = mxt.prepare_training(
     e2e_model,
-    trainable=mxft.quant_scales_trainable_spec(train_norm=True, train_bias=True),
+    trainable=mxt.quant_scales_trainable_spec(train_norm=True, train_bias=True),
 )
-e2e_optim = axft.compile_optimizer(
-    e2e_plan, recipe=axft.qat_scale_only_adamw(total_steps=6, base_lr=5e-4)
+e2e_optim = axt.compile_optimizer(
+    e2e_plan, recipe=axt.qat_scale_only_adamw(total_steps=6, base_lr=5e-4)
 )
 assert e2e_optim.optimizer_config.weight_decay == 0.0
 ```

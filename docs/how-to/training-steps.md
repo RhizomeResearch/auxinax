@@ -5,19 +5,19 @@ and its gradients, run the optimizer, apply the result. This page lists the fact
 expects, and what the returned step takes and returns. All of them return pure functions that you compile with
 `eqx.filter_jit` or `jax.jit`.
 
-| You need                                                                                                          | Use                                                                         |
-| ----------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
-| A plain float32 fine-tune                                                                                         | [`make_plan_update_step`](#the-standard-step)                               |
-| The same, with a loss that takes the trainable tree instead of the combined model                                 | [`make_update_step`](#the-standard-step)                                    |
-| Your own loop around the optimizer                                                                                | [`optim.update` or `optim.update_with_status`](#writing-your-own-loop)      |
-| BF16/FP16 with master parameters, loss scaling or stochastic rounding; model state; RNG; one checkpointable state | [`make_finetune_update_step`](#the-composite-step) with `FineTuneStepState` |
-| Several losses or metrics with their own normalizers, or exact weighted accumulation                              | [Loss-bundle steps](#loss-bundles)                                          |
-| Sharpness-aware minimization                                                                                      | [SAM and ASAM](sam.md)                                                      |
-| To record a batch that has no training targets                                                                    | [`make_skip_attempt_step`](#skipping-a-batch)                               |
+| You need                                                                                                          | Use                                                                    |
+| ----------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| A plain float32 training run                                                                                      | [`make_plan_update_step`](#the-standard-step)                          |
+| The same, with a loss that takes the trainable tree instead of the combined model                                 | [`make_update_step`](#the-standard-step)                               |
+| Your own loop around the optimizer                                                                                | [`optim.update` or `optim.update_with_status`](#writing-your-own-loop) |
+| BF16/FP16 with master parameters, loss scaling or stochastic rounding; model state; RNG; one checkpointable state | [`make_train_step`](#the-composite-step) with `TrainState`             |
+| Several losses or metrics with their own normalizers, or exact weighted accumulation                              | [Loss-bundle steps](#loss-bundles)                                     |
+| Sharpness-aware minimization                                                                                      | [SAM and ASAM](sam.md)                                                 |
+| To record a batch that has no training targets                                                                    | [`make_skip_attempt_step`](#skipping-a-batch)                          |
 
 ## The standard step
 
-`axft.make_plan_update_step(plan, loss_fn, optim)` is the step for an ordinary fine-tune. The examples use a tiny
+`axt.make_plan_update_step(plan, loss_fn, optim)` is the step for a standard training run. The examples use a tiny
 randomly initialized Vision Transformer so that they run offline on CPU.
 
 ```python docs-test:requires=meristax,equinox
@@ -28,8 +28,8 @@ import jax.random as jr
 import optax
 
 import auxinax as ax
-import auxinax.finetune as axft
-import meristax.finetune as mxft
+import auxinax.training as axt
+import meristax.training as mxt
 import meristax.vision.models as mxvm
 
 model = mxvm.VisionTransformer(
@@ -51,12 +51,12 @@ def loss_fn(model, images, labels):
     return optax.softmax_cross_entropy_with_integer_labels(logits, labels).mean()
 
 
-plan = mxft.prepare_finetune(model, trainable=mxft.TrainableSpec(mode="full"))
-optim = axft.compile_optimizer(
-    plan, recipe=axft.full_ft_adamw(total_steps=20, base_lr=3e-3)
+plan = mxt.prepare_training(model, trainable=mxt.TrainableSpec(mode="full"))
+optim = axt.compile_optimizer(
+    plan, recipe=axt.full_ft_adamw(total_steps=20, base_lr=3e-3)
 )
 
-step = eqx.filter_jit(axft.make_plan_update_step(plan, loss_fn, optim))
+step = eqx.filter_jit(axt.make_plan_update_step(plan, loss_fn, optim))
 trainable, opt_state = plan.trainable, optim.init(plan.trainable)
 losses = []
 for _ in range(20):
@@ -65,17 +65,17 @@ for _ in range(20):
 print(f"loss {losses[0]:.3f} -> {losses[-1]:.3f}")
 assert losses[-1] < losses[0]
 
-finetuned = plan.combine(trainable)
+trained = plan.combine(trainable)
 ```
 
 ```text
 loss 1.371 -> 0.737
 ```
 
-| Factory                                                                  | Loss contract                                       |
-| ------------------------------------------------------------------------ | --------------------------------------------------- |
-| `axft.make_plan_update_step(plan, loss_fn, optimizer, *, has_aux=False)` | `loss_fn(plan.combine(trainable), *args, **kwargs)` |
-| `axft.make_update_step(loss_fn, optimizer, *, has_aux=False)`            | `loss_fn(trainable, *args, **kwargs)`               |
+| Factory                                                                 | Loss contract                                       |
+| ----------------------------------------------------------------------- | --------------------------------------------------- |
+| `axt.make_plan_update_step(plan, loss_fn, optimizer, *, has_aux=False)` | `loss_fn(plan.combine(trainable), *args, **kwargs)` |
+| `axt.make_update_step(loss_fn, optimizer, *, has_aux=False)`            | `loss_fn(trainable, *args, **kwargs)`               |
 
 Both return `step(trainable, opt_state, *args, **kwargs) -> (trainable, opt_state, value)`. The step differentiates the
 loss with respect to `trainable`, calls `optimizer.update`, and applies the updates with round-to-nearest. With
@@ -101,7 +101,7 @@ update and a rejection. Commit the candidate parameters only when `status.update
 stochastic rounding can change a weight even with a zero delta.
 
 ```python docs-test:requires=meristax,equinox
-accumulating = axft.adamw_from_plan(
+accumulating = axt.adamw_from_plan(
     plan, total_steps=5, base_lr=3e-3, accumulation_steps=4
 )
 
@@ -146,7 +146,7 @@ print(applied_updates)
 ```
 
 `update_with_status(grads, state, params)` returns `(updates, next_state, status)`; `update` keeps the two-value Optax
-result. `status` is an `axft.UpdateStatus` of JAX scalars, of which exactly one of the first three is true:
+result. `status` is an `axt.UpdateStatus` of JAX scalars, of which exactly one of the first three is true:
 
 | Field                  | True (or value) when                                                                                |
 | ---------------------- | --------------------------------------------------------------------------------------------------- |
@@ -163,11 +163,11 @@ not run an update for a batch that has no valid training targets; [skip it](#ski
 
 ## The composite step
 
-`axft.make_finetune_update_step` is the step to use when training is more than "float32 parameters and a loss": BF16 or
-FP16 parameters with master parameters, loss scaling or stochastic rounding ([precision policies](precision.md)), a
-model with mutable state, a loss that needs random keys, or a run whose whole state must be checkpointed and resumed
-exactly. Everything that changes during training lives in one `axft.FineTuneStepState`, a PyTree, so the step runs under
-`jax.jit` and `jax.lax.scan`:
+`axt.make_train_step` is the step to use when training is more than "float32 parameters and a loss": BF16 or FP16
+parameters with master parameters, loss scaling or stochastic rounding ([precision policies](precision.md)), a model
+with mutable state, a loss that needs random keys, or a run whose whole state must be checkpointed and resumed exactly.
+Everything that changes during training lives in one `axt.TrainState`, a PyTree, so the step runs under `jax.jit` and
+`jax.lax.scan`:
 
 ```python docs-test:requires=meristax,equinox
 def stateful_loss(model, model_state, key, images, labels):
@@ -175,19 +175,19 @@ def stateful_loss(model, model_state, key, images, labels):
     return loss_fn(model, images, labels), model_state
 
 
-finetune_step = axft.make_finetune_update_step(stateful_loss, optim)
+train_step = axt.make_train_step(stateful_loss, optim)
 
 
 @eqx.filter_jit
 def run(trainable, step_state, frozen):
     def body(carry, _):
-        trainable, step_state, info = finetune_step(*carry, frozen, images, labels)
+        trainable, step_state, info = train_step(*carry, frozen, images, labels)
         return (trainable, step_state), info.value
 
     return jax.lax.scan(body, (trainable, step_state), length=10)
 
 
-step_state = axft.init_finetune_step_state(optim, plan.trainable, rng_seed=0)
+step_state = axt.init_train_state(optim, plan.trainable, rng_seed=0)
 (trainable, step_state), losses = run(plan.trainable, step_state, plan.frozen)
 print(
     f"loss {float(losses[0]):.3f} -> {float(losses[-1]):.3f}",
@@ -206,7 +206,7 @@ above and exclude it from donation. Closing over a large backbone can embed giga
 To choose how the model state evolves, pass the policies explicitly when constructing the step.
 
 ```python docs-test:requires=meristax,equinox
-configured_step = axft.make_finetune_update_step(
+configured_step = axt.make_train_step(
     stateful_loss,
     optim,
     state_policy="frozen",
@@ -223,17 +223,17 @@ assert int(step_state.counters.successful_update) == 10
   `has_aux=True`. Return the incoming `model_state` when the model has none. `forward_key` is a fresh key split from
   `step_state.rng.forward` on every call.
 - **Step:** `step(trainable, step_state, frozen, *args, **kwargs) -> (trainable, step_state, info)`, where `trainable`
-  is the tree the model computes with (the BF16 copy when there are masters) and `info` is an `axft.StatefulStepInfo`.
+  is the tree the model computes with (the BF16 copy when there are masters) and `info` is an `axt.StatefulStepInfo`.
 
 The step honors the bundle's precision policy and `project_params_fn`. With `accumulation_steps > 1` each call is one
 microbatch, the optimizer state owns the gradient window, `step_state.accumulation` buffers pending `model_state`
 atomically across microbatches, and a nonfinite microbatch discards its window; this requires
-`GradientPolicy(nonfinite="skip")`, the default. [`make_finetune_sam_step`](sam.md) is the SAM counterpart and uses the
+`GradientPolicy(nonfinite="skip")`, the default. [`make_sam_train_step`](sam.md) is the SAM counterpart and uses the
 same state.
 
 ### Step state
 
-`axft.init_finetune_step_state(bundle, trainable, *, model_state=None, master_params=None, rng_seed=0, state_policy=None, ...)`
+`axt.init_train_state(bundle, trainable, *, model_state=None, master_params=None, rng_seed=0, state_policy=None, ...)`
 builds the state. For [exact resume](state-and-checkpoints.md#composite-step-state) restore all fields together. If you
 supply a partially accumulated `optimizer_state`, pass its matching `accumulation` record too. When
 `accumulation.steps > 1` and `model_state is not None`, leaving `state_policy=None` (or passing
@@ -242,16 +242,16 @@ supply a partially accumulated `optimizer_state`, pass its matching `accumulatio
 `state_policy="frozen"` (or `"microbatch_sequential"` / `"external"`) to keep `pending_model_state=None` when your
 frozen `model_state` is large.
 
-| `FineTuneStepState` field | Content                                                                                      | Default from `init_finetune_step_state`                           |
-| ------------------------- | -------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
-| `optimizer_state`         | The bundle's Optax state                                                                     | `bundle.init` on the masters when they exist, else on `trainable` |
-| `model_state`             | Mutable model state such as BatchNorm statistics                                             | `None`                                                            |
-| `master_params`           | Float32 masters (`"auto"` / `"always"`), `int8` residuals (`"split"`), or `None` (`"never"`) | `axft.make_master_params(trainable, bundle.precision_config)`     |
-| `accumulation`            | Window position, validity and any pending model state. The optimizer state holds gradients   | Empty window                                                      |
-| `loss_scale`              | `axft.LossScaleState(loss_scale, growth_tracker)`, or `None` without loss scaling            | `axft.init_loss_scale_state(bundle.precision_config)`             |
-| `counters`                | `axft.StepCounters`                                                                          | `axft.init_step_counters()`, all zero                             |
-| `rng`                     | `axft.RNGStreams`                                                                            | `axft.init_rng_streams(rng_seed)`                                 |
-| `adalora_state`           | The AdaLoRA controller's rank state, carried unchanged by the step                           | `None`                                                            |
+| `TrainState` field | Content                                                                                      | Default from `init_train_state`                                   |
+| ------------------ | -------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
+| `optimizer_state`  | The bundle's Optax state                                                                     | `bundle.init` on the masters when they exist, else on `trainable` |
+| `model_state`      | Mutable model state such as BatchNorm statistics                                             | `None`                                                            |
+| `master_params`    | Float32 masters (`"auto"` / `"always"`), `int8` residuals (`"split"`), or `None` (`"never"`) | `axt.make_master_params(trainable, bundle.precision_config)`      |
+| `accumulation`     | Window position, validity and any pending model state. The optimizer state holds gradients   | Empty window                                                      |
+| `loss_scale`       | `axt.LossScaleState(loss_scale, growth_tracker)`, or `None` without loss scaling             | `axt.init_loss_scale_state(bundle.precision_config)`              |
+| `counters`         | `axt.StepCounters`                                                                           | `axt.init_step_counters()`, all zero                              |
+| `rng`              | `axt.RNGStreams`                                                                             | `axt.init_rng_streams(rng_seed)`                                  |
+| `adalora_state`    | The AdaLoRA controller's rank state, carried unchanged by the step                           | `None`                                                            |
 
 When the policy keeps masters, pass `master_params` built from the original float32 weights; otherwise the masters are
 upcast from the already rounded `trainable`. Supplied masters are rejected when the policy keeps none.
@@ -265,7 +265,7 @@ upcast from the already rounded `trainable`. Supplied masters are rejected when 
 | `rank_step`, `average_step` | Applied updates                                                                         |
 | `loss_scale_growth_step`    | Committed calls under dynamic loss scaling, otherwise 0                                 |
 
-`axft.init_rng_streams(seed)` creates the four named streams of `axft.RNGStreams`: `forward` (the loss's `forward_key`),
+`axt.init_rng_streams(seed)` creates the four named streams of `axt.RNGStreams`: `forward` (the loss's `forward_key`),
 `sam` (SAM steps), `stochastic_rounding` (master-free BF16 updates), and `quantization` (derived via
 `fold_in(root, 0x5155414E)` so the first three streams stay unchanged). `forward` advances on committed calls,
 `stochastic_rounding` advances on applied updates, and `quantization` advances on committed calls when
@@ -302,7 +302,7 @@ stateful model over multiple microbatches, return a model state on every call. R
 leave observations from one window in the next. Stateless losses can still return `None`.
 
 For heterogeneous model state (for example running averages alongside peak `amax` observers), build a two-stage per-leaf
-aggregator with `axft.make_leaf_state_aggregator(default="latest", *, rules=())`. Rules match dotted PyTree paths using
+aggregator with `axt.make_leaf_state_aggregator(default="latest", *, rules=())`. Rules match dotted PyTree paths using
 segment-aware `*` and `**` globs or `(path, leaf) -> bool` predicates (first-match-wins) and map each leaf to a
 `(window_reduce, step_update)` pair—using shorthands `"latest"`, `"mean"` (unbiased FP32 online window mean), `"max"`,
 `"window_max"` (intra-window max, replaced each step), `"min"`, `"window_min"`, `"keep"`, `("ema", decay)` (window mean
@@ -312,7 +312,7 @@ gradient overflows and observer-only nonfinite `proposed_model_state` roll back 
 `freeze_model_state_after_steps=T` to freeze `model_state` updates once `counters.successful_update >= T`:
 
 ```python docs-test:requires=meristax,equinox
-agg = axft.make_leaf_state_aggregator(
+agg = axt.make_leaf_state_aggregator(
     default="latest",
     rules={"**.amax": "window_max", "**.running_*": ("ema", 0.9)},
 )
@@ -333,11 +333,9 @@ def qat_stateful_loss(
     return loss, proposed
 
 
-acc_optim = axft.adamw_from_plan(
-    plan, total_steps=4, base_lr=3e-3, accumulation_steps=2
-)
+acc_optim = axt.adamw_from_plan(plan, total_steps=4, base_lr=3e-3, accumulation_steps=2)
 agg_step = eqx.filter_jit(
-    axft.make_finetune_update_step(
+    axt.make_train_step(
         qat_stateful_loss,
         acc_optim,
         state_policy="optimizer_step_aggregate",
@@ -347,7 +345,7 @@ agg_step = eqx.filter_jit(
     )
 )
 init_ms = {"layer": {"amax": jnp.asarray(0.0), "running_mean": jnp.asarray(0.0)}}
-agg_state = axft.init_finetune_step_state(
+agg_state = axt.init_train_state(
     acc_optim, plan.trainable, model_state=init_ms, rng_seed=42
 )
 agg_trainable = plan.trainable
@@ -360,7 +358,7 @@ assert bool(agg_info.update_applied) and agg_info.quantization_key is not None
 assert float(agg_state.model_state["layer"]["amax"]) > 0.0
 ```
 
-Plain binary `axft.ModelStateAggregator` hooks (`Callable[[old_state, new_state], state]`) remain supported and commit
+Plain binary `axt.ModelStateAggregator` hooks (`Callable[[old_state, new_state], state]`) remain supported and commit
 window-atomically without double-counting `old_state`. [Query models and stateful updates](query-models.md) has another
 stateful example.
 
@@ -376,15 +374,14 @@ and scales above `eps`), bind an idempotent `project_params_fn` on `compile_opti
 - **Single surface across loops and steps:**
   `optim.apply_updates(params, updates, *, key=None, stochastic=None, frozen=...)` applies updates and runs
   `project_params_fn`. All 14 parameter-updating step factories support unary projection, while dynamic
-  `project_params_takes_frozen=True` requires `make_finetune_update_step` or `make_finetune_sam_step` (the 12
-  non-composite builders raise `ValueError` at build time rather than binding batch data as `frozen`). In custom loops,
-  pass `frozen=plan.frozen` to `optim.update` / `optim.update_with_status` and `optim.apply_updates` (omitting `frozen`
+  `project_params_takes_frozen=True` requires `make_train_step` or `make_sam_train_step` (the 12 non-composite builders
+  raise `ValueError` at build time rather than binding batch data as `frozen`). In custom loops, pass
+  `frozen=plan.frozen` to `optim.update` / `optim.update_with_status` and `optim.apply_updates` (omitting `frozen`
   raises `ValueError` whenever projection needs it; explicit `frozen=None` is accepted on all-trainable trees).
 - **Quantized-closure warning on plan-closing helpers:** Passing a plan whose `plan.frozen` carries quantized `lignax`
   arrays (`QArray`, `StaticQuantizer`, `LearnedQuantizer`, frozen `FakeQuantized`, or Meristax `_FixedCodes`) to any
   plan-closing builder (`make_plan_*`, `make_meristax_update_step`, `make_sam_step`, `make_stateful_sam_step`) emits a
-  `UserWarning` recommending `make_finetune_update_step` / `make_finetune_sam_step` with `plan.frozen` passed
-  dynamically.
+  `UserWarning` recommending `make_train_step` / `make_sam_train_step` with `plan.frozen` passed dynamically.
 - **Trace-time validation and overflow safety:** Changing PyTree structure, `None`/`MaskedNode` positions, shapes, or
   dtypes raises `ValueError`. Pre-projection `+/-inf` or `NaN` values are preserved elementwise so saturating
   projections such as `jnp.clip` never mask an overflow into a finite commit on guarded steps. On master-parameter runs,
@@ -402,12 +399,12 @@ def clamp_params(tree):
     )
 
 
-projected = axft.compile_optimizer(
+projected = axt.compile_optimizer(
     plan,
-    recipe=axft.full_ft_adamw(total_steps=5, base_lr=3e-3),
+    recipe=axt.full_ft_adamw(total_steps=5, base_lr=3e-3),
     project_params_fn=clamp_params,
 )
-proj_step = eqx.filter_jit(axft.make_plan_update_step(plan, loss_fn, projected))
+proj_step = eqx.filter_jit(axt.make_plan_update_step(plan, loss_fn, projected))
 proj_trainable, proj_opt_state = plan.trainable, projected.init(plan.trainable)
 proj_trainable, proj_opt_state, _ = proj_step(
     proj_trainable, proj_opt_state, images, labels
@@ -417,7 +414,7 @@ assert all(
 )
 ```
 
-With dynamic `frozen` projection (`project_params_takes_frozen=True`) and `make_finetune_update_step`:
+With dynamic `frozen` projection (`project_params_takes_frozen=True`) and `make_train_step`:
 
 ```python docs-test:requires=lignax,meristax,equinox
 import lignax
@@ -440,12 +437,10 @@ dyn_spec = lignax.QSpec(
 dyn_qat_model = lignax.prepare(
     model, mxq.weight_plan(model, dyn_spec, min_in_features=16)
 )
-dyn_plan = mxft.prepare_finetune(
-    dyn_qat_model, trainable=mxft.TrainableSpec(mode="full")
-)
-dyn_optim = axft.compile_optimizer(
+dyn_plan = mxt.prepare_training(dyn_qat_model, trainable=mxt.TrainableSpec(mode="full"))
+dyn_optim = axt.compile_optimizer(
     dyn_plan,
-    recipe=axft.qat_adamw(total_steps=4, base_lr=1e-3),
+    recipe=axt.qat_adamw(total_steps=4, base_lr=1e-3),
     project_params_fn=lignax.clip_latent,
     project_params_takes_frozen=True,
 )
@@ -462,8 +457,8 @@ def dyn_loss(m, model_state, forward_key, batch_x, batch_y):
     )
 
 
-dyn_step = eqx.filter_jit(axft.make_finetune_update_step(dyn_loss, dyn_optim))
-dyn_state = axft.init_finetune_step_state(dyn_optim, dyn_plan.trainable, rng_seed=0)
+dyn_step = eqx.filter_jit(axt.make_train_step(dyn_loss, dyn_optim))
+dyn_state = axt.init_train_state(dyn_optim, dyn_plan.trainable, rng_seed=0)
 dyn_trainable, dyn_state, dyn_info = dyn_step(
     dyn_plan.trainable, dyn_state, dyn_plan.frozen, images, labels
 )
@@ -476,10 +471,10 @@ With the default `GradientPolicy(nonfinite="skip")`, a nonfinite loss or gradien
 corrupting the run. The composite step also rejects a finite gradient whose update would make a parameter nonfinite.
 
 ```python docs-test:requires=meristax,equinox
-finetune_jit = eqx.filter_jit(finetune_step)
+train_jit = eqx.filter_jit(train_step)
 before = step_state
 poisoned = images.at[0].set(jnp.nan)
-rejected_trainable, step_state, info = finetune_jit(
+rejected_trainable, step_state, info = train_jit(
     trainable, step_state, plan.frozen, poisoned, labels
 )
 
@@ -510,7 +505,7 @@ apply the update while the observer keeps its previous value. Check both `info.a
 | -------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
 | `make_plan_update_step`, `make_update_step`  | The returned parameters equal the inputs; these steps return no flag                                              |
 | `optim.update_with_status`                   | `status.window_discarded` is true and the updates are zeros                                                       |
-| `make_finetune_update_step`                  | `info.update_applied` and `info.all_finite` are false; `info.grads_finite` covers the loss and unscaled gradients |
+| `make_train_step`                            | `info.update_applied` and `info.all_finite` are false; `info.grads_finite` covers the loss and unscaled gradients |
 | Loss-bundle accumulation                     | `info.update_applied` is false at the window boundary                                                             |
 | The guard state (`AlwaysSkipNonFiniteState`) | Counts rejections by the optimizer's guard. A joint rollback restores the previous guard counters.                |
 
@@ -527,7 +522,7 @@ the attempt.
 ## Skipping a batch
 
 When a batch has no training targets, do not call the update step, even if the loss would be zero: weight decay would
-still be applied. `axft.make_skip_attempt_step(optimizer)` returns `skip(step_state) -> step_state`, which computes
+still be applied. `axt.make_skip_attempt_step(optimizer)` returns `skip(step_state) -> step_state`, which computes
 nothing and advances only `counters.microstep` and `counters.attempted_update` (and the schedule, under the attempt
 clock). It requires `accumulation_steps=1`.
 [Schedule clocks and skipped attempts](configuration.md#schedule-clocks-and-skipped-attempts) has a runnable example.
@@ -535,9 +530,9 @@ clock). It requires `accumulation_steps=1`.
 ## Loss bundles
 
 A mean loss hides its denominator. When examples are masked, or when losses and metrics are normalized by different
-counts (examples, tokens, pixels), return sums and normalizers instead and let the step divide. `axft.LossBundle` is
-that contract. We use `"highest"` matmul precision in this example because the comparison below uses two batch shapes.
-On GPUs, reduced-precision products can perturb small gradients enough to change the first AdamW update.
+counts (examples, tokens, pixels), return sums and normalizers instead and let the step divide. `axt.LossBundle` is that
+contract. We use `"highest"` matmul precision in this example because the comparison below uses two batch shapes. On
+GPUs, reduced-precision products can perturb small gradients enough to change the first AdamW update.
 
 ```python docs-test:requires=meristax,equinox
 valid = (jnp.arange(16) < 13).astype(jnp.float32)  # the last three examples are padding
@@ -548,7 +543,7 @@ def bundle_loss(model, images, labels, valid):
     logits = jax.vmap(lambda image: model(image, inference=True))(images)
     per_example = optax.softmax_cross_entropy_with_integer_labels(logits, labels)
     correct = jnp.argmax(logits, axis=-1) == labels
-    return axft.LossBundle(
+    return axt.LossBundle(
         loss_sum=jnp.sum(per_example * valid),
         normalizer=jnp.sum(valid),
         metrics_sums={"accuracy": jnp.sum(correct * valid)},
@@ -558,7 +553,7 @@ def bundle_loss(model, images, labels, valid):
 
 
 bundle_step = eqx.filter_jit(
-    axft.make_plan_loss_bundle_update_step(plan, bundle_loss, optim)
+    axt.make_plan_loss_bundle_update_step(plan, bundle_loss, optim)
 )
 full_trainable, _, result = bundle_step(
     plan.trainable, optim.init(plan.trainable), images, labels, valid
@@ -582,10 +577,10 @@ loss 1.371 accuracy 0.385
 | `aux_sums`           | Named auxiliary-loss sums, reported like metrics (default `{}`)          |
 | `aux_normalizers`    | One normalizer per auxiliary sum (default `{}`)                          |
 
-| Factory                                                                                                            | Loss receives             |
-| ------------------------------------------------------------------------------------------------------------------ | ------------------------- |
-| `axft.make_plan_loss_bundle_update_step(plan, loss_fn, optimizer, *, microbatch_axis=None, microbatch_count=None)` | `plan.combine(trainable)` |
-| `axft.make_loss_bundle_update_step(loss_fn, optimizer, *, microbatch_axis=None, microbatch_count=None)`            | `trainable`               |
+| Factory                                                                                                           | Loss receives             |
+| ----------------------------------------------------------------------------------------------------------------- | ------------------------- |
+| `axt.make_plan_loss_bundle_update_step(plan, loss_fn, optimizer, *, microbatch_axis=None, microbatch_count=None)` | `plan.combine(trainable)` |
+| `axt.make_loss_bundle_update_step(loss_fn, optimizer, *, microbatch_axis=None, microbatch_count=None)`            | `trainable`               |
 
 Both return `step(trainable, opt_state, *args, **kwargs) -> (trainable, opt_state, bundle)`. The returned bundle is
 normalized: `loss_sum` and every metric and auxiliary sum are divided by their own normalizers, and the normalizers are
@@ -607,13 +602,13 @@ To include an auxiliary loss, add its weighted term to `loss_sum` in your loss a
 
 ### Accumulating across calls
 
-`axft.make_accumulating_loss_bundle_update_step(loss_fn, optimizer, *, accumulation, model_state_aggregator=None)` keeps
+`axt.make_accumulating_loss_bundle_update_step(loss_fn, optimizer, *, accumulation, model_state_aggregator=None)` keeps
 the window between calls. It sums gradient numerators and normalizers over `accumulation.steps` calls and divides once,
 so each valid example has the same weight as in the full batch. Floating-point reduction order can still change the last
 digits of an update.
 
 ```python docs-test:requires=meristax,equinox
-window = axft.AccumulationConfig(steps=4)
+window = axt.AccumulationConfig(steps=4)
 
 
 def trainable_bundle_loss(trainable, images, labels, valid):
@@ -621,7 +616,7 @@ def trainable_bundle_loss(trainable, images, labels, valid):
 
 
 window_step = eqx.filter_jit(
-    axft.make_accumulating_loss_bundle_update_step(
+    axt.make_accumulating_loss_bundle_update_step(
         trainable_bundle_loss, optim, accumulation=window
     )
 )
@@ -629,7 +624,7 @@ trainable, opt_state = plan.trainable, optim.init(plan.trainable)
 template = eqx.filter_eval_shape(
     trainable_bundle_loss, trainable, images[:4], labels[:4], valid[:4]
 )
-window_state = axft.init_accumulation_state(trainable, window, loss_template=template)
+window_state = axt.init_accumulation_state(trainable, window, loss_template=template)
 for index in range(4):  # valid counts per microbatch: 4, 4, 4, 1
     batch = slice(4 * index, 4 * index + 4)
     trainable, opt_state, window_state, info = window_step(
@@ -656,7 +651,7 @@ The loss receives the trainable tree; call `plan.combine` yourself. The optimize
 optimizer. `accumulation` may enable [Flora](configuration.md#flora-compressed-accumulation). The step is
 `step(trainable, opt_state, accumulation_state, *args, **kwargs) -> (trainable, opt_state, accumulation_state, info)`.
 
-- `axft.init_accumulation_state` returns an empty `axft.AccumulationState`. Supply `loss_template` before `lax.scan` or
+- `axt.init_accumulation_state` returns an empty `axt.AccumulationState`. Supply `loss_template` before `lax.scan` or
   checkpoint restore so metric, auxiliary and observer buffers exist before the first call. The initializer uses only
   keys, shapes and dtypes. Pass the step's `model_state_aggregator` here too when averaging low-precision observers.
   With plain JAX trees, use `jax.eval_shape`. Without a template the first call may change the state structure.
@@ -664,7 +659,7 @@ optimizer. `accumulation` may enable [Flora](configuration.md#flora-compressed-a
   accumulate densely in FP32. Its fields are the window's `grad_numerator`, `loss_sum`, `normalizer`, `metric_sums`,
   `metric_normalizers`, `aux_sums`, `aux_normalizers`, `microsteps_in_window`, `all_finite`, `pending_model_state`,
   `pending_model_state_valid`, and the static `config`. The step checks that `config` matches its own.
-- `info` is an `axft.AccumulatingLossBundleInfo`: `loss_bundle` is the normalized bundle of the window so far,
+- `info` is an `axt.AccumulatingLossBundleInfo`: `loss_bundle` is the normalized bundle of the window so far,
   `update_applied` is true on the call that applied an update, and `all_finite` says whether every microbatch (including
   `new_model_state`) and the projected boundary update were finite.
 - A nonfinite microbatch contributes zero gradients and marks the window. At the boundary, a marked window, a zero
@@ -678,11 +673,11 @@ Save an open window by passing the `AccumulationState` to the checkpoint
 
 ## Lower-level master and loss-scaled steps
 
-`make_finetune_update_step` is built from smaller steps that take each piece of state as a separate argument. Use them
-when you manage that state yourself; otherwise prefer the composite step.
+`make_train_step` is built from smaller steps that take each piece of state as a separate argument. Use them when you
+manage that state yourself; otherwise prefer the composite step.
 [Precision policies](precision.md#steps-that-honor-the-policy) lists which parts of a policy each one honors.
 
-| Factory (all in `axft`)                                                                                                                                                     | Step call                                                              | Step returns                                                          |
+| Factory (all in `axt`)                                                                                                                                                      | Step call                                                              | Step returns                                                          |
 | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- | --------------------------------------------------------------------- |
 | `make_master_update_step(loss_fn, optimizer, *, has_aux=False)`                                                                                                             | `(trainable, masters, opt_state, *args)`                               | `(trainable, masters, opt_state, value)`                              |
 | `make_plan_master_update_step(plan, loss_fn, optimizer, *, has_aux=False)`                                                                                                  | same                                                                   | same                                                                  |
@@ -691,13 +686,12 @@ when you manage that state yourself; otherwise prefer the composite step.
 | `make_stateful_loss_scaled_master_update_step(plan, loss_fn, optimizer, *, state_policy="frozen", has_aux=False, model_state_aggregator=None, pass_quantization_key=False)` | `(trainable, masters, opt_state, model_state, loss_scale, rng, *args)` | `(trainable, masters, opt_state, model_state, loss_scale, rng, info)` |
 
 The `plan` variants call the loss with `plan.combine(trainable)`; the stateful one uses the composite step's loss
-contract and returns the same `StatefulStepInfo` (use `make_finetune_update_step` when combining
-`accumulation.steps > 1` with `state_policy="optimizer_step_aggregate"`, which
-`make_stateful_loss_scaled_master_update_step` rejects with `ValueError`).
-`axft.make_master_params(trainable, precision)` returns the masters, or `None` when the policy keeps none, and
-`axft.init_loss_scale_state(precision)` returns an `axft.LossScaleState`, or `None` without loss scaling. Pass both from
-the first call: a `None` argument is filled in on that call, which changes the argument structure and retraces a jitted
-step. The steps without an `rng` argument reject `parameter_rounding="stochastic"`, and the master steps add no
+contract and returns the same `StatefulStepInfo` (use `make_train_step` when combining `accumulation.steps > 1` with
+`state_policy="optimizer_step_aggregate"`, which `make_stateful_loss_scaled_master_update_step` rejects with
+`ValueError`). `axt.make_master_params(trainable, precision)` returns the masters, or `None` when the policy keeps none,
+and `axt.init_loss_scale_state(precision)` returns an `axt.LossScaleState`, or `None` without loss scaling. Pass both
+from the first call: a `None` argument is filled in on that call, which changes the argument structure and retraces a
+jitted step. The steps without an `rng` argument reject `parameter_rounding="stochastic"`, and the master steps add no
 finite-value handling beyond the bundle's own guard.
 
 ```python docs-test:requires=meristax,equinox
@@ -717,15 +711,15 @@ def bf16_loss(model, images, labels):
     ).mean()
 
 
-bf16_plan = mxft.prepare_finetune(
-    to_bf16(model), trainable=mxft.TrainableSpec(mode="full")
+bf16_plan = mxt.prepare_training(
+    to_bf16(model), trainable=mxt.TrainableSpec(mode="full")
 )
-bf16_optim = axft.adamw_from_plan(
-    bf16_plan, total_steps=20, base_lr=3e-3, precision=axft.bf16_mixed_precision()
+bf16_optim = axt.adamw_from_plan(
+    bf16_plan, total_steps=20, base_lr=3e-3, precision=axt.bf16_mixed_precision()
 )
 
 master_step = eqx.filter_jit(
-    axft.make_plan_master_update_step(bf16_plan, bf16_loss, bf16_optim)
+    axt.make_plan_master_update_step(bf16_plan, bf16_loss, bf16_optim)
 )
 visible, masters = (
     bf16_plan.trainable,
@@ -751,5 +745,5 @@ print(
 - [Groups, schedules and gradient policy](configuration.md): clipping, the nonfinite guard, accumulation, clocks.
 - [Precision policies](precision.md): masters, loss scaling and stochastic rounding.
 - [SAM and ASAM](sam.md) and [EMA, SWA and evaluation views](averaging.md).
-- [Optimizer state and checkpoints](state-and-checkpoints.md): saving optimizer state or a whole `FineTuneStepState`.
+- [Optimizer state and checkpoints](state-and-checkpoints.md): saving optimizer state or a whole `TrainState`.
 - [Query models and stateful updates](query-models.md): a stateful step with several loss denominators.

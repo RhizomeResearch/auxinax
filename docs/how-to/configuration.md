@@ -23,8 +23,8 @@ import jax.numpy as jnp
 import jax.random as jr
 import optax
 
-import auxinax.finetune as axft
-import meristax.finetune as mxft
+import auxinax.training as axt
+import meristax.training as mxt
 import meristax.vision.models as mxvm
 
 model = mxvm.VisionTransformer(
@@ -46,10 +46,10 @@ def loss_fn(model, images, labels):
     return optax.softmax_cross_entropy_with_integer_labels(logits, labels).mean()
 
 
-plan = mxft.prepare_finetune(
-    model, trainable=mxft.TrainableSpec(mode="full"), labels=mxft.LLRDConfig(decay=0.75)
+plan = mxt.prepare_training(
+    model, trainable=mxt.TrainableSpec(mode="full"), labels=mxt.LLRDConfig(decay=0.75)
 )
-optim = axft.adamw_from_plan(plan, total_steps=20, base_lr=1e-3, weight_decay=0.05)
+optim = axt.adamw_from_plan(plan, total_steps=20, base_lr=1e-3, weight_decay=0.05)
 
 for row in optim.report.group_table():
     print(
@@ -77,7 +77,7 @@ this table before training; it is the cheapest check that the run does what you 
 | A text summary: groups, state-size estimate, resolved precision            | `print(optim.report)`                                               |
 | One row per group: label, optimizer, effective rate, decay, size, role     | `optim.report.group_table()`                                        |
 | The same plus `base_lr`, both multipliers, tags, matched rules, leaf count | `optim.report.group_table(verbose=True)` or `report.policy_table()` |
-| JSON-friendly rows from a tuple of compiled groups                         | `axft.preview_groups(optim.report.groups)`                          |
+| JSON-friendly rows from a tuple of compiled groups                         | `axt.preview_groups(optim.report.groups)`                           |
 | Unmatched rules and other compile-time warnings                            | `optim.report.warnings`                                             |
 | The whole resolved configuration, for a run log                            | `optim.manifest()`                                                  |
 
@@ -88,18 +88,18 @@ logical ID, path, label and depth of every selected parameter.
 
 ## Group rules
 
-`axft.GroupRule` adjusts the groups a plan emits without touching the plan. Pass rules as `group_rules=` to any builder
+`axt.GroupRule` adjusts the groups a plan emits without touching the plan. Pass rules as `group_rules=` to any builder
 or to `compile_optimizer`:
 
 ```python docs-test:requires=meristax,equinox
 rules = (
-    axft.GroupRule(role="head", lr_multiplier=10.0, name="fast_head"),
-    axft.GroupRule(
+    axt.GroupRule(role="head", lr_multiplier=10.0, name="fast_head"),
+    axt.GroupRule(
         tag="block.0", weight_decay_value=0.1, name="first_block_decay", required=True
     ),
-    axft.GroupRule(tag="layer_scale", lr_multiplier=0.1, name="slow_layer_scale"),
+    axt.GroupRule(tag="layer_scale", lr_multiplier=0.1, name="slow_layer_scale"),
 )
-ruled = axft.adamw_from_plan(plan, total_steps=20, base_lr=1e-3, group_rules=rules)
+ruled = axt.adamw_from_plan(plan, total_steps=20, base_lr=1e-3, group_rules=rules)
 
 for row in ruled.report.group_table(verbose=True):
     if row["matched_rules"]:
@@ -167,11 +167,11 @@ groups alongside their native optimizer (for example for heads or quantizer scal
 given mismatched `LoRA-Pro` freeze horizons (`ValueError`).
 
 ```python docs-test:requires=meristax,equinox
-mixed = axft.compile_optimizer(
+mixed = axt.compile_optimizer(
     plan,
-    method=axft.GaLoreConfig(rank=2),
+    method=axt.GaLoreConfig(rank=2),
     total_steps=20,
-    group_rules=(axft.GroupRule(role="head", optimizer="adamw", name="adamw_head"),),
+    group_rules=(axt.GroupRule(role="head", optimizer="adamw", name="adamw_head"),),
 )
 print(
     {
@@ -187,33 +187,33 @@ print(
 ```
 
 The resolution functions are public, for tooling that previews a configuration without building an optimizer:
-`axft.matches_rule(group, rule)` tests one group, `axft.compile_groups(groups, optimizer, rules=())` returns the
-resolved `CompiledGroup` tuple, `axft.unmatched_rule_warnings(groups, rules=())` returns the warning strings, and
-`axft.preview_groups(compiled)` turns compiled groups into rows. `groups` is the `dict[str, PlanGroup]` from
-`axft.validate_plan(plan).groups` ([plans](../concepts/plans.md)).
+`axt.matches_rule(group, rule)` tests one group, `axt.compile_groups(groups, optimizer, rules=())` returns the resolved
+`CompiledGroup` tuple, `axt.unmatched_rule_warnings(groups, rules=())` returns the warning strings, and
+`axt.preview_groups(compiled)` turns compiled groups into rows. `groups` is the `dict[str, PlanGroup]` from
+`axt.validate_plan(plan).groups` ([plans](../concepts/plans.md)).
 
 ```python docs-test:requires=meristax,equinox
-groups = axft.validate_plan(plan).groups
-assert axft.matches_rule(groups["head_decay"], rules[0])
-compiled = axft.compile_groups(groups, axft.OptimizerConfig(base_lr=1e-3), rules)
-assert axft.preview_groups(compiled)[0]["matched_rules"] == ("first_block_decay",)
-assert axft.unmatched_rule_warnings(groups, rules) == ruled.report.warnings
+groups = axt.validate_plan(plan).groups
+assert axt.matches_rule(groups["head_decay"], rules[0])
+compiled = axt.compile_groups(groups, axt.OptimizerConfig(base_lr=1e-3), rules)
+assert axt.preview_groups(compiled)[0]["matched_rules"] == ("first_block_decay",)
+assert axt.unmatched_rule_warnings(groups, rules) == ruled.report.warnings
 ```
 
 ## Head and backbone rates
 
 The most common rule set gives a new head a larger learning rate and its own decay while the pretrained backbone moves
-slowly. `axft.head_backbone_adamw` is a recipe for it:
+slowly. `axt.head_backbone_adamw` is a recipe for it:
 
 ```python docs-test:requires=meristax,equinox
-recipe = axft.head_backbone_adamw(
+recipe = axt.head_backbone_adamw(
     total_steps=20,
     backbone_lr=1e-4,
     head_lr=1e-2,
     backbone_weight_decay=0.05,
     head_weight_decay=0.01,
 )
-discriminative = axft.compile_optimizer(plan, recipe=recipe)
+discriminative = axt.compile_optimizer(plan, recipe=recipe)
 rows = {row["label"]: row for row in discriminative.report.policy_table()}
 print(rows["head_decay"]["effective_lr"], rows["head_decay"]["weight_decay"])
 print(rows["block_01_decay"]["effective_lr"], rows["block_01_decay"]["weight_decay"])
@@ -227,17 +227,17 @@ print(rows["block_01_decay"]["effective_lr"], rows["block_01_decay"]["weight_dec
 The recipe sets `base_lr=backbone_lr` and the global decay to `backbone_weight_decay`, and adds one rule for
 `role="head"` with `lr_multiplier=head_lr / backbone_lr` and `weight_decay_value=head_weight_decay`. Plan multipliers
 still apply, so with layer-wise decay block 0 trains below `backbone_lr`. The other arguments and their defaults are
-`backbone_weight_decay=0.05`, `head_weight_decay=0.01`, `no_decay_tags=axft.DEFAULT_NO_DECAY_TAGS`,
+`backbone_weight_decay=0.05`, `head_weight_decay=0.01`, `no_decay_tags=axt.DEFAULT_NO_DECAY_TAGS`,
 `no_decay_priority=1`, `eps=1e-6` and `total_steps=None` for the warmup-cosine schedule.
 
-For a direct builder, `axft.discriminative_adamw_rules(...)` takes the same rate, decay and no-decay arguments and
+For a direct builder, `axt.discriminative_adamw_rules(...)` takes the same rate, decay and no-decay arguments and
 returns `(base_lr, weight_decay, group_rules)`:
 
 ```python docs-test:requires=meristax,equinox
-base_lr, weight_decay, head_rules = axft.discriminative_adamw_rules(
+base_lr, weight_decay, head_rules = axt.discriminative_adamw_rules(
     backbone_lr=1e-4, head_lr=1e-2
 )
-direct = axft.adamw_from_plan(
+direct = axt.adamw_from_plan(
     plan,
     total_steps=20,
     base_lr=base_lr,
@@ -246,7 +246,7 @@ direct = axft.adamw_from_plan(
 )
 ```
 
-Both also add `axft.no_decay_rules(tags=axft.DEFAULT_NO_DECAY_TAGS, *, priority=1)`: one zero-decay rule per tag, named
+Both also add `axt.no_decay_rules(tags=axt.DEFAULT_NO_DECAY_TAGS, *, priority=1)`: one zero-decay rule per tag, named
 `no_decay:<tag>`. The default tags are `bias`, `norm`, `block.layer_scale`, `ssm`, `vector`, `embedding.position`,
 `embedding.class_token`, `embedding.register_token`, `embedding.distillation_token` and `embedding.mask_token`. Meristax
 plans already place these leaves in `*_no_decay` groups, so the rules matter for plans from other producers; on a
@@ -259,11 +259,11 @@ Passing `group_rules=` together with a recipe replaces the recipe's rules. To ad
 
 ```python docs-test:requires=meristax,equinox
 extra = (
-    axft.GroupRule(
+    axt.GroupRule(
         tag="block.0", lr_multiplier=0.5, name="slow_first_block", required=True
     ),
 )
-combined = axft.compile_optimizer(
+combined = axt.compile_optimizer(
     plan, recipe=recipe, group_rules=(*recipe.group_rules, *extra)
 )
 ```
@@ -298,10 +298,10 @@ from types import SimpleNamespace
 import jax
 import jax.numpy as jnp
 
-import auxinax.finetune as axft
+import auxinax.training as axt
 
 qat_groups = {
-    "latent_decay": axft.PlanGroup(
+    "latent_decay": axt.PlanGroup(
         "latent_decay",
         role="backbone",
         depth=0,
@@ -309,7 +309,7 @@ qat_groups = {
         weight_decay=True,
         tags=("backbone", "quant.latent"),
     ),
-    "scale_no_decay": axft.PlanGroup(
+    "scale_no_decay": axt.PlanGroup(
         "scale_no_decay",
         role="quant.scale",
         depth=0,
@@ -331,13 +331,13 @@ qat_plan = SimpleNamespace(
         "scale": SimpleNamespace(logical_id="layer.quantizer.raw_scale"),
     },
 )
-qat_optim = axft.compile_optimizer(
+qat_optim = axt.compile_optimizer(
     qat_plan,
-    recipe=axft.full_ft_adamw(total_steps=4, base_lr=1e-3),
-    method=axft.MuonConfig(ns_iters=2),
-    precision=axft.PrecisionConfig(moment_dtype=jnp.bfloat16),
+    recipe=axt.full_ft_adamw(total_steps=4, base_lr=1e-3),
+    method=axt.MuonConfig(ns_iters=2),
+    precision=axt.PrecisionConfig(moment_dtype=jnp.bfloat16),
     group_rules=(
-        axft.GroupRule(
+        axt.GroupRule(
             tag="quant.scale", freeze_after_fraction=0.5, name="freeze_scales"
         ),
     ),
@@ -371,15 +371,15 @@ scale_no_decay adamw 0.0 adamw_fp32_moments 2
 
 Every builder takes `total_steps` and a `schedule`. The default is a linear warmup over the first 5% of the run followed
 by cosine decay to 1% of the peak, and each group's schedule peaks at its own effective rate. Pass a kind by name, or an
-`axft.ScheduleConfig` for anything else:
+`axt.ScheduleConfig` for anything else:
 
 ```python docs-test:requires=meristax,equinox
-schedule = axft.ScheduleConfig(
+schedule = axt.ScheduleConfig(
     kind="warmup_cosine", total_steps=100, warmup_steps=10, end_lr_ratio=0.01
 )
-scheduled = axft.adamw_from_plan(plan, base_lr=1e-3, schedule=schedule)
+scheduled = axt.adamw_from_plan(plan, base_lr=1e-3, schedule=schedule)
 
-for point in axft.preview_schedule(schedule, peak_lr=1e-3, steps=(0, 9, 10, 50, 99)):
+for point in axt.preview_schedule(schedule, peak_lr=1e-3, steps=(0, 9, 10, 50, 99)):
     print(point.step, f"{point.value:.2e}")
 ```
 
@@ -391,13 +391,12 @@ for point in axft.preview_schedule(schedule, peak_lr=1e-3, steps=(0, 9, 10, 50, 
 99 1.00e-05
 ```
 
-`axft.preview_schedule(schedule_or_config, *, peak_lr=None, total_steps=None, steps=None)` returns `axft.SchedulePoint`
+`axt.preview_schedule(schedule_or_config, *, peak_lr=None, total_steps=None, steps=None)` returns `axt.SchedulePoint`
 records (`step`, `value`). It takes a `ScheduleConfig` (then `peak_lr` is required) or any Optax schedule, and without
 `steps` samples the start, 5%, the middle and the last update.
-`axft.build_schedule(config, *, peak_lr, total_steps=None)` returns the Optax schedule itself. The counter starts at
-zero for the first applied update and the last planned update uses index `total_updates - 1`, so one group's endpoints
-are
-`axft.preview_schedule(optim.schedule_config, peak_lr=group.effective_lr, steps=(0, optim.schedule_config.total_updates - 1))`.
+`axt.build_schedule(config, *, peak_lr, total_steps=None)` returns the Optax schedule itself. The counter starts at zero
+for the first applied update and the last planned update uses index `total_updates - 1`, so one group's endpoints are
+`axt.preview_schedule(optim.schedule_config, peak_lr=group.effective_lr, steps=(0, optim.schedule_config.total_updates - 1))`.
 
 | `kind`               | Shape                                                                                            |
 | -------------------- | ------------------------------------------------------------------------------------------------ |
@@ -436,14 +435,14 @@ are
   `peak × (i + 1) / warmup_steps`: step 0 starts at `peak / warmup_steps`, not at zero, and update `warmup_steps - 1`
   reaches the peak. With the default 5%, a 20-update run has a one-update warmup that is already at the peak.
 - **Epoch counts.**
-  `axft.ScheduleConfig.warmup_cosine_from_epochs(*, num_epochs, num_batches, warmup_epochs, end_lr_ratio=0.01, step_counter="optimizer")`
+  `axt.ScheduleConfig.warmup_cosine_from_epochs(*, num_epochs, num_batches, warmup_epochs, end_lr_ratio=0.01, step_counter="optimizer")`
   converts epoch-based lengths: `total_steps = num_epochs × num_batches` and
   `warmup_steps = int(warmup_epochs × num_batches)`.
 - **Defaults.** Recipes, `compile_optimizer` and every `*_from_plan` builder default to `"warmup_cosine"`, except
   `schedule_free_adam_from_plan`, which defaults to `"wsd"`. An explicit `ScheduleConfig` is always used and reported as
   given. Without a recipe, `compile_optimizer(plan, method=...)` defaults to `"constant"` (`"adafactor_relative"` for
   Adafactor), no clipping and a family-specific learning rate ([optimizers](optimizers.md)).
-- **AdamW epsilon.** The fine-tuning AdamW builders and `OptimizerConfig` default to `eps=1e-6`, not the `1e-8` of Optax
+- **AdamW epsilon.** The training AdamW builders and `OptimizerConfig` default to `eps=1e-6`, not the `1e-8` of Optax
   and PyTorch. Pass `eps=1e-8` when you mirror settings from those libraries.
 
 `kind="wsd"` passes its fields to `ax.wsd_schedule` ([schedules](schedules.md) documents the core function). The shape
@@ -484,13 +483,13 @@ warmup and floor defaults to zero, use PyTorch's epsilon, and turn off the clipp
 
 ```python docs-test:requires=meristax,equinox
 epochs, updates_per_epoch = 10, 5
-torch_like = axft.adamw_from_plan(
+torch_like = axt.adamw_from_plan(
     plan,
     base_lr=1e-3,
     weight_decay=5e-4,
     eps=1e-8,
     clip_global_norm=None,
-    schedule=axft.ScheduleConfig(
+    schedule=axt.ScheduleConfig(
         kind="cosine_annealing",
         total_steps=epochs,  # PyTorch's T_max
         steps_per_interval=updates_per_epoch,
@@ -503,7 +502,7 @@ assert config.total_updates == 50
 print(
     [
         round(point.value, 4)
-        for point in axft.preview_schedule(config, peak_lr=1.0, steps=(0, 4, 5, 49))
+        for point in axt.preview_schedule(config, peak_lr=1.0, steps=(0, 4, 5, 49))
     ]
 )
 ```
@@ -536,22 +535,22 @@ that skip different batches must share one learning rate per attempt.
   moments, Adam's bias-correction count, and weight decay still follow applied updates only.
 
 The attempt clock is the optimizer state's existing schedule count, so it needs no new state and is saved and restored
-with the optimizer state. `counters.schedule_step` reports it in `FineTuneStepState`. AdamW, 8-bit AdamW and the Muon,
-NorMuon, Aurora, PRISM and Kron hybrids support it. Schedule-Free Adam, GaLore, APOLLO, Adafactor, Dion, Dion2, Dion3,
-SOAP, Shampoo, LoRA-FA and LoRA-Pro read the learning rate from a count that other optimizer state shares, so they
-accept only `"optimizer"` and raise `NotImplementedError` at compile time otherwise.
+with the optimizer state. `counters.schedule_step` reports it in `TrainState`. AdamW, 8-bit AdamW and the Muon, NorMuon,
+Aurora, PRISM and Kron hybrids support it. Schedule-Free Adam, GaLore, APOLLO, Adafactor, Dion, Dion2, Dion3, SOAP,
+Shampoo, LoRA-FA and LoRA-Pro read the learning rate from a count that other optimizer state shares, so they accept only
+`"optimizer"` and raise `NotImplementedError` at compile time otherwise.
 
-For a batch without training targets, call the step from `axft.make_skip_attempt_step(bundle)` instead of the update
+For a batch without training targets, call the step from `axt.make_skip_attempt_step(bundle)` instead of the update
 step. It computes no loss or gradient and leaves parameters, optimizer moments, model state, loss scale, and RNG streams
 unchanged. `counters.microstep` and `counters.attempted_update` advance and `counters.successful_update` does not; under
 `"attempt"` the skip also consumes its schedule slot. The skip step requires `accumulation.steps=1`.
 
 ```python docs-test:requires=meristax,equinox
-attempt_optim = axft.adamw_from_plan(
+attempt_optim = axt.adamw_from_plan(
     plan,
     total_steps=20,
     base_lr=1e-3,
-    schedule=axft.ScheduleConfig(step_counter="attempt"),
+    schedule=axt.ScheduleConfig(step_counter="attempt"),
 )
 
 
@@ -559,12 +558,12 @@ def stateful_loss(model, model_state, key, images, labels):
     return loss_fn(model, images, labels), model_state
 
 
-update = eqx.filter_jit(axft.make_finetune_update_step(stateful_loss, attempt_optim))
-skip = jax.jit(axft.make_skip_attempt_step(attempt_optim))
+update = eqx.filter_jit(axt.make_train_step(stateful_loss, attempt_optim))
+skip = jax.jit(axt.make_skip_attempt_step(attempt_optim))
 
 trainable, step_state = (
     plan.trainable,
-    axft.init_finetune_step_state(attempt_optim, plan.trainable),
+    axt.init_train_state(attempt_optim, plan.trainable),
 )
 for has_targets in (True, False, True):
     if has_targets:
@@ -586,22 +585,22 @@ print(
 3 2 3
 ```
 
-[Training steps](training-steps.md) describes `make_finetune_update_step` and the counters. Under `"attempt"`,
+[Training steps](training-steps.md) describes `make_train_step` and the counters. Under `"attempt"`,
 `make_accumulating_loss_bundle_update_step` also consumes a slot for a window whose normalizer is zero or whose values
 are nonfinite.
 
 ## Gradient policy
 
 By default every `*_from_plan` builder and every recipe clips the global gradient norm at 1.0 and rejects nonfinite
-updates. `axft.GradientPolicy` changes either; the builders' `clip_global_norm=` and `axis_name=` arguments are
+updates. `axt.GradientPolicy` changes either; the builders' `clip_global_norm=` and `axis_name=` arguments are
 shorthands for its fields:
 
 ```python docs-test:requires=meristax,equinox
-no_clip = axft.adamw_from_plan(plan, total_steps=20, clip_global_norm=None)  # shorthand
-unguarded = axft.adamw_from_plan(
+no_clip = axt.adamw_from_plan(plan, total_steps=20, clip_global_norm=None)  # shorthand
+unguarded = axt.adamw_from_plan(
     plan,
     total_steps=20,
-    gradient_policy=axft.GradientPolicy(clip_global_norm=5.0, nonfinite="none"),
+    gradient_policy=axt.GradientPolicy(clip_global_norm=5.0, nonfinite="none"),
 )
 print(unguarded.gradient_policy.clip_global_norm, unguarded.gradient_policy.nonfinite)
 ```
@@ -647,10 +646,10 @@ To train with an effective batch larger than memory allows, pass `accumulation_s
 one microbatch: the optimizer averages `k` microbatch gradients and applies one update on the `k`-th call.
 
 ```python docs-test:requires=meristax,equinox
-accumulating = axft.adamw_from_plan(
+accumulating = axt.adamw_from_plan(
     plan, total_steps=5, base_lr=3e-3, accumulation_steps=4
 )
-micro_step = eqx.filter_jit(axft.make_plan_update_step(plan, loss_fn, accumulating))
+micro_step = eqx.filter_jit(axt.make_plan_update_step(plan, loss_fn, accumulating))
 
 trainable, opt_state = plan.trainable, accumulating.init(plan.trainable)
 for index in range(8):  # two windows of four microbatches
@@ -659,12 +658,12 @@ for index in range(8):  # two windows of four microbatches
         trainable, opt_state, images[batch], labels[batch]
     )
 
-axft.validate_accumulation_complete(opt_state, accumulating.accumulation_config)
+axt.validate_accumulation_complete(opt_state, accumulating.accumulation_config)
 ```
 
 The schedule, the moments and weight decay advance once per window, so `total_steps` counts windows.
-`accumulation_steps=k` is shorthand for `axft.AccumulationConfig(steps=k)`. The builders, `compile_optimizer` and
-recipes take the full config as `accumulation=`; a builder given both raises `ValueError` unless they agree:
+`accumulation_steps=k` is shorthand for `axt.AccumulationConfig(steps=k)`. The builders, `compile_optimizer` and recipes
+take the full config as `accumulation=`; a builder given both raises `ValueError` unless they agree:
 
 | Field                       | Default            | Meaning                                                                                |
 | --------------------------- | ------------------ | -------------------------------------------------------------------------------------- |
@@ -683,8 +682,8 @@ recipes take the full config as `accumulation=`; a builder given both raises `Va
   takes their mean. That is exact when each microbatch loss is a mean over the same number of valid examples. When valid
   counts differ, use [weighted accumulation](#weighted-accumulation-with-lossbundle).
 - **Finishing a run.** With `remainder="error"` there is no API that flushes or drops a partial window; the caller owns
-  that lifecycle. Call `axft.validate_accumulation_complete(state, accumulation_config)` at the end of an epoch or run.
-  It accepts a compiled optimizer state (including EMA/SWA wrappers), a `FineTuneStepState`, or an explicit
+  that lifecycle. Call `axt.validate_accumulation_complete(state, accumulation_config)` at the end of an epoch or run.
+  It accepts a compiled optimizer state (including EMA/SWA wrappers), a `TrainState`, or an explicit
   `AccumulationState`, and raises `ValueError` with the pending and required microstep counts for an incomplete window.
   It does not apply, drop, or flush that window. Save an incomplete window in the optimizer checkpoint when you resume
   it later; validate completion only when training is meant to finish.
@@ -697,11 +696,11 @@ A dense accumulator costs one gradient-sized buffer. Flora replaces it, for larg
 `flora_rank` on a config with at least two steps.
 
 ```python docs-test:requires=meristax,equinox
-full_ft = axft.full_ft_adamw(total_steps=5, base_lr=3e-3)
-window = axft.AccumulationConfig(steps=4, flora_rank=4, flora_min_dim=16)
-sketched = axft.compile_optimizer(plan, recipe=full_ft, accumulation=window)
-dense = axft.compile_optimizer(
-    plan, recipe=full_ft, accumulation=axft.AccumulationConfig(steps=4)
+full_ft = axt.full_ft_adamw(total_steps=5, base_lr=3e-3)
+window = axt.AccumulationConfig(steps=4, flora_rank=4, flora_min_dim=16)
+sketched = axt.compile_optimizer(plan, recipe=full_ft, accumulation=window)
+dense = axt.compile_optimizer(
+    plan, recipe=full_ft, accumulation=axt.AccumulationConfig(steps=4)
 )
 
 
@@ -726,12 +725,12 @@ float32 elements per eligible matrix. A leaf is eligible when it is a real 2D ma
 `flora_min_dim` and larger than the rank, with an aspect ratio of at most 16; vectors, complex leaves, small matrices,
 very elongated matrices, and `"quant.scale"` / `"quant.zero_point"` leaves (tracked on
 `OptimizerBundle.flora_exclude_mask`) keep dense FP32 buffers. For `LossBundle` accumulation, pass `bundle=optim` to
-`axft.init_accumulation_state` so the same exclusion mask applies. `flora_seed` starts the projection sequence, and the
+`axt.init_accumulation_state` so the same exclusion mask applies. `flora_seed` starts the projection sequence, and the
 window stores the key of its projection, so a checkpoint taken mid-window reproduces it on resume. A successful or
 discarded window starts a fresh projection. Flora requires float32 accumulation.
 
 Reconstruction is approximate, and it costs memory at the boundary. In the two-GPU model-sharded
-[benchmark](../../benchmarks/finetuning/README.md) (eight 2,048 by 2,048 float32 weights, four calls per update),
+[benchmark](../../benchmarks/training/README.md) (eight 2,048 by 2,048 float32 weights, four calls per update),
 rank-eight Flora held 256.7 MiB of training state against 384.2 MiB for dense accumulation, but its reconstruction
 raised XLA's temporary buffers from 132.0 to 208.4 MiB, so the combined estimate was higher (402.9 against 390.3 MiB).
 Test the rank against both task loss and the compiled step's peak memory. [Research profiles](../research/profiles.md)
@@ -741,8 +740,8 @@ compares Flora with the [paper](https://arxiv.org/abs/2402.03293) and the
 ### Weighted accumulation with `LossBundle`
 
 When microbatches hold different numbers of valid examples, tokens or pixels, the mean of microbatch means is not the
-mean over the window. Return an `axft.LossBundle` (a loss *sum* and its *normalizer*) from the loss and use
-`axft.make_accumulating_loss_bundle_update_step`: it sums gradient numerators across the window and divides by the
+mean over the window. Return an `axt.LossBundle` (a loss *sum* and its *normalizer*) from the loss and use
+`axt.make_accumulating_loss_bundle_update_step`: it sums gradient numerators across the window and divides by the
 window's actual normalizer, which gives the declared global weighted mean. Compile the optimizer bundle with
 `accumulation_steps=1` and pass the window config, with or without Flora, to the step. Its `info.update_applied` reports
 the actual optimizer outcome, including overflow or finite-guard rejection.

@@ -21,9 +21,9 @@ def test_root_exports_direct_adam_and_kron_transforms():
 
 
 def test_codec_and_split_exports_and_removed_legacy_adam8_symbols():
-    import auxinax.finetune as axft
     import auxinax.optim.adam8 as adam8_mod
     import auxinax.optim.codecs as codecs_mod
+    import auxinax.training as axt
 
     for name in (
         "Blockwise8Codec",
@@ -40,7 +40,7 @@ def test_codec_and_split_exports_and_removed_legacy_adam8_symbols():
         "reconstruct_split_params",
         "split_bf16_params",
     ):
-        assert hasattr(axft, name)
+        assert hasattr(axt, name)
 
     for removed in (
         "QuantizedBlocks",

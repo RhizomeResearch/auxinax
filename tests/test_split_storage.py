@@ -16,7 +16,7 @@ import optax
 import pytest
 
 import auxinax
-import auxinax.finetune as axft
+import auxinax.training as axt
 from auxinax._storage import (
     split_bf16_int8_add_update,
     split_bf16_int8_decode,
@@ -24,7 +24,7 @@ from auxinax._storage import (
 )
 from auxinax.optim.codecs import SplitCodec
 
-from .finetune.helpers import TinyGroup, TinyPlan, ones_like_trainable
+from .training.helpers import TinyGroup, TinyPlan, ones_like_trainable
 
 _REF_PATH = Path(__file__).parent / "reference" / "split_bf16_int8.json"
 
@@ -142,12 +142,12 @@ def test_split_residual_at_an_exponent_boundary():
 @pytest.mark.parametrize("project", [False, True])
 def test_split_zero_update_preserves_midpoint_and_rounded_residual(project):
     plan = _bf16_plan()
-    bundle = axft.compile_optimizer(
+    bundle = axt.compile_optimizer(
         plan,
-        optimizer=axft.OptimizerConfig(name="adamw", base_lr=1e-2, weight_decay=0.1),
-        schedule=axft.ScheduleConfig(kind="constant", total_steps=2),
-        group_rules=(axft.GroupRule(tag="backbone", freeze_after_steps=0),),
-        precision=axft.bf16_split_master_precision(stochastic_rounding=True),
+        optimizer=axt.OptimizerConfig(name="adamw", base_lr=1e-2, weight_decay=0.1),
+        schedule=axt.ScheduleConfig(kind="constant", total_steps=2),
+        group_rules=(axt.GroupRule(tag="backbone", freeze_after_steps=0),),
+        precision=axt.bf16_split_master_precision(stochastic_rounding=True),
         project_params_fn=(lambda p: {**p, "w": jnp.clip(p["w"], -1.5, 1.5)})
         if project
         else None,
@@ -220,7 +220,7 @@ def test_split_bf16_int8_stochastic_rounding_is_unbiased_and_tracks_tiny_updates
 def test_split_24bit_adamw_trajectory_matches_reference_trace():
     ref = json.loads(_REF_PATH.read_text())["adamw_24bit_trajectory"]
     w0_f32 = jnp.asarray(ref["initial_weights_f32"], dtype=jnp.float32)
-    w_vis, w_res = axft.split_bf16_params({"w": w0_f32})
+    w_vis, w_res = axt.split_bf16_params({"w": w0_f32})
 
     plan = TinyPlan(
         trainable=w_vis,
@@ -230,7 +230,7 @@ def test_split_24bit_adamw_trajectory_matches_reference_trace():
         },
         frozen={"w": None},
     )
-    bundle = axft.adamw_from_plan(
+    bundle = axt.adamw_from_plan(
         plan,
         total_steps=len(ref["steps"]),
         base_lr=ref["lr"],
@@ -240,9 +240,9 @@ def test_split_24bit_adamw_trajectory_matches_reference_trace():
         b2=ref["b2"],
         eps=ref["eps"],
         clip_global_norm=None,
-        precision=axft.bf16_split_master_precision(stochastic_rounding=False),
+        precision=axt.bf16_split_master_precision(stochastic_rounding=False),
     )
-    step_state = axft.init_finetune_step_state(bundle, w_vis, master_params=w_res)
+    step_state = axt.init_train_state(bundle, w_vis, master_params=w_res)
     opt_state = step_state.optimizer_state
     vis, res = w_vis, step_state.master_params
     for g_vals, expected_step in zip(ref["grads_f32"], ref["steps"], strict=True):
@@ -254,7 +254,7 @@ def test_split_24bit_adamw_trajectory_matches_reference_trace():
             master_residuals=res,
         )
         vis, res = bundle.apply_split_updates(vis, res, updates)
-        rec = np.asarray(axft.reconstruct_split_params(vis, res)["w"])
+        rec = np.asarray(axt.reconstruct_split_params(vis, res)["w"])
         np.testing.assert_allclose(
             rec,
             np.asarray(expected_step["reconstructed_f32"], dtype=np.float32),
@@ -272,7 +272,7 @@ def test_split_bf16_params_modes_and_validation():
         "e": optax.MaskedNode(),
     }
     # Default mode: splits float32, zeros residual on bf16, preserves None/MaskedNode.
-    vis, res = axft.split_bf16_params(tree)
+    vis, res = axt.split_bf16_params(tree)
     assert vis["a"].dtype == jnp.bfloat16 and res["a"].dtype == jnp.int8
     assert vis["b"].dtype == jnp.bfloat16 and res["b"].dtype == jnp.int8
     assert vis["c"].dtype == jnp.bfloat16 and res["c"].dtype == jnp.int8
@@ -281,7 +281,7 @@ def test_split_bf16_params_modes_and_validation():
     assert isinstance(vis["e"], optax.MaskedNode) and isinstance(
         res["e"], optax.MaskedNode
     )
-    reconstructed = axft.reconstruct_split_params(vis, res)
+    reconstructed = axt.reconstruct_split_params(vis, res)
     np.testing.assert_allclose(reconstructed["a"], tree["a"], rtol=1e-4, atol=1e-5)
 
     # Template mode: only bf16 template leaves split; fp32 template leaves stay fp32 with None residual.
@@ -292,115 +292,115 @@ def test_split_bf16_params_modes_and_validation():
         "d": None,
         "e": optax.MaskedNode(),
     }
-    vis_t, res_t = axft.split_bf16_params(tree, template=template)
+    vis_t, res_t = axt.split_bf16_params(tree, template=template)
     assert vis_t["a"].dtype == jnp.bfloat16 and res_t["a"].dtype == jnp.int8
     assert vis_t["b"].dtype == jnp.float32 and res_t["b"] is None
 
     # Mask mode (dict or callable).
-    vis_m, res_m = axft.split_bf16_params(
+    vis_m, res_m = axt.split_bf16_params(
         tree, mask={"a": True, "b": False, "c": True, "d": False, "e": False}
     )
     assert vis_m["a"].dtype == jnp.bfloat16 and res_m["a"].dtype == jnp.int8
     assert vis_m["b"].dtype == jnp.float32 and res_m["b"] is None
 
-    vis_fn, res_fn = axft.split_bf16_params(tree, mask=lambda leaf: leaf.size > 1)
+    vis_fn, res_fn = axt.split_bf16_params(tree, mask=lambda leaf: leaf.size > 1)
     assert vis_fn["a"].dtype == jnp.bfloat16 and res_fn["a"].dtype == jnp.int8
     assert vis_fn["c"].dtype == jnp.bfloat16 and res_fn["c"] is None
 
     # Mutually exclusive template and mask.
     with pytest.raises(ValueError, match="mutually exclusive"):
-        axft.split_bf16_params(tree, template=template, mask=lambda _: True)
+        axt.split_bf16_params(tree, template=template, mask=lambda _: True)
 
     # Rejects complex and float16.
     with pytest.raises(TypeError, match="complex"):
-        axft.split_bf16_params({"z": jnp.ones((2,), dtype=jnp.complex64)})
+        axt.split_bf16_params({"z": jnp.ones((2,), dtype=jnp.complex64)})
     with pytest.raises(TypeError, match="float16"):
-        axft.split_bf16_params({"h": jnp.ones((2,), dtype=jnp.float16)})
+        axt.split_bf16_params({"h": jnp.ones((2,), dtype=jnp.float16)})
 
 
 def test_split_precision_config_report_and_fail_fast_guards(monkeypatch):
     # Invalid master_param_dtype under split.
     with pytest.raises(ValueError, match="float32"):
-        axft.PrecisionConfig(master_params="split", master_param_dtype=jnp.bfloat16)
+        axt.PrecisionConfig(master_params="split", master_param_dtype=jnp.bfloat16)
 
     plan = _bf16_plan(include_fp32_bias=True)
-    prec = axft.bf16_split_master_precision(stochastic_rounding=True)
+    prec = axt.bf16_split_master_precision(stochastic_rounding=True)
     assert prec.master_params == "split"
     assert prec.parameter_rounding == "stochastic"
 
-    bundle = axft.adamw_from_plan(plan, total_steps=6, precision=prec)
+    bundle = axt.adamw_from_plan(plan, total_steps=6, precision=prec)
     assert bundle.report.precision.mode == "master_split_bf16"
     assert bundle.report.precision.master_params is True
     assert bundle.report.precision.master_param_dtypes == ("int8",)
     assert bundle.report.precision.cast_back == "split_bf16_int8"
 
     # 64 bf16 elems -> 64 bytes of int8 residuals; 8 fp32 bias elems -> 0 bytes.
-    est_with_master = axft.estimate_optimizer_state_memory(
+    est_with_master = axt.estimate_optimizer_state_memory(
         plan, bundle, include_master_params=True
     )
     assert est_with_master.by_category["master_params"] == 64
 
     # Direct-parameter step helpers fail fast under master_params="split".
     with pytest.raises(ValueError, match="split"):
-        axft.make_update_step(lambda p, x: jnp.sum(p["w"] ** 2), bundle)
+        axt.make_update_step(lambda p, x: jnp.sum(p["w"] ** 2), bundle)
     with pytest.raises(ValueError, match="split"):
-        axft.make_plan_update_step(plan, lambda m, x: jnp.sum(m["w"] ** 2), bundle)
+        axt.make_plan_update_step(plan, lambda m, x: jnp.sum(m["w"] ** 2), bundle)
     with pytest.raises(ValueError, match="split"):
-        axft.make_loss_bundle_update_step(
-            lambda p, x: axft.LossBundle(jnp.array(0.0)), bundle
+        axt.make_loss_bundle_update_step(
+            lambda p, x: axt.LossBundle(jnp.array(0.0)), bundle
         )
     with pytest.raises(ValueError, match="split"):
-        axft.make_accumulating_loss_bundle_update_step(
-            lambda p, x: axft.LossBundle(jnp.array(0.0)),
+        axt.make_accumulating_loss_bundle_update_step(
+            lambda p, x: axt.LossBundle(jnp.array(0.0)),
             bundle,
-            accumulation=axft.AccumulationConfig(steps=2),
+            accumulation=axt.AccumulationConfig(steps=2),
         )
     with pytest.raises(ValueError, match="split"):
-        axft.make_plan_loss_bundle_update_step(
-            plan, lambda m, x: axft.LossBundle(jnp.array(0.0)), bundle
+        axt.make_plan_loss_bundle_update_step(
+            plan, lambda m, x: axt.LossBundle(jnp.array(0.0)), bundle
         )
     with pytest.raises(ValueError, match="split"):
-        axft.make_sam_step(
+        axt.make_sam_step(
             plan=plan,
             base_optimizer=bundle,
-            config=axft.SAMConfig(),
+            config=axt.SAMConfig(),
             loss_fn=lambda p, x: jnp.sum(p["w"] ** 2),
         )
     with pytest.raises(ValueError, match="split"):
-        axft.make_stateful_sam_step(
+        axt.make_stateful_sam_step(
             plan=plan,
             base_optimizer=bundle,
-            config=axft.SAMConfig(),
+            config=axt.SAMConfig(),
             loss_fn=lambda p, ms, k, x: (jnp.sum(p["w"] ** 2), ms),
         )
 
     # RNG-free master step builders reject stochastic split rounding, accept nearest.
     with pytest.raises(ValueError, match="stochastic"):
-        axft.make_master_update_step(lambda p, x: jnp.sum(p["w"] ** 2), bundle)
+        axt.make_master_update_step(lambda p, x: jnp.sum(p["w"] ** 2), bundle)
     with pytest.raises(ValueError, match="stochastic"):
-        axft.make_loss_scaled_master_update_step(
+        axt.make_loss_scaled_master_update_step(
             lambda p, x: jnp.sum(p["w"] ** 2), bundle
         )
 
     # Rejects ScheduleFreeConfig under split.
     with pytest.raises(ValueError, match="ScheduleFree"):
-        axft.compile_optimizer(
+        axt.compile_optimizer(
             plan,
-            method=axft.ScheduleFreeConfig(),
+            method=axt.ScheduleFreeConfig(),
             total_steps=6,
-            precision=axft.bf16_split_master_precision(),
+            precision=axt.bf16_split_master_precision(),
         )
 
     # Rejects zero BF16 leaves, float16, complex.
     fp32_plan = _bf16_plan(dtype=jnp.float32)
     with pytest.raises(ValueError, match="bfloat16"):
-        axft.adamw_from_plan(
-            fp32_plan, total_steps=4, precision=axft.bf16_split_master_precision()
+        axt.adamw_from_plan(
+            fp32_plan, total_steps=4, precision=axt.bf16_split_master_precision()
         )
     fp16_plan = _bf16_plan(dtype=jnp.float16)
     with pytest.raises(ValueError, match="float16"):
-        axft.adamw_from_plan(
-            fp16_plan, total_steps=4, precision=axft.bf16_split_master_precision()
+        axt.adamw_from_plan(
+            fp16_plan, total_steps=4, precision=axt.bf16_split_master_precision()
         )
 
     # Rejects BF16 QAT latent weights via group tags.
@@ -413,8 +413,8 @@ def test_split_precision_config_report_and_fail_fast_guards(monkeypatch):
         frozen={"w": None},
     )
     with pytest.raises(ValueError, match="QAT latent"):
-        axft.adamw_from_plan(
-            qat_bf16_plan, total_steps=4, precision=axft.bf16_split_master_precision()
+        axt.adamw_from_plan(
+            qat_bf16_plan, total_steps=4, precision=axt.bf16_split_master_precision()
         )
 
     # Rejects BF16 QAT latent weights via passive weight+quantizer wrapper.
@@ -444,8 +444,8 @@ def test_split_precision_config_report_and_fail_fast_guards(monkeypatch):
         frozen={"layer": _FakeQWrapper(None, None)},
     )
     with pytest.raises(ValueError, match="QAT latent"):
-        axft.adamw_from_plan(
-            wrapped_plan, total_steps=4, precision=axft.bf16_split_master_precision()
+        axt.adamw_from_plan(
+            wrapped_plan, total_steps=4, precision=axt.bf16_split_master_precision()
         )
 
     # Rejects BF16 QAT latent weights via passive lignax.roles.
@@ -453,14 +453,14 @@ def test_split_precision_config_report_and_fail_fast_guards(monkeypatch):
     fake_lignax.roles = lambda tree: jax.tree.map(lambda _: "latent_weight", tree)  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "lignax", fake_lignax)
     with pytest.raises(ValueError, match="QAT latent"):
-        axft.adamw_from_plan(
-            plan, total_steps=4, precision=axft.bf16_split_master_precision()
+        axt.adamw_from_plan(
+            plan, total_steps=4, precision=axt.bf16_split_master_precision()
         )
 
 
 def test_split_master_end_to_end_steps_ema_projection_sam_and_checkpoints(tmp_path):
     w0 = jnp.linspace(-0.4, 0.4, 64, dtype=jnp.float32).reshape(8, 8)
-    vis0, res0 = axft.split_bf16_params(
+    vis0, res0 = axt.split_bf16_params(
         {"w": w0, "bias": jnp.ones((8,), jnp.float32)}, mask={"w": True, "bias": False}
     )
     plan = TinyPlan(
@@ -482,15 +482,15 @@ def test_split_master_end_to_end_steps_ema_projection_sam_and_checkpoints(tmp_pa
             "w": jnp.clip(params["w"], -0.35, 0.35),
         }
 
-    bundle = axft.compile_optimizer(
+    bundle = axt.compile_optimizer(
         plan,
-        optimizer=axft.OptimizerConfig(name="adamw", base_lr=1e-2, weight_decay=0.05),
-        schedule=axft.ScheduleConfig(kind="constant", total_steps=10),
-        accumulation=axft.AccumulationConfig(steps=2),
-        precision=axft.bf16_split_master_precision(
+        optimizer=axt.OptimizerConfig(name="adamw", base_lr=1e-2, weight_decay=0.05),
+        schedule=axt.ScheduleConfig(kind="constant", total_steps=10),
+        accumulation=axt.AccumulationConfig(steps=2),
+        precision=axt.bf16_split_master_precision(
             loss_scale="dynamic", stochastic_rounding=True
         ),
-        ema=axft.EMAConfig(enabled=True, decay=0.9),
+        ema=axt.EMAConfig(enabled=True, decay=0.9),
         project_params_fn=project_fn,
     )
 
@@ -499,7 +499,7 @@ def test_split_master_end_to_end_steps_ema_projection_sam_and_checkpoints(tmp_pa
     with pytest.raises(ValueError, match="master_residuals"):
         bundle.update(ones_like_trainable(plan.trainable), raw_state, plan.trainable)
 
-    step_state = axft.init_finetune_step_state(
+    step_state = axt.init_train_state(
         bundle,
         plan.trainable,
         master_params=res_with_none,
@@ -508,7 +508,7 @@ def test_split_master_end_to_end_steps_ema_projection_sam_and_checkpoints(tmp_pa
     # EMA starts from the reconstruction, including the contribution of the residuals.
     np.testing.assert_allclose(
         step_state.optimizer_state.ema_params["w"],
-        axft.reconstruct_split_params(plan.trainable, res_with_none)["w"],
+        axt.reconstruct_split_params(plan.trainable, res_with_none)["w"],
         rtol=1e-6,
         atol=1e-6,
     )
@@ -520,7 +520,7 @@ def test_split_master_end_to_end_steps_ema_projection_sam_and_checkpoints(tmp_pa
         )
         return val, model_state
 
-    step_fn = axft.make_finetune_update_step(loss_fn, bundle)
+    step_fn = axt.make_train_step(loss_fn, bundle)
     x = jnp.ones((8, 4), dtype=jnp.float32)
 
     # Verify zero top-level lax.cond in traced split step.
@@ -539,7 +539,7 @@ def test_split_master_end_to_end_steps_ema_projection_sam_and_checkpoints(tmp_pa
         if info.update_applied:
             # At 0.35 one BF16 ULP is 2**-9. Stochastic residual rounding
             # can move the projected value by at most one residual code.
-            projected = axft.reconstruct_split_params(params, step_state.master_params)
+            projected = axt.reconstruct_split_params(params, step_state.master_params)
             peak = float(jnp.max(jnp.abs(projected["w"])))
             assert peak <= 0.35 + 2**-9 / 254
             if micro_idx == 1:
@@ -575,8 +575,8 @@ def test_split_master_end_to_end_steps_ema_projection_sam_and_checkpoints(tmp_pa
         "bias": jnp.zeros_like(params["bias"]),
         "none_slot": None,
     }
-    metrics_bf16 = axft.low_precision_update_metrics(params, tiny_updates)
-    metrics_split = axft.low_precision_update_metrics(
+    metrics_bf16 = axt.low_precision_update_metrics(params, tiny_updates)
+    metrics_split = axt.low_precision_update_metrics(
         params,
         tiny_updates,
         master_residuals=step_state.master_params,
@@ -584,25 +584,25 @@ def test_split_master_end_to_end_steps_ema_projection_sam_and_checkpoints(tmp_pa
     assert float(metrics_split["below_half_spacing_fraction"]) < float(
         metrics_bf16["below_half_spacing_fraction"]
     )
-    health = axft.codec_state_health(
+    health = axt.codec_state_health(
         step_state.optimizer_state, master_residuals=step_state.master_params
     )
     assert "split_residual_saturation_fraction" in health
 
     # Array checkpoint save & restore requires master_params + rng.
     ckpt_dir = tmp_path / "split_ckpt"
-    ckpt = axft.make_step_state_checkpoint(
+    ckpt = axt.make_step_state_checkpoint(
         bundle, step_state, model_checkpoint_id="split-test"
     )
-    limits = axft.ArrayCheckpointLimits(
+    limits = axt.ArrayCheckpointLimits(
         max_manifest_bytes=1024 * 1024,
         max_arrays=128,
         max_shards=128,
         max_array_bytes=16 * 1024 * 1024,
         max_total_bytes=64 * 1024 * 1024,
     )
-    axft.save_array_state_checkpoint(ckpt_dir, ckpt, limits=limits)
-    restored = axft.load_array_state_checkpoint(
+    axt.save_array_state_checkpoint(ckpt_dir, ckpt, limits=limits)
+    restored = axt.load_array_state_checkpoint(
         ckpt_dir,
         bundle,
         template=ckpt,
@@ -615,20 +615,20 @@ def test_split_master_end_to_end_steps_ema_projection_sam_and_checkpoints(tmp_pa
     )
 
     # SAM with split master (Pass 1 on visible BF16, Pass 2 commits to 24-bit split).
-    sam_bundle = axft.adamw_from_plan(
+    sam_bundle = axt.adamw_from_plan(
         plan,
         total_steps=6,
         base_lr=1e-2,
         schedule="constant",
-        precision=axft.bf16_split_master_precision(stochastic_rounding=False),
+        precision=axt.bf16_split_master_precision(stochastic_rounding=False),
     )
-    sam_state = axft.init_finetune_step_state(
+    sam_state = axt.init_train_state(
         sam_bundle, plan.trainable, master_params=res_with_none
     )
-    sam_step = axft.make_finetune_sam_step(
+    sam_step = axt.make_sam_train_step(
         plan=plan,
         base_optimizer=sam_bundle,
-        config=axft.SAMConfig(rho=0.05),
+        config=axt.SAMConfig(rho=0.05),
         loss_fn=loss_fn,
     )
     sam_params2, sam_state2, sam_info = jax.jit(sam_step)(
@@ -642,32 +642,32 @@ def test_split_master_end_to_end_steps_ema_projection_sam_and_checkpoints(tmp_pa
 @pytest.mark.parametrize(
     "builder",
     [
-        lambda p: axft.muon_adam_from_plan(
-            p, total_steps=4, precision=axft.bf16_split_master_precision()
+        lambda p: axt.muon_adam_from_plan(
+            p, total_steps=4, precision=axt.bf16_split_master_precision()
         ),
-        lambda p: axft.galore_adamw_from_plan(
+        lambda p: axt.galore_adamw_from_plan(
             p,
             total_steps=4,
-            galore=axft.GaLoreConfig(rank=2, min_matrix_size=0),
-            precision=axft.bf16_split_master_precision(),
-            state_quantization=axft.StateQuantizationConfig(
+            galore=axt.GaLoreConfig(rank=2, min_matrix_size=0),
+            precision=axt.bf16_split_master_precision(),
+            state_quantization=axt.StateQuantizationConfig(
                 enabled=True, codec=SplitCodec()
             ),
         ),
-        lambda p: axft.apollo_adamw_from_plan(
+        lambda p: axt.apollo_adamw_from_plan(
             p,
             total_steps=4,
-            apollo=axft.APOLLOConfig(rank=2),
-            precision=axft.bf16_split_master_precision(),
-            state_quantization=axft.StateQuantizationConfig(
+            apollo=axt.APOLLOConfig(rank=2),
+            precision=axt.bf16_split_master_precision(),
+            state_quantization=axt.StateQuantizationConfig(
                 enabled=True, codec=SplitCodec()
             ),
         ),
-        lambda p: axft.compile_optimizer(
+        lambda p: axt.compile_optimizer(
             p,
-            method=axft.DionConfig(rank_fraction=0.5),
+            method=axt.DionConfig(rank_fraction=0.5),
             total_steps=4,
-            precision=axft.bf16_split_master_precision(),
+            precision=axt.bf16_split_master_precision(),
         ),
     ],
     ids=["muon_adam", "galore_split", "apollo_split", "dion"],
@@ -675,8 +675,8 @@ def test_split_master_end_to_end_steps_ema_projection_sam_and_checkpoints(tmp_pa
 def test_split_master_works_across_optimizer_families(builder):
     plan = _bf16_plan()
     bundle = builder(plan)
-    step_state = axft.init_finetune_step_state(bundle, plan.trainable)
-    step_fn = axft.make_finetune_update_step(
+    step_state = axt.init_train_state(bundle, plan.trainable)
+    step_fn = axt.make_train_step(
         lambda m, ms, k, x: (jnp.sum(m["w"].astype(jnp.float32) * x), ms),
         bundle,
     )
@@ -691,15 +691,15 @@ def test_split_master_works_across_optimizer_families(builder):
     assert next_state.master_params["w"].dtype == jnp.int8
     assert jnp.all(
         jnp.isfinite(
-            axft.reconstruct_split_params(next_params, next_state.master_params)["w"]
+            axt.reconstruct_split_params(next_params, next_state.master_params)["w"]
         )
     )
 
 
 def test_split_master_rejects_incompatible_standalone_optimizer_states():
     plan = _bf16_plan()
-    prec = axft.bf16_split_master_precision()
-    bundle = axft.adamw_from_plan(plan, total_steps=4, precision=prec)
+    prec = axt.bf16_split_master_precision()
+    bundle = axt.adamw_from_plan(plan, total_steps=4, precision=prec)
     for bad_tx in (
         auxinax.adamw_hyperball(1e-2),
         auxinax.soda_adam(1e-2, total_steps=4),
@@ -707,6 +707,4 @@ def test_split_master_rejects_incompatible_standalone_optimizer_states():
     ):
         bad_opt_state = bad_tx.init(plan.trainable)
         with pytest.raises(ValueError, match="split"):
-            axft.init_finetune_step_state(
-                bundle, plan.trainable, optimizer_state=bad_opt_state
-            )
+            axt.init_train_state(bundle, plan.trainable, optimizer_state=bad_opt_state)

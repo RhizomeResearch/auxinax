@@ -39,7 +39,7 @@ results separately with the backend, compilation settings, mesh and input shapes
   whose length equals the number of returned values.
 - **State size estimates:** A plan family whose state is not two moments per parameter needs a traced estimate: list it
   in `_TRACED_STATE_FAMILIES` and in the traced report estimate of `compile_optimizer`
-  (`src/auxinax/finetune/builders.py`). Check a new family by comparing `bundle.report.estimated_state_bytes` and
+  (`src/auxinax/training/builders.py`). Check a new family by comparing `bundle.report.estimated_state_bytes` and
   `estimate_optimizer_state_memory` with the logical bytes of an initialized state. For device budgets use
   `shard.data.on_device_size_in_bytes()`. `dtype.itemsize` counts a full byte for native four-bit codes.
 - **Dion2/3 selection:** Top-k on a global automatic mesh needs the whole score axis for each quota. Include
@@ -54,7 +54,7 @@ results separately with the backend, compilation settings, mesh and input shapes
   Toggle weight decay on an AdamW group and compare the next rounding key and learning rate. The optional decay
   transform shifts the schedule's chain index. Nested Muon and AdamW schedules still need distinct identities.
 - **FP16 master gradients:** On XLA GPU an FP32→FP16→FP32 round trip can disappear in both the forward pass and its
-  transpose. Keep the FP16 barrier in `finetune/step.py` and test a compiled finite loss whose scaled gradient overflows
+  transpose. Keep the FP16 barrier in `training/step.py` and test a compiled finite loss whose scaled gradient overflows
   before unscaling. The CPU run alone misses this failure.
 - **Convolution layouts:** Group counts and packed channel axes come from the layer or an explicit layout. For new
   matrix paths, check both output- and input-sharded kernels, including eager and compiled initialization. Fourier

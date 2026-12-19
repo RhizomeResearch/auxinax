@@ -1,16 +1,15 @@
 # Query models and stateful updates
 
-Query-based segmentation models add three things to an ordinary fine-tune: a schedule-like controller (attention-mask
+Query-based segmentation models add three things to a standard training run: a schedule-like controller (attention-mask
 annealing), stochastic forwards (point sampling, mask removal), and mutable normalization state. This page shows how to
 wire them to the composite step so that a rejected update, a skipped batch and a resumed run all behave consistently. It
 applies to any model with mutable state or a stochastic forward.
 
 ## The standard stateful step
 
-Use `axft.make_finetune_update_step` with `state_policy="microbatch_sequential"`, a physical batch, and
-`accumulation_steps=1`. The model library supplies the model state; the step state carries it together with the counters
-and RNG streams. The example uses a small BatchNorm network in place of a query model, so that it runs offline in
-seconds:
+Use `axt.make_train_step` with `state_policy="microbatch_sequential"`, a physical batch, and `accumulation_steps=1`. The
+model library supplies the model state; the step state carries it together with the counters and RNG streams. The
+example uses a small BatchNorm network in place of a query model, so that it runs offline in seconds:
 
 ```python docs-test:requires=meristax,equinox
 import equinox as eqx
@@ -19,8 +18,8 @@ import jax.numpy as jnp
 import jax.random as jr
 import optax
 
-import auxinax.finetune as axft
-import meristax.finetune as mxft
+import auxinax.training as axt
+import meristax.training as mxt
 
 
 class BatchNormNet(eqx.Module):
@@ -40,10 +39,10 @@ class BatchNormNet(eqx.Module):
 
 
 net, net_state = eqx.nn.make_with_state(BatchNormNet)(jr.key(0))
-plan = mxft.prepare_finetune(
-    net, trainable=mxft.TrainableSpec(mode="full"), model_state=net_state
+plan = mxt.prepare_training(
+    net, trainable=mxt.TrainableSpec(mode="full"), model_state=net_state
 )
-optim = axft.adamw_from_plan(plan, total_steps=20, base_lr=1e-2)
+optim = axt.adamw_from_plan(plan, total_steps=20, base_lr=1e-2)
 
 labels = jnp.arange(16) % 4
 inputs = jr.normal(jr.key(1), (16, 8)) + labels[:, None]
@@ -66,10 +65,10 @@ def loss_fn(model, model_state, forward_key, inputs, labels, position):
 
 
 step = eqx.filter_jit(
-    axft.make_finetune_update_step(loss_fn, optim, state_policy="microbatch_sequential")
+    axt.make_train_step(loss_fn, optim, state_policy="microbatch_sequential")
 )
 trainable = plan.trainable
-step_state = axft.init_finetune_step_state(
+step_state = axt.init_train_state(
     optim, trainable, model_state=plan.model_state, rng_seed=0
 )
 
@@ -165,9 +164,9 @@ still supplies no-object classification loss.
 
 ## Model-state policy
 
-For mutable normalization, pass the state supplied by the model library to `init_finetune_step_state` and use
-`state_policy="microbatch_sequential"` with `make_finetune_update_step`. Return the proposed normalization state with
-the loss and let the update helper commit it once:
+For mutable normalization, pass the state supplied by the model library to `init_train_state` and use
+`state_policy="microbatch_sequential"` with `make_train_step`. Return the proposed normalization state with the loss and
+let the update helper commit it once:
 
 | Outcome of the step | Model state                      | Parameters | Forward key      |
 | ------------------- | -------------------------------- | ---------- | ---------------- |
@@ -179,7 +178,7 @@ the loss and let the update helper commit it once:
 ## Checkpointing
 
 Save the complete step state: optimizer state, any master parameters or loss scale, accumulation state, model state,
-counters, and RNG. `axft.make_step_state_checkpoint` does this in one call
+counters, and RNG. `axt.make_step_state_checkpoint` does this in one call
 ([composite step state](state-and-checkpoints.md#composite-step-state)).
 
 - The optimizer checkpoint must identify the matching model-parameter artifact.

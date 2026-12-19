@@ -95,8 +95,8 @@ The numbers follow from the factor shapes. For one `m×n` matrix, with every ele
 
 With the default `max_skew_triangular=1.0`, Kron gives a rectangular matrix a dense factor on its short axis only, which
 is why it stores less than AdamW here. Vectors are not exempt: SOAP runs plain Adam on them, but scalable Shampoo
-preconditions the 256-vector above in two 128×128 blocks. `axft.estimate_optimizer_state_memory` reports bytes for a
-whole fine-tuning plan before anything is allocated ([memory](../how-to/memory.md)).
+preconditions the 256-vector above in two 128×128 blocks. `axt.estimate_optimizer_state_memory` reports bytes for a
+whole training plan before anything is allocated ([memory](../how-to/memory.md)).
 
 ## PSGD Kron
 
@@ -210,7 +210,7 @@ one workload. The schedule, shapes and diagonal-factor choices determine how muc
 
 The [CPU reference checks](../../tests/reference/README.md#psgd-kron) compare all three modes to PyTorch with shared
 random draws. Use [`KronConfig(preconditioner_mode="EQ")`](../how-to/optimizers.md#switch-method-with-method) to try the
-triangular update in a fine-tuning plan. See
+triangular update in a training plan. See
 [distributed training](../how-to/distributed.md#axis-arguments-of-the-core-optimizers) for sharding.
 
 One way to check a fit is to draw matrix gradients `A @ Z @ B.T`, where `Z` has independent standard normal entries.
@@ -362,6 +362,5 @@ and [Gupta, Koren and Singer](https://proceedings.mlr.press/v80/gupta18a.html) f
   both Shampoo profiles, and their numerical caveats.
 - [Wrappers](../how-to/wrappers.md) and [schedules](../how-to/schedules.md): `ax.kron_hyperball`, `ax.soda_kron` and
   `ax.schedule_free_kron`.
-- [Fine-tuning optimizers](../how-to/optimizers.md): `axft.KronConfig`, `axft.SOAPConfig` and `axft.ShampooConfig` on a
-  plan.
+- [Training optimizers](../how-to/optimizers.md): `axt.KronConfig`, `axt.SOAPConfig` and `axt.ShampooConfig` on a plan.
 - [Multi-device training](../how-to/distributed.md): where factors are placed for sharded parameters.

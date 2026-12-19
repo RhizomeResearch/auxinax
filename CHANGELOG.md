@@ -8,10 +8,14 @@ All notable changes to Auxinax, published as Rollfast until 1.7.1, are documente
 
 Detailed release notes are available in [`docs/dev/releases/3.0.0.md`](docs/dev/releases/3.0.0.md).
 
+- Use `auxinax.training` to compile training plans for scratch runs and fine-tuning. The new checkpoint format
+  identifiers require fresh optimizer state for runs predating this API. See
+  [checkpoint compatibility](docs/reference/compatibility.md).
+
 - Count per-device optimizer bytes from the local shard buffers, including native sub-byte arrays. Totals and estimates
   continue to report logical bytes.
 
-- Conjugate complex JAX cotangents once in fine-tuning steps for real losses, including SAM and observed updates. Direct
+- Conjugate complex JAX cotangents once in training steps for real losses, including SAM and observed updates. Direct
   optimizer calls still take Euclidean gradients.
 
 - Preserve FP16 overflow detection in compiled CUDA master-parameter updates. Start new QAT groups with fresh Adam
@@ -40,7 +44,7 @@ Detailed release notes are available in [`docs/dev/releases/3.0.0.md`](docs/dev/
   stacked matrices and convolution groups, sharding-safe caution and Track 3 AdamH, MuonH and NorMuonH recipes.
 
 - Add opt-in convolution layouts for Fourier Muon-C, NorMuon and original PRISM, groupwise matrix optimizers, Equinox
-  routing and fine-tuning checkpoint manifests.
+  routing and training checkpoint manifests.
 
 - Require JAX 0.11.2 or later. Compiled matrix optimizer initialization partitions factored state on explicit mesh axes.
   Array checkpoints accept shape-only restore templates for typed PRNG keys.
@@ -102,27 +106,27 @@ Detailed release notes are available in [`docs/dev/releases/3.0.0.md`](docs/dev/
   shorthand. It raised `TypeError`, so Flora and the other accumulation options needed `compile_optimizer`.
 
 - Remove `AlgorithmSemantics`, `AuxLossRule`, `CompiledPolicyTrees`, `NormalizedLeaf` and `OptimizerProfile` from
-  `auxinax.finetune`: nothing produced or read them. Remove the `enabled` field of `SAMConfig` and `ASAMConfig`, which
+  `auxinax.training`: nothing produced or read them. Remove the `enabled` field of `SAMConfig` and `ASAMConfig`, which
   the SAM steps never read; a step built from either config always perturbs.
 
-- Remove the `ema_state`, `swa_state`, `projection_state` and `schedule_free_state` fields of `FineTuneStepState` and
-  the matching `init_finetune_step_state` arguments: no step read them and no checkpoint stored them. Remove the unread
+- Remove the `ema_state`, `swa_state`, `projection_state` and `schedule_free_state` fields of `TrainState` and the
+  matching `init_train_state` arguments: no step read them and no checkpoint stored them. Remove the unread
   `quantization` and `controller` streams of `RNGStreams`. `init_rng_streams` now splits a seed three ways, so the same
   seed yields different streams, and 2.x checkpoints that store `RNGStreams` fail the schema check.
 
 - Remove `state_policy="preserve_by_path_and_shape"` from `transfer_optimizer_state` and `reconfigure_optimizer`. It
   matched state exactly as `"preserve_shared"` does.
 
-- Remove `auxinax.finetune.adalora_orthogonality_loss`. Losses belong to the model library: use
-  `meristax.finetune.adalora_orthogonality_loss(model)`, which sums squared Frobenius norms where the removed function
+- Remove `auxinax.training.adalora_orthogonality_loss`. Losses belong to the model library: use
+  `meristax.training.adalora_orthogonality_loss(model)`, which sums squared Frobenius norms where the removed function
   averaged unsquared ones.
 
 - Reorganize the documentation around workflows: a landing-page README, a documentation index, guides for each optimizer
-  family, and fine-tuning guides that start from a Meristax plan and switch method with one argument. The test suite now
+  family, and training guides that start from a Meristax plan and switch method with one argument. The test suite now
   runs every Python example in the README and guides and checks relative links. [Documentation index](docs/index.md).
 
 - Preserve Magma's gradient alignment across extreme scales, synchronize whole mask keys across shards and honor
-  group-specific seeds in the fine-tuning compiler. Save sharded typed PRNG keys using their logical indices. Add a
+  group-specific seeds in the training compiler. Save sharded typed PRNG keys using their logical indices. Add a
   ten-step PyTorch replay for weights, scores and Adam moments.
 
 ## [2.0.0] - 2026-12-08
