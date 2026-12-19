@@ -56,12 +56,12 @@ sharding must be validated on the target accelerator; they are not implied by a 
 
 ## Checkpoints
 
-`auxinax.finetune.SCHEMA_VERSION` (`1`) identifies the manifest/checkpoint schema. Prior to first PyPI publication,
-Auxinax 3.0 establishes a clean `SCHEMA_VERSION = 1` (and array checkpoint `_VERSION = 1`) baseline without carrying
-pre-release Rollfast 1.x or internal 2.x manifest backfill shims (`tests/compat/public_api_v2.json` is retained only for
-historical API diffing). Compatible restores validate the schema, plan fingerprint, method metadata, state structure
-(including `"encoded_state_leaf"` codec metadata), and sharding policy. Raw Optax state created by a different Auxinax
-major version is not automatically portable.
+`auxinax.finetune.SCHEMA_VERSION` (`1`) identifies the manifest/checkpoint schema. Auxinax 3.0 establishes a clean
+`SCHEMA_VERSION = 1` (and array checkpoint `_VERSION = 1`) baseline without carrying pre-release Rollfast 1.x or
+internal 2.x manifest backfill shims (`tests/compat/public_api_v2.json` is retained only for historical API diffing).
+Compatible restores validate the schema, plan fingerprint, method metadata, state structure (including
+`"encoded_state_leaf"` codec metadata), and sharding policy. Raw Optax state created by a different Auxinax major
+version is not automatically portable.
 
 See [checkpoint compatibility](finetuning/compatibility.md) for the 3.0 schema, split-master, and codec checkpoint
 rules.

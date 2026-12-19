@@ -4,9 +4,7 @@ All notable changes to Auxinax, published as Rollfast until 1.7.1, are documente
 [Semantic Versioning](https://semver.org/) for the supported public API defined in
 [`docs/stability.md`](./docs/stability.md).
 
-## Unreleased
-
-### 3.0.0
+## [3.0.0]
 
 Detailed release notes are available in [`docs/releases/3.0.0.md`](./docs/releases/3.0.0.md).
 
@@ -443,3 +441,4 @@ The first stable API release. Detailed release notes are available in
 [1.7.0]: https://gitlab.com/rhizome-labs/public/rollfast/-/tags/v1.7.0
 [1.7.1]: https://github.com/RhizomeResearch/auxinax/tree/v1.7.1
 [2.0.0]: https://github.com/RhizomeResearch/auxinax/tree/v2.0.0
+[3.0.0]: https://github.com/RhizomeResearch/auxinax/tree/v3.0.0

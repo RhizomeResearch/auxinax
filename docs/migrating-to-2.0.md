@@ -5,11 +5,11 @@ most projects only change their dependency and imports. Checkpoints written by R
 
 ## Dependency
 
-Replace `rollfast` with `auxinax` in your requirements, keeping any extras:
+This guide covers the historical 2.0 rename. For a new installation from PyPI, use Auxinax 3.x and review the
+[3.0.0 changes](releases/3.0.0.md) and [checkpoint compatibility](finetuning/compatibility.md) before resuming training.
 
 ```bash
-pip uninstall rollfast
-pip install auxinax            # or "auxinax[equinox]"
+pip install "auxinax>=3,<4"  # or "auxinax[equinox]>=3,<4"
 ```
 
 Rollfast 1.7.1 and Auxinax install side by side under different import names, which helps when an old run must finish

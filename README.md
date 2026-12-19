@@ -13,8 +13,8 @@ fine-tuning tools on any Equinox model.
 The name comes from auxin, the plant hormone that sets up concentration gradients across tissues and so decides where,
 and in which direction, a plant grows. Auxinax shapes gradients to decide how parameters move.
 
-> Auxinax was published as `rollfast` until 1.7.1. See [migrating to 2.0](docs/migrating-to-2.0.md) to switch an
-> existing project.
+> Auxinax was published as `rollfast` until 1.7.1. See [migrating to 2.0](docs/migrating-to-2.0.md) for the rename and
+> the [3.0.0 release notes](docs/releases/3.0.0.md) for changes to existing runs.
 
 ## Highlights
 
@@ -46,8 +46,7 @@ them.
 
 ## Installation
 
-For Auxinax 3.0 before publication, use the [source installation](docs/getting-started.md#installation), including
-matching sibling checkouts for joint training. After publication, install the matching major release.
+Install Auxinax 3.0.0 from [PyPI](https://pypi.org/project/auxinax/).
 
 ```bash
 pip install "auxinax>=3,<4"
@@ -223,8 +222,8 @@ Every Python example in this README and in the guides runs as part of the test s
 
 ## Contributing
 
-Before Lignax and Meristax are published, [build their wheels](docs/release-checklist.md#candidate-wheels) from matching
-checkouts and export `UV_FIND_LINKS` before the first `uv sync` or `uv run`. Then run the same checks as CI.
+Run the CI checks from the Auxinax checkout. The development group installs Lignax and Meristax from PyPI. To test local
+builds, see the [release checklist](docs/release-checklist.md#candidate-wheels).
 
 ```bash
 uv run ruff check . && uv run ruff format --check . && uv run ty check

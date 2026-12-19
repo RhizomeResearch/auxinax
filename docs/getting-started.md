@@ -7,26 +7,8 @@ grouped optimizer with schedules, clipping, checkpoints and reports. This page g
 
 ## Installation
 
-Auxinax 3.0 needs Python 3.12 or newer, JAX 0.11.2 or newer and Optax `>=0.2.8,<0.3.0`. To use the base package from
-source before publication, run these commands from the Auxinax checkout.
-
-```bash
-uv venv .venv --python 3.12
-uv pip install --python .venv/bin/python -e .
-.venv/bin/python examples/adamw_quickstart.py
-```
-
-For joint development, put matching Lignax 0.3 and Meristax 3.0 checkouts alongside Auxinax. In the same environment,
-install them explicitly along with the test dependencies. Use this interpreter directly to avoid resolving the
-unpublished releases from the index.
-
-```bash
-uv pip install --python .venv/bin/python -e . -e ../lignax -e ../meristax --group dev
-.venv/bin/python -m pytest tests/integrations tests/test_meristax_integration.py
-```
-
-See the [release checklist](release-checklist.md#candidate-wheels) to test packaged wheels. Once the corresponding
-versions are published, choose the PyPI install that matches your workload.
+Auxinax 3.0.0 requires Python 3.12 or newer, JAX 0.11.2 or newer and Optax `>=0.2.8,<0.3.0`. Choose the PyPI install
+that matches your workload.
 
 | You want                                                                                 | Install                                              |
 | ---------------------------------------------------------------------------------------- | ---------------------------------------------------- |

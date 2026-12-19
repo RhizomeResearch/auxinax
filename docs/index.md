@@ -1,4 +1,4 @@
-# Auxinax Documentation
+# Auxinax 3.0.0 Documentation
 
 Auxinax provides research optimizers and schedules as Optax transformations, and a fine-tuning compiler that turns a
 plan from [Meristax](https://github.com/RhizomeResearch/meristax) (or any object with the same fields) into a grouped

@@ -9,9 +9,8 @@ formatting.
 ## Candidate wheels
 
 The base package requires JAX and Optax. The development group also resolves Lignax `>=0.3.0,<0.4.0` and Meristax
-`>=3.0.0,<4.0.0`. The [editable setup](getting-started.md#installation) is useful for development. For release
-qualification before both dependencies are published, build their wheels from matching adjacent checkouts. Run from
-Auxinax, record the three revisions and keep the wheel directory available throughout the checks.
+`>=3.0.0,<4.0.0`. Run the required gates with PyPI dependencies for a release. To test changes across repositories
+before tagging, build wheels from adjacent checkouts. Run from Auxinax and record all three revisions.
 
 ```bash
 mkdir -p ../artifact-staging
@@ -23,8 +22,8 @@ export UV_FIND_LINKS="$wheels"
 ```
 
 An isolated CI job needs those artifacts and `UV_FIND_LINKS` before its first `uv sync` or `uv pip install --group dev`.
-The development lock is ignored by version control. Once both releases are available, repeat the gates on a fresh
-checkout without local wheel sources to verify index resolution.
+The development lock is ignored by version control. Repeat the gates on a fresh checkout without local wheel sources to
+verify index resolution.
 
 ## Required Gates
 
