@@ -7,12 +7,9 @@ grouped optimizer with schedules, clipping, checkpoints and reports. This page g
 
 ## Installation
 
-Auxinax 3.0.0 requires Python 3.12 or newer, JAX 0.11.2 or newer and Optax `>=0.2.8,<0.3.0`. From a checkout, install
-the base package with `uv pip install .` in your project environment. To run every example before all versions reach
-PyPI, clone the Lignax and Meristax sources alongside Auxinax. Run `uv pip install . ../lignax ../meristax` from the
-Auxinax directory. Set `JAX_PLATFORMS=cpu` for the CPU paths.
-
-For published releases, use these version constraints.
+[Auxinax on PyPI](https://pypi.org/project/auxinax/) requires Python 3.12 or newer, JAX 0.11.2 or newer and Optax
+`>=0.2.8,<0.3.0`. Set `JAX_PLATFORMS=cpu` for the CPU examples. From a source checkout, use `uv pip install .` in your
+project environment.
 
 | You want                                                                              | Install                                              |
 | ------------------------------------------------------------------------------------- | ---------------------------------------------------- |

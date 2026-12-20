@@ -42,7 +42,7 @@ recorded in [research profiles](docs/research/profiles.md); validate them on you
 
 ## Installation
 
-For a checkout, use `uv pip install .` in your environment. For a published 3.x release, use the following constraint.
+Install [Auxinax from PyPI](https://pypi.org/project/auxinax/).
 
 ```bash
 pip install "auxinax>=3,<4"
@@ -194,13 +194,13 @@ the other methods and tasks, and the limits of that comparison.
 
 ## Documentation
 
-Start with the [guides](docs/index.md), [API map](docs/reference/api/index.md) or
-[standalone scripts](examples/README.md). Every public Python example runs in the CPU test suite. Check
-[checkpoint compatibility](docs/reference/compatibility.md) before resuming an existing run.
+Start with the [published guides](https://docs.rhizome-labs.com/libraries/auxinax/),
+[API map](docs/reference/api/index.md) or [standalone scripts](examples/README.md). Every public Python example runs in
+the CPU test suite. Check [checkpoint compatibility](docs/reference/compatibility.md) before resuming an existing run.
 
-The package ships a small agent skill. With the wheel installed in your project's `.venv`, run
-`uvx library-skills scan --json` to inspect the available skills and `uvx library-skills --skill auxinax` to select the
-local version. Use `uvx library-skills --check` to detect drift.
+Run `npx skills add RhizomeResearch/skills --skill auxinax` in your project, or use
+`uvx library-skills --skill auxinax --no-tool-skill` for the skill bundled with your installed wheel. See
+[agent onboarding](https://docs.rhizome-labs.com/agent-skills) for the cross-library workflow.
 
 ## Contributing
 

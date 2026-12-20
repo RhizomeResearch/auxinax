@@ -44,7 +44,7 @@ equinox = [
 [project.urls]
 Homepage = "https://github.com/RhizomeResearch/auxinax"
 Repository = "https://github.com/RhizomeResearch/auxinax"
-Documentation = "https://github.com/RhizomeResearch/auxinax/blob/main/docs/index.md"
+Documentation = "https://docs.rhizome-labs.com/libraries/auxinax/"
 Changelog = "https://github.com/RhizomeResearch/auxinax/blob/main/CHANGELOG.md"
 Issues = "https://github.com/RhizomeResearch/auxinax/issues"
 
