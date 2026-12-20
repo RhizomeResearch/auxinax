@@ -76,6 +76,8 @@ uv build --no-sources && uv run python tests/doctor/verify_release.py
   offline and CPU-compatible. A heading rename can break inbound anchors. Update [redirects](docs/redirects.json) when
   moving pages. Run Ruff on Python fences before mdformat. Meristax adapter bundles are directories whose
   `adapter_config.json` records each weight shard's digest.
+- **Packaging:** Keep the CI image pinned to a `uv` release compatible with the `uv_build` range in `pyproject.toml`.
+  `uv` 0.9.30 misreads README text as a tar header when extracting the Auxinax source distribution.
 - **Gitignored `uv.lock` & dual-version CI matrix:** `uv.lock` is gitignored, so CI resolves newest allowed dependencies
   with [candidate wheels](docs/dev/release-checklist.md#candidate-wheels) on branches while local runs use the local
   lock, and `.gitlab-ci.yml` (`test-minimum`) tests `jax==0.11.2` and `optax==0.2.8` with Meristax and four CPU devices.

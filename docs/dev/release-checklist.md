@@ -1,6 +1,8 @@
 # Stable Release Checklist
 
-Run these gates from a clean checkout of the release commit using the Python version declared by the project.
+Run these gates from a clean checkout of the release commit. For parity with the package job, use Python 3.12 and the
+pinned `uv` image in `.gitlab-ci.yml`. When changing the image, update its cache prefix and verify that the wheel builds
+from the source distribution.
 
 Ruff, mdformat, and ty are pinned in `pyproject.toml` so local checks and fresh CI installs use the same versions.
 Update these pins deliberately and run all static checks when doing so; tool upgrades can change default lint rules and
